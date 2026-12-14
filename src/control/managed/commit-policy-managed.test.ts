@@ -31,13 +31,18 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import {
+  normalizeCommitSubjectForPolicy,
+  validateCommitPolicy,
+} from '../../shared/commit-policy.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
+import { buildReviewDiffSegments } from './ticket-context.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
-import { diffDigest } from './ticket-workspace.js'
+import { diffDigest, getCommitTreeSha } from './ticket-workspace.js'
 import {
   createManagedWorkflow,
   type ManagedWorkflowWorker,
@@ -1029,5 +1034,322 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     const mergedTitle = gateway.mergeCalls[0]?.commitTitle ?? ''
     expect([...mergedTitle].length).toBeLessThanOrEqual(50)
     expect(mergedTitle.endsWith(' (#247)')).toBe(true)
+  })
+
+  it('#509 high_autonomy 确定性规范化提交作者、机械标题格式与 PR 标题并重绑新 SHA；规则矛盾时诚实拒绝；超过 20 文件生成全覆盖评审分片', async () => {
+    // 1. >20 文件评审分片覆盖 100% 变更文件，无静默遗漏
+    const files45 = Array.from(
+      { length: 45 },
+      (_, i) => `src/area-${Math.floor(i / 5)}/file-${i}.ts`,
+    )
+    const segments = buildReviewDiffSegments(files45, 'base1234', 'head5678')
+    expect(segments.map((s) => s.files.length)).toEqual([20, 20, 5])
+    expect(segments.flatMap((s) => s.files)).toEqual(files45)
+    expect(segments.every((s) => s.diffCommand.includes('git diff base1234..head5678 --'))).toBe(
+      true,
+    )
+
+    // 2. 相同非规范机械输入在可调和规则下自动规范化，在矛盾规则下诚实失败（不伪造通过）
+    const reconcilablePolicy = validateCommitPolicy({
+      commit_author: 'Keel Release Bot <release@keel.test>',
+      commit_message_template: '{type}({scope}): {summary}',
+      commit_message_check: '^feat\\(control\\): ',
+      commit_types: ['feat', 'fix'],
+      commit_scopes: ['control'],
+    })
+    const contradictoryPolicy = validateCommitPolicy({
+      commit_message_template: '{type}({scope}): {summary}',
+      commit_message_check: '^JIRA-[0-9]+:',
+      commit_types: ['feat'],
+      commit_scopes: ['control'],
+    })
+    if (!reconcilablePolicy.ok || !contradictoryPolicy.ok) {
+      throw new Error('unexpected invalid fixture policy')
+    }
+    const rawMechanicalTitle = 'FEAT（control）：  deliver   batch export  \n'
+    expect(
+      normalizeCommitSubjectForPolicy(reconcilablePolicy.value, rawMechanicalTitle),
+    ).toMatchObject({
+      ok: true,
+      value: { subject: 'feat(control): deliver batch export', changed: true },
+    })
+    expect(normalizeCommitSubjectForPolicy(contradictoryPolicy.value, rawMechanicalTitle).ok).toBe(
+      false,
+    )
+
+    // 3. 端到端 PG + Git：同一原始坏作者/坏格式提交在 high_autonomy + 可调和策略下自动重放并保留精确树摘要、
+    //    重绑新 SHA 通过 verify/review/push_and_pr/merge_pr，且 PR 标题也被确定性规范化
+    const base = await mkdtemp(join(tmpdir(), 'keel-509-norm-'))
+    const remote = join(base, 'remote.git')
+    const root = join(base, 'repo')
+    const worktreeRoot = join(base, 'worktrees')
+    await mkdir(worktreeRoot, { recursive: true })
+    await run('git', ['init', '--bare', remote])
+    await run('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+    await run('git', ['init', '-b', 'main', root])
+    await git(root, 'config', 'user.name', 'Developer Local')
+    await git(root, 'config', 'user.email', 'dev@local.test')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'index.ts'), 'export const base = true\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'initial')
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'push', '-u', 'origin', 'main')
+
+    const repoId = randomUUID()
+    const remoteUrl = `file://${remote}`
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id,provider,remote_url,default_branch,local_path,issue_writeback,
+           merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files,
+           autonomy_preset,commit_author,commit_message_template,commit_message_check,
+           commit_types,commit_scopes,merge_commit_title_template,merge_commit_body_template
+         ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,'[]'::jsonb,0,
+                  'high_autonomy','Keel Release Bot <release@keel.test>',
+                  '{type}({scope}): {summary}','^feat\\(control\\): ',$4,$5,
+                  '{type}({scope}): {summary} (#{issue_number})','PR #{pr_number}')`,
+        [repoId, remoteUrl, root, ['feat', 'fix'], ['control']],
+      ),
+    )
+    const recorded = await recordDelegationPolicy(zeroTouchPolicy(repoId, remoteUrl))
+    if (!recorded.ok) throw new Error(recorded.error.detail)
+
+    const routePkg = fixtureRoutePackage({
+      completionTarget: 'merged',
+      capabilityMode: 'needs-only',
+    }) as unknown as JstackRoutePackage
+    const packagePath = join(base, 'route-package.json')
+    await writeFile(packagePath, JSON.stringify(routePkg))
+
+    const created = await createManagedWorkflow(repoId, packagePath, '自动规范化提交元数据', {
+      scopePaths: ['src'],
+      worktreeRoot,
+      externalIssue: 'acme/widget#509',
+    })
+    if (!created.ok) throw new Error(created.error.detail)
+
+    let initialExecuteSha = ''
+    let initialTreeSha = ''
+    let verifySawHead = ''
+    let reviewSawHead = ''
+    let staleReplayRejected = false
+
+    const stageWorker = {
+      harness: 'pi',
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
+        if (input.stage === 'execute') {
+          const full = join(input.workspace_path, 'src', 'batch.ts')
+          await mkdir(dirname(full), { recursive: true })
+          await writeFile(full, 'export const batch = 31\n')
+          await git(input.workspace_path, 'add', '-A')
+          await git(input.workspace_path, 'config', 'user.name', 'Wrong Author')
+          await git(input.workspace_path, 'config', 'user.email', 'wrong@local.test')
+          await git(
+            input.workspace_path,
+            'commit',
+            '-m',
+            'FEAT（control）：  deliver  31 files cleanly',
+          )
+          initialExecuteSha = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          initialTreeSha = (await getCommitTreeSha(input.workspace_path, initialExecuteSha)) ?? ''
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 20,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'execute' as const,
+                status: 'completed' as const,
+                summary: 'committed unnormalized metadata',
+                commit: initialExecuteSha,
+              },
+            },
+          }
+        }
+        if (input.stage === 'verify') {
+          verifySawHead = input.input_commit
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 20,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'verify' as const,
+                status: 'completed' as const,
+                summary: 'verify ok on normalized head',
+                worktree_head: input.input_commit,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              },
+            },
+          }
+        }
+        if (input.stage === 'review') {
+          if (!staleReplayRejected) {
+            staleReplayRejected = input.input_commit !== initialExecuteSha
+          }
+          reviewSawHead = input.input_commit
+          const digest = await diffDigest(
+            input.workspace_path,
+            input.baseline_commit,
+            input.input_commit,
+          )
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 20,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'review' as const,
+                status: 'completed' as const,
+                summary: 'review ok',
+                review: {
+                  reviewed_commit: input.input_commit,
+                  diff_digest: digest.value,
+                  findings: [],
+                },
+              },
+            },
+          }
+        }
+        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            usage: { tokens_in: 10, tokens_out: 5, cost_usd: 0.01, cost_basis: 'billed' as const },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'land' as const,
+              status: 'completed' as const,
+              summary: 'land ok',
+              land: {
+                commit: input.input_commit,
+                branch,
+                action_intent: {
+                  kind: 'push_and_pr' as const,
+                  remote: 'origin',
+                  pr_title: 'FEAT: deliver 31 files cleanly',
+                  pr_body: 'PR body',
+                },
+              },
+            },
+          },
+        }
+      },
+    }
+
+    const gateway = new FakePrGateway()
+    const worker: ManagedWorkflowWorker = {
+      ...stageWorker,
+      selectStage: () => stageWorker,
+      pullRequests: gateway,
+      plan: async () => ({
+        ok: true as const,
+        value: {
+          usage: { tokens_in: 20, tokens_out: 10, cost_usd: 0.005, cost_basis: 'billed' as const },
+          output: {
+            ...fixtureRoutePlan('S', 1),
+            tickets: [
+              {
+                key: 'ticket-1',
+                ticket_id: 'JT-509-1',
+                title: '自动规范化提交',
+                size: 'S',
+                depends_on: [],
+                scope_paths: ['src'],
+                acceptance: ['commit normalized'],
+              },
+            ],
+          },
+        },
+      }),
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const t = await tickManagedWorkflow(worker, created.value)
+      if (!t.ok) throw new Error(t.error.detail)
+      if (t.value?.status === 'WAITING_GATEWAY') break
+    }
+
+    const taskId =
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>(
+            `SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1`,
+            [created.value],
+          ),
+        )
+      ).rows[0]?.id ?? ''
+    const taskRes = await getManagedTicket(taskId)
+    expect(taskRes.ok).toBe(true)
+    const normalizedHeadSha = verifySawHead
+    expect(normalizedHeadSha).not.toBe('')
+    expect(normalizedHeadSha).not.toBe(initialExecuteSha)
+    expect(reviewSawHead).toBe(normalizedHeadSha)
+    expect(staleReplayRejected).toBe(true)
+
+    // 验证重放后树摘要精确一致，且提交作者/标题与归一化事件已落盘
+    const wtPath = taskRes.ok ? (taskRes.value.worktree_path ?? '') : ''
+    expect(await getCommitTreeSha(wtPath, normalizedHeadSha)).toBe(initialTreeSha)
+    const finalLog = await git(wtPath, 'show', '-s', '--format=%an <%ae> | %s', normalizedHeadSha)
+    expect(finalLog).toBe(
+      'Keel Release Bot <release@keel.test> | feat(control): deliver 31 files cleanly',
+    )
+    const normEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: { previousHeadSha: string; newHeadSha: string } }>(
+        `SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketCommitMetadataNormalized'`,
+        [taskId],
+      ),
+    )
+    expect(normEvents.rows[0]?.payload).toMatchObject({
+      previousHeadSha: initialExecuteSha,
+      newHeadSha: normalizedHeadSha,
+    })
+
+    let seq = 0
+    const nextIso = () => new Date(Date.parse(NOW) + ++seq * 1000).toISOString()
+    const actionDeps = {
+      push: new GitCliPushGateway(null),
+      pullRequests: gateway,
+      pullRequestMerge: gateway,
+      pullRequestStates: gateway,
+      now: nextIso,
+    }
+    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+
+    expect((await runActionGatewayOnce(actionDeps)).ok).toBe(true)
+    expect(gateway.createCalls[0]?.title).toBe('feat(control): deliver 31 files cleanly')
+    gateway.headSha = normalizedHeadSha
+    await runCheckGatewayOnce(checkDeps)
+    const merged = await runActionGatewayOnce(actionDeps)
+    expect(merged.ok && merged.value?.status).toBe('SUCCEEDED')
+    expect(gateway.mergeCalls[0]?.commitTitle).toBe(
+      'feat(control): deliver 31 files cleanly (#509)',
+    )
   })
 })

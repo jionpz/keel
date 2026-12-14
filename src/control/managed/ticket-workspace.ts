@@ -1,14 +1,15 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { lstat, mkdtemp, readlink, realpath, rm } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { findWorkspaceHoldingPids, probeProcessIdentity } from '../../shared/process-reclamation.js'
+import { isRelativeScopePath } from '../../shared/scope-paths.js'
 import { withTrustedGitDirectory } from '../../shared/trusted-git.js'
 
 const run = promisify(execFile)
@@ -105,6 +106,47 @@ export async function committedAgentRules(
 
 export async function inspectTicketWorktree(path: string): Promise<Result<TicketWorktreeState>> {
   return inspectGitWorktree(path, true)
+}
+
+/**
+ * 采集工作区当前字节级指纹（HEAD + git status + 已追踪 diff + 未追踪文件内容哈希）。
+ * 用于阶段执行前后精确判定某次尝试是否真实触碰了工作区（即使此前已有未提交 WIP 现场）。
+ */
+export async function worktreeStateFingerprint(path: string): Promise<string | null> {
+  const state = await inspectTicketWorktree(path)
+  if (!state.ok) return null
+  if (state.value.clean) {
+    return sha256CanonicalJson({ head: state.value.head, clean: true })
+  }
+  try {
+    const [statusOut, trackedDiff, untrackedList] = await Promise.all([
+      git(path, ['status', '--porcelain=v1', '-z'], true),
+      gitBuffer(path, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--']),
+      git(path, ['ls-files', '--others', '--exclude-standard', '-z'], true),
+    ])
+    const untrackedFiles = untrackedList
+      .split('\0')
+      .filter((entry) => entry !== '')
+      .sort()
+    const untrackedHashes: Array<readonly [string, string]> = []
+    for (const rel of untrackedFiles) {
+      try {
+        const oid = await git(path, ['hash-object', '--', rel])
+        untrackedHashes.push([rel, oid])
+      } catch {
+        untrackedHashes.push([rel, 'unreadable'])
+      }
+    }
+    return sha256CanonicalJson({
+      head: state.value.head,
+      clean: false,
+      status: statusOut,
+      trackedDiffSha256: sha256Text(trackedDiff.toString('base64')),
+      untrackedHashes,
+    })
+  } catch {
+    return null
+  }
 }
 
 /** 控制层只读源仓库；它不会成为执行器的可写 workspace。 */
@@ -617,6 +659,159 @@ export async function workingTreeChangedFiles(
   } catch {
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket working-tree changed files'))
   }
+}
+
+function isSensitiveGitControlPath(repoRelPath: string): boolean {
+  return repoRelPath === '.git' || repoRelPath.startsWith('.git/')
+}
+
+function resolveIntraRepoSymlinkTarget(entryPath: string, rawTarget: string): string | null {
+  if (rawTarget === '' || rawTarget.includes('\0') || rawTarget.startsWith('/')) return null
+  if (/^[A-Za-z]:/.test(rawTarget) || rawTarget.includes('\\')) return null
+  const normalized = posix.normalize(posix.join(posix.dirname(entryPath), rawTarget))
+  if (
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    normalized.startsWith('/') ||
+    isSensitiveGitControlPath(normalized) ||
+    !isRelativeScopePath(normalized)
+  ) {
+    return null
+  }
+  return normalized
+}
+
+/**
+ * 校验变更路径的规范性与符号链接安全边界：
+ * 1. 拒绝路径穿越（`..`）、绝对路径、空字节及 `.git` 控制目录修改；
+ * 2. 检查指定提交树中的 `120000` Git 符号链接及其目标路径，拦截仓外逃逸或指向 `.git` 的链接；
+ * 3. 检查工作区磁盘上的实际符号链接组件，并将合法仓内符号链接目标纳入后续 scope / protected_paths 校验集。
+ */
+export async function inspectChangedPathsSecurity(
+  worktreePath: string,
+  changedPaths: readonly string[],
+  headCommit?: string,
+): Promise<
+  Result<{
+    readonly effectivePaths: readonly string[]
+    readonly symlinkTargets: readonly string[]
+  }>
+> {
+  if (changedPaths.length === 0) {
+    return ok({ effectivePaths: [], symlinkTargets: [] })
+  }
+  const effectiveSet = new Set<string>()
+  const targetSet = new Set<string>()
+  for (const filePath of changedPaths) {
+    if (!isRelativeScopePath(filePath) || isSensitiveGitControlPath(filePath)) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `PATH_TRAVERSAL: 检测到非法相对路径或敏感控制目录修改 [${filePath}]`,
+        ),
+      )
+    }
+    effectiveSet.add(filePath)
+  }
+
+  if (headCommit !== undefined && /^[a-f0-9]{40}$/.test(headCommit)) {
+    try {
+      const tree = await git(worktreePath, ['ls-tree', '-rz', '--full-tree', headCommit], true)
+      for (const entry of tree.split('\0')) {
+        if (entry === '') continue
+        const tab = entry.indexOf('\t')
+        if (tab <= 0) continue
+        const metadata = entry.slice(0, tab)
+        const entryPath = entry.slice(tab + 1)
+        const match = /^120000 blob ([a-f0-9]{40})$/.exec(metadata)
+        if (match?.[1] === undefined) continue
+        const affectsChanged = changedPaths.some(
+          (changed) => changed === entryPath || changed.startsWith(`${entryPath}/`),
+        )
+        if (!affectsChanged) continue
+        const rawTarget = await git(worktreePath, ['cat-file', 'blob', match[1]], true)
+        const resolvedTarget = resolveIntraRepoSymlinkTarget(entryPath, rawTarget)
+        if (resolvedTarget === null) {
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `SYMLINK_ESCAPE: 检测到仓外越界或指向 .git 的 Git 符号链接 [${entryPath}]`,
+            ),
+          )
+        }
+        targetSet.add(resolvedTarget)
+        effectiveSet.add(resolvedTarget)
+      }
+    } catch (error) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `SYMLINK_ESCAPE: 无法检查提交树符号链接安全性：${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    }
+  }
+
+  let realRoot: string
+  try {
+    realRoot = await realpath(worktreePath)
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', 'SYMLINK_ESCAPE: 无法解析工作区真实路径'))
+  }
+
+  for (const filePath of changedPaths) {
+    const parts = filePath.split('/')
+    for (let i = 1; i <= parts.length; i += 1) {
+      const prefix = parts.slice(0, i).join('/')
+      const candidate = join(realRoot, prefix)
+      const stat = await lstat(candidate).catch(() => null)
+      if (stat === null || !stat.isSymbolicLink()) continue
+      const rawTarget = await readlink(candidate).catch(() => null)
+      if (rawTarget === null) {
+        return err(makeError('WORKSPACE_ERROR', `SYMLINK_ESCAPE: 无法读取符号链接目标 [${prefix}]`))
+      }
+      const intraPosix = resolveIntraRepoSymlinkTarget(prefix, rawTarget)
+      if (intraPosix === null) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `SYMLINK_ESCAPE: 工作区符号链接 [${prefix}] 指向仓外或敏感控制目录`,
+          ),
+        )
+      }
+      const resolvedReal = await realpath(candidate).catch(() => null)
+      if (resolvedReal !== null) {
+        const rel = relative(realRoot, resolvedReal)
+        const relPosix = rel.split(sep).join('/')
+        if (
+          relPosix === '' ||
+          relPosix.startsWith('..') ||
+          isAbsolute(rel) ||
+          isSensitiveGitControlPath(relPosix)
+        ) {
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `SYMLINK_ESCAPE: 工作区符号链接 [${prefix}] 真实解析超出工作区根目录`,
+            ),
+          )
+        }
+        if (isRelativeScopePath(relPosix)) {
+          targetSet.add(relPosix)
+          effectiveSet.add(relPosix)
+        }
+      } else {
+        targetSet.add(intraPosix)
+        effectiveSet.add(intraPosix)
+      }
+    }
+  }
+
+  return ok({
+    effectivePaths: [...effectiveSet].sort(),
+    symlinkTargets: [...targetSet].sort(),
+  })
 }
 
 export interface SnapshotAndResetResult {

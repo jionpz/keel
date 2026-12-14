@@ -155,6 +155,7 @@ export interface CandidateTaskRow extends ManagedTicketTask {
   readonly last_heartbeat_at: unknown
   readonly has_manual_pause_event: boolean
   readonly reeval_epoch_tag: string
+  readonly repo_autonomy_preset?: string
   readonly anomaly_bucket: string
   readonly cursor_updated_at: string
 }
@@ -360,7 +361,7 @@ export async function selectAnomalyCandidates(
         ev.last_heartbeat_at,
         COALESCE(lp.is_manual_pause, false) AS has_manual_pause_event,
         COALESCE(dres.has_human_confirmed, false) AS has_human_confirmed,
-        ${sqlEpochTagExpr('$13')} AS reeval_epoch_tag,
+        ep.reeval_epoch_tag AS reeval_epoch_tag,
         pol.latest_active_policy_at,
         pd.latest_active_decision_at,
         r.autonomy_preset AS repo_autonomy_preset,
@@ -444,15 +445,29 @@ export async function selectAnomalyCandidates(
         ORDER BY e.seq DESC
         LIMIT 1
       ) lp ON true
+      CROSS JOIN LATERAL (
+        SELECT ${sqlEpochTagExpr('$13')} AS reeval_epoch_tag
+      ) ep
       WHERE t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
         AND ($1::uuid IS NULL OR t.id = $1)
         AND ($2::uuid IS NULL OR t.repo_id = $2)
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISSUE_WAIT:#%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_EXTERNAL_WAIT:%')
-        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%')
+        AND NOT (
+          COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%'
+          AND (
+            NULLIF(t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag', '') IS NULL
+            OR (t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag') = ep.reeval_epoch_tag
+          )
+        )
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'REPLAN_CHILD_WORKFLOW:%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT:%')
+        AND NOT (
+          COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT_TIMEOUT:%'
+          AND COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false)
+        )
         AND NOT (
           t.status = 'PAUSED'
           AND COALESCE(t.last_error, '') LIKE 'ADAPTIVE_RESCUE_COOLDOWN:%'
@@ -468,6 +483,10 @@ export async function selectAnomalyCandidates(
         AND NOT (
           t.status = 'PAUSED'
           AND NULLIF(t.handoff->'supervision'->'failover'->>'isolated_at', '') IS NOT NULL
+          AND (
+            NULLIF(t.handoff->'supervision'->'failover'->>'isolated_sql_epoch_tag', '') IS NULL
+            OR (t.handoff->'supervision'->'failover'->>'isolated_sql_epoch_tag') = ep.reeval_epoch_tag
+          )
         )
         AND NOT (
           t.status = 'PAUSED'
@@ -510,7 +529,7 @@ export async function selectAnomalyCandidates(
               (handoff->'supervision'->'human_reeval'->>'request_id') IS DISTINCT FROM pending_decision_id::text
               OR COALESCE((handoff->'supervision'->'human_reeval'->>'reeval_count')::int, 0) < $15::int
               OR (
-                COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int
+                (repo_autonomy_preset = 'high_autonomy' OR COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int)
                 AND (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
                 AND (
                   NULLIF(handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at', '') IS NULL
@@ -567,6 +586,18 @@ export async function selectAnomalyCandidates(
             AND pending_decision_id IS NULL
             AND NOT has_inflight_outbox
             AND updated_at <= ref_now - ($11::double precision * interval '1 millisecond') THEN 'pr_ready_stall'
+          WHEN status = 'READY'
+            AND COALESCE(
+              handoff ? 'repeated_failure'
+              AND (handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+              AND (handoff->'repeated_failure'->>'detected_at_generation')::int = control_generation,
+              false
+            )
+            AND NOT (
+              pending_decision_id IS NOT NULL
+              AND active_request_status IN ('OPEN', 'PROCESSING', 'WAITING_HUMAN')
+              AND (active_request_expires_at IS NULL OR active_request_expires_at > ref_now)
+            ) THEN 'ready_repeated_failure'
           WHEN status = 'READY' AND attempts >= max_attempts THEN 'ready_budget_exhausted'
           WHEN status = 'PAUSED' AND (
             pending_decision_id IS NULL
@@ -715,12 +746,13 @@ export async function selectAnomalyCandidates(
     let worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null = null
     let recentFailedStageCount = 0
 
-    if (row.status === 'PAUSED') {
+    if (row.status === 'PAUSED' || row.anomaly_bucket === 'ready_repeated_failure') {
       assessment = await assessTicketResumeWorktree(c, row)
       if (
-        assessment.kind === 'adoptable_commit' ||
-        assessment.kind === 'drifted' ||
-        assessment.kind === 'missing_worktree'
+        row.status === 'PAUSED' &&
+        (assessment.kind === 'adoptable_commit' ||
+          assessment.kind === 'drifted' ||
+          assessment.kind === 'missing_worktree')
       ) {
         worktreeAnomalyKind = assessment.kind
       }
@@ -766,6 +798,7 @@ export async function selectAnomalyCandidates(
         hasManualPauseEvent: row.has_manual_pause_event,
         worktreeAnomalyKind,
         recentFailedStageCount,
+        controlGeneration: Number(row.control_generation),
         waitingHumanReevalEligible: row.anomaly_bucket === 'waiting_human_reeval',
       },
       refNowIso,

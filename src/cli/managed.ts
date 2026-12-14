@@ -8,6 +8,7 @@ import {
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
 import {
+  type ExpectedSourceIssueInput,
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
   formatAutonomyTrialReportMarkdown,
@@ -283,6 +284,7 @@ ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expa
 ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
+policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO] [--max-cost-usd N] [--max-tokens N]
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
@@ -295,7 +297,7 @@ action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
-autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--json] [--markdown]
+autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--json] [--markdown]
 systemic-list [--active-only]
 upgrade-status [--limit N] [--id UPGRADE_UUID]
 upgrade-run-once [--policy FILE] [--install-root DIR]
@@ -481,7 +483,16 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         if (rest[0]?.startsWith('--')) {
           const flags = parseFlags(
             rest,
-            ['preset', 'project', 'owner', 'confirm', 'required-checks', 'expires-at'],
+            [
+              'preset',
+              'project',
+              'owner',
+              'confirm',
+              'required-checks',
+              'expires-at',
+              'max-cost-usd',
+              'max-tokens',
+            ],
             ['confirm'],
           )
           if (!flags.has('confirm')) throw new Error('policy-publish 需要显式 --confirm')
@@ -506,12 +517,24 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             throw new Error('--required-checks 必须包含至少一个非空检查名')
           }
           const expiresAt = optional(flags, 'expires-at')
+          const rawMaxCostUsd = optional(flags, 'max-cost-usd')
+          const maxCostUsd = rawMaxCostUsd === undefined ? undefined : Number(rawMaxCostUsd)
+          if (maxCostUsd !== undefined && (!Number.isFinite(maxCostUsd) || maxCostUsd < 0)) {
+            throw new Error('--max-cost-usd 必须是非负有限数字')
+          }
+          const rawMaxTokens = optional(flags, 'max-tokens')
+          const maxTokens = rawMaxTokens === undefined ? undefined : Number(rawMaxTokens)
+          if (maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 0)) {
+            throw new Error('--max-tokens 必须是非负整数')
+          }
           const result = await publishHighAutonomyPolicy({
             projectId,
             owner,
             now: new Date().toISOString(),
             ...(requiredChecks === undefined ? {} : { requiredChecks }),
             ...(expiresAt === undefined ? {} : { validUntil: expiresAt }),
+            ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+            ...(maxTokens === undefined ? {} : { maxTokens }),
           })
           if (!result.ok) throw new Error(result.error.detail)
           printJson(result.value)
@@ -519,7 +542,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         }
         if (rest.length === 0) {
           throw new Error(
-            '用法：managed policy-publish <policy JSON> --owner OWNER --confirm | managed policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO]',
+            '用法：managed policy-publish <policy JSON> --owner OWNER --confirm | managed policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO] [--max-cost-usd N] [--max-tokens N]',
           )
         }
         const flags = parseFlags(rest.slice(1), ['owner', 'confirm'], ['confirm'])
@@ -766,6 +789,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             'runtime-version',
             'runtime-digest',
             'slo-hours',
+            'source-issues',
             'json',
             'markdown',
           ],
@@ -785,6 +809,15 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           sloHoursRaw === undefined
             ? undefined
             : positiveInteger(sloHoursRaw, '--slo-hours') * 3_600_000
+        const sourceIssuesPath = optional(flags, 'source-issues')
+        let expectedSourceIssues: readonly ExpectedSourceIssueInput[] | undefined
+        if (sourceIssuesPath !== undefined) {
+          const rawJson: unknown = JSON.parse(readFileSync(sourceIssuesPath, 'utf8'))
+          if (!Array.isArray(rawJson)) {
+            throw new Error('--source-issues 文件必须为 JSON 数组')
+          }
+          expectedSourceIssues = rawJson as ExpectedSourceIssueInput[]
+        }
         const report = await evaluateAutonomyProductionReadiness({
           ...(repoId === undefined ? {} : { repoId }),
           ...(since === undefined ? {} : { since }),
@@ -793,6 +826,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           ...(runtimeVersion === undefined ? {} : { runtimeVersion }),
           ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
           ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
+          ...(expectedSourceIssues === undefined ? {} : { expectedSourceIssues }),
         })
         if (flags.has('json')) {
           printJson(report)

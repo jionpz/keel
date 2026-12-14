@@ -22,6 +22,7 @@ import {
   CLAUDE_CAPABILITIES,
   CLAUDE_SHELL_FALLBACK_TOOLS,
   CLAUDE_TOOL_INVENTORY_2_1_314,
+  CLAUDE_TOOL_INVENTORY_2_1_337,
   ClaudeCodeAdapter,
   claudeAuthMissingDetail,
   envCredentialName,
@@ -30,7 +31,7 @@ import {
   resolveClaudeTools,
   sanitizeClaudeEnv,
 } from './claude-code.js'
-import { parseClaudeStream } from './claude-code-parse.js'
+import { ClaudeStreamParser, parseClaudeStream } from './claude-code-parse.js'
 import { tierOf } from './tier.js'
 
 const FIXTURE = fileURLToPath(
@@ -299,6 +300,124 @@ describe('Claude 执行中的重复只读探测', () => {
       ]),
     ).toBeNull()
   })
+
+  it('区分换序与重定向工作区探测、交替重读同一文件，以及持续读取不同文件与正常长验证 (#447)', async () => {
+    // 1. 换序 + 尾随重定向/分号 + 相对/绝对路径归一化交替重读同一 .gitignore -> 记录类别、轮次与单调耗时
+    let clock = 1000
+    const parser = new ClaudeStreamParser(() => {
+      clock += 500
+      return clock
+    }, '/private/ws')
+    const replay = [
+      ...exchange(1, 'Bash', { command: 'pwd; git rev-parse --show-toplevel 2>/dev/null || true' }),
+      ...exchange(2, 'Read', { file_path: '/private/ws/.gitignore' }),
+      ...exchange(3, 'Bash', { command: 'git status --short && pwd && ls -la .' }),
+      ...exchange(4, 'Read', { file_path: '.gitignore' }),
+      ...exchange(5, 'Bash', { command: 'git branch && git symbolic-ref --short HEAD; pwd' }),
+    ]
+    for (const line of replay) parser.push(`${JSON.stringify(line)}\n`)
+    const parsed = parser.end()
+    expect(parsed.repeatedProbe).not.toBeNull()
+    expect(parsed.repeatedProbe?.kind).toBe('workspace_query')
+    expect(parsed.repeatedProbe?.turns).toBe(3)
+    expect(parsed.repeatedProbe?.elapsed_ms).toBeGreaterThan(0)
+
+    // 2. 持续读取不同文件（含相似格式的 sed -n 分范围读取不同文件）-> repeatedProbe 为 null 且写入 read_files
+    const diffReads = new ClaudeStreamParser(() => 0, '/private/ws')
+    const diffEvents = [
+      ...exchange(1, 'Read', { file_path: '/private/ws/src/a.ts', offset: 1, limit: 50 }),
+      ...exchange(2, 'Read', { file_path: '/private/ws/src/b.ts', offset: 1, limit: 50 }),
+      ...exchange(3, 'Bash', { command: "sed -n '1,40p' src/c.ts" }),
+      ...exchange(4, 'Bash', { command: "sed -n '41,80p' src/c.ts" }),
+      ...exchange(5, 'Bash', { command: "sed -n '1,40p' src/d.ts" }),
+    ]
+    for (const line of diffEvents) diffReads.push(`${JSON.stringify(line)}\n`)
+    const diffParsed = diffReads.end()
+    expect(diffParsed.repeatedProbe).toBeNull()
+    expect(diffParsed.turnObservation.read_files).toEqual([
+      { path: 'src/a.ts', range: 'offset=1,limit=50' },
+      { path: 'src/b.ts', range: 'offset=1,limit=50' },
+      { path: 'src/c.ts', range: 'sed:1,40p' },
+      { path: 'src/c.ts', range: 'sed:41,80p' },
+      { path: 'src/d.ts', range: 'sed:1,40p' },
+    ])
+
+    // 3. 连续 12 轮未编辑前的无进展探测流式触发 interrupted('stalled')，保留 partial usage 与 repeated_probe
+    const events12 = [
+      { type: 'system', subtype: 'init', session_id: 'stall-sess' },
+      ...Array.from({ length: 12 }, (_, idx) => {
+        const id = idx + 1
+        return [
+          {
+            type: 'assistant',
+            session_id: 'stall-sess',
+            message: {
+              id: `m-${id}`,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              content: [
+                {
+                  type: 'tool_use',
+                  id: `call-${id}`,
+                  name: 'Bash',
+                  input: { command: id % 2 === 0 ? 'git status && pwd' : 'pwd; ls -la .' },
+                },
+              ],
+            },
+          },
+          {
+            type: 'user',
+            session_id: 'stall-sess',
+            message: {
+              content: [{ type: 'tool_result', tool_use_id: `call-${id}`, content: 'clean' }],
+            },
+          },
+        ]
+      }).flat(),
+    ]
+    let activeChild: (EventEmitter & { pid: number; stdout: Readable; stderr: Readable }) | null =
+      null
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      const c = activeChild
+      if (c !== null) setImmediate(() => c.emit('close', 143))
+      return true
+    })
+    try {
+      const stalledSpawn = ((_bin: string, _args: readonly string[], _opts: unknown) => {
+        const child = new EventEmitter() as EventEmitter & {
+          pid: number
+          stdout: Readable
+          stderr: Readable
+        }
+        child.pid = 99123
+        child.stdout = new Readable({ read() {} })
+        child.stderr = new Readable({ read() {} })
+        activeChild = child
+        queueMicrotask(() => {
+          for (const e of events12) {
+            child.stdout.push(`${JSON.stringify(e)}\n`)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn
+      const adapter = new ClaudeCodeAdapter({ spawnFn: stalledSpawn, interruptKillTimeoutMs: 5 })
+      const started = await adapter.startRun(spec())
+      if (!started.ok) throw new Error(started.error.detail)
+      const res = await adapter.awaitResult(started.value)
+      expect(res).toMatchObject({
+        ok: true,
+        value: {
+          status: 'TIMEOUT',
+          interrupt_reason: 'stalled',
+          session_ref: 'stall-sess',
+          repeated_probe: { kind: 'workspace_query', turns: 12 },
+          usage: { tokens_in: 120, tokens_out: 60 },
+        },
+      })
+      expect(killSpy).toHaveBeenCalledWith(-99123, 'SIGTERM')
+    } finally {
+      killSpy.mockRestore()
+    }
+  })
 })
 
 describe('Claude capability / tier', () => {
@@ -416,6 +535,47 @@ describe('buildClaudeArgv', () => {
       spec({ workspace: { path: '/tmp', repo_id: 'r', branch: 'main', untrusted: false } }),
     )
     expect(trustedArgv).not.toContain('--bare')
+  })
+
+  it('#483 limits.max_turns 未设置时不传 --max-turns，超过 40 轮输出仍在墙钟内正常完成', async () => {
+    const argv = buildClaudeArgv(spec({ limits: { wall_clock_s: 300, budget_usd: null } }))
+    expect(argv).not.toContain('--max-turns')
+
+    // 回放 45 轮（>40 轮）assistant 工具/思考事件并在墙钟内收敛到 result
+    const lines = [
+      ...Array.from({ length: 45 }, (_, i) =>
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            id: `m-${i + 1}`,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        }),
+      ),
+      JSON.stringify({
+        type: 'result',
+        result: '{"ok":true}',
+        usage: { input_tokens: 450, output_tokens: 225 },
+        total_cost_usd: 0.05,
+      }),
+    ].join('\n')
+    const { spawnFn, calls } = recordingSpawn(lines)
+    const adapter = new ClaudeCodeAdapter({ spawnFn })
+    const started = await adapter.startRun(
+      spec({ limits: { wall_clock_s: 300, budget_usd: null } }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).not.toContain('--max-turns')
+    const res = await adapter.awaitResult(started.value)
+    expect(res).toMatchObject({
+      ok: true,
+      value: {
+        status: 'SUCCEEDED',
+        text: '{"ok":true}',
+        usage: { tokens_in: 450, tokens_out: 225, cost_usd: 0.05 },
+      },
+    })
   })
 
   it('固定 -p <prompt> --output-format stream-json --verbose', () => {
@@ -553,12 +713,25 @@ describe('工具清单 toolInventory 与授权边界（2026-11-10 claude 2.1.314
     )
   })
 
-  it('grep / find / ls 默认拒绝，必须显式允许 Bash 回退', () => {
+  it('grep / find / ls 在 2.1.337 默认清单下原生直通 Grep / Glob；旧 2.1.314 清单才需 allowShellFallback 回退 Bash', () => {
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Grep')
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Glob')
+    expect(toolsOf(toolsArgv(['grep', 'find', 'ls'], 'manual'))).toBe('Grep,Glob')
+    expect(toolsArgv(['grep', 'find', 'ls'], 'manual')).not.toContain('Bash')
+
     expect(CLAUDE_SHELL_FALLBACK_TOOLS).toEqual(['grep', 'find', 'ls'])
     for (const tool of CLAUDE_SHELL_FALLBACK_TOOLS) {
-      expect(() => toolsArgv([tool], 'manual')).toThrow(/allowShellFallback/)
-      expect(toolsArgv([tool], 'manual', true)).toContain('Bash')
-      expect(toolsArgv([tool], 'manual', true)).not.toContain(tool)
+      expect(() =>
+        buildClaudeArgv(spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }), {
+          toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314,
+        }),
+      ).toThrow(/allowShellFallback/)
+      const fallbackArgv = buildClaudeArgv(
+        spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }),
+        { toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314, allowShellFallback: true },
+      )
+      expect(fallbackArgv).toContain('Bash')
+      expect(fallbackArgv).not.toContain(tool)
     }
   })
 
@@ -799,6 +972,87 @@ describe('renderPrompt —— context 的每个 section 都要真的进提示词
     if (!started.ok) return
     await a.awaitResult(started.value)
     expect(calls[0]).not.toContain('--model')
+  })
+
+  it('spec.resume_session_ref 透传 --resume，并保留读取范围、命令类别与末段助手文本到 turn_observation (#484)', async () => {
+    const stream = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-r1' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'text', text: '正在定位关键模块' },
+            {
+              type: 'tool_use',
+              id: 't1',
+              name: 'Read',
+              input: { file_path: '/ws/task-1/src/core.ts', offset: 1, limit: 80 },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm2',
+          content: [
+            { type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'pnpm run test' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't2', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'error_max_turns',
+        session_id: 'sess-r1',
+        is_error: true,
+        result: '',
+        total_cost_usd: 0.42,
+        usage: { input_tokens: 200, output_tokens: 50 },
+      }),
+    ].join('\n')
+
+    const calls: string[][] = []
+    const spawnFn = ((_bin: string, args: readonly string[]) => {
+      calls.push([...args])
+      const p = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
+      p.stdout = Readable.from([stream])
+      p.stderr = Readable.from([])
+      p.stdout.on('end', () => p.emit('close', 0))
+      return p
+    }) as unknown as typeof spawn
+
+    const a = new ClaudeCodeAdapter({ spawnFn })
+    const started = await a.startRun(
+      spec({
+        workspace: { path: '/ws/task-1', repo_id: 'r', branch: 'ai/x', untrusted: true },
+        resume_session_ref: 'sess-prev',
+      }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).toContain('--resume')
+    expect(calls[0]?.[calls[0].indexOf('--resume') + 1]).toBe('sess-prev')
+    const res = await a.awaitResult(started.value)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.status).toBe('FAILED')
+    expect(res.value.turn_observation).toEqual({
+      read_files: [{ path: 'src/core.ts', range: 'offset=1,limit=80' }],
+      command_categories: ['read', 'test'],
+      tool_call_count: 2,
+      edit_or_write_count: 0,
+      last_assistant_text: '正在定位关键模块',
+      repeated_probe: null,
+    })
   })
 
   it('spec.model 进入 spawn argv（编排器按 stage / role 解析的最终值）', async () => {

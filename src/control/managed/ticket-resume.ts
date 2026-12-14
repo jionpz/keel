@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { type ErrorKind, err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
+  ManagedExecutionProvenance,
   ManagedTicketStageInput,
   ManagedTicketStageName,
   ManagedTicketStageRecord,
@@ -26,10 +27,12 @@ import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { enqueueActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
+import { checkHighAutonomyRootBudgetInTx, evaluateVerifyReworkProgress } from './rework-progress.js'
 import {
   failedChecks,
   failNonVerifyHarnessUnavailable,
   failStage,
+  isVerifiedUnacceptedAttemptFailure,
   isVerifyEnvMissingToolsFailure,
   lastDecisionFromHandoff,
   loadTicketPackage,
@@ -52,7 +55,11 @@ import {
   verifyRecoveryRemaining,
   verifyWorktreeCommitProvenance,
 } from './ticket-rework.js'
-import { type WorkflowNodeReference, workflowNodeForTicketInTx } from './ticket-scope.js'
+import {
+  expandManagedTicketScopeInTx,
+  type WorkflowNodeReference,
+  workflowNodeForTicketInTx,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
@@ -66,6 +73,7 @@ import {
   resolveCommit,
   resolveSemanticCommitMessage,
   type TicketWorktreeState,
+  worktreeStateFingerprint,
 } from './ticket-workspace.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 
@@ -99,12 +107,25 @@ export async function dispatchAutoVerifyRework(
   stageId: string,
   inputCommit: string,
   result: ManagedTicketStageResult,
-  recoveryEvidence: Record<string, unknown>,
+  recoveryEvidence: Readonly<Record<string, unknown>> & {
+    readonly recovery: VerifyRecoveryEvidence
+  },
   usage: Usage,
   verifyRecovery: VerifyRecoveryEvidence,
   workflowNode: WorkflowNodeReference | null,
+  highAutonomy = false,
 ): Promise<Result<ManagedTicketTickResult>> {
   const persisted = await withManagedTicketClaim(claim, async (c) => {
+    if (highAutonomy) {
+      const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+        taskId: claim.task.id,
+        repoId: claim.task.repo_id,
+        now: new Date().toISOString(),
+      })
+      if (!budgetCheck.allowed) {
+        return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+      }
+    }
     await c.query(
       `UPDATE managed_ticket_stage
        SET status='REWORK',output_commit=$2,output_digest=$3,
@@ -134,9 +155,10 @@ export async function dispatchAutoVerifyRework(
     await c.query(
       `UPDATE managed_ticket_task
        SET status='READY',current_stage='execute',
+           max_attempts=CASE WHEN $2::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
            lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
        WHERE id=$1`,
-      [claim.task.id],
+      [claim.task.id, highAutonomy],
     )
     await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
       stage: 'verify',
@@ -146,8 +168,15 @@ export async function dispatchAutoVerifyRework(
       fingerprint: verifyRecovery.failure.fingerprint,
       reworkCount: claim.task.rework_count,
     })
+    return { paused: false as const }
   })
   if (!persisted.ok) return persisted
+  if (persisted.value.paused) {
+    return failStage(claim, stageId, persisted.value.code, usage, true, persisted.value.detail, {
+      evidence: recoveryEvidence,
+      output: { commit: inputCommit, result },
+    })
+  }
   return ok({ taskId: claim.task.id, status: 'READY', stage: 'verify' })
 }
 
@@ -160,6 +189,11 @@ export async function failVerifyRunner(
   binding: RecoveryBinding,
   history: readonly RecoveryAttempt[],
   evidence: Record<string, unknown> = {},
+  options?: {
+    readonly provenance?: ManagedExecutionProvenance
+    readonly worktreeUnchangedInAttempt?: boolean
+    readonly nowIso?: string
+  },
 ): Promise<Result<ManagedTicketTickResult>> {
   const failure: RecoveryFailure = {
     kind: ['HARNESS_UNAVAILABLE', 'RUN_TIMEOUT', 'RUN_STALLED', 'CONFLICT'].includes(error.kind)
@@ -168,6 +202,60 @@ export async function failVerifyRunner(
     error: error.kind,
     fingerprint: error.kind,
     evidenceRef: stageId,
+  }
+  const admissionExempt = isVerifiedUnacceptedAttemptFailure({
+    errorKind: error.kind,
+    detail: error.detail,
+    usage,
+    ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+    ...(options?.worktreeUnchangedInAttempt === undefined
+      ? {}
+      : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+  })
+  if (admissionExempt && binding.commit !== null) {
+    const highAutonomy = await asRole('keel_control', async (c) => {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          claim.task.repo_id,
+        ])
+      ).rows[0]
+      return repoRow?.autonomy_preset === 'high_autonomy'
+    })
+    if (highAutonomy) {
+      const previousStages = await asRole('keel_control', (c) =>
+        listManagedTicketStagesInTx(c, claim.task.id),
+      )
+      return failNonVerifyHarnessUnavailable(
+        claim,
+        'verify',
+        stageId,
+        binding.commit,
+        previousStages,
+        usage,
+        error.detail,
+        {
+          admissionExempt: true,
+          ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+          ...(options?.worktreeUnchangedInAttempt === undefined
+            ? {}
+            : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+          ...(options?.nowIso === undefined ? {} : { nowIso: options.nowIso }),
+          extraEvidence: {
+            ...evidence,
+            recovery: {
+              binding,
+              failure,
+              selection: {
+                action: 'retry_stage',
+                reason: 'transient_infrastructure',
+                evidenceRef: stageId,
+                budget: 'infrastructure',
+              },
+            },
+          },
+        },
+      )
+    }
   }
   const selection = selectRecovery({
     stage: 'verify',
@@ -190,6 +278,15 @@ export async function failVerifyRunner(
     error.detail,
     {
       evidence: { ...evidence, recovery: { binding, failure, selection } },
+    },
+    undefined,
+    {
+      admissionExempt,
+      ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+      ...(options?.worktreeUnchangedInAttempt === undefined
+        ? {}
+        : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+      ...(options?.nowIso === undefined ? {} : { nowIso: options.nowIso }),
     },
   )
 }
@@ -351,6 +448,28 @@ export async function adoptManagedTicketCommitInTx(
   const stageId = randomUUID()
   const attempt = Math.max(task.attempts, ...previous.map((record) => record.attempt), 0) + 1
   const gateDigest = stageGateDigest(stageDefinition)
+  let effectiveWorkflowNode = workflowNode
+  if (
+    effectiveWorkflowNode !== null &&
+    provenance.value.autoExpandPaths !== undefined &&
+    provenance.value.autoExpandPaths.length > 0
+  ) {
+    const expanded = await expandManagedTicketScopeInTx(
+      c,
+      task,
+      provenance.value.autoExpandPaths,
+      Number(task.control_generation),
+      {
+        autoExpanded: true,
+        reason: provenance.value.autoExpandReason ?? 'commit_adoption_auto_expand',
+      },
+    )
+    if (!expanded.ok) return expanded
+    effectiveWorkflowNode = {
+      ...effectiveWorkflowNode,
+      scope_paths: expanded.value.nextScopePaths,
+    }
+  }
   const inputDigest = sha256CanonicalJson({
     adopted_commit: head,
     expected_input: expectedInput,
@@ -408,18 +527,18 @@ export async function adoptManagedTicketCommitInTx(
       now,
     ],
   )
-  if (workflowNode !== null) {
+  if (effectiveWorkflowNode !== null) {
     await invalidateNodeEvidence(
       c,
-      workflowNode.workflow_id,
-      workflowNode.id,
+      effectiveWorkflowNode.workflow_id,
+      effectiveWorkflowNode.id,
       'execute commit adopted by ticket-resume',
       ['execute', 'verify', 'review', 'land'],
     )
   }
   await recordWorkflowStageEvidence(
     c,
-    workflowNode,
+    effectiveWorkflowNode,
     'execute',
     stageDefinition,
     head,
@@ -443,6 +562,7 @@ export interface ManagedStageExecutionOutcome {
   readonly tickResult?: ManagedTicketTickResult
   readonly outcome?: Awaited<ReturnType<ManagedTicketStageRunner>>
   readonly projectResults: readonly ProjectCheckResult[] | null
+  readonly preRunFingerprint?: string | null
 }
 
 /** 挂载进度与人工控制轮询，执行隔离 `verify` 检查或调用阶段 worker。 */
@@ -508,6 +628,7 @@ export async function runManagedStageExecution(input: {
   let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
   let projectResults: readonly ProjectCheckResult[] | null = null
   const verifyTimeoutMs = stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
+  const preRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
   try {
     let projectOutcome: ManagedTicketStageResult | null = null
     if (stage === 'verify' && configuredVerification) {
@@ -576,6 +697,11 @@ export async function runManagedStageExecution(input: {
         ? { ok: true, value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome } }
         : await stageWorker.run(stageInput)
   } catch (error) {
+    const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
+    const worktreeUnchangedInAttempt =
+      preRunFingerprint !== null &&
+      postRunFingerprint !== null &&
+      preRunFingerprint === postRunFingerprint
     if (stage === 'verify') {
       const failed = await failVerifyRunner(
         claim,
@@ -584,6 +710,8 @@ export async function runManagedStageExecution(input: {
         ZERO_USAGE,
         binding,
         verifyHistory,
+        {},
+        { worktreeUnchangedInAttempt },
       )
       return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
     }
@@ -595,13 +723,14 @@ export async function runManagedStageExecution(input: {
       previous,
       ZERO_USAGE,
       error instanceof Error ? error.message : String(error),
+      { worktreeUnchangedInAttempt },
     )
     return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
   } finally {
     clearInterval(controlTimer)
     setProgressClosed(true)
   }
-  return ok({ outcome, projectResults })
+  return ok({ outcome, projectResults, preRunFingerprint })
 }
 
 /** 校验并处理 `verify` 阶段输出：头部/分支绑定、失败恢复策略与自动/定向返工分流。 */
@@ -626,6 +755,7 @@ export async function validateVerifyStageResult(input: {
   >[number][]
   readonly workflowNode: WorkflowNodeReference | null
   readonly changedDiffDigest: string
+  readonly repoBinding?: RepoActionBinding | null
 }): Promise<Result<ManagedTicketTickResult | null>> {
   const {
     claim,
@@ -646,6 +776,7 @@ export async function validateVerifyStageResult(input: {
     verifyHistory,
     workflowNode,
     changedDiffDigest,
+    repoBinding,
   } = input
 
   if (
@@ -749,26 +880,46 @@ export async function validateVerifyStageResult(input: {
     )
   }
 
+  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+  const verifyProgress = highAutonomy
+    ? evaluateVerifyReworkProgress({
+        previousStages: previous,
+        currentDiffDigest: changedDiffDigest,
+        failedChecks: failedVerifyChecks,
+      })
+    : null
+  const remaining = verifyRecoveryRemaining(claim)
+  const sliceRemaining = Math.max(0, claim.task.max_attempts - claim.attempt)
   const failure = verifyCheckFailure(stageId, failedVerifyChecks)
   const selection = selectRecovery({
     stage: 'verify',
     binding,
     failure,
     history: verifyHistory,
-    remaining: verifyRecoveryRemaining(claim),
+    remaining:
+      highAutonomy && verifyProgress?.progressed === true
+        ? { ...remaining, code: Math.max(remaining.code, sliceRemaining) }
+        : remaining,
   })
   const verifyRecovery = { binding, failure, selection }
   const recoveryEvidence = {
     ...evidence,
     code_rework_deferred: true,
     recovery: verifyRecovery,
+    ...(verifyProgress === null ? {} : { rework_progress: verifyProgress }),
   }
   const reworkAlreadyDispatched = verifyHistory.some((attempt) => attempt.action === 'rework')
+  const withinCodeReworkBudget = highAutonomy
+    ? (verifyProgress?.progressed ?? false)
+    : claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT
+  const hasSliceAttempt = highAutonomy
+    ? claim.attempt < claim.task.max_attempts
+    : claim.attempt + 1 < claim.task.max_attempts
   if (
     selection.action === 'rework' &&
     !reworkAlreadyDispatched &&
-    claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
-    claim.attempt + 1 < claim.task.max_attempts
+    withinCodeReworkBudget &&
+    hasSliceAttempt
   ) {
     return dispatchAutoVerifyRework(
       claim,
@@ -779,6 +930,7 @@ export async function validateVerifyStageResult(input: {
       stageUsage,
       verifyRecovery,
       workflowNode,
+      highAutonomy,
     )
   }
   if (
@@ -799,12 +951,15 @@ export async function validateVerifyStageResult(input: {
       verifyRecovery,
     )
   }
+  const stopForReworkLimit =
+    selection.action !== 'reverify' &&
+    (highAutonomy
+      ? verifyProgress?.progressed === false
+      : claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
   return failStage(
     claim,
     stageId,
-    selection.action !== 'reverify' && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT
-      ? 'REWORK_LIMIT'
-      : 'VERIFICATION_FAILED',
+    stopForReworkLimit ? 'REWORK_LIMIT' : 'VERIFICATION_FAILED',
     stageUsage,
     selection.action !== 'reverify',
     verifyFailureSummary(failedVerifyChecks),

@@ -1,5 +1,7 @@
+import { Ajv2020 } from 'ajv/dist/2020.js'
 import { describe, expect, it } from 'vitest'
 import type { JstackRoutePlan } from '../../generated/managed.js'
+import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import {
   buildTicketPackageForNode,
@@ -335,5 +337,86 @@ describe('managed route protocol', () => {
     if (!unknownRes.ok) {
       expect(unknownRes.error.detail).toContain('不支持的 managed 协议版本：9.9')
     }
+  })
+
+  it('enforces the 4-cell advisory planning compatibility matrix and structural/security boundaries', () => {
+    const strictV2 = fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'merged' })
+    const advisoryV2 = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      planningContract: 'advisory',
+      completionTarget: 'merged',
+    })
+
+    // 1. new × old: strict 2.0 preserves original route_rules & size constraints
+    expect(
+      validateRoutePlan(plan('L', [ticket('single', { size: 'L' })]), strictV2, SCOPE).ok,
+    ).toBe(false)
+    expect(
+      validateRoutePlan(plan('S', [ticket('mismatch', { size: 'M' })]), strictV2, SCOPE).ok,
+    ).toBe(false)
+
+    // 2. old × new: frozen pre-#508 strict schema rejects new advisory packages fail-closed
+    const legacyRouteSchema = structuredClone(MANAGED_SCHEMAS.route_package) as unknown as {
+      properties: {
+        planning_contract?: unknown
+        direct_single_ticket_sizes: { items: { enum: string[] } }
+      }
+    }
+    delete legacyRouteSchema.properties.planning_contract
+    legacyRouteSchema.properties.direct_single_ticket_sizes.items.enum = ['XS', 'S', 'M']
+    const legacyValidator = new Ajv2020({ allErrors: true }).compile(legacyRouteSchema)
+    expect(legacyValidator(strictV2)).toBe(true)
+    expect(legacyValidator(advisoryV2)).toBe(false)
+
+    // 3. new × new: advisory accepts single L/XL deliverable, parallel multi-node & XS/S variance
+    expect(validateRoutePackage(advisoryV2).ok).toBe(true)
+    const singleLarge = validateRoutePlan(
+      plan('XL', [ticket('single', { size: 'XL', scope_paths: ['src', 'docs'] })]),
+      advisoryV2,
+      ['src', 'docs'],
+    )
+    expect(singleLarge.ok).toBe(true)
+    const firstLargeTicket = singleLarge.ok ? singleLarge.value.plan.tickets[0] : undefined
+    const builtTicket =
+      firstLargeTicket !== undefined
+        ? buildTicketPackageForNode(advisoryV2, firstLargeTicket)
+        : null
+    expect(builtTicket?.ok).toBe(true)
+    if (builtTicket?.ok) {
+      expect(builtTicket.value.planning_contract).toBe('advisory')
+      expect(builtTicket.value.route.size).toBe('XL')
+    }
+    const xsWithMulti = validateRoutePlan(
+      plan('XS', [
+        ticket('a', { size: 'M', scope_paths: ['src/a'] }),
+        ticket('b', { size: 'L', depends_on: ['a'], scope_paths: ['src/b'] }),
+      ]),
+      advisoryV2,
+      SCOPE,
+    )
+    expect(xsWithMulti.ok).toBe(true)
+
+    // 4. Negative security/structural invariants still reject under advisory
+    const tampered = { ...advisoryV2, content_digest: '0'.repeat(64) }
+    expect(validateRoutePackage(tampered).ok).toBe(false)
+    expect(validateRoutePlan(plan('L', [ticket('a'), ticket('a')]), advisoryV2, SCOPE).ok).toBe(
+      false,
+    )
+    expect(
+      validateRoutePlan(plan('L', [ticket('a', { depends_on: ['missing'] })]), advisoryV2, SCOPE)
+        .ok,
+    ).toBe(false)
+    expect(
+      validateRoutePlan(
+        plan('L', [ticket('a', { depends_on: ['b'] }), ticket('b', { depends_on: ['a'] })]),
+        advisoryV2,
+        SCOPE,
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateRoutePlan(plan('L', [ticket('a', { scope_paths: ['docs/secret'] })]), advisoryV2, [
+        'src/control',
+      ]).ok,
+    ).toBe(false)
   })
 })

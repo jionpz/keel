@@ -11,6 +11,7 @@
 
 import type { Context } from '../../contracts/types.js'
 import type { DecisionRequest, TianwenDecision, TianwenProposal } from '../../generated/managed.js'
+import { parseQuotaResetDelaySeconds } from './infra-backoff.js'
 
 export type TianwenFailureCategory =
   | 'rate_limit_or_quota'
@@ -28,23 +29,29 @@ export type TianwenIsolationReasonCode =
   | 'TIANWEN_FAILOVER_EXHAUSTED'
 
 export interface TianwenFailoverPolicy {
-  /** 瞬态故障跨冷却轮次的最大累计尝试次数（含首次）。 */
-  readonly maxTransientAttempts: number
+  /** 瞬态故障跨冷却轮次的最大累计尝试次数（含首次）；`null` 表示不设固定次数上限，交由根工作流所有者预算控制。 */
+  readonly maxTransientAttempts: number | null
   /** 单轮监督/决策内部遇到 JSON/Schema 无效时最多原地纠错重生成次数。 */
   readonly maxFormatRetriesPerTurn: number
-  /** 跨冷却轮次的格式/Schema 故障最大累计尝试次数。 */
-  readonly maxFormatAttempts: number
-  /** 单次故障转移窗口累计模型成本硬上限（美元）。 */
-  readonly maxCostUsd: number
+  /** 跨冷却轮次的格式/Schema 故障最大累计尝试次数；`null` 表示不因不同格式差异强停，交由连续同错停滞守卫控制。 */
+  readonly maxFormatAttempts: number | null
+  /** 单次故障转移窗口累计模型成本硬上限（美元）；`null` 表示无内置经验美元上限，沿用根工作流所有者预算。 */
+  readonly maxCostUsd: number | null
   /** 指数退避基数（毫秒）。 */
   readonly baseBackoffMs: number
-  /** 退避与冷却等待上界（毫秒）。 */
+  /** 无显式重置时间时的退避上界（毫秒）。 */
   readonly maxBackoffMs: number
+  /** 上游返回显式 Retry-After / 配额重置时间时的最长遵从上限（毫秒，默认 2 小时）。 */
+  readonly maxExplicitRetryAfterMs?: number
+  /** 连续出现完全相同格式错误指纹且穷尽备选路由时的诚实隔离阈值；`null` 表示不启用。 */
+  readonly sameFormatErrorLimit?: number | null
   /** 单条失效路由的冷却窗口（毫秒）。 */
   readonly routeCooldownMs: number
   /** 监督/决策短租约秒数。 */
   readonly leaseSeconds: number
 }
+
+export const HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS = 2 * 3600 * 1000
 
 export const DEFAULT_TIANWEN_FAILOVER_POLICY: TianwenFailoverPolicy = {
   maxTransientAttempts: 4,
@@ -53,8 +60,38 @@ export const DEFAULT_TIANWEN_FAILOVER_POLICY: TianwenFailoverPolicy = {
   maxCostUsd: 0.5,
   baseBackoffMs: 15_000,
   maxBackoffMs: 300_000,
+  maxExplicitRetryAfterMs: HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS,
+  sameFormatErrorLimit: null,
   routeCooldownMs: 60_000,
   leaseSeconds: 180,
+}
+
+/**
+ * 构建 `high_autonomy` 下的天问故障转移策略（#506）：
+ * - 移除内置 `$0.50` / 4 次瞬态 / 3 次格式经验隔离阈值，统一对齐 `#505` 所有者显式剩余额度；
+ * - 无可靠重置时间时封顶 900s 低频观察并释放租约；有可靠重置时间时遵从至 2 小时；
+ * - 连续完全相同的格式错误耗尽换策后诚实隔离，避免无限热循环，不同格式错误可继续换策恢复。
+ */
+export function buildHighAutonomyTianwenFailoverPolicy(
+  input: {
+    readonly remainingOwnerCostUsd?: number | null
+    readonly remainingOwnerAttempts?: number | null
+    readonly allowedProfileCount?: number
+  } = {},
+): TianwenFailoverPolicy {
+  const allowedCount = Math.max(0, Math.trunc(input.allowedProfileCount ?? 0))
+  return {
+    maxTransientAttempts: input.remainingOwnerAttempts ?? null,
+    maxFormatRetriesPerTurn: 1,
+    maxFormatAttempts: null,
+    maxCostUsd: input.remainingOwnerCostUsd ?? null,
+    baseBackoffMs: 15_000,
+    maxBackoffMs: 900_000,
+    maxExplicitRetryAfterMs: HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS,
+    sameFormatErrorLimit: Math.max(3, allowedCount + 2),
+    routeCooldownMs: 60_000,
+    leaseSeconds: 180,
+  }
 }
 
 export interface TianwenFailoverState {
@@ -71,6 +108,11 @@ export interface TianwenFailoverState {
   readonly original_error: string | null
   readonly isolated_reason: TianwenIsolationReasonCode | null
   readonly isolated_at: string | null
+  readonly isolated_sql_epoch_tag?: string | null
+  readonly request_id?: string | null
+  readonly request_revision?: number | null
+  readonly last_error_fingerprint?: string | null
+  readonly same_error_streak?: number
 }
 
 export type TianwenFailoverDecision =
@@ -159,7 +201,32 @@ export function readTianwenFailoverState(raw: unknown): TianwenFailoverState | n
     original_error: optionalString(obj.original_error),
     isolated_reason: rawIso !== null && VALID_ISOLATION_CODES.has(rawIso) ? rawIso : null,
     isolated_at: optionalString(obj.isolated_at),
+    ...(optionalString(obj.isolated_sql_epoch_tag) === null
+      ? {}
+      : { isolated_sql_epoch_tag: optionalString(obj.isolated_sql_epoch_tag) }),
+    ...(optionalString(obj.request_id) === null
+      ? {}
+      : { request_id: optionalString(obj.request_id) }),
+    ...(typeof obj.request_revision === 'number' && Number.isFinite(obj.request_revision)
+      ? { request_revision: Math.max(0, Math.trunc(obj.request_revision)) }
+      : {}),
+    ...(optionalString(obj.last_error_fingerprint) === null
+      ? {}
+      : { last_error_fingerprint: optionalString(obj.last_error_fingerprint) }),
+    ...(typeof obj.same_error_streak === 'number' && Number.isFinite(obj.same_error_streak)
+      ? { same_error_streak: Math.max(0, Math.trunc(obj.same_error_streak)) }
+      : {}),
   }
+}
+
+function formatErrorFingerprint(detail: string): string {
+  return detail
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:\d{2})?/gi, '<ts>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
 }
 
 /**
@@ -256,34 +323,54 @@ export function isTransientTianwenFailure(category: TianwenFailureCategory): boo
   )
 }
 
-/** 从错误文本提取显式 Retry-After（支持秒数或毫秒后缀）。 */
-export function parseRetryAfterMs(detail: string): number | null {
+/** 从错误文本提取显式 Retry-After 或配额重置等待时长（毫秒）。 */
+export function parseRetryAfterMs(detail: string, nowMs?: number): number | null {
   const match =
-    /retry[-_ ]?after\s*[:= ]\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)?\b/i.exec(
+    /retry[-_ ]?after\s*[:= ]\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hr|hours?)?\b/i.exec(
       detail,
-    ) ?? /wait\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)\b/i.exec(detail)
-  if (match === null) return null
-  const num = Number(match[1])
-  if (!Number.isFinite(num) || num <= 0) return null
-  const unit = (match[2] ?? 's').toLowerCase()
-  const ms = unit.startsWith('ms') ? num : num * 1000
-  return Math.round(ms)
+    ) ?? /wait\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?|m|min|minutes?)\b/i.exec(detail)
+  if (match !== null) {
+    const num = Number(match[1])
+    if (Number.isFinite(num) && num > 0) {
+      const unit = (match[2] ?? 's').toLowerCase()
+      const ms = unit.startsWith('ms')
+        ? num
+        : unit.startsWith('h')
+          ? num * 3600_000
+          : unit === 'm' || unit.startsWith('min')
+            ? num * 60_000
+            : num * 1000
+      return Math.round(ms)
+    }
+  }
+  const resetSecs = parseQuotaResetDelaySeconds(detail, nowMs)
+  return resetSecs === null ? null : resetSecs * 1000
 }
 
-/** 计算受 `[baseBackoffMs, maxBackoffMs]` 夹紧约束的指数退避毫秒数。 */
+/** 计算退避毫秒数：无显式重置时间时受 `[baseBackoffMs, maxBackoffMs]` 约束；有可靠重置时间时遵从至 `maxExplicitRetryAfterMs`（2h），不提前冲击服务。 */
 export function computeFailoverBackoffMs(
   category: TianwenFailureCategory,
   attemptCount: number,
   detail: string,
   policy: TianwenFailoverPolicy = DEFAULT_TIANWEN_FAILOVER_POLICY,
+  nowMs?: number,
 ): number {
   const base = Math.max(100, policy.baseBackoffMs)
   const cap = Math.max(base, policy.maxBackoffMs)
   const exp = Math.min(cap, base * 2 ** Math.max(0, attemptCount - 1))
-  if (category === 'rate_limit_or_quota' || category === 'transient_network') {
-    const retryAfter = parseRetryAfterMs(detail)
+  if (
+    category === 'rate_limit_or_quota' ||
+    category === 'transient_network' ||
+    category === 'model_unavailable' ||
+    category === 'timeout'
+  ) {
+    const retryAfter = parseRetryAfterMs(detail, nowMs)
     if (retryAfter !== null) {
-      return Math.min(cap, Math.max(base, retryAfter, exp))
+      const explicitCap = Math.max(
+        cap,
+        policy.maxExplicitRetryAfterMs ?? HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS,
+      )
+      return Math.min(explicitCap, Math.max(base, retryAfter))
     }
   }
   return exp
@@ -369,6 +456,11 @@ export function decideFailoverAction(input: {
   }
 
   const originalError = base?.original_error ?? input.originalError
+  const errorFingerprint = formatErrorFingerprint(input.detail)
+  const nextSameErrorStreak =
+    base !== null && base.last_error_fingerprint === errorFingerprint
+      ? (base.same_error_streak ?? 1) + 1
+      : 1
 
   if (input.category === 'semantic_or_authority_violation') {
     return {
@@ -388,6 +480,8 @@ export function decideFailoverAction(input: {
         original_error: originalError,
         isolated_reason: null,
         isolated_at: null,
+        last_error_fingerprint: errorFingerprint,
+        same_error_streak: nextSameErrorStreak,
       },
     }
   }
@@ -397,17 +491,25 @@ export function decideFailoverAction(input: {
     isolationReason = 'TIANWEN_AUTH_OR_CONFIG_ERROR'
   } else if (
     input.category === 'budget_or_context_exceeded' ||
-    nextTotalCost >= policy.maxCostUsd
+    (policy.maxCostUsd !== null && nextTotalCost >= policy.maxCostUsd)
   ) {
     isolationReason = 'TIANWEN_BUDGET_EXHAUSTED'
   } else if (input.category === 'format_or_schema_invalid') {
-    if (
-      nextFormatCount >= policy.maxFormatAttempts ||
-      nextAttemptCount >= policy.maxTransientAttempts
-    ) {
+    const hitLegacyFormatCap =
+      policy.maxFormatAttempts !== null && nextFormatCount >= policy.maxFormatAttempts
+    const hitTransientCap =
+      policy.maxTransientAttempts !== null && nextAttemptCount >= policy.maxTransientAttempts
+    const hitSameFormatLoop =
+      policy.sameFormatErrorLimit !== undefined &&
+      policy.sameFormatErrorLimit !== null &&
+      nextSameErrorStreak >= policy.sameFormatErrorLimit
+    if (hitLegacyFormatCap || hitTransientCap || hitSameFormatLoop) {
       isolationReason = 'TIANWEN_FAILOVER_EXHAUSTED'
     }
-  } else if (nextAttemptCount >= policy.maxTransientAttempts) {
+  } else if (
+    policy.maxTransientAttempts !== null &&
+    nextAttemptCount >= policy.maxTransientAttempts
+  ) {
     isolationReason = 'TIANWEN_FAILOVER_EXHAUSTED'
   }
 
@@ -429,6 +531,8 @@ export function decideFailoverAction(input: {
         original_error: originalError,
         isolated_reason: isolationReason,
         isolated_at: input.nowIso,
+        last_error_fingerprint: errorFingerprint,
+        same_error_streak: nextSameErrorStreak,
       },
     }
   }
@@ -438,6 +542,7 @@ export function decideFailoverAction(input: {
     input.category === 'format_or_schema_invalid' ? nextFormatCount : nextAttemptCount,
     input.detail,
     policy,
+    nowMs,
   )
   const nextRetryAt = new Date(nowMs + backoffMs).toISOString()
   return {
@@ -458,6 +563,8 @@ export function decideFailoverAction(input: {
       original_error: originalError,
       isolated_reason: null,
       isolated_at: null,
+      last_error_fingerprint: errorFingerprint,
+      same_error_streak: nextSameErrorStreak,
     },
   }
 }

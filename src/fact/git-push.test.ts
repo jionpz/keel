@@ -8,6 +8,7 @@ import {
   applyVerifiedHeadDriftToWorktree,
   GitCliPushGateway,
   inspectLocalBranchDrift,
+  inspectRemoteBranchDrift,
   syncTicketBranchWithBase,
 } from './git-push.js'
 
@@ -307,5 +308,128 @@ describe('git push gateway', () => {
       headSha: head.slice(0, 7),
     })
     expect(sha.ok).toBe(false)
+  })
+
+  it('允许从历史已知分支头集合单向快进，拒绝将远端回退至旧提交或覆盖外部提交 (#442)', async () => {
+    const { root, remote, head: h1 } = await fixture()
+    const gateway = new GitCliPushGateway(null)
+    await git(root, 'push', remote, 'main')
+
+    const r1 = await gateway.push({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      headSha: h1,
+    })
+    expect(r1.ok && r1.value).toMatchObject({ headSha: h1, created: true })
+
+    await writeFile(join(root, 'feature.txt'), 'feature v2\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'h2')
+    const h2 = await git(root, 'rev-parse', 'HEAD')
+    const r2 = await gateway.push({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      headSha: h2,
+      expectedParentSha: h1,
+    })
+    expect(r2.ok && r2.value).toMatchObject({ headSha: h2, created: false })
+
+    // 同一分支推进至 h3：仅凭 expectedParentSha=h1 会被拒绝，提供 expectedParentShas=[h1, h2] 可合法快进
+    await writeFile(join(root, 'feature.txt'), 'feature v3\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'h3')
+    const h3 = await git(root, 'rev-parse', 'HEAD')
+
+    const rewind = await gateway.push({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      headSha: h1,
+      expectedParentShas: [h1, h2],
+    })
+    expect(rewind.ok).toBe(false)
+    if (!rewind.ok) {
+      expect(rewind.error.kind).toBe('CONFLICT')
+      expect(rewind.error.detail).toContain('fast-forward 后代')
+    }
+    const afterRewind = await gateway.inspect({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+    })
+    expect(afterRewind.ok && afterRewind.value.headSha).toBe(h2)
+
+    const forward = await gateway.push({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      headSha: h3,
+      expectedParentSha: h1,
+      expectedParentShas: [h2, h1],
+    })
+    expect(forward.ok && forward.value).toMatchObject({ headSha: h3, created: false })
+
+    // 外部提交占据远端且不在 expectedParentShas 中：即使也是祖先也拒绝覆盖
+    await writeFile(join(root, 'external.txt'), 'external\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'external')
+    const hExt = await git(root, 'rev-parse', 'HEAD')
+    await git(root, 'push', remote, `${hExt}:refs/heads/ai/ticket-push`)
+
+    await writeFile(join(root, 'feature.txt'), 'feature v4\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'h4')
+    const h4 = await git(root, 'rev-parse', 'HEAD')
+    const blockedExternal = await gateway.push({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      headSha: h4,
+      expectedParentShas: [h3, h2, h1],
+    })
+    expect(blockedExternal.ok).toBe(false)
+    if (!blockedExternal.ok) {
+      expect(blockedExternal.error.kind).toBe('CONFLICT')
+      expect(blockedExternal.error.detail).toContain(hExt)
+    }
+  })
+
+  it('inspectRemoteBranchDrift 当本地已超前包含远端祖先纯基线合并时返回 local_ahead', async () => {
+    const { root, remote, head: h1 } = await fixture()
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'push', 'origin', 'main')
+    await git(root, 'push', 'origin', `${h1}:refs/heads/ai/ticket-push`)
+
+    // 模拟 base 更新并通过 merge-base 同步为 h2 推上远端，再在本地产生 h3
+    await git(root, 'checkout', 'main')
+    await writeFile(join(root, 'upstream.txt'), 'upstream\n')
+    await git(root, 'add', 'upstream.txt')
+    await git(root, 'commit', '-m', 'upstream')
+    await git(root, 'push', 'origin', 'main')
+    await git(root, 'checkout', 'ai/ticket-push')
+    await git(root, 'merge', '--no-edit', '--no-ff', 'main')
+    const h2 = await git(root, 'rev-parse', 'HEAD')
+    await git(root, 'push', 'origin', `${h2}:refs/heads/ai/ticket-push`)
+
+    await writeFile(join(root, 'feature.txt'), 'local ahead h3\n')
+    await git(root, 'add', 'feature.txt')
+    await git(root, 'commit', '-m', 'h3')
+    const h3 = await git(root, 'rev-parse', 'HEAD')
+
+    const drift = await inspectRemoteBranchDrift({
+      worktreePath: root,
+      remoteUrl: remote,
+      baseBranch: 'main',
+      headBranch: 'ai/ticket-push',
+      localHeadSha: h3,
+      previousPushedHeadSha: h1,
+      token: null,
+    })
+    expect(drift.ok && drift.value).toMatchObject({
+      status: 'local_ahead',
+      remoteHeadSha: h2,
+    })
   })
 })

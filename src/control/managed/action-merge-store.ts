@@ -12,11 +12,17 @@ import {
   MANAGED_PURE_BASE_SYNC_LIMIT,
 } from '../../shared/managed-limits.js'
 import type { MergeMethod } from '../../shared/redline-policy.js'
-import { getActionOutboxMergeSlotBinding, outboxRow } from './action-store.js'
+import {
+  getActionOutboxMergeSlotBinding,
+  isTaskControlledOrRevokedOnReconcileInTx,
+  lockBoundWorkflowRowForUpdateInTx,
+  outboxRow,
+} from './action-store.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { invalidateNodeEvidence, moveWorkflowNodeAndSyncInTx } from './workflow-store.js'
 
 export interface MergeSettlementInput {
   readonly prNumber: number
@@ -49,15 +55,13 @@ async function settleMergeTaskInTx(
     )
   ).rows[0]
   if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-  let permitStatus: string | null = null
-  if (permitId !== null) {
-    const permit = (
-      await c.query<{ status: string }>('SELECT status FROM managed_execution_permit WHERE id=$1', [
-        permitId,
-      ])
-    ).rows[0]
-    permitStatus = permit?.status ?? null
-  }
+  const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+    c,
+    claim.intent.task_id,
+    task.status,
+    task.last_error,
+    permitId,
+  )
   const mergeGate = {
     pr_number: input.prNumber,
     pr_url: input.prUrl,
@@ -70,10 +74,7 @@ async function settleMergeTaskInTx(
     check_evidence_digest: claim.intent.check_evidence_digest ?? null,
     ...(reconciled ? { reconciled: true } : {}),
   }
-  const humanControlled =
-    task.status === 'CANCELLED' ||
-    (task.status === 'PAUSED' &&
-      (task.last_error?.startsWith('PAUSED:') === true || permitStatus === 'REVOKED'))
+  const humanControlled = boundary.controlled
   if (
     !humanControlled &&
     (task.status === 'MERGING' ||
@@ -103,6 +104,9 @@ async function settleMergeTaskInTx(
         claim.intent.task_id,
       ],
     )
+    if (reconciled) {
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'PR_READY', null, now)
+    }
   } else if (humanControlled) {
     await c.query(
       `UPDATE managed_ticket_task
@@ -209,6 +213,7 @@ export async function markReconciledMergeSuccess(
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const result = {
       merge: {
         pr_number: input.prNumber,
@@ -292,12 +297,22 @@ export async function resetTaskForMergeBranchSync(
         : { holderIntentId: claim.intent.id }),
     })
     const taskRow = (
-      await c.query<{ status: string; baseline_commit: string; handoff: unknown }>(
-        'SELECT status,baseline_commit,handoff FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+      await c.query<{
+        status: string
+        baseline_commit: string
+        handoff: unknown
+        autonomy_preset: string
+      }>(
+        `SELECT t.status, t.baseline_commit, t.handoff, r.autonomy_preset
+         FROM managed_ticket_task t
+         JOIN repo r ON r.id = t.repo_id
+         WHERE t.id=$1
+         FOR UPDATE OF t`,
         [claim.intent.task_id],
       )
     ).rows[0]
     if (taskRow === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+    const highAutonomy = taskRow.autonomy_preset === 'high_autonomy'
     const handoffObj =
       typeof taskRow.handoff === 'object' &&
       taskRow.handoff !== null &&
@@ -328,13 +343,35 @@ export async function resetTaskForMergeBranchSync(
       ? prevSync.seen_base_shas.filter(
           (item): item is string => typeof item === 'string' && /^[a-f0-9]{40}$/.test(item),
         )
-      : typeof prevSync?.base_sha === 'string' && /^[a-f0-9]{40}$/.test(prevSync.base_sha)
+      : typeof prevSync?.base_sha === 'string' &&
+          /^[a-f0-9]{40}$/.test(prevSync.base_sha) &&
+          prevSync?.conflict !== true
         ? [prevSync.base_sha]
         : []
-    const oscillatingOnSameBase = sync.status === 'synced' && rawSeenBaseShas.includes(sync.baseSha)
-    const seenBaseShas = rawSeenBaseShas.includes(sync.baseSha)
-      ? rawSeenBaseShas
-      : [...rawSeenBaseShas, sync.baseSha].slice(-16)
+    const rawSeenConflictBaseShas = Array.isArray(prevSync?.seen_conflict_base_shas)
+      ? prevSync.seen_conflict_base_shas.filter(
+          (item): item is string => typeof item === 'string' && /^[a-f0-9]{40}$/.test(item),
+        )
+      : typeof prevSync?.base_sha === 'string' &&
+          /^[a-f0-9]{40}$/.test(prevSync.base_sha) &&
+          prevSync?.conflict === true
+        ? [prevSync.base_sha]
+        : []
+    const oscillatingOnSameBase =
+      (sync.status === 'synced' && rawSeenBaseShas.includes(sync.baseSha)) ||
+      (sync.status === 'conflict' && highAutonomy && rawSeenConflictBaseShas.includes(sync.baseSha))
+    const seenBaseShas =
+      sync.status === 'synced'
+        ? rawSeenBaseShas.includes(sync.baseSha)
+          ? rawSeenBaseShas
+          : [...rawSeenBaseShas, sync.baseSha].slice(-16)
+        : rawSeenBaseShas
+    const seenConflictBaseShas =
+      sync.status === 'conflict'
+        ? rawSeenConflictBaseShas.includes(sync.baseSha)
+          ? rawSeenConflictBaseShas
+          : [...rawSeenConflictBaseShas, sync.baseSha].slice(-16)
+        : rawSeenConflictBaseShas
     const nextPureBaseCount = sync.status === 'synced' ? prevPureBaseCount + 1 : prevPureBaseCount
     const nextConflictCount = sync.status === 'conflict' ? prevConflictCount + 1 : prevConflictCount
     const conflictClassification = classifyMergeConflict({
@@ -370,8 +407,36 @@ export async function resetTaskForMergeBranchSync(
         outboxId: claim.outbox.id,
         baseSha: sync.baseSha,
         seenBaseShas,
+        seenConflictBaseShas,
+        conflict: sync.status === 'conflict',
       })
       return ok({ status: 'PAUSED', syncCount: prevCount })
+    }
+
+    if (highAutonomy) {
+      const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+        taskId: claim.intent.task_id,
+        repoId: claim.intent.repo_id,
+        now,
+        requireActiveDelegation: true,
+      })
+      if (!budgetCheck.allowed) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED',
+               last_error=$3,
+               lease_token=NULL,lease_until=NULL,updated_at=$1
+           WHERE id=$2`,
+          [now, claim.intent.task_id, budgetCheck.detail],
+        )
+        await ticketEvent(c, claim.intent.task_id, 'ManagedTicketPaused', {
+          code: budgetCheck.code,
+          reason: budgetCheck.detail,
+          outboxId: claim.outbox.id,
+          baseSha: sync.baseSha,
+        })
+        return ok({ status: 'PAUSED', syncCount: prevCount })
+      }
     }
 
     const workflowNode = (
@@ -386,9 +451,10 @@ export async function resetTaskForMergeBranchSync(
     ).rows[0]
 
     const budgetExceeded =
-      sync.status === 'synced'
+      !highAutonomy &&
+      (sync.status === 'synced'
         ? nextPureBaseCount > MANAGED_PURE_BASE_SYNC_LIMIT
-        : nextConflictCount > MANAGED_MERGE_CONFLICT_SYNC_LIMIT
+        : nextConflictCount > MANAGED_MERGE_CONFLICT_SYNC_LIMIT)
     if (budgetExceeded) {
       await c.query(
         `UPDATE managed_ticket_task
@@ -441,7 +507,7 @@ export async function resetTaskForMergeBranchSync(
         `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='verify',
-             max_attempts=LEAST(100, max_attempts + 1),
+             max_attempts=CASE WHEN $4::boolean THEN GREATEST(max_attempts, attempts + 3) ELSE max_attempts + 1 END,
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
              lease_token=NULL,
              lease_until=NULL,
@@ -458,6 +524,7 @@ export async function resetTaskForMergeBranchSync(
               conflict_classification: conflictClassification,
               base_sha: sync.baseSha,
               seen_base_shas: seenBaseShas,
+              seen_conflict_base_shas: seenConflictBaseShas,
               execute_commit_sha: executeCommitSha,
               synced_head_sha: sync.headSha,
               previous_head_sha: claim.intent.head_sha,
@@ -466,6 +533,7 @@ export async function resetTaskForMergeBranchSync(
             },
           }),
           claim.intent.task_id,
+          highAutonomy,
         ],
       )
       await ticketEvent(c, claim.intent.task_id, 'ManagedMergeBranchSynced', {
@@ -485,13 +553,16 @@ export async function resetTaskForMergeBranchSync(
         taskRow.status === 'MERGING' ? 'BranchSyncOrDriftReverify' : undefined,
         { allowSameNonTerminal: true },
       )
+      const effectiveConflictLimit = highAutonomy
+        ? Math.max(MANAGED_MERGE_CONFLICT_SYNC_LIMIT, nextConflictCount)
+        : MANAGED_MERGE_CONFLICT_SYNC_LIMIT
       const conflictPatch = buildReworkHandoffPatch(
         {
           kind: 'merge_sync_conflict',
           base_sha: sync.baseSha,
           head_sha: claim.intent.head_sha,
           round: nextConflictCount,
-          limit: MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
+          limit: effectiveConflictLimit,
           feedback_facts: {
             base_branch: claim.intent.base_branch,
             conflict_files: [...sync.conflictFiles],
@@ -505,6 +576,8 @@ export async function resetTaskForMergeBranchSync(
             conflict_sync_count: nextConflictCount,
             conflict_classification: conflictClassification,
             base_sha: sync.baseSha,
+            seen_base_shas: seenBaseShas,
+            seen_conflict_base_shas: seenConflictBaseShas,
             execute_commit_sha: executeCommitSha,
             previous_head_sha: claim.intent.head_sha,
             conflict: true,
@@ -524,13 +597,14 @@ export async function resetTaskForMergeBranchSync(
         `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='execute',
+             max_attempts=CASE WHEN $4::boolean THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
              lease_token=NULL,
              lease_until=NULL,
              last_error=NULL,
              updated_at=$1
          WHERE id=$3`,
-        [now, JSON.stringify(conflictPatch), claim.intent.task_id],
+        [now, JSON.stringify(conflictPatch), claim.intent.task_id, highAutonomy],
       )
       await ticketEvent(c, claim.intent.task_id, 'ManagedMergeBranchSyncConflict', {
         outboxId: claim.outbox.id,

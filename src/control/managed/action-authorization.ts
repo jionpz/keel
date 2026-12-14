@@ -96,7 +96,8 @@ function ruleMatches(
     resourcesMatch(rule.resource_selectors, request.affected_resources) &&
     limits.environments.includes(request.environment) &&
     limits.reversibilities.includes(request.reversibility) &&
-    request.affected_resources.length <= limits.max_affected_resources
+    (limits.max_affected_resources === undefined ||
+      request.affected_resources.length <= limits.max_affected_resources)
   )
 }
 
@@ -133,10 +134,20 @@ function budgetViolation(
     }
     if (rule.budget_limits.max_cost_usd !== undefined) {
       const cost = request.usage?.cost_usd
-      if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
-        return '委托规则配置了 max_cost_usd 预算，但缺少可信的成本用量统计'
-      if (cost > rule.budget_limits.max_cost_usd)
-        return `任务成本 $${cost} 超过委托预算上限 $${rule.budget_limits.max_cost_usd}`
+      const tokens = request.usage?.tokens
+      const tokenFallbackActive =
+        (cost === null || cost === undefined) &&
+        rule.budget_limits.max_cost_usd > 0 &&
+        rule.budget_limits.max_tokens !== undefined &&
+        typeof tokens === 'number' &&
+        Number.isFinite(tokens) &&
+        tokens >= 0
+      if (!tokenFallbackActive) {
+        if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
+          return '委托规则配置了 max_cost_usd 预算，但缺少可信的成本用量统计'
+        if (cost > rule.budget_limits.max_cost_usd)
+          return `任务成本 $${cost} 超过委托预算上限 $${rule.budget_limits.max_cost_usd}`
+      }
     }
   }
   return null

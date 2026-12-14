@@ -79,7 +79,10 @@ export async function readOriginalIssueNodes(
                            OR (e.type='ManagedWorkflowBound' AND e.payload->'operatorRedrive'='true'::jsonb)))
               AS workflow_intervention,
             n.id AS node_id, n.graph_version=w.current_graph_version AS required_node,
-            n.status='ARCHIVED' AND n.updated_at <= w.updated_at AS archived, t.id AS task_id,
+            (n.status='ARCHIVED' AND (
+              n.updated_at <= w.updated_at OR n_origin.updated_at <= w.updated_at
+            )) AS archived,
+            COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AS task_id,
             EXISTS (SELECT 1 FROM managed_workflow_evidence a
                     JOIN managed_action_intent i ON i.task_id=t.id AND i.action='merge_pr'
                       AND i.head_sha=a.input_commit AND i.pr_number::text=a.evidence#>>'{remote_pr,number}'
@@ -96,7 +99,11 @@ export async function readOriginalIssueNodes(
                     JOIN managed_execution_permit p ON p.id=o.permit_id AND p.action_intent_id=i.id
                       AND p.status='CONSUMED' AND p.issued_at <= o.updated_at
                     WHERE t.completion_target='merged' AND t.status='DONE' AND t.updated_at <= w.updated_at
-                      AND a.node_id=n.id AND a.workflow_id=w.id AND a.graph_version=n.graph_version
+                      AND a.workflow_id=w.id
+                      AND (
+                        (a.node_id=n.id AND a.graph_version=n.graph_version)
+                        OR (n_origin.id IS NOT NULL AND a.node_id=n_origin.id AND a.graph_version=n_origin.graph_version)
+                      )
                       AND a.stage='archive' AND a.created_at <= w.updated_at AND a.created_at <= $3
                       AND (a.status='VALID' OR a.invalidated_at > $3)
                       AND a.evidence->>'ticket_task_id'=t.id::text
@@ -118,7 +125,20 @@ export async function readOriginalIssueNodes(
      FROM family f JOIN managed_workflow w ON w.id=f.id
      JOIN repo r ON r.id=w.repo_id
      LEFT JOIN managed_workflow_node n ON n.workflow_id=w.id AND n.created_at <= $3
-     LEFT JOIN managed_ticket_task t ON t.id=n.ticket_task_id AND t.created_at <= $3
+     LEFT JOIN LATERAL (
+       SELECT prev.id, prev.graph_version, prev.ticket_task_id, prev.updated_at
+       FROM managed_workflow_node prev
+       WHERE n.ticket_task_id IS NULL
+         AND n.status='ARCHIVED'
+         AND prev.workflow_id=n.workflow_id
+         AND prev.node_key=n.node_key
+         AND prev.graph_version < n.graph_version
+         AND prev.ticket_task_id IS NOT NULL
+         AND prev.created_at <= $3
+       ORDER BY prev.graph_version DESC
+       LIMIT 1
+     ) n_origin ON TRUE
+     LEFT JOIN managed_ticket_task t ON t.id=COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AND t.created_at <= $3
      ORDER BY f.first_id, w.created_at, w.id`,
     [repoId, since, until],
   )) as unknown as readonly IssueNodeRow[]

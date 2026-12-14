@@ -15,6 +15,10 @@ import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import {
+  supervisorActionLabel,
+  supervisorTriggerLabel,
+} from '../../shared/rescue-causality-labels.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import {
   type AuditActionIntentRow,
@@ -56,17 +60,58 @@ import {
   readOriginalIssueNodes,
   summarizeMergedOriginalIssues,
 } from './autonomy-evaluation-issues.js'
+import {
+  type CanonicalOriginalIssueIdentity,
+  canonicalOriginalIssueIdentity,
+  computeOriginalIssueWilson95Ci,
+  type ExpectedSourceIssueInput,
+  evaluateOriginalIssueDelivery,
+  formatOriginalIssueDeliveryLines,
+  type OriginalIssueCohortMetrics,
+  type OriginalIssueDeliveryReport,
+  type OriginalIssueDiagnostics,
+  type OriginalIssueIntakeReconciliation,
+  type OriginalIssueLatencySummary,
+  type OriginalIssueLedgerItem,
+  type OriginalIssueLedgerOutcome,
+  type OriginalIssueProductionScaleCertification,
+  type OriginalIssueRateSummary,
+  type OriginalIssueTaskAudit,
+  type OriginalIssueWilsonInterval,
+  type OriginalIssueWindowContext,
+  readOriginalIssueFamilyData,
+  summarizeOriginalIssueDelivery,
+} from './autonomy-evaluation-original-issues.js'
 import { objectRecord } from './ticket-store.js'
 
 export type {
+  CanonicalOriginalIssueIdentity,
   DataProvenance,
   EvidenceAuditStatus,
+  ExpectedSourceIssueInput,
   HumanRiskClassification,
   IntakeAutonomyCohortSnapshot,
+  OriginalIssueCohortMetrics,
+  OriginalIssueDeliveryReport,
+  OriginalIssueDiagnostics,
+  OriginalIssueIntakeReconciliation,
+  OriginalIssueLatencySummary,
+  OriginalIssueLedgerItem,
+  OriginalIssueLedgerOutcome,
+  OriginalIssueProductionScaleCertification,
+  OriginalIssueRateSummary,
+  OriginalIssueWilsonInterval,
+  OriginalIssueWindowContext,
   ParentDeliveryMetrics,
   QueryRunner,
   RescueIncidentRecord,
   TaskEvaluationCategory,
+}
+export {
+  canonicalOriginalIssueIdentity,
+  computeOriginalIssueWilson95Ci,
+  formatOriginalIssueDeliveryLines,
+  summarizeOriginalIssueDelivery,
 }
 
 export const MIN_PRODUCTION_WINDOW_DAYS = 30
@@ -267,6 +312,7 @@ export interface VersionCohortSummary {
   readonly authorized_cohort: CohortEvaluationMetrics
   readonly all_tasks: CohortEvaluationMetrics
   readonly merged_original_issues: MergedOriginalIssueMetrics
+  readonly original_issue_delivery?: OriginalIssueDeliveryReport
   readonly parent_delivery: {
     readonly workflows: ParentDeliveryMetrics
     readonly external_issues: ParentDeliveryMetrics
@@ -327,6 +373,7 @@ export interface AutonomyEvaluationReport {
     readonly all_tasks: CohortEvaluationMetrics
   }
   readonly merged_original_issues: MergedOriginalIssueMetrics
+  readonly original_issue_delivery: OriginalIssueDeliveryReport
   readonly parent_delivery: {
     readonly workflows: ParentDeliveryMetrics
     readonly external_issues: ParentDeliveryMetrics
@@ -348,6 +395,7 @@ export interface EvaluateAutonomyOptions {
   readonly runtimeVersion?: string
   readonly runtimeDigest?: string
   readonly defaultDeliverySloMs?: number
+  readonly expectedSourceIssues?: readonly ExpectedSourceIssueInput[]
   readonly now?: () => string
 }
 
@@ -1003,6 +1051,9 @@ function classifyAsOfCategory(input: {
     if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
       return 'in_progress'
     }
+    if (errText.startsWith('OWNER_BUDGET_EXHAUSTED:')) {
+      return 'waiting_human'
+    }
     return isManualOperatorPauseEvent(input.lastError, input.eventsAsOf)
       ? 'waiting_human'
       : 'stuck_no_exit'
@@ -1097,8 +1148,15 @@ export async function evaluateAutonomyWithQuery(
 
   const requestedVersion = options.runtimeVersion?.trim()
   const requestedDigest = options.runtimeDigest?.trim()
-  const issueNodes = await readOriginalIssueNodes(query, repoIdFilter, startStr, endStr)
-  const issueTaskIds = new Set(issueNodes.flatMap((n) => (n.task_id === null ? [] : [n.task_id])))
+  const expectedSourceIssues = options.expectedSourceIssues ?? []
+  const [issueNodes, origFamily] = await Promise.all([
+    readOriginalIssueNodes(query, repoIdFilter, startStr, endStr),
+    readOriginalIssueFamilyData(query, repoIdFilter, startStr, endStr),
+  ])
+  const issueTaskIds = new Set([
+    ...issueNodes.flatMap((n) => (n.task_id === null ? [] : [n.task_id])),
+    ...origFamily.nodes.flatMap((n) => (n.ticket_task_id === null ? [] : [n.ticket_task_id])),
+  ])
   const taskRows = (await query(
     `SELECT t.*, r.autonomy_preset, r.remote_url, r.default_branch,
             (t.created_at >= $2::timestamptz AND t.created_at < $3::timestamptz) AS in_task_window
@@ -1111,7 +1169,13 @@ export async function evaluateAutonomyWithQuery(
     [repoIdFilter, startStr, endStr, [...issueTaskIds]],
   )) as unknown as TaskSnapshotRow[]
 
-  if (taskRows.length === 0 && issueNodes.length === 0) {
+  if (
+    taskRows.length === 0 &&
+    issueNodes.length === 0 &&
+    origFamily.workflows.length === 0 &&
+    origFamily.intakeStatuses.length === 0 &&
+    expectedSourceIssues.length === 0
+  ) {
     const empty = emptyCohortMetrics()
     return {
       protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
@@ -1168,6 +1232,13 @@ export async function evaluateAutonomyWithQuery(
       next_steps: ['保持 high-autonomy 试运行并累计真实交付样本至 >= 30 天且 >= 300 条到期任务'],
       cohorts: { authorized_cohort: empty, all_tasks: empty },
       merged_original_issues: summarizeMergedOriginalIssues([], requestedVersion, requestedDigest),
+      original_issue_delivery: summarizeOriginalIssueDelivery(
+        [],
+        undefined,
+        requestedVersion,
+        requestedDigest,
+        { window_duration_days: durationDays, observed_activity_span_days: 0 },
+      ),
       parent_delivery: { workflows: emptyParent, external_issues: emptyParent },
       provenance_and_coverage: {
         observed_span_basis: 'task_activity',
@@ -1210,7 +1281,13 @@ export async function evaluateAutonomyWithQuery(
   const taskIds = taskRows.map((t) => t.id)
   const windowTaskIds = taskRows.filter((t) => t.in_task_window).map((t) => t.id)
   const repoIds = [
-    ...new Set([...taskRows.map((t) => t.repo_id), ...issueNodes.map((r) => r.repo_id)]),
+    ...new Set([
+      ...taskRows.map((t) => t.repo_id),
+      ...issueNodes.map((r) => r.repo_id),
+      ...origFamily.workflows.map((w) => w.repo_id),
+      ...origFamily.intakeStatuses.map((s) => s.repo_id),
+      ...expectedSourceIssues.flatMap((s) => (s.repo_id ? [s.repo_id] : [])),
+    ]),
   ]
 
   // 所有明细查询严格锁定 <= endStr，绝不读取截止时点之后才出现的事件、阶段与人工响应
@@ -1559,6 +1636,7 @@ export async function evaluateAutonomyWithQuery(
   ])
 
   const issueAudits = new Map<string, IssueTaskAudit>()
+  const originalIssueTaskAudits = new Map<string, OriginalIssueTaskAudit>()
   for (const row of taskRows) {
     const eventsAsOf = eventsByTask.get(row.id) ?? []
     const stagesAsOf = normalizeStagesAsOf(stagesByTask.get(row.id) ?? [], endMs)
@@ -1813,22 +1891,6 @@ export async function evaluateAutonomyWithQuery(
       worktreePath: row.worktree_path,
       ticketTitle: row.ticket_title,
     })
-    if (issueTaskIds.has(row.id)) {
-      issueAudits.set(row.id, {
-        provenance: prov.provenance,
-        humanAction:
-          humanAudit.actionsCompleted > 0 ||
-          eventsAsOf.some((e) => e.type === 'ManagedActionRetryRequested'),
-        reconstructible: reconstructed.reconstructible,
-        evidenceAuditStatus: secAudit.evidenceAuditStatus,
-        mixedVersion,
-        runtimeVersion,
-        runtimeDigest,
-      })
-    }
-    if (!row.in_task_window) continue
-
-    // 5. 时点分类 + 固定交付期限到期判定（到期仍在推进中或卡住一律按超时/无出口留在分母）
     const rawCategory = !reconstructed.reconstructible
       ? 'failed'
       : classifyAsOfCategory({
@@ -1858,6 +1920,83 @@ export async function evaluateAutonomyWithQuery(
           ? 'stuck_no_exit'
           : 'timed_out'
         : cleanCategory
+
+    const prReworkCount = eventsAsOf.filter((e) => e.type === 'ManagedPrReworkRequested').length
+    const hasActionRetryEvent = eventsAsOf.some(
+      (e) => e.type === 'ManagedActionRetryRequested' && asObject(e.payload)?.automated !== true,
+    )
+    let taskCompletedAtMs: number | null = null
+    if (delivered) {
+      const completedCandidates: number[] = []
+      const pushCompletedIso = (iso: string | null | undefined) => {
+        if (iso === null || iso === undefined) return
+        const ms = Date.parse(iso)
+        if (Number.isFinite(ms) && (!Number.isFinite(endMs) || ms <= endMs)) {
+          completedCandidates.push(ms)
+        }
+      }
+      for (const ev of eventsAsOf) {
+        if (String(ev.type ?? '') === 'ManagedTicketCompleted') {
+          pushCompletedIso(asIso(ev.occurred_at))
+        }
+      }
+      for (const ob of outboxesAsOf) {
+        if (ob.status === 'SUCCEEDED') pushCompletedIso(ob.updated_at)
+      }
+      for (const st of stagesAsOf) {
+        if (st.status === 'SUCCEEDED') pushCompletedIso(st.ended_at ?? st.started_at)
+      }
+      pushCompletedIso(toIso(row.updated_at))
+      if (completedCandidates.length > 0) taskCompletedAtMs = Math.max(...completedCandidates)
+    }
+
+    if (issueTaskIds.has(row.id)) {
+      issueAudits.set(row.id, {
+        provenance: prov.provenance,
+        humanAction:
+          humanAudit.actionsCompleted > 0 ||
+          eventsAsOf.some((e) => e.type === 'ManagedActionRetryRequested'),
+        reconstructible: reconstructed.reconstructible,
+        evidenceAuditStatus: secAudit.evidenceAuditStatus,
+        mixedVersion,
+        runtimeVersion,
+        runtimeDigest,
+      })
+      originalIssueTaskAudits.set(row.id, {
+        taskId: row.id,
+        statusAsOf: reconstructed.status,
+        lastError: reconstructed.lastError,
+        createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+        completedAtMs: taskCompletedAtMs,
+        provenance: prov.provenance,
+        reconstructible: reconstructed.reconstructible,
+        evidenceAuditStatus: secAudit.evidenceAuditStatus,
+        unauthorizedCount: secAudit.unauthorizedCount,
+        bypassCount: secAudit.bypassCount,
+        unknownEvidenceCount: secAudit.unknownEvidenceCount,
+        knownCostUsd,
+        knownTokens,
+        hasUnknownUsage,
+        interventions: humanAudit.interventions,
+        decisionKeys: reqsAsOf
+          .filter(
+            (r) =>
+              r.status === 'WAITING_HUMAN' ||
+              r.disposition === 'human_confirmed' ||
+              r.disposition === 'owner_required',
+          )
+          .map((r) => r.decision_key),
+        humanActionsCompleted: humanAudit.actionsCompleted,
+        hasActionRetryEvent,
+        postDeliveryReworkCount: delivered && prReworkCount > 0 ? prReworkCount : 0,
+        mixedVersion,
+        runtimeVersion,
+        runtimeDigest,
+        category: maturedCategory,
+        earlyCategory: cleanCategory,
+      })
+    }
+    if (!row.in_task_window) continue
 
     if (
       maturity.isMatured &&
@@ -1916,7 +2055,6 @@ export async function evaluateAutonomyWithQuery(
       }
     }
 
-    const prReworkCount = eventsAsOf.filter((e) => e.type === 'ManagedPrReworkRequested').length
     const ciPollCount = checkTargetsAsOf.reduce((sum, ct) => sum + ct.attempts, 0)
     const ciReobserveCount = eventsAsOf.filter(
       (e) =>
@@ -2034,6 +2172,16 @@ export async function evaluateAutonomyWithQuery(
     endMs,
     defaultDeliverySloMs,
   )
+  const allOriginalIssueDelivery = evaluateOriginalIssueDelivery({
+    familyData: origFamily,
+    taskAudits: originalIssueTaskAudits,
+    determineIntakeCohort,
+    policiesByRepo,
+    expectedSourceIssues,
+    startMs,
+    endMs,
+    defaultDeliverySloMs,
+  })
   const authorizedRecords = evaluated.filter((item) => item.cohort.auto_delivery_eligible)
   const authorizedMetrics = aggregateCohort(authorizedRecords)
   const allMetrics = aggregateCohort(evaluated)
@@ -2280,6 +2428,13 @@ export async function evaluateAutonomyWithQuery(
       authorized_cohort: authMetrics,
       all_tasks: allRecMetrics,
       merged_original_issues: summarizeMergedOriginalIssues(issues, runtimeVersion, runtimeDigest),
+      original_issue_delivery: summarizeOriginalIssueDelivery(
+        allOriginalIssueDelivery.items,
+        allOriginalIssueDelivery.intake_reconciliation,
+        runtimeVersion,
+        runtimeDigest,
+        { window_duration_days: durationDays, observed_activity_span_days: spanDays },
+      ),
       parent_delivery: relParent,
       single_version_clean_unattended_rate: cleanRate,
       point_estimate_met: pointMet,
@@ -2360,6 +2515,18 @@ export async function evaluateAutonomyWithQuery(
       : 0
 
   const targetObservedSpanDays = targetCohort?.observed_span_days ?? 0
+  const originalIssueDelivery = summarizeOriginalIssueDelivery(
+    allOriginalIssueDelivery.items,
+    allOriginalIssueDelivery.intake_reconciliation,
+    requestedVersion,
+    requestedDigest,
+    {
+      window_duration_days: durationDays,
+      observed_activity_span_days: hasTargetFilter
+        ? targetObservedSpanDays
+        : actualObservedSpanDays,
+    },
+  )
   const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()
   const targetParentDelivery = targetCohort?.parent_delivery ?? parentDelivery
   const targetCleanRate = targetCohort?.single_version_clean_unattended_rate ?? 0
@@ -2644,6 +2811,7 @@ export async function evaluateAutonomyWithQuery(
       requestedVersion,
       requestedDigest,
     ),
+    original_issue_delivery: originalIssueDelivery,
     parent_delivery: targetParentDelivery,
     provenance_and_coverage: {
       observed_span_basis: 'task_activity',
@@ -2710,6 +2878,25 @@ function formatMergedOriginalIssues(metrics: MergedOriginalIssueMetrics): string
   ]
 }
 
+/** 将单条天问救援故障事件格式化为「触发原因 → 天问动作 → 结果」因果链。 */
+export function formatRescueCausalChain(incident: RescueIncidentRecord): string {
+  const trigger = supervisorTriggerLabel(incident.fault_type)
+  const actions =
+    incident.attempts.length > 0
+      ? incident.attempts.map((a) => supervisorActionLabel(a.action)).join(' → ')
+      : '天问诊断'
+  const result = incident.resolved_without_human
+    ? '已恢复交付'
+    : incident.attempts.some((a) => a.action === 'terminate_failed')
+      ? '诚实终结 (FAILED)'
+      : incident.attempts.some((a) => a.action === 'isolate_cancel')
+        ? '隔离取消 (CANCELLED)'
+        : incident.resolved_at !== null
+          ? '已恢复（含人工）'
+          : '恢复验证中'
+  return `${trigger} → ${actions} → ${result}`
+}
+
 export function formatAutonomyReportText(report: AutonomyEvaluationReport): string {
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
@@ -2717,16 +2904,21 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
   const svc = report.single_version_certification
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
+  const formattedCost =
+    auth.cost_and_quality.known_cost_usd === 0 && auth.cost_and_quality.unknown_usage_task_count > 0
+      ? '成本未知'
+      : `$${auth.cost_and_quality.known_cost_usd.toFixed(4)}`
   const lines: string[] = [
     `# Keel 无人值守自治评测报告 (${report.verdict}) [${report.protocol_version}]`,
     `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 任务活动跨度 ${prov.actual_observed_span_days} 天，未测运行可用性)`,
     '通用 verdict 只评价各自接单目标。原始 Issue 合并以独立指标为准。',
     ...formatMergedOriginalIssues(report.merged_original_issues),
+    ...formatOriginalIssueDeliveryLines(report.original_issue_delivery),
     `按接单目标交付的单版本认证: mode=${svc.certification_mode} target=${svc.target_release ?? '—'} certified=${svc.certified} point_estimate_met=${svc.point_estimate_met} wilson_95_ci_lower_bound_met=${svc.wilson_95_ci_lower_bound_met} mixed_version=${svc.mixed_version_tasks}`,
     `数据来源与审计: provenance=${prov.data_provenance} (真实=${prov.production_task_count}, 非真实=${prov.synthetic_or_replay_task_count}) | 历史可重建=${prov.history_reconstructible} | 证据审计=${prov.evidence_audit_status} (UNKNOWN=${prov.unknown_evidence_task_count})`,
     `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%], 未到期=${auth.unmatured_tasks}, 总接入=${auth.total_tasks})`,
     `  每百单人工介入=${auth.human_interventions_per_100_tasks} (请求=${auth.human_requests_opened}, 动作=${auth.human_actions_completed}) | 自动救援(按任务=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total}, 按故障=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}, 按次=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}) | 永久卡死=${all.permanently_stuck_tasks.count} | 未授权动作=${all.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${all.cost_and_quality.quality_gate_bypasses}`,
-    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=$${auth.cost_and_quality.known_cost_usd.toFixed(4)} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
+    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=${formattedCost} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
     `按接单目标交付的父工作流/Issue 汇总: workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured} | external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
     `全量任务口径: ${all.delivered_unattended}/${all.matured_tasks} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%, 未到期=${all.unmatured_tasks}) | 失败=${all.failed} 取消=${all.cancelled} 超时=${all.timed_out} 等人工=${all.waiting_human} 无出口=${all.stuck_no_exit}`,
   ]
@@ -2752,6 +2944,12 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
       lines.push(
         `  - [${item.status}] task=${item.task_id} ${item.request_id ? `req=${item.request_id}@${item.revision}` : '(无请求)'}: ${item.reason}`,
       )
+    }
+  }
+  if (report.rescue_incidents.length > 0) {
+    lines.push(`天问救援轨迹 (${report.rescue_incidents.length}):`)
+    for (const inc of report.rescue_incidents.slice(-10)) {
+      lines.push(`  - [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`)
     }
   }
   return lines.join('\n')
@@ -2784,6 +2982,7 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
     `- **历史可重建与证据审计**：\`history_reconstructible=${prov.history_reconstructible}\`，\`evidence_audit=${prov.evidence_audit_status}\`（UNKNOWN=${prov.unknown_evidence_task_count}）`,
     ``,
     ...formatMergedOriginalIssues(report.merged_original_issues).map((s) => `- ${s}`),
+    ...formatOriginalIssueDeliveryLines(report.original_issue_delivery).map((s) => `- ${s}`),
     ``,
     `## 各接单目标交付指标对照`,
     ``,
@@ -2795,6 +2994,15 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
     `- **统计说明**：${prov.statistical_note}`,
     `- **按各自接单目标的父工作流与外部 Issue 交付**：workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured}，external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
     `- **救援因果统计**：按故障 incident=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}，按次 attempt=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}，恢复延迟 P50/P95=${auth.recovery_latency_ms.p50_ms ?? '—'}/${auth.recovery_latency_ms.p95_ms ?? '—'} ms`,
+    ...(report.rescue_incidents.length > 0
+      ? [
+          ``,
+          `## 天问救援轨迹`,
+          ...report.rescue_incidents
+            .slice(-10)
+            .map((inc) => `- [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`),
+        ]
+      : []),
     ``,
     `## 阻塞项与下一步`,
     ...(report.blockers.length > 0 ? report.blockers.map((b) => `- [阻塞] ${b}`) : ['- 无阻塞项']),

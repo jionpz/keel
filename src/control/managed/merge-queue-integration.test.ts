@@ -1045,4 +1045,133 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     const blockedByBackoff = await claimManagedTicketTask(NOW)
     expect(blockedByBackoff).toBeNull()
   })
+
+  it('high_autonomy 下主干持续前移时纯同步(>8)与不同基线冲突同步(>2)均放行，同一基线重复冲突拦截震荡 (#507)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-507-ha-sync-'))
+    tempDirs.push(dir)
+    const repo = await createRepoFixture({ baseDir: dir, defaultBranch: 'main', suffix: 'ha-sync' })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [repo.repoId]),
+    )
+    const gw = new StubPrFullGateway(601)
+    gw.baseSha = repo.initialBaseSha
+
+    const t = await driveTicketToPrReady({
+      baseDir: dir,
+      repo,
+      ticketFile: 'src/ha-sync.ts',
+      ticketContent: 'export const s = 1\n',
+      gateway: gw,
+      ticketTitle: 'High autonomy base sync beyond 8/2',
+    })
+
+    const enqueueAndAcquireMerge = async (stepNow: string, headSha: string) => {
+      const existing = await claimActionOutbox(stepNow)
+      let claim = existing
+      if (
+        claim === null ||
+        claim.intent.task_id !== t.taskId ||
+        claim.intent.action !== 'merge_pr'
+      ) {
+        await asRole('keel_control', async (c) => {
+          await c.query(`UPDATE managed_ticket_task SET status='PR_READY' WHERE id=$1`, [t.taskId])
+          await enqueueMergeActionIntent(c, {
+            task_id: t.taskId,
+            project_id: repo.repoId,
+            repo_id: repo.repoId,
+            remote_url: repo.remoteUrl,
+            base_branch: 'main',
+            head_branch: gw.headBranch,
+            head_sha: headSha,
+            diff_digest: 'd'.repeat(64),
+            environment: 'production',
+            reversibility: 'partially_reversible',
+            affected_resources: [repo.remoteUrl, 'base:main'],
+            pr_title: 'ha sync',
+            pr_body: 'ha sync',
+            pr_number: 601,
+            merge_method: 'squash',
+            delete_branch: true,
+            review_evidence_digest: 'e'.repeat(64),
+            check_evidence_digest: 'f'.repeat(64),
+            created_at: stepNow,
+          })
+        })
+        claim = await claimActionOutbox(stepNow)
+      }
+      if (claim === null) throw new Error('missing merge_pr claim')
+      const auth = authorizeAction(
+        {
+          project_id: repo.repoId,
+          action: 'merge_pr',
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [repo.remoteUrl, 'base:main'],
+          attempts: 0,
+          usage: { tokens: 0, cost_usd: 0 },
+          available_evidence: ['diff', 'verify', 'review', 'checks'],
+          now: stepNow,
+        },
+        [repo.policy],
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claim, auth, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow)
+      if (!exec.ok) throw new Error(exec.error.detail)
+      return { claim, permit }
+    }
+
+    // 1. 连续 9 次（> MANAGED_PURE_BASE_SYNC_LIMIT=8）不同新 baseSha 纯基线同步均放行 READY
+    for (let i = 1; i <= 9; i += 1) {
+      const stepNow = `2026-11-11T01:${String(i).padStart(2, '0')}:00.000Z`
+      const headSha = `a${String(i).padStart(39, '0')}`
+      const baseSha = `b${String(i).padStart(39, '0')}`
+      const nextHeadSha = `c${String(i).padStart(39, '0')}`
+      const { claim, permit } = await enqueueAndAcquireMerge(stepNow, headSha)
+      const res = await resetTaskForMergeBranchSync(
+        claim,
+        permit,
+        { status: 'synced', baseSha, headSha: nextHeadSha },
+        stepNow,
+      )
+      expect(res.ok && res.value.status).toBe('READY')
+    }
+
+    // 2. 连续 3 次（> MANAGED_MERGE_CONFLICT_SYNC_LIMIT=2）不同新 baseSha 冲突同步均放行 READY
+    for (let cRound = 1; cRound <= 3; cRound += 1) {
+      const stepNow = `2026-11-11T02:0${cRound}:00.000Z`
+      const { claim, permit } = await enqueueAndAcquireMerge(stepNow, `d${cRound}`.padEnd(40, '0'))
+      const res = await resetTaskForMergeBranchSync(
+        claim,
+        permit,
+        {
+          status: 'conflict',
+          baseSha: `e${cRound}`.padEnd(40, '0'),
+          conflictFiles: [`src/file-${cRound}.ts`],
+        },
+        stepNow,
+      )
+      expect(res.ok && res.value.status).toBe('READY')
+    }
+
+    // 3. 负例：在同一已冲突过的 baseSha 再次触发 conflict 必须被 MERGE_SYNC_OSCILLATION 阻断
+    const oscNow = '2026-11-11T02:10:00.000Z'
+    const { claim: oscClaim, permit: oscPermit } = await enqueueAndAcquireMerge(
+      oscNow,
+      'd4'.padEnd(40, '0'),
+    )
+    const oscRes = await resetTaskForMergeBranchSync(
+      oscClaim,
+      oscPermit,
+      {
+        status: 'conflict',
+        baseSha: 'e1'.padEnd(40, '0'),
+        conflictFiles: ['src/file-1.ts'],
+      },
+      oscNow,
+    )
+    expect(oscRes.ok && oscRes.value.status).toBe('PAUSED')
+    const pausedTask = await getManagedTicketTask(t.taskId)
+    expect(pausedTask?.last_error).toContain('MERGE_SYNC_OSCILLATION')
+  })
 })

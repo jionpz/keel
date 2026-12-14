@@ -42,6 +42,7 @@ import {
   type ManagedRedriveCandidate,
   type PollerDeps,
   type PollerIntakeVisibilityHooks,
+  type PollerListIssuesOptions,
   type PollerSignalSource,
   type PollIssueInput,
   type PollIssueOutcome,
@@ -54,7 +55,6 @@ import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/revi
 import type { HarnessId } from './harness-options.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
-const MAX_REQUEST_CHARS = 16000
 
 /** 将可能尚未创建的路径按最深已存在祖先做 realpath 归一化，避免符号链接影响包含判断。 */
 async function resolvePathForContainment(targetPath: string): Promise<string> {
@@ -363,6 +363,29 @@ export async function findManagedRedriveCandidate(
   if (wf === undefined || previousStatus === undefined) {
     return undefined
   }
+  if (!isInterruptedRedrive && (previousStatus === 'PAUSED' || previousStatus === 'DONE')) {
+    const hasRejectedOrCancelledTask = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ hit: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM managed_workflow_node n
+           LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+           WHERE n.workflow_id = $1
+             AND n.graph_version = $2
+             AND (
+               n.status = 'CANCELLED'
+               OR t.status = 'CANCELLED'
+               OR COALESCE(t.handoff ? 'pr_decision_rejection', false)
+             )
+         ) AS hit`,
+        [wf.id, wf.current_graph_version],
+      )
+      return r.rows[0]?.hit === true
+    })
+    if (hasRejectedOrCancelledTask) {
+      return undefined
+    }
+  }
 
   const listTargets =
     deps.listBoundTargets ??
@@ -505,12 +528,18 @@ export async function runManagedIssue(
   )
   const bodyBlock = bodyParts.join('\n\n')
   const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${bodyBlock}\n\n来源：${input.issueUrl}`
-  const request = Array.from(rawRequest).slice(0, MAX_REQUEST_CHARS).join('')
+  const request = rawRequest
 
   const intakeIssueBodyDigest = sha256Text(sanitizeIssueBodyForSpec(issue.value.body))
+  const scopeOrigin =
+    m.scopePaths.length === 1 && m.scopePaths[0] === '*'
+      ? 'repo_default_unrestricted'
+      : 'repo_owner_narrow'
   const created = await createManagedWorkflow(input.repoId, m.routePackagePath, request, {
     baselineSource: 'remote_mirror',
     scopePaths: m.scopePaths,
+    scopeOrigin,
+    ownerAuthorizedScopePaths: m.scopePaths,
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
     ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
@@ -548,7 +577,10 @@ export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
 
 export interface PollerMainDeps {
   readonly listRepos?: () => Promise<readonly RepoRow[]>
-  readonly listIssues?: (repo: RepoRow) => Promise<Result<IssueList>>
+  readonly listIssues?: (
+    repo: RepoRow,
+    opts?: PollerListIssuesOptions,
+  ) => Promise<Result<IssueList>>
   readonly managedPreflight?: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
   readonly managedWorkflowStatus?: (
     repoId: string,
@@ -658,7 +690,8 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
     ...(maintain === undefined ? {} : { maintain }),
     listRepos,
     listIssues:
-      deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),
+      deps.listIssues ??
+      ((repo, scanOpts) => provider.listOpenIssues(repo.remote_url, repo.issue_label, scanOpts)),
     managed: {
       preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
       workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,

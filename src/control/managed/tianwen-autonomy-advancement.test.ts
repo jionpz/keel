@@ -20,6 +20,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { createStopToken } from '../../ingress/poller.js'
+import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage } from '../../test-support/route-test-utils.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { createManagedPoolComponent } from '../service/components.js'
@@ -27,12 +28,17 @@ import {
   reconcileProactiveHotspotCoordination,
   reconcileReplanAndAdaptiveWaits,
 } from './adaptive-rescue-store.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { acceptDecision } from './decision-acceptor.js'
 import { decisionRequestDigest } from './decision-protocol.js'
+import { readTicketLivenessInTx } from './liveness-store.js'
 import { deduplicateOwnerDecisionCards } from './owner-decision-card.js'
-import { getManagedTicket } from './ticket-runtime.js'
+import { revokeDelegationPolicy } from './policy-store.js'
+import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
+import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { spawnControlledScopeFollowupWorkflowInTx } from './ticket-scope.js'
-import { claimManagedTicketTask } from './ticket-store.js'
+import { claimManagedTicketTask, ticketEvent } from './ticket-store.js'
+import { diffDigest } from './ticket-workspace.js'
 import {
   createManagedWorkflow,
   getManagedWorkflowProjection,
@@ -721,5 +727,653 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
     releaseSlowPlan()
     await runPromise
     expect(observedPhases.has('pool')).toBe(true)
+  })
+})
+
+describe('#557 热点持有者健康重观测、释放自动唤醒与保守重建', () => {
+  async function seedHotspotTrioFixture(
+    baseTimeIso: string,
+    options?: { maxAttempts?: number; maxCostUsd?: number },
+  ) {
+    const base = await mkdtemp(join(tmpdir(), 'keel-557-trio-'))
+    tempDirs.push(base)
+    const bareRemote = join(base, 'remote.git')
+    const repo = join(base, 'repo')
+    const worktreeRoot = join(base, 'worktrees')
+    await run('git', ['init', '--bare', '-b', 'main', bareRemote])
+    await run('git', ['init', '-b', 'main', repo])
+    await git(repo, 'config', 'user.name', 'Keel Test')
+    await git(repo, 'config', 'user.email', 'keel@example.test')
+    await git(repo, 'config', 'commit.gpgsign', 'false')
+    await git(repo, 'remote', 'add', 'origin', bareRemote)
+    await mkdir(join(repo, 'src', 'shared'), { recursive: true })
+    await writeFile(join(repo, 'src', 'shared', 'hotspot.ts'), 'export const entries = ["init"]\n')
+    await git(repo, 'add', '-A')
+    await git(repo, 'commit', '-m', 'initial')
+    await git(repo, 'push', '-u', 'origin', 'main')
+
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(id,provider,remote_url,default_branch,local_path,autonomy_preset,default_scope_paths)
+         VALUES($1,'local',$2,'main',$3,'high_autonomy',$4::jsonb)`,
+        [repoId, `file://${bareRemote}`, repo, JSON.stringify(['src'])],
+      ),
+    )
+    const pol = await publishHighAutonomyPolicy({
+      projectId: repoId,
+      owner: 'owner-alice',
+      now: baseTimeIso,
+      maxAttempts: options?.maxAttempts ?? 10,
+      maxCostUsd: options?.maxCostUsd ?? 5,
+    })
+    if (!pol.ok) throw new Error(pol.error.detail)
+
+    const pkgPath = join(base, 'route-v2.json')
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
+      ),
+    )
+
+    const wfA = await createManagedWorkflow(repoId, pkgPath, '# feat: hotspot A', {
+      scopePaths: ['src/shared/hotspot.ts'],
+      worktreeRoot,
+    })
+    const wfB = await createManagedWorkflow(repoId, pkgPath, '# feat: hotspot B', {
+      scopePaths: ['src/shared/hotspot.ts'],
+      worktreeRoot,
+    })
+    const wfC = await createManagedWorkflow(repoId, pkgPath, '# feat: independent C', {
+      scopePaths: ['src'],
+      worktreeRoot,
+    })
+    if (!wfA.ok || !wfB.ok || !wfC.ok) throw new Error('failed to create workflows')
+
+    const noopWorker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: ['read', 'edit', 'write', 'bash'],
+      run: async () => {
+        throw new Error('not called during intake')
+      },
+    }
+    await tickManagedWorkflow(noopWorker, wfA.value, { inlineTicket: false, now: baseTimeIso })
+    await tickManagedWorkflow(noopWorker, wfB.value, { inlineTicket: false, now: baseTimeIso })
+    await tickManagedWorkflow(noopWorker, wfC.value, { inlineTicket: false, now: baseTimeIso })
+
+    const projA = await getManagedWorkflowProjection(wfA.value)
+    const projB = await getManagedWorkflowProjection(wfB.value)
+    const projC = await getManagedWorkflowProjection(wfC.value)
+    if (!projA.ok || !projB.ok || !projC.ok) throw new Error('projection failed')
+    const taskAId = projA.value.nodes[0]?.ticket_task_id
+    const taskBId = projB.value.nodes[0]?.ticket_task_id
+    const taskCId = projC.value.nodes[0]?.ticket_task_id
+    if (!taskAId || !taskBId || !taskCId) throw new Error('missing task ids')
+
+    return {
+      base,
+      bareRemote,
+      repo,
+      repoId,
+      policyId: pol.value.id,
+      wfAId: wfA.value,
+      wfBId: wfB.value,
+      wfCId: wfC.value,
+      taskAId,
+      taskBId,
+      taskCId,
+    }
+  }
+
+  function makeCompleteWorker(): ManagedWorkflowWorker {
+    const billedUsage = {
+      tokens_in: 40,
+      tokens_out: 10,
+      cost_usd: 0.01,
+      cost_basis: 'billed' as const,
+    }
+    return {
+      harness: 'pi',
+      toolInventory: [
+        'read',
+        'grep',
+        'find',
+        'ls',
+        'edit',
+        'write',
+        'bash',
+        'Agent',
+        'web_search',
+        'fetch_content',
+      ],
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          const isHotspot = input.package.ticket.title.includes('hotspot')
+          if (isHotspot) {
+            await mkdir(join(input.workspace_path, 'src', 'shared'), { recursive: true })
+            await writeFile(
+              join(input.workspace_path, 'src', 'shared', 'hotspot.ts'),
+              `export const entries = ["init", "from-A", "from-${input.package.ticket.id}"]\n`,
+            )
+          } else {
+            await mkdir(join(input.workspace_path, 'src'), { recursive: true })
+            await writeFile(
+              join(input.workspace_path, 'src', 'independent.ts'),
+              'export const c = true\n',
+            )
+          }
+          await git(input.workspace_path, 'add', '-A')
+          await git(input.workspace_path, 'commit', '-m', `feat: ${input.stage}`)
+          const head = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          return {
+            ok: true as const,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: 'execute done',
+                commit: head,
+                worktree_head: head,
+              },
+              usage: billedUsage,
+            },
+          }
+        }
+        const head = await git(input.workspace_path, 'rev-parse', 'HEAD')
+        if (input.stage === 'verify') {
+          return {
+            ok: true as const,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'verify ok',
+                worktree_head: head,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              },
+              usage: billedUsage,
+            },
+          }
+        }
+        if (input.stage === 'review') {
+          const d = await diffDigest(input.workspace_path, input.baseline_commit, head)
+          if (!d.ok) throw new Error(d.error.detail)
+          return {
+            ok: true as const,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'review',
+                status: 'completed',
+                summary: 'review clean',
+                review: {
+                  reviewed_commit: head,
+                  diff_digest: d.value,
+                  findings: [],
+                },
+              },
+              usage: billedUsage,
+            },
+          }
+        }
+        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            output: {
+              schema_version: '1.0',
+              stage: 'land',
+              status: 'completed',
+              summary: 'land done',
+              land: {
+                branch,
+                commit: head,
+                action_intent: {
+                  kind: 'push_and_pr',
+                  remote: 'origin',
+                  pr_title: `pr for ${input.package.ticket.id}`,
+                  pr_body: 'automated test pr',
+                },
+              },
+              requested_action: {
+                action: 'push branch and open PR',
+                reason: 'branch_ready completion',
+              },
+            },
+            usage: billedUsage,
+          },
+        }
+      },
+    }
+  }
+
+  it('主复现：推进 +16m 持有者仍健康工作时保留等待且零忙等、C 独立完成，释放后并发仅唤醒 B 一次并在新基线交付 DONE', async () => {
+    const t0Ms = Date.now() + 60_000
+    const t0 = new Date(t0Ms).toISOString()
+    const f = await seedHotspotTrioFixture(t0)
+
+    const claimA = await claimManagedTicketTask(t0, f.taskAId)
+    expect(claimA).not.toBeNull()
+    const t1hLater = new Date(t0Ms + 60 * 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1`, [f.taskAId, t1hLater]),
+    )
+
+    const coord = await reconcileProactiveHotspotCoordination(t0, { repoId: f.repoId })
+    expect(coord?.action).toBe('proactive_hotspot_coordinate')
+    expect(coord?.taskId).toBe(f.taskBId)
+
+    // 推进 +16 分钟（越过 15m 等待期限），让 A 持续更新有效进展并保持未来 1 小时内有效租约
+    const laterMs = t0Ms + 16 * 60_000
+    const later = new Date(laterMs).toISOString()
+    const laterLeaseUntil = new Date(laterMs + 60 * 60_000).toISOString()
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET updated_at=$2, lease_until=$3 WHERE id=$1`, [
+        f.taskAId,
+        later,
+        laterLeaseUntil,
+      ])
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+         VALUES($1, 'ManagedTicketProgress', '{"kind":"stage_step","detail":"editing hotspot"}'::jsonb, $2::timestamptz)`,
+        [f.taskAId, later],
+      )
+    })
+
+    // 并发调用重观测：仅 1 个消费者更新 wait_deadline_at，其余返回 null，不产生 DEPENDENCY_WAIT_TIMEOUT
+    const reobsResults = await Promise.all([
+      reconcileReplanAndAdaptiveWaits(later, { repoId: f.repoId }),
+      reconcileReplanAndAdaptiveWaits(later, { repoId: f.repoId }),
+      reconcileReplanAndAdaptiveWaits(later, { repoId: f.repoId }),
+    ])
+    const renewed = reobsResults.filter((r) => r !== null)
+    expect(renewed).toHaveLength(1)
+    expect(renewed[0]).toMatchObject({
+      taskId: f.taskBId,
+      status: 'PAUSED',
+      action: 'coordinate_dependency_renewed',
+    })
+
+    // 窗内重复对账严格静默零忙等
+    expect(
+      await reconcileReplanAndAdaptiveWaits(new Date(laterMs + 30_000).toISOString(), {
+        repoId: f.repoId,
+      }),
+    ).toBeNull()
+
+    const bAfterReobs = await getManagedTicket(f.taskBId)
+    expect(bAfterReobs.ok && bAfterReobs.value.status).toBe('PAUSED')
+    expect(bAfterReobs.ok && bAfterReobs.value.attempts).toBe(0)
+    expect(bAfterReobs.ok && bAfterReobs.value.last_error).toContain(`DEPENDENCY_WAIT:${f.taskAId}`)
+    expect(bAfterReobs.ok && bAfterReobs.value.last_error).not.toContain('DEPENDENCY_WAIT_TIMEOUT')
+    const depWaitAfter = bAfterReobs.ok
+      ? (
+          bAfterReobs.value.handoff as {
+            supervision?: { dependency_wait?: Record<string, unknown> }
+          }
+        )?.supervision?.dependency_wait
+      : undefined
+    expect(depWaitAfter?.target_task_id).toBe(f.taskAId)
+    expect(depWaitAfter?.reobserve_count).toBe(1)
+    expect(depWaitAfter?.holder_liveness_state).toBe('active')
+    expect(Date.parse(String(depWaitAfter?.wait_deadline_at))).toBeGreaterThan(laterMs)
+
+    const bMetaCounts = await asRole('keel_control', async (c) => {
+      const dec = (
+        await c.query<{ cnt: number }>(
+          'SELECT count(*)::int AS cnt FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [f.taskBId],
+        )
+      ).rows[0]?.cnt
+      const reobsEv = (
+        await c.query<{ cnt: number }>(
+          `SELECT count(*)::int AS cnt FROM managed_ticket_event
+           WHERE task_id=$1 AND type='ManagedSupervisorDependencyWaitReobserved'`,
+          [f.taskBId],
+        )
+      ).rows[0]?.cnt
+      return { dec, reobsEv }
+    })
+    expect(bMetaCounts.dec).toBe(0)
+    expect(bMetaCounts.reobsEv).toBe(1)
+
+    // C 在 B 合法等待 A 期间独立完成 DONE
+    const worker = makeCompleteWorker()
+    for (let i = 0; i < 4; i += 1) {
+      await tickManagedTicket(worker, f.taskCId, { now: later })
+    }
+    const cDone = await getManagedTicket(f.taskCId)
+    expect(cDone.ok && cDone.value.status).toBe('DONE')
+
+    // A 推送新基线到 origin/main 并进入 DONE -> 并发对账仅唤醒 B 一次并快进到新基线
+    await writeFile(
+      join(f.repo, 'src', 'shared', 'hotspot.ts'),
+      'export const entries = ["init", "from-A"]\n',
+    )
+    await git(f.repo, 'add', 'src/shared/hotspot.ts')
+    await git(f.repo, 'commit', '-m', 'feat: A landed')
+    const mergedShaA = await git(f.repo, 'rev-parse', 'HEAD')
+    await git(f.repo, 'push', 'origin', 'main')
+    const doneAt = new Date(laterMs + 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='DONE', lease_token=NULL, lease_until=NULL, updated_at=$2 WHERE id=$1`,
+        [f.taskAId, doneAt],
+      ),
+    )
+
+    const wakeResults = await Promise.all([
+      reconcileReplanAndAdaptiveWaits(doneAt, { repoId: f.repoId }),
+      reconcileReplanAndAdaptiveWaits(doneAt, { repoId: f.repoId }),
+      reconcileReplanAndAdaptiveWaits(doneAt, { repoId: f.repoId }),
+    ])
+    const woken = wakeResults.filter((r) => r !== null)
+    expect(woken).toHaveLength(1)
+    expect(woken[0]).toMatchObject({
+      taskId: f.taskBId,
+      status: 'READY',
+      action: 'coordinate_dependency_wakeup',
+    })
+
+    const bWoken = await getManagedTicket(f.taskBId)
+    if (!bWoken.ok) throw new Error(bWoken.error.detail)
+    expect(bWoken.value.status).toBe('READY')
+    const bHotspotContent = await readFile(
+      join(bWoken.value.worktree_path, 'src', 'shared', 'hotspot.ts'),
+      'utf8',
+    )
+    expect(bHotspotContent).toContain('from-A')
+    const bHead = await git(bWoken.value.worktree_path, 'rev-parse', 'HEAD')
+    await git(bWoken.value.worktree_path, 'merge-base', '--is-ancestor', mergedShaA, bHead)
+
+    for (let i = 0; i < 4; i += 1) {
+      await tickManagedTicket(worker, f.taskBId, { now: doneAt })
+    }
+    const bDone = await getManagedTicket(f.taskBId)
+    expect(bDone.ok && bDone.value.status).toBe('DONE')
+  })
+
+  it('停机与恢复负例矩阵：撤销授权/人工暂停/父终态/预算与截止期耗尽不误唤醒，持有者 FAILED 按热点/逻辑区分处置', async () => {
+    const t0Ms = Date.now() + 60_000
+    const t0 = new Date(t0Ms).toISOString()
+
+    // 1) 撤销委托策略：A DONE 时 B 不得误唤醒；重新发布策略后 B 恢复唤醒
+    const fRevoke = await seedHotspotTrioFixture(t0)
+    await claimManagedTicketTask(t0, fRevoke.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fRevoke.repoId })
+    const revRes = await revokeDelegationPolicy(fRevoke.policyId, 'owner-alice', 'revoke test', t0)
+    expect(revRes.ok).toBe(true)
+    const tLater = new Date(t0Ms + 20 * 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='DONE', lease_token=NULL, lease_until=NULL WHERE id=$1`,
+        [fRevoke.taskAId],
+      ),
+    )
+    expect(await reconcileReplanAndAdaptiveWaits(tLater, { repoId: fRevoke.repoId })).toBeNull()
+    const bRevoked = await getManagedTicket(fRevoke.taskBId)
+    expect(bRevoked.ok && bRevoked.value.status).toBe('PAUSED')
+
+    const repol = await publishHighAutonomyPolicy({
+      projectId: fRevoke.repoId,
+      owner: 'owner-alice',
+      now: tLater,
+    })
+    expect(repol.ok).toBe(true)
+    const wakeAfterRepol = await reconcileReplanAndAdaptiveWaits(tLater, { repoId: fRevoke.repoId })
+    expect(wakeAfterRepol).toMatchObject({
+      taskId: fRevoke.taskBId,
+      action: 'coordinate_dependency_wakeup',
+      status: 'READY',
+    })
+
+    // 2) 人工暂停 B + 父工作流终止：均禁止自动唤醒
+    const fPause = await seedHotspotTrioFixture(t0)
+    await claimManagedTicketTask(t0, fPause.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fPause.repoId })
+    await asRole('keel_control', (c) =>
+      ticketEvent(c, fPause.taskBId, 'ManagedTicketPaused', { reason: 'operator paused B' }),
+    )
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='DONE', lease_token=NULL, lease_until=NULL WHERE id=$1`,
+        [fPause.taskAId],
+      ),
+    )
+    expect(await reconcileReplanAndAdaptiveWaits(tLater, { taskId: fPause.taskBId })).toBeNull()
+    const bManual = await getManagedTicket(fPause.taskBId)
+    expect(bManual.ok && bManual.value.status).toBe('PAUSED')
+
+    // 也测 C 自身在等待且父工作流处于人工 PAUSED 时不唤醒
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow SET status='PAUSED', last_error='MANUALLY_PAUSED: owner paused parent workflow' WHERE id=$1`,
+        [fPause.wfCId],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error=$2, handoff=$3::jsonb
+         WHERE id=$1`,
+        [
+          fPause.taskCId,
+          `DEPENDENCY_WAIT:${fPause.taskAId}:manual`,
+          JSON.stringify({
+            supervision: {
+              dependency_wait: {
+                target_task_id: fPause.taskAId,
+                wait_deadline_at: t0,
+                reason: 'manual',
+              },
+            },
+          }),
+        ],
+      )
+    })
+    expect(await reconcileReplanAndAdaptiveWaits(tLater, { taskId: fPause.taskCId })).toBeNull()
+
+    // 3) 显式截止期 ownerHardDeadlineAt 到期：转 OWNER_BUDGET_EXHAUSTED，绝不误唤醒
+    const fBudget = await seedHotspotTrioFixture(t0)
+    await claimManagedTicketTask(t0, fBudget.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fBudget.repoId })
+    const expiredHardDeadline = new Date(t0Ms + 5 * 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET handoff = jsonb_set(COALESCE(handoff, '{}'::jsonb), '{owner_hard_deadline_at}', $2::jsonb)
+         WHERE id=$1`,
+        [fBudget.taskBId, JSON.stringify(expiredHardDeadline)],
+      ),
+    )
+    const budgetStop = await reconcileReplanAndAdaptiveWaits(tLater, { taskId: fBudget.taskBId })
+    expect(budgetStop).toMatchObject({
+      taskId: fBudget.taskBId,
+      status: 'PAUSED',
+      action: 'coordinate_dependency_budget_exhausted',
+    })
+    const bBudgetPaused = await getManagedTicket(fBudget.taskBId)
+    expect(bBudgetPaused.ok && bBudgetPaused.value.last_error).toContain('OWNER_BUDGET_EXHAUSTED:')
+
+    // 4) 持有者 FAILED：主动热点等待者 B 释放唤醒 READY，而显式逻辑 dependency 等待者转 DEPENDENCY_FAILED
+    const fFail = await seedHotspotTrioFixture(t0)
+    await claimManagedTicketTask(t0, fFail.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fFail.repoId })
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error=$2, handoff=$3::jsonb
+         WHERE id=$1`,
+        [
+          fFail.taskCId,
+          `DEPENDENCY_WAIT:${fFail.taskAId}:need upstream schema contract`,
+          JSON.stringify({
+            supervision: {
+              dependency_wait: {
+                target_task_id: fFail.taskAId,
+                wait_deadline_at: tLater,
+                reason: 'need upstream schema contract',
+              },
+            },
+          }),
+        ],
+      ),
+    )
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='FAILED', last_error='RUN_TIMEOUT: holder crashed', lease_token=NULL, lease_until=NULL
+         WHERE id=$1`,
+        [fFail.taskAId],
+      ),
+    )
+    const wakeHotspotOnFail = await reconcileReplanAndAdaptiveWaits(tLater, {
+      taskId: fFail.taskBId,
+    })
+    expect(wakeHotspotOnFail).toMatchObject({
+      taskId: fFail.taskBId,
+      status: 'READY',
+      action: 'coordinate_dependency_wakeup',
+    })
+    const failDepRes = await reconcileReplanAndAdaptiveWaits(tLater, { taskId: fFail.taskCId })
+    expect(failDepRes).toMatchObject({
+      taskId: fFail.taskCId,
+      status: 'PAUSED',
+      action: 'coordinate_dependency_unblocked',
+    })
+    const cDepFailed = await getManagedTicket(fFail.taskCId)
+    expect(cDepFailed.ok && cDepFailed.value.last_error).toContain('DEPENDENCY_FAILED:')
+  })
+
+  it('持有者纯心跳停滞/失租转既有监督恢复并释放等待者 + 旧 DEPENDENCY_WAIT_TIMEOUT 保守重建与缺证停人', async () => {
+    const t0Ms = Date.now() + 60_000
+    const t0 = new Date(t0Ms).toISOString()
+
+    // 1) A 纯心跳停滞（>30m 无有效进展）-> tickTianwenSupervisor 不销毁 B 等待，先围栏 A，下轮立即唤醒 B
+    const fHb = await seedHotspotTrioFixture(t0)
+    await resetSupervisorScanCursor()
+    await claimManagedTicketTask(t0, fHb.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fHb.repoId })
+    const t31 = new Date(t0Ms + 31 * 60_000).toISOString()
+    const t90 = new Date(t0Ms + 90 * 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET lease_until=$2, updated_at=$3 WHERE id=$1`, [
+        fHb.taskAId,
+        t90,
+        t31,
+      ]),
+    )
+    await asRole('keel_control', (c) =>
+      ticketEvent(c, fHb.taskAId, 'ManagedTicketProgress', { kind: 'heartbeat' }),
+    )
+
+    // 第一轮 tickTianwenSupervisor：Step A2 观测 A 处于 heartbeat_only_stall，推后 B 至 +60s 并让出，立即对 A 执行 fence_heartbeat_only_stall
+    const fenceTick = await tickTianwenSupervisor({ now: () => t31 })
+    expect(fenceTick.ok).toBe(true)
+    expect(fenceTick.ok && fenceTick.value?.taskId).toBe(fHb.taskAId)
+    expect(fenceTick.ok && fenceTick.value?.action).toBe('fence_heartbeat_only_stall')
+
+    // 第二轮 tickTianwenSupervisor：因 A 已退出活跃占用（PAUSED HEARTBEAT_ONLY_STALL），立即唤醒 B！
+    const wakeB = await tickTianwenSupervisor({ now: () => t31 })
+    expect(wakeB.ok).toBe(true)
+    expect(wakeB.ok && wakeB.value?.taskId).toBe(fHb.taskBId)
+    expect(wakeB.ok && wakeB.value?.action).toBe('coordinate_dependency_wakeup')
+    expect(wakeB.ok && wakeB.value?.status).toBe('READY')
+
+    // 2) A 租约过期（expired_lease_stall）-> 监督恢复 A 至 READY，B 保持 DEPENDENCY_WAIT 且在 60s 窗内零忙等
+    const fLease = await seedHotspotTrioFixture(t0)
+    await resetSupervisorScanCursor()
+    await claimManagedTicketTask(t0, fLease.taskAId)
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fLease.repoId })
+    const t20 = new Date(t0Ms + 20 * 60_000).toISOString()
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1`, [
+        fLease.taskAId,
+        new Date(t0Ms + 10 * 60_000).toISOString(),
+      ]),
+    )
+    const recoverLease = await tickTianwenSupervisor({ now: () => t20 })
+    expect(recoverLease.ok).toBe(true)
+    expect(recoverLease.ok && recoverLease.value?.taskId).toBe(fLease.taskAId)
+    expect(recoverLease.ok && recoverLease.value?.action).toBe('resume_clean_expired_lease')
+    // 60s 复查窗内无忙等
+    const quietTick = await tickTianwenSupervisor({
+      now: () => new Date(t0Ms + 20 * 60_000 + 5_000).toISOString(),
+    })
+    expect(quietTick.ok && quietTick.value).toBeNull()
+    const bStillWaiting = await getManagedTicket(fLease.taskBId)
+    expect(bStillWaiting.ok && bStillWaiting.value.status).toBe('PAUSED')
+    expect(bStillWaiting.ok && bStillWaiting.value.last_error).toContain(
+      `DEPENDENCY_WAIT:${fLease.taskAId}`,
+    )
+
+    // 3) 旧 DEPENDENCY_WAIT_TIMEOUT 保守重建（有结构化 hotspot_coordination 时自动重建续等）+ 缺证记录停人工
+    const fLegacy = await seedHotspotTrioFixture(t0)
+    await resetSupervisorScanCursor()
+    await claimManagedTicketTask(t0, fLegacy.taskAId)
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1`, [fLegacy.taskAId, t90]),
+    )
+    await reconcileProactiveHotspotCoordination(t0, { repoId: fLegacy.repoId })
+
+    // 退化为 v0.12.0 遗留状态：清掉 dependency_wait 并写成 DEPENDENCY_WAIT_TIMEOUT:...
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET last_error=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}'
+         WHERE id=$1`,
+        [
+          fLegacy.taskBId,
+          `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${fLegacy.taskAId} 超时，交由监督评估兜底策略`,
+        ],
+      )
+      // 另一条 D 设为缺证孤立超时记录（无 hotspot_coordination / 无协调事件 / 仅孤立报错）
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error='DEPENDENCY_WAIT_TIMEOUT: orphan legacy record without evidence', handoff='{}'::jsonb
+         WHERE id=$1`,
+        [fLegacy.taskCId],
+      )
+    })
+
+    const reconB = await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskBId })
+    expect(reconB).toMatchObject({
+      taskId: fLegacy.taskBId,
+      status: 'PAUSED',
+      action: 'coordinate_dependency_reconstructed',
+    })
+    const bReconTicket = await getManagedTicket(fLegacy.taskBId)
+    expect(bReconTicket.ok && bReconTicket.value.last_error).toContain(
+      `DEPENDENCY_WAIT:${fLegacy.taskAId}`,
+    )
+
+    const gapC = await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskCId })
+    expect(gapC).toMatchObject({
+      taskId: fLegacy.taskCId,
+      status: 'PAUSED',
+      action: 'dependency_wait_legacy_evidence_missing',
+    })
+    // 缺证记录后续零忙等，且活性投影明确责权与下一触发条件
+    expect(await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskCId })).toBeNull()
+    const gapSupTick = await tickTianwenSupervisor({ now: () => t20 }, { taskId: fLegacy.taskCId })
+    expect(gapSupTick.ok && gapSupTick.value).toBeNull()
+    const cLiveness = await asRole('keel_control', (c) =>
+      readTicketLivenessInTx(c, fLegacy.taskCId, t20),
+    )
+    expect(cLiveness).toMatchObject({
+      liveness_state: 'anomalous',
+      owner: 'human_operator',
+      next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+    })
   })
 })

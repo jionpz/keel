@@ -197,7 +197,8 @@ function policyImpactLimitsMatch(
   return (
     limits.environments.includes(request.impact.environment) &&
     limits.reversibilities.includes(request.impact.reversibility) &&
-    request.impact.affected_resources.length <= limits.max_affected_resources
+    (limits.max_affected_resources === undefined ||
+      request.impact.affected_resources.length <= limits.max_affected_resources)
   )
 }
 
@@ -253,9 +254,17 @@ function delegatedRuleGateError(
   }
   if (rule.budget_limits.max_cost_usd !== undefined) {
     const cost = input.budget_usage?.cost_usd
+    const tokens = input.budget_usage?.tokens
     const conservativeSkip =
       allowConservativeUnobservable && cost === null && rule.budget_limits.max_cost_usd > 0
-    if (!conservativeSkip) {
+    const tokenFallbackActive =
+      cost === null &&
+      rule.budget_limits.max_cost_usd > 0 &&
+      rule.budget_limits.max_tokens !== undefined &&
+      typeof tokens === 'number' &&
+      Number.isFinite(tokens) &&
+      tokens >= 0
+    if (!conservativeSkip && !tokenFallbackActive) {
       if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
         return '当前委托策略配置了 max_cost_usd，但缺少可信成本统计'
       if (cost > rule.budget_limits.max_cost_usd)

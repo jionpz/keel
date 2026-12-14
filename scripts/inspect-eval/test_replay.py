@@ -303,7 +303,7 @@ def verify_keel_transports(test, replay, case, db_url, keel, pr_supported, posit
     pr = json.loads(mcp_result)["value"]["pr"]
     for view in ("state", "checks"):
         with open_surface("keel-cli", replay, db_url=db_url, case=case, keel=keel) as cli:
-            result = cli.call("cli", {"argv": ["keel", "work", "inspect", ref, "--view", view]})
+            result = cli.call("cli", {"argv": ["keel", "inspect", ref, "-v", view]})
             test.assertEqual(cli.last_status, "ok", result)
             projected = json.loads(json.loads(result)["stdout"])
         with open_surface("keel-mcp", replay, db_url=db_url, case=case, keel=keel) as mcp:
@@ -337,6 +337,8 @@ def audit_recording(directory, replay, github_mcp, db_url, keel):
         with cold_surface(replay, name, case, db_url, github_mcp, keel, 20) as surface:
             if canonical(surface.tools) != canonical(discovery["native_tools"]):
                 raise ValueError(f"{stem}: 工具定义已改变")
+            if (getattr(surface, "cli_usage", "") or "") != discovery.get("cli_usage", ""):
+                raise ValueError(f"{stem}: CLI 原生帮助说明已改变")
             for event in results:
                 seen = dispatch_tool(surface, event["name"], event["arguments"], db_url)
                 if seen != (event["content"], event["status"]):

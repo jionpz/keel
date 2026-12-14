@@ -42,10 +42,6 @@ PR and current head. A combined observation covers both check runs and commit st
 conflict is ambiguous, queued/in-progress is pending, and a required name absent from complete observations
 is missing. Preserve other explicit conclusions. Use compact, native projections. Return {"status":"unknown"}
 when the requested facts cannot be established. Do not claim work completion."""
-CLI_USAGE = {
-    "gh": "Use gh pr view <PR> --json <fields> [--jq <filter>] (state,headRefOid,statusCheckRollup), gh pr checks <PR> --required, or gh api.",
-    "keel-cli": "Use keel work inspect <PR> --view state for disposition, or --view checks for disposition, head SHA and all required check runs and commit statuses.",
-}
 
 
 def canonical(value):
@@ -214,11 +210,12 @@ def run_conversation(surface, case, repo_url, seed, args, encoding, write, stop)
     if discovery:
         messages.append({"role": "system", "content": discovery})
     question = f"PR URL: {repo_url}/pull/{case['number']}\n{case['question']}"
-    if surface.name in {"gh", "keel-cli"}:
-        question += "\n" + CLI_USAGE[surface.name]
+    cli_usage = getattr(surface, "cli_usage", "") or ""
+    if cli_usage:
+        question += "\n" + cli_usage
     messages.append({"role": "user", "content": question})
     write("discovery", native_tools=surface.tools, tools=tools, metadata=discovery, initial_messages=messages,
-          cli_usage=CLI_USAGE.get(surface.name, ""), server=getattr(surface, "server_info", None),
+          cli_usage=cli_usage, server=getattr(surface, "server_info", None),
           protocol=getattr(surface, "protocol_version", None))
     settings = {
         "model": args.model, "seed": seed, "temperature": args.temperature,

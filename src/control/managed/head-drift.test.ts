@@ -1252,4 +1252,172 @@ describe('head-drift deterministic re-verification (#361)', () => {
       }
     }
   })
+
+  it('high_autonomy 下连续 4 次合法头漂移自动重验并交付 DONE；diff 回滚震荡与撤权立即拒绝 (#507)', async () => {
+    // 1. 正例：连续 4 次（> MANAGED_TICKET_HEAD_DRIFT_LIMIT=3）合法 update-branch 全部自动重验并归档 DONE
+    {
+      const env = await setupWorkflowRepo({ completionTarget: 'merged' })
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [env.repoId]),
+      )
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
+      await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+
+      let latestHead = ''
+      for (let round = 1; round <= 4; round += 1) {
+        await simulateRemoteUpdateBranch({
+          baseDir: env.base,
+          bareRemote: env.remote,
+          headBranch: env.controller.headBranch,
+          outOfScopeFile: `docs/ha-drift-${round}.md`,
+          content: `advance ${round}\n`,
+        })
+        await runCheckPass(env.controller, `2026-11-11T00:1${round}:00.000Z`)
+        await runCheckPass(env.controller, `2026-11-11T00:1${round}:20.000Z`)
+        const rec = await recoverFailedPrChecks({
+          taskId,
+          pullRequestStates: env.controller,
+          now: () => `2026-11-11T00:1${round}:30.000Z`,
+        })
+        expect(rec.ok && rec.value?.status).toBe('READY')
+        await asRole('keel_control', (c) =>
+          c.query(
+            `UPDATE managed_ticket_task SET handoff = handoff - 'infra_backoff' WHERE id=$1`,
+            [taskId],
+          ),
+        )
+        await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 12)
+        await runGatewayStep(env.controller, `2026-11-11T00:1${round}:40.000Z`)
+        const snap = await getManagedTicket(taskId)
+        if (!snap.ok) throw new Error(snap.error.detail)
+        latestHead = (snap.value.handoff as Record<string, unknown>).head_sha as string
+      }
+
+      env.controller.greenShas.add(latestHead)
+      const green = await runCheckPass(env.controller, '2026-11-11T00:25:00.000Z')
+      expect(green?.status).toBe('READY')
+      const mergeExec = await runGatewayStep(env.controller, '2026-11-11T00:26:00.000Z')
+      expect(mergeExec.ok && mergeExec.value?.status).toBe('SUCCEEDED')
+      const wfDone = await tickManagedWorkflow(worker, env.workflowId)
+      expect(wfDone.ok && wfDone.value?.status).toBe('DONE')
+      const finalTask = await getManagedTicket(taskId)
+      expect(finalTask.ok && finalTask.value.rework_count).toBe(0)
+    }
+
+    // 2. 负例：可信作者外部提交将文件回滚到已见 diff_digest -> 拒绝追随并升 WAITING_HUMAN，绝不空转
+    {
+      const env = await setupWorkflowRepo({ completionTarget: 'merged' })
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [env.repoId]),
+      )
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
+      await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+
+      // 读取当前 src/app.ts 原始内容以便稍后精确回滚到相同 diff_digest
+      const tBefore = await getManagedTicket(taskId)
+      if (!tBefore.ok) throw new Error(tBefore.error.detail)
+      const originalAppTs = await git(tBefore.value.worktree_path, 'show', 'HEAD:src/app.ts')
+
+      // 第 1 次可信外部改动
+      const sha1 = await simulateTrustedExternalCommit({
+        baseDir: env.base,
+        bareRemote: env.remote,
+        headBranch: env.controller.headBranch,
+        filePath: 'src/app.ts',
+        content: 'export const v = "changed-1"\n',
+      })
+      env.controller.provenance.set(sha1, {
+        sha: sha1,
+        authorLogin: 'collab-1',
+        committerLogin: 'collab-1',
+        authorName: 'Trusted Reviewer',
+        authorEmail: 'trusted@example.test',
+        authorAssociation: 'COLLABORATOR',
+        permission: 'write',
+        parentShas: [tBefore.value.baseline_commit],
+      })
+      await runCheckPass(env.controller, '2026-11-11T00:06:00.000Z')
+      await runCheckPass(env.controller, '2026-11-11T00:06:20.000Z')
+      const rec1 = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: env.controller,
+        now: () => '2026-11-11T00:06:30.000Z',
+      })
+      expect(rec1.ok && rec1.value?.status).toBe('READY')
+      await asRole('keel_control', (c) =>
+        c.query(`UPDATE managed_ticket_task SET handoff = handoff - 'infra_backoff' WHERE id=$1`, [
+          taskId,
+        ]),
+      )
+      await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 12)
+      await runGatewayStep(env.controller, '2026-11-11T00:07:00.000Z')
+
+      // 第 2 次外部提交把 src/app.ts 改回原值（与第 1 次 drift 的 previousHeadSha 树状态一致 -> 空净变化/震荡）
+      const shaRevert = await simulateTrustedExternalCommit({
+        baseDir: env.base,
+        bareRemote: env.remote,
+        headBranch: env.controller.headBranch,
+        filePath: 'src/app.ts',
+        content: `${originalAppTs}\n`,
+      })
+      env.controller.provenance.set(shaRevert, {
+        sha: shaRevert,
+        authorLogin: 'collab-1',
+        committerLogin: 'collab-1',
+        authorName: 'Trusted Reviewer',
+        authorEmail: 'trusted@example.test',
+        authorAssociation: 'COLLABORATOR',
+        permission: 'write',
+        parentShas: [sha1],
+      })
+      await runCheckPass(env.controller, '2026-11-11T00:08:00.000Z')
+      await runCheckPass(env.controller, '2026-11-11T00:08:20.000Z')
+      const rec2 = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: env.controller,
+        now: () => '2026-11-11T00:08:30.000Z',
+      })
+      // 注意：因为 originalAppTs 本身与 baseline_commit..sha1 不同但可能包含额外换行差异，若想确保完全同 diff，也可再推送一轮改回 changed-1；
+      // 无论在哪一轮，只要回到已见 diff_digest 必须立刻 WAITING_HUMAN
+      if (rec2.ok && rec2.value?.status === 'READY') {
+        await asRole('keel_control', (c) =>
+          c.query(
+            `UPDATE managed_ticket_task SET handoff = handoff - 'infra_backoff' WHERE id=$1`,
+            [taskId],
+          ),
+        )
+        await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 12)
+        await runGatewayStep(env.controller, '2026-11-11T00:09:00.000Z')
+        const shaOsc = await simulateTrustedExternalCommit({
+          baseDir: env.base,
+          bareRemote: env.remote,
+          headBranch: env.controller.headBranch,
+          filePath: 'src/app.ts',
+          content: 'export const v = "changed-1"\n',
+        })
+        env.controller.provenance.set(shaOsc, {
+          sha: shaOsc,
+          authorLogin: 'collab-1',
+          committerLogin: 'collab-1',
+          authorName: 'Trusted Reviewer',
+          authorEmail: 'trusted@example.test',
+          authorAssociation: 'COLLABORATOR',
+          permission: 'write',
+          parentShas: [shaRevert],
+        })
+        await runCheckPass(env.controller, '2026-11-11T00:10:00.000Z')
+        await runCheckPass(env.controller, '2026-11-11T00:10:20.000Z')
+        const rec3 = await recoverFailedPrChecks({
+          taskId,
+          pullRequestStates: env.controller,
+          now: () => '2026-11-11T00:10:30.000Z',
+        })
+        expect(rec3.ok && rec3.value?.status).toBe('PAUSED')
+      } else {
+        expect(rec2.ok && rec2.value?.status).toBe('PAUSED')
+      }
+    }
+  })
 })

@@ -16,6 +16,7 @@ import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import { parseRemoteUrl, pullRequestUrlFor } from '../../fact/github-remote.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 import {
+  normalizeCommitSubjectForPolicy,
   type RenderedMergeCommitMessage,
   renderMergeCommitMessage,
 } from '../../shared/commit-policy.js'
@@ -37,20 +38,21 @@ import {
   getActionIntent,
   getActionOutbox,
   getActionOutboxMergeSlotBinding,
-  getLastSucceededPushHeadSha,
   getManagedActionTask,
   getRepoBinding,
   issuePermit,
+  listKnownBranchPushHeadShas,
   listUncertainActions,
   markActionExecuting,
   markReconciledFailure,
   markReconciledRetry,
   markReconciledSuccess,
+  recordActionPushSucceeded,
   requeueMergeTaskOnLostSlot,
   settleActionFailure,
   settleActionSuccess,
 } from './action-store.js'
-import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
@@ -68,6 +70,7 @@ import {
 import {
   diffDigest,
   inspectTicketWorktree,
+  isAncestor,
   resolveSemanticCommitMessage,
 } from './ticket-workspace.js'
 
@@ -536,7 +539,10 @@ async function authorize(
 ): Promise<Result<Extract<ActionAuthorization, { ok: true }>>> {
   return asRole('keel_control', async (c) => {
     const policies = await listDelegationPoliciesInTx(c, claim.intent.project_id)
-    const usage = await readTaskBudgetUsage(c, claim.intent.task_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: claim.intent.task_id,
+      now,
+    })
     const availableEvidence = await readTaskAvailableEvidence(c, {
       taskId: claim.intent.task_id,
       headSha: claim.intent.head_sha,
@@ -553,7 +559,7 @@ async function authorize(
           ? {}
           : { project_required_checks: claim.intent.project_required_checks }),
         attempts: claim.outbox.attempts,
-        usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+        usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
         available_evidence: availableEvidence,
         now,
       },
@@ -906,7 +912,12 @@ async function executeMergeClaim(
       pr.value.baseSha !== undefined &&
       pr.value.baseSha !== null &&
       pr.value.baseSha !== claim.intent.base_sha
-    if (pr.value.mergeableState === 'behind' || baseShaDrifted) {
+    const baseNotIntegrated =
+      pr.value.baseSha !== undefined &&
+      pr.value.baseSha !== null &&
+      VALID_SHA.test(pr.value.baseSha) &&
+      !(await isAncestor(worktreePath, pr.value.baseSha, claim.intent.head_sha))
+    if (pr.value.mergeableState === 'behind' || baseShaDrifted || baseNotIntegrated) {
       return handleMergeBranchBehind(
         claim,
         permit,
@@ -914,7 +925,9 @@ async function executeMergeClaim(
         now,
         baseShaDrifted
           ? `PR #${prNumber} base SHA 从 ${claim.intent.base_sha} 漂移至 ${pr.value.baseSha}`
-          : `PR #${prNumber} mergeableState=behind`,
+          : baseNotIntegrated
+            ? `PR #${prNumber} 当前提交 ${claim.intent.head_sha} 尚未集成远端最新基线 ${pr.value.baseSha}`
+            : `PR #${prNumber} mergeableState=behind`,
       )
     }
   }
@@ -1048,17 +1061,19 @@ async function executeClaim(
   if (!acquired.ok) return acquired.response
   const { permit, worktreePath } = acquired
 
-  const previousHeadSha = await getLastSucceededPushHeadSha(
+  const knownParentShas = await listKnownBranchPushHeadShas(
     claim.intent.task_id,
     claim.intent.head_branch,
     claim.intent.id,
   )
+  const previousHeadSha = knownParentShas[0]
   const push = await deps.push.push({
     worktreePath,
     remoteUrl: claim.intent.remote_url,
     headBranch: claim.intent.head_branch,
     headSha: claim.intent.head_sha,
-    ...(previousHeadSha === null ? {} : { expectedParentSha: previousHeadSha }),
+    ...(previousHeadSha === undefined ? {} : { expectedParentSha: previousHeadSha }),
+    ...(knownParentShas.length === 0 ? {} : { expectedParentShas: knownParentShas }),
   })
   if (!push.ok) {
     const status = definiteFailure(push.error.kind) ? 'FAILED' : 'UNCERTAIN'
@@ -1093,6 +1108,18 @@ async function executeClaim(
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: detail }))
   }
+  const recordedPush = await recordActionPushSucceeded(claim, permit, push.value, now)
+  if (!recordedPush.ok) {
+    const settled = await settleActionFailure(
+      claim,
+      permit,
+      'UNCERTAIN',
+      recordedPush.error.detail,
+      now,
+    )
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: recordedPush.error.detail }))
+  }
 
   const beforePr = await revalidate(claim, now, permit)
   if (!beforePr.ok) {
@@ -1102,13 +1129,23 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: detail }))
   }
 
+  const repoForPr = await getRepoBinding(claim.intent.repo_id)
+  const normalizedPrTitle =
+    repoForPr !== null && Object.keys(repoForPr.commit_policy).length > 0
+      ? normalizeCommitSubjectForPolicy(repoForPr.commit_policy, claim.intent.pr_title, {
+          defaultScope: repoForPr.default_scope_paths?.[0] ?? null,
+        })
+      : null
+  const effectivePrTitle =
+    normalizedPrTitle?.ok === true ? normalizedPrTitle.value.subject : claim.intent.pr_title
+
   const pr = await deps.pullRequests.createPullRequest({
     repoId: claim.intent.repo_id,
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
     expectedHeadSha: claim.intent.head_sha,
-    title: claim.intent.pr_title,
+    title: effectivePrTitle,
     body: claim.intent.pr_body,
   })
   if (!pr.ok) {
@@ -1270,6 +1307,74 @@ async function reconcileClaim(
   }
   const task = await getManagedActionTask(claim.intent.task_id)
   if (task === null) return err(makeError('NOT_FOUND', '找不到 ticket task'))
+
+  const repoForReconcile = await getRepoBinding(claim.intent.repo_id)
+  const reconciledTitle =
+    repoForReconcile !== null && Object.keys(repoForReconcile.commit_policy).length > 0
+      ? normalizeCommitSubjectForPolicy(repoForReconcile.commit_policy, claim.intent.pr_title, {
+          defaultScope: repoForReconcile.default_scope_paths?.[0] ?? null,
+        })
+      : null
+  const effectiveReconcileTitle =
+    reconciledTitle?.ok === true ? reconciledTitle.value.subject : claim.intent.pr_title
+
+  // 崩溃/回执丢失恢复：即使远端 ai/* 分支在 PR 合并后已被删除，也必须先只读回查远端 PR 状态，
+  // 绝不能仅凭 push.inspect==='absent' 盲目重推或重复建 PR。
+  if (typeof deps.pullRequests.findExistingPullRequest === 'function') {
+    const existingPr = await deps.pullRequests.findExistingPullRequest({
+      repoId: claim.intent.repo_id,
+      remoteUrl: claim.intent.remote_url,
+      baseBranch: claim.intent.base_branch,
+      headBranch: claim.intent.head_branch,
+      expectedHeadSha: claim.intent.head_sha,
+      title: effectiveReconcileTitle,
+      body: claim.intent.pr_body,
+    })
+    if (!existingPr.ok) {
+      if (existingPr.error.kind === 'CONFLICT') {
+        const failed = await markReconciledFailure(claim, existingPr.error.detail, now)
+        if (!failed.ok) return failed
+        const stateGw = stateGatewayFor(deps)
+        const reconciled = await reconcileTicketHeadDrift({
+          taskId: claim.intent.task_id,
+          remoteUrl: claim.intent.remote_url,
+          baseBranch: claim.intent.base_branch,
+          headBranch: claim.intent.head_branch,
+          trigger: 'push_and_pr',
+          ...(stateGw === undefined ? {} : { pullRequestStates: stateGw }),
+          now,
+        })
+        if (!reconciled.ok) return reconciled
+        if (reconciled.value.outcome === 'unchanged') {
+          await pauseGatewayTaskFallback(claim.intent.task_id, existingPr.error.detail, now)
+        }
+        return ok(
+          result(
+            claim,
+            failed.value.status,
+            failed.value.last_error === null ? {} : { error: failed.value.last_error },
+          ),
+        )
+      }
+      return ok(result(claim, 'UNCERTAIN', { error: existingPr.error.detail }))
+    }
+    if (existingPr.value !== null) {
+      const settled = await markReconciledSuccess(
+        claim,
+        existingPr.value,
+        now,
+        checkDeadline(now, deps),
+      )
+      if (!settled.ok) return settled
+      return ok(
+        result(claim, settled.value.status, {
+          prNumber: existingPr.value.number,
+          prUrl: existingPr.value.url,
+        }),
+      )
+    }
+  }
+
   const inspect = await deps.push.inspect({
     worktreePath: task.worktree_path,
     remoteUrl: claim.intent.remote_url,
@@ -1281,21 +1386,26 @@ async function reconcileClaim(
   if (inspect.value.state === 'absent') {
     const retried = await markReconciledRetry(
       claim,
-      '远端分支不存在；已确认没有外部副作用，安全重排',
+      '远端分支与 PR 均不存在；已确认没有外部副作用，安全重排',
       now,
     )
     if (!retried.ok) return retried
     return ok(result(claim, retried.value.status))
   }
-  const previousHeadSha = await getLastSucceededPushHeadSha(
+  const knownParentShas = await listKnownBranchPushHeadShas(
     claim.intent.task_id,
     claim.intent.head_branch,
     claim.intent.id,
   )
-  if (previousHeadSha !== null && inspect.value.headSha === previousHeadSha) {
+  if (
+    inspect.value.headSha !== null &&
+    inspect.value.headSha !== claim.intent.head_sha &&
+    knownParentShas.includes(inspect.value.headSha) &&
+    (await isAncestor(task.worktree_path, inspect.value.headSha, claim.intent.head_sha))
+  ) {
     const retried = await markReconciledRetry(
       claim,
-      '远端分支仍指向前序提交；新提交尚未推送，安全重排',
+      '远端分支仍指向前序提交；新提交尚未推送且无对应 PR，安全重排',
       now,
     )
     if (!retried.ok) return retried
@@ -1327,13 +1437,14 @@ async function reconcileClaim(
       ),
     )
   }
+
   const pr = await deps.pullRequests.createPullRequest({
     repoId: claim.intent.repo_id,
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
     expectedHeadSha: claim.intent.head_sha,
-    title: claim.intent.pr_title,
+    title: effectiveReconcileTitle,
     body: claim.intent.pr_body,
   })
   if (!pr.ok) return ok(result(claim, 'UNCERTAIN', { error: pr.error.detail }))

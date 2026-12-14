@@ -694,7 +694,15 @@ describe('protocol 2.0 default autonomous cycle', () => {
     expect(blockedTask.ok && blockedTask.value.last_error).toContain('SCOPE_VIOLATION')
   })
 
-  it('combines parallel verify failure and review rework findings into a single rework round', async () => {
+  const cases = [
+    { prior: 0 },
+    { prior: 3 },
+    { prior: 8 },
+    { prior: 3, blocked: 'stale' },
+    { prior: 3, blocked: 'repeat' },
+    { prior: 3, blocked: 'budget' },
+  ]
+  it.each(cases)('并行返工 %j', async ({ prior, blocked }) => {
     const seeded = await seedRepoAndWorkflow({
       protocolVersion: '2.0',
       completionTarget: 'branch_ready',
@@ -737,7 +745,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         if (input.stage === 'verify') {
           const current = await head(input.workspace_path)
-          const pass = executeRound >= 2
+          const pass = executeRound >= 2 && blocked !== 'repeat'
           return okUsage({
             usage: ZERO_USAGE,
             output: {
@@ -745,7 +753,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
               stage: 'verify',
               status: 'completed',
               summary: pass ? 'all green' : 'unit test failed',
-              worktree_head: current,
+              worktree_head: blocked === 'stale' ? input.baseline_commit : current,
               checks: [
                 {
                   command: 'npm test',
@@ -761,7 +769,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         const current = await head(input.workspace_path)
         const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
         if (!digest.ok) throw new Error(digest.error.detail)
-        const pass = executeRound >= 2
+        const pass = executeRound >= 2 && blocked !== 'repeat'
         return okUsage({
           usage: ZERO_USAGE,
           output: {
@@ -779,7 +787,10 @@ describe('protocol 2.0 default autonomous cycle', () => {
                       id: 'F-1',
                       severity: 'high',
                       disposition: 'open',
-                      summary: 'src/calc.ts: missing null guard',
+                      summary:
+                        executeRound === 1
+                          ? 'src/calc.ts: missing null guard'
+                          : 'src/calc.ts:   missing null guard ',
                       reason: 'edge case throws TypeError',
                     },
                   ],
@@ -795,22 +806,44 @@ describe('protocol 2.0 default autonomous cycle', () => {
     const taskId = proj.value.nodes[0]?.ticket_task_id
     if (!taskId) throw new Error('missing task')
 
+    if (prior > 0) {
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET rework_count=$2,max_attempts=$3 WHERE id=$1', [
+          taskId,
+          prior,
+          blocked === 'budget' ? 1 : blocked === 'repeat' ? 5 : 2,
+        ]),
+      )
+    }
     // Round 1: execute -> parallel verify (fails) + review (rework) -> combined single rework!
     const round1 = await tickManagedTicket(worker, taskId)
+    if (blocked === 'stale' || blocked === 'budget') {
+      const stopped = await getManagedTicket(taskId)
+      if (!stopped.ok) throw new Error(stopped.error.detail)
+      expect(stopped.value.status).toBe('PAUSED')
+      expect(stopped.value.rework_count).toBe(prior)
+      if (blocked === 'stale') expect(stopped.value.last_error).toContain('STALE_EVIDENCE')
+      return
+    }
     expect(round1.ok && round1.value?.status).toBe('READY')
     const afterRound1 = await getManagedTicket(taskId)
     if (!afterRound1.ok) throw new Error(afterRound1.error.detail)
     expect(afterRound1.value.current_stage).toBe('execute')
-    expect(afterRound1.value.rework_count).toBe(1)
+    expect(afterRound1.value.rework_count).toBe(prior + 1)
 
     // Round 2: execute fixes both -> parallel verify + review pass -> deterministic land -> DONE!
     const round2 = await tickManagedTicket(worker, taskId)
+    if (blocked === 'repeat') {
+      expect(round2.ok && round2.value?.status).toBe('PAUSED')
+      expect(executeRound).toBe(2)
+      return
+    }
     expect(round2.ok && round2.value?.status).toBe('DONE')
     expect(secondExecuteSawVerifyRework).toBe(true)
     expect(secondExecuteSawReviewFinding).toBe(true)
     const afterRound2 = await getManagedTicket(taskId)
     if (!afterRound2.ok) throw new Error(afterRound2.error.detail)
-    expect(afterRound2.value.rework_count).toBe(1)
+    expect(afterRound2.value.rework_count).toBe(prior + 1)
     expect(afterRound2.value.attempts).toBe(2)
   })
 
@@ -951,5 +984,401 @@ describe('protocol 2.0 default autonomous cycle', () => {
     expect(v1Row.rows[0]?.status).toBe('DONE')
     expect(v1PlanCalls).toBe(1)
     expect(v1LandCalls).toBe(1)
+  })
+
+  it('high_autonomy 下独立 verify 返工与协议 1.0 串行返工均可在有实质进展时跨过 3 轮交付，且拦截同错误/diff 回滚震荡 (#507)', async () => {
+    // 1. 协议 2.0：仅 verify 失败（review 0 发现）连续 4 轮渐进修复，第 5 轮通过并 DONE
+    {
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '2.0',
+        completionTarget: 'branch_ready',
+      })
+      let round = 0
+      const verifyOnlyWorker: ManagedWorkflowWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            round += 1
+            const commit = await commitFile(
+              input.workspace_path,
+              'src/verify-only.ts',
+              `export const step = ${round}\n`,
+            )
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: `fix step ${round}`,
+                commit,
+                worktree_head: commit,
+              } as never,
+            })
+          }
+          const current = await head(input.workspace_path)
+          if (input.stage === 'verify') {
+            const remainingFailures = Math.max(0, 5 - round)
+            const checks = Array.from({ length: 4 }, (_, idx) => {
+              const failed = idx < remainingFailures
+              return {
+                command: `check-${idx + 1}`,
+                exit_code: failed ? 1 : 0,
+                passed: !failed,
+                output_digest: sha256Text(failed ? `fail-${idx + 1}` : 'ok'),
+                output_excerpt: failed ? `failure in module ${idx + 1}` : 'ok',
+              }
+            })
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: remainingFailures === 0 ? 'all pass' : `remaining=${remainingFailures}`,
+                worktree_head: current,
+                checks,
+              } as never,
+            })
+          }
+          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'clean review',
+              review: {
+                reviewed_commit: current,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            } as never,
+          })
+        },
+      }
+      await tickManagedWorkflow(verifyOnlyWorker, seeded.workflowId, {
+        inlineTicket: false,
+      })
+      const proj = await getManagedWorkflowProjection(seeded.workflowId)
+      const taskId = proj.ok ? proj.value.nodes[0]?.ticket_task_id : null
+      if (!taskId) throw new Error('missing task')
+      for (let i = 0; i < 6; i += 1) {
+        const t = await tickManagedTicket(verifyOnlyWorker, taskId)
+        expect(t.ok).toBe(true)
+        if (t.ok && t.value?.status === 'DONE') break
+      }
+      const done = await getManagedTicket(taskId)
+      expect(done.ok && done.value.status).toBe('DONE')
+      expect(done.ok && done.value.rework_count).toBe(4)
+      expect(round).toBe(5)
+    }
+
+    // 2. 协议 1.0：串行 review 连续 4 轮新增不同 finding，第 5 轮通过并 DONE
+    {
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '1.0',
+        completionTarget: 'branch_ready',
+      })
+      let round = 0
+      const v1ReworkWorker: ManagedWorkflowWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            round += 1
+            const commit = await commitFile(
+              input.workspace_path,
+              'src/v1-rework.ts',
+              `export const v1Round = ${round}\n`,
+            )
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: `v1 round ${round}`,
+                commit,
+                worktree_head: commit,
+              } as never,
+            })
+          }
+          const current = await head(input.workspace_path)
+          if (input.stage === 'verify') {
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'verify ok',
+                worktree_head: current,
+                checks: [
+                  {
+                    command: 'npm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              } as never,
+            })
+          }
+          if (input.stage === 'review') {
+            const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+            if (!digest.ok) throw new Error(digest.error.detail)
+            const reworkNeeded = round <= 4
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'review',
+                status: reworkNeeded ? 'rework' : 'completed',
+                summary: reworkNeeded ? `finding ${round}` : 'approved',
+                review: {
+                  reviewed_commit: current,
+                  diff_digest: digest.value,
+                  findings: reworkNeeded
+                    ? [
+                        {
+                          id: `F-${round}`,
+                          severity: 'medium',
+                          disposition: 'open',
+                          summary: `src/v1-rework.ts: missing guard ${round}`,
+                          reason: `v1 invariant ${round}`,
+                        },
+                      ]
+                    : [],
+                },
+              } as never,
+            })
+          }
+          const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'land',
+              status: 'completed',
+              summary: 'v1 land',
+              land: {
+                branch,
+                commit: current,
+                action_intent: {
+                  kind: 'push_and_pr',
+                  remote: 'origin',
+                  pr_title: 'v1 multi rework',
+                  pr_body: 'done',
+                },
+              },
+            } as never,
+          })
+        },
+      }
+      for (let i = 0; i < 20; i += 1) {
+        const res = await tickManagedWorkflow(v1ReworkWorker, seeded.workflowId, {
+          inlineTicket: true,
+        })
+        if (!res.ok) throw new Error(res.error.detail)
+        if (res.value?.status === 'DONE') break
+      }
+      const wfProj = await getManagedWorkflowProjection(seeded.workflowId)
+      expect(wfProj.ok && wfProj.value.workflow.status).toBe('DONE')
+      expect(round).toBe(5)
+    }
+
+    // 3. 负例 A：独立 verify 仅变更时间戳/耗时且无进展 -> 立即 PAUSED(REWORK_LIMIT) 不空转
+    {
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '2.0',
+        completionTarget: 'branch_ready',
+      })
+      let round = 0
+      const stuckVerifyWorker: ManagedWorkflowWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            round += 1
+            const commit = await commitFile(
+              input.workspace_path,
+              'src/stuck.ts',
+              `export const attempt = ${round}\n`,
+            )
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: `try ${round}`,
+                commit,
+                worktree_head: commit,
+              } as never,
+            })
+          }
+          const current = await head(input.workspace_path)
+          if (input.stage === 'verify') {
+            const excerpt =
+              round === 1
+                ? 'TypeError: cannot read x at 2026-12-12T00:00:01.000Z (120ms)'
+                : 'TypeError: cannot read x at 2026-12-12T00:05:09.000Z (480ms)'
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'unit test failed',
+                worktree_head: current,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 1,
+                    passed: false,
+                    output_digest: sha256Text(excerpt),
+                    output_excerpt: excerpt,
+                  },
+                ],
+              } as never,
+            })
+          }
+          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'ok',
+              review: { reviewed_commit: current, diff_digest: digest.value, findings: [] },
+            } as never,
+          })
+        },
+      }
+      await tickManagedWorkflow(stuckVerifyWorker, seeded.workflowId, {
+        inlineTicket: false,
+      })
+      const proj = await getManagedWorkflowProjection(seeded.workflowId)
+      const taskId = proj.ok ? proj.value.nodes[0]?.ticket_task_id : null
+      if (!taskId) throw new Error('missing task')
+      const r1 = await tickManagedTicket(stuckVerifyWorker, taskId)
+      expect(r1.ok && r1.value?.status).toBe('READY')
+      const r2 = await tickManagedTicket(stuckVerifyWorker, taskId)
+      expect(r2.ok && r2.value?.status).toBe('PAUSED')
+      const stopped = await getManagedTicket(taskId)
+      expect(stopped.ok && stopped.value.last_error).toContain('REWORK_LIMIT')
+      expect(round).toBe(2)
+    }
+
+    // 4. 负例 B：diff_digest 回滚到已驳回提交快照 -> 即使更换 review 措辞也阻断
+    {
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '2.0',
+        completionTarget: 'branch_ready',
+      })
+      let round = 0
+      const oscillateWorker: ManagedWorkflowWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            round += 1
+            // 第 1 轮写入 v1；第 2 轮改写 v2（有新改动继续）；第 3 轮改回 v1 触发 diff_digest 回滚震荡拦截
+            const body =
+              round === 2
+                ? 'export const value = "intermediate"\n'
+                : 'export const value = "reverted"\n'
+            const commit = await commitFile(
+              input.workspace_path,
+              'src/osc.ts',
+              body,
+              `round ${round}`,
+            )
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: `osc ${round}`,
+                commit,
+                worktree_head: commit,
+              } as never,
+            })
+          }
+          const current = await head(input.workspace_path)
+          if (input.stage === 'verify') {
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'ok',
+                worktree_head: current,
+                checks: [
+                  {
+                    command: 'true',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              } as never,
+            })
+          }
+          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'rework',
+              summary: `rephrased ${round}`,
+              review: {
+                reviewed_commit: current,
+                diff_digest: digest.value,
+                findings: [
+                  {
+                    id: `F-OSC-${round}`,
+                    severity: 'high',
+                    disposition: 'open',
+                    summary: `brand new phrasing ${round}`,
+                    reason: `different reason ${round}`,
+                  },
+                ],
+              },
+            } as never,
+          })
+        },
+      }
+      await tickManagedWorkflow(oscillateWorker, seeded.workflowId, {
+        inlineTicket: false,
+      })
+      const proj = await getManagedWorkflowProjection(seeded.workflowId)
+      const taskId = proj.ok ? proj.value.nodes[0]?.ticket_task_id : null
+      if (!taskId) throw new Error('missing task')
+      const r1 = await tickManagedTicket(oscillateWorker, taskId)
+      expect(r1.ok && r1.value?.status).toBe('READY')
+      const r2 = await tickManagedTicket(oscillateWorker, taskId)
+      expect(r2.ok && r2.value?.status).toBe('READY')
+      const r3 = await tickManagedTicket(oscillateWorker, taskId)
+      expect(r3.ok && r3.value?.status).toBe('PAUSED')
+      const stopped = await getManagedTicket(taskId)
+      expect(stopped.ok && stopped.value.last_error).toContain('REWORK_LIMIT')
+    }
   })
 })

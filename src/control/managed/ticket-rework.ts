@@ -9,10 +9,11 @@ import type { RequiredCheckFailureSummary } from '../../contracts/required-check
 import { asRole } from '../../fact/db.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { parseAuthorIdentity, validateManagedCommitList } from '../../shared/commit-policy.js'
-import { matchesProtectedPath } from '../../shared/redline-policy.js'
+import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { decisionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
 import {
   failedChecks,
@@ -23,7 +24,11 @@ import {
   VERIFY_REWORK_ACTION,
   VERIFY_REWORK_DECISION,
 } from './ticket-gates.js'
-import { scopeAllows, type WorkflowNodeReference } from './ticket-scope.js'
+import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   eventPayload,
@@ -39,10 +44,12 @@ import {
   diffDigest,
   getCommitTreeSha,
   changedFiles as gitChangedFiles,
+  inspectChangedPathsSecurity,
   isAncestor,
   listCommitsWithProvenance,
   pinExecuteCheckpointRef,
   readWorktreeConfiguredAuthor,
+  resolveEffectiveDiffBase,
   type TicketWorktreeState,
   workingTreeChangedFiles,
 } from './ticket-workspace.js'
@@ -121,6 +128,7 @@ export interface ProtocolRecoveryBudgetState {
   readonly count: number
   readonly limit: number
   readonly last_checkpoint_digest: string | null
+  readonly last_head_commit: string | null
   readonly last_recovered_at: string | null
 }
 
@@ -139,6 +147,7 @@ export function readProtocolRecoveryBudget(handoff: unknown): ProtocolRecoveryBu
     limit: rawLimit,
     last_checkpoint_digest:
       typeof rec?.last_checkpoint_digest === 'string' ? rec.last_checkpoint_digest : null,
+    last_head_commit: typeof rec?.last_head_commit === 'string' ? rec.last_head_commit : null,
     last_recovered_at: typeof rec?.last_recovered_at === 'string' ? rec.last_recovered_at : null,
   }
 }
@@ -284,10 +293,19 @@ export async function buildExecuteWorktreeCheckpoint(input: {
 
 export interface VerifiedWorktreeCommitProvenance {
   readonly provenance: 'runtime_checkpoint' | 'legacy_event_provenance' | 'operator_verified'
+  readonly headCommit: string
   readonly checkpoint: ExecuteWorktreeCheckpoint | null
   readonly changedFiles: readonly string[]
   readonly diffDigestValue: string
   readonly commits: readonly CommitProvenanceRecord[]
+  readonly normalizedCommitMetadata?: {
+    readonly previousHeadSha: string
+    readonly newHeadSha: string
+    readonly treeSha: string
+    readonly repairs: readonly string[]
+  }
+  readonly autoExpandPaths?: readonly string[]
+  readonly autoExpandReason?: string
 }
 
 function sameIdentity(
@@ -378,35 +396,75 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const allChanged = await gitChangedFiles(worktree.path, task.baseline_commit, worktree.head)
-  if (!allChanged.ok) {
-    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
-  }
-
-  if (workflowNode !== null) {
-    const outside = allChanged.value.filter(
-      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
-    )
-    if (outside.length > 0) {
-      return {
-        ok: false,
-        reasonCode: 'SCOPE_VIOLATION',
-        detail: formatScopeViolationDetail({
-          context: '成品 commit',
-          taskId: task.id,
-          allowedScopes: workflowNode.scope_paths,
-          workflowScopes: workflowNode.workflow_scope_paths,
-          outside,
-          suggestAdoptCommit: true,
-        }),
-      }
+  const deltaSecurity = await inspectChangedPathsSecurity(worktree.path, delta.value, worktree.head)
+  if (!deltaSecurity.ok) {
+    return {
+      ok: false,
+      reasonCode: 'SYMLINK_ESCAPE',
+      detail: deltaSecurity.error.detail,
     }
   }
 
-  const configuredProtected = repoBinding?.protected_paths ?? []
+  const effectiveDiffBase = await resolveEffectiveDiffBase(worktree.path, task, worktree.head)
+  const allChanged = await gitChangedFiles(worktree.path, effectiveDiffBase, worktree.head)
+  if (!allChanged.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
+  }
+  const allSecurity = await inspectChangedPathsSecurity(
+    worktree.path,
+    allChanged.value,
+    worktree.head,
+  )
+  if (!allSecurity.ok) {
+    return {
+      ok: false,
+      reasonCode: 'SYMLINK_ESCAPE',
+      detail: allSecurity.error.detail,
+    }
+  }
+
+  const runInTx = <T>(fn: (c: PoolClient) => Promise<T>) =>
+    input.dbClient === undefined ? asRole('keel_control', fn) : fn(input.dbClient)
+
+  let autoExpandPaths: readonly string[] | undefined
+  let autoExpandReason: string | undefined
+  if (workflowNode !== null) {
+    const outside = allSecurity.value.effectivePaths.filter(
+      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+    )
+    if (outside.length > 0) {
+      const verdict = await runInTx((c) =>
+        evaluateAutoScopeExpansionAuthorizationInTx(c, {
+          task,
+          workflowNode,
+          repoBinding,
+          candidatePaths: allSecurity.value.effectivePaths,
+          now: nowIso,
+        }),
+      )
+      if (!verdict.allowed) {
+        return {
+          ok: false,
+          reasonCode: 'SCOPE_VIOLATION',
+          detail: formatScopeViolationDetail({
+            context: '成品 commit',
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: verdict.authority.ownerCeilingPaths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
+        }
+      }
+      autoExpandPaths = verdict.outsideNodePaths
+      autoExpandReason = verdict.reason
+    }
+  }
+
+  const configuredProtected = effectiveProtectedPaths(repoBinding?.protected_paths)
   if (configuredProtected.length > 0) {
     const scopePaths = workflowNode?.scope_paths ?? []
-    const blockedProtected = delta.value.filter((filePath) => {
+    const blockedProtected = deltaSecurity.value.effectivePaths.filter((filePath) => {
       const hitsProtected = configuredProtected.some((pattern) =>
         matchesProtectedPath(filePath, pattern),
       )
@@ -425,7 +483,8 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const commitsRes = await listCommitsWithProvenance(worktree.path, expectedInput, worktree.head)
+  let effectiveHead = worktree.head
+  const commitsRes = await listCommitsWithProvenance(worktree.path, expectedInput, effectiveHead)
   if (!commitsRes.ok || commitsRes.value.length === 0) {
     return {
       ok: false,
@@ -433,11 +492,44 @@ export async function verifyWorktreeCommitProvenance(input: {
       detail: commitsRes.ok ? '无法读取成品提交历史，拒绝采纳' : commitsRes.error.detail,
     }
   }
-  const commits = commitsRes.value
+  let commits = commitsRes.value
+  let normalizedCommitMetadata: VerifiedWorktreeCommitProvenance['normalizedCommitMetadata']
 
   const repoCommitPolicy = repoBinding?.commit_policy ?? {}
   if (Object.keys(repoCommitPolicy).length > 0) {
-    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    let policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    if (
+      !policyCheck.ok &&
+      input.mode === 'autonomous' &&
+      repoBinding?.autonomy_preset === 'high_autonomy'
+    ) {
+      const repaired = await tryAutoNormalizeBranchCommitsMetadata({
+        worktreePath: worktree.path,
+        baseCommit: expectedInput,
+        headCommit: effectiveHead,
+        policy: repoCommitPolicy,
+        commits,
+        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+      })
+      if (repaired.ok && repaired.value.repaired) {
+        normalizedCommitMetadata = {
+          previousHeadSha: repaired.value.previousHeadSha,
+          newHeadSha: repaired.value.newHeadSha,
+          treeSha: repaired.value.treeSha,
+          repairs: repaired.value.repairs,
+        }
+        effectiveHead = repaired.value.newHeadSha
+        const reloaded = await listCommitsWithProvenance(
+          worktree.path,
+          expectedInput,
+          effectiveHead,
+        )
+        if (reloaded.ok && reloaded.value.length > 0) {
+          commits = reloaded.value
+          policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+        }
+      }
+    }
     if (!policyCheck.ok) {
       return {
         ok: false,
@@ -447,11 +539,11 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const diffRes = await diffDigest(worktree.path, task.baseline_commit, worktree.head)
+  const diffRes = await diffDigest(worktree.path, task.baseline_commit, effectiveHead)
   if (!diffRes.ok) {
     return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: diffRes.error.detail }
   }
-  const liveTreeSha = await getCommitTreeSha(worktree.path, worktree.head)
+  const liveTreeSha = await getCommitTreeSha(worktree.path, effectiveHead)
   if (liveTreeSha === null) {
     return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: '无法读取工作区 HEAD 树摘要' }
   }
@@ -518,7 +610,8 @@ export async function verifyWorktreeCommitProvenance(input: {
         )) ||
       !expectedInputMatches ||
       checkpoint.branch !== worktree.branch ||
-      checkpoint.head_commit !== worktree.head ||
+      (checkpoint.head_commit !== effectiveHead &&
+        checkpoint.head_commit !== normalizedCommitMetadata?.previousHeadSha) ||
       checkpoint.tree_sha !== liveTreeSha ||
       checkpoint.diff_digest !== diffRes.value ||
       !checkpoint.writer_exited_confirmed ||
@@ -527,17 +620,21 @@ export async function verifyWorktreeCommitProvenance(input: {
       return {
         ok: false,
         reasonCode: 'CHECKPOINT_MISMATCH',
-        detail: `工作区现场（${worktree.head.slice(0, 7)}）与受信任运行时 checkpoint（${checkpoint.head_commit.slice(0, 7)}）不一致，可能存在后续未授权修改`,
+        detail: `工作区现场（${effectiveHead.slice(0, 7)}）与受信任运行时 checkpoint（${checkpoint.head_commit.slice(0, 7)}）不一致，可能存在后续未授权修改`,
       }
     }
     return {
       ok: true,
       value: {
         provenance: 'runtime_checkpoint',
+        headCommit: effectiveHead,
         checkpoint,
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
+        ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+        ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
     }
   }
@@ -616,10 +713,14 @@ export async function verifyWorktreeCommitProvenance(input: {
       ok: true,
       value: {
         provenance: 'legacy_event_provenance',
+        headCommit: effectiveHead,
         checkpoint: null,
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
+        ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+        ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
     }
   }
@@ -628,10 +729,14 @@ export async function verifyWorktreeCommitProvenance(input: {
     ok: true,
     value: {
       provenance: 'operator_verified',
+      headCommit: effectiveHead,
       checkpoint: null,
       changedFiles: delta.value,
       diffDigestValue: diffRes.value,
       commits,
+      ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
+      ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+      ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
     },
   }
 }
@@ -908,6 +1013,21 @@ export function pendingVerifyFailure(
   return pending
 }
 
+/**
+ * 仍待 execute 回应的内部 review 返工记录：最近一次成功的 execute 之后那条 REWORK 的 review。
+ * execute 成功产出新提交后即清零，由新一轮 verify + review 在新提交上重新判定。
+ */
+export function pendingReviewRework(
+  stages: readonly ManagedTicketStageRecord[],
+): ManagedTicketStageRecord | null {
+  let pending: ManagedTicketStageRecord | null = null
+  for (const record of stages) {
+    if (record.stage === 'execute' && record.status === 'SUCCEEDED') pending = null
+    else if (record.stage === 'review' && record.status === 'REWORK') pending = record
+  }
+  return pending
+}
+
 export function verifyRecoveryHistory(
   previous: readonly ManagedTicketStageRecord[],
   binding: RecoveryBinding,
@@ -947,7 +1067,7 @@ export function hasExecuteEvidence(
   branch: string,
   diff: string,
 ): boolean {
-  return previous.some((record) => {
+  const directMatch = previous.some((record) => {
     if (
       record.stage !== 'execute' ||
       record.status !== 'SUCCEEDED' ||
@@ -962,6 +1082,43 @@ export function hasExecuteEvidence(
       git.branch === branch &&
       git.clean === true &&
       git.diff_digest === diff &&
+      record.evidence_digest === sha256CanonicalJson(record.evidence)
+    )
+  })
+  if (directMatch) return true
+
+  // merge_sync 仅向前合并主干并生成新 HEAD，未重跑 execute；若新基线 verify 发现跨文件组合回归，
+  // 允许追溯到 merge_sync 前同一分支上的原始 execute 证据继续自动返工。
+  const mergeSync = objectRecord(objectRecord(claim.task.handoff)?.merge_sync)
+  if (
+    mergeSync === null ||
+    mergeSync.conflict === true ||
+    mergeSync.synced_head_sha !== binding.commit
+  ) {
+    return false
+  }
+  const anchorShas = [mergeSync.execute_commit_sha, mergeSync.previous_head_sha].filter(
+    (sha): sha is string => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha),
+  )
+  if (anchorShas.length === 0) return false
+  return previous.some((record) => {
+    if (
+      record.stage !== 'execute' ||
+      (record.status !== 'SUCCEEDED' && record.status !== 'REUSED') ||
+      record.output_commit === null ||
+      !anchorShas.includes(record.output_commit) ||
+      record.package_digest !== binding.packageDigest ||
+      record.baseline_commit !== claim.task.baseline_commit
+    ) {
+      return false
+    }
+    const git = objectRecord(objectRecord(record.evidence)?.git)
+    return (
+      git?.output_commit === record.output_commit &&
+      git.branch === branch &&
+      git.clean === true &&
+      typeof git.diff_digest === 'string' &&
+      git.diff_digest.length > 0 &&
       record.evidence_digest === sha256CanonicalJson(record.evidence)
     )
   })
@@ -1348,7 +1505,12 @@ export async function interruptedExecuteRecovery(
   // 若已有干净的后代 commit（例如 execute 已提交但回执 SCHEMA_VIOLATION / PROTOCOL_ERROR / 超时 / 崩溃），
   // 优先走严格来源与 checkpoint 核验，确认无误后进入回执补齐/复核而不重复扣代码返工次数。
   if (worktree.clean && worktree.head !== expectedInput) {
-    if (CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) && decisionBinding === undefined) {
+    const repoBinding = await getRepoBinding(task.repo_id)
+    if (
+      repoBinding?.autonomy_preset !== 'high_autonomy' &&
+      CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) &&
+      decisionBinding === undefined
+    ) {
       const budget = readProtocolRecoveryBudget(task.handoff)
       if (budget.count >= budget.limit) {
         return err(
@@ -1359,7 +1521,6 @@ export async function interruptedExecuteRecovery(
         )
       }
     }
-    const repoBinding = await getRepoBinding(task.repo_id)
     const provenance = await verifyWorktreeCommitProvenance({
       task,
       previous,
@@ -1377,7 +1538,7 @@ export async function interruptedExecuteRecovery(
       previousAttempt: interrupted.attempt,
       previousError: errorLabel,
       previousInputCommit: expectedInput,
-      inputCommit: worktree.head,
+      inputCommit: provenance.value.headCommit,
       worktreeState: 'committed',
       changedFiles: provenance.value.changedFiles,
       dirtyDigest: provenance.value.diffDigestValue,
@@ -1407,23 +1568,42 @@ export async function interruptedExecuteRecovery(
   if (!changed.ok) return changed
   if (changed.value.length === 0)
     return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后没有识别到 ticket 改动`))
-  const outside = changed.value.filter(
+  const security = await inspectChangedPathsSecurity(
+    worktree.path,
+    changed.value,
+    worktree.clean ? worktree.head : undefined,
+  )
+  if (!security.ok) return security
+  const outside = security.value.effectivePaths.filter(
     (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
   )
-  if (outside.length > 0)
-    return err(
-      makeError(
-        'WORKSPACE_ERROR',
-        formatScopeViolationDetail({
-          context: `${errorLabel} 后保留的 WIP`,
-          taskId: task.id,
-          allowedScopes: workflowNode.scope_paths,
-          workflowScopes: workflowNode.workflow_scope_paths,
-          outside,
-          suggestAdoptCommit: false,
-        }),
-      ),
+  if (outside.length > 0) {
+    const repoBinding = await getRepoBinding(task.repo_id, dbClient)
+    const verdict = await queryDb((c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task,
+        workflowNode,
+        repoBinding,
+        candidatePaths: security.value.effectivePaths,
+        now: new Date().toISOString(),
+      }),
     )
+    if (!verdict.allowed) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          formatScopeViolationDetail({
+            context: `${errorLabel} 后保留的 WIP`,
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: verdict.authority.ownerCeilingPaths,
+            outside,
+            suggestAdoptCommit: false,
+          }),
+        ),
+      )
+    }
+  }
   return ok({
     previousAttempt: interrupted.attempt,
     previousError: errorLabel,
@@ -1673,13 +1853,31 @@ export async function decisionRecoveryForExecute(
     return err(makeError('WORKSPACE_ERROR', '恢复决定后的现场与已记录 HEAD/diff 不一致'))
   const changed = await workingTreeChangedFiles(worktree.path, expectedInput)
   if (!changed.ok) return changed
-  if (
-    node === null ||
-    node.scope_paths.length === 0 ||
-    changed.value.length === 0 ||
-    changed.value.some((path) => !node.scope_paths.some((scope) => scopeAllows(scope, path)))
-  )
+  if (node === null || node.scope_paths.length === 0 || changed.value.length === 0) {
     return err(makeError('WORKSPACE_ERROR', 'SCOPE_VIOLATION: 决策恢复点无法证明 scope 边界'))
+  }
+  const security = await inspectChangedPathsSecurity(worktree.path, changed.value, worktree.head)
+  if (!security.ok) return security
+  const outside = security.value.effectivePaths.filter(
+    (path) => !node.scope_paths.some((scope) => scopeAllows(scope, path)),
+  )
+  if (outside.length > 0) {
+    const repoBinding = await getRepoBinding(task.repo_id, dbClient)
+    const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
+      dbClient === undefined ? asRole('keel_control', fn) : fn(dbClient)
+    const verdict = await queryDb((c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task,
+        workflowNode: node,
+        repoBinding,
+        candidatePaths: security.value.effectivePaths,
+        now: new Date().toISOString(),
+      }),
+    )
+    if (!verdict.allowed) {
+      return err(makeError('WORKSPACE_ERROR', 'SCOPE_VIOLATION: 决策恢复点无法证明 scope 边界'))
+    }
+  }
   return ok({
     previousAttempt: blocked.attempt,
     previousInputCommit: expectedInput,

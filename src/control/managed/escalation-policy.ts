@@ -240,7 +240,8 @@ function policyRuleMatchesRequest(
     resourcesMatch(rule.resource_selectors, request.impact.affected_resources) &&
     rule.impact_limits.environments.includes(request.impact.environment) &&
     rule.impact_limits.reversibilities.includes(request.impact.reversibility) &&
-    request.impact.affected_resources.length <= rule.impact_limits.max_affected_resources
+    (rule.impact_limits.max_affected_resources === undefined ||
+      request.impact.affected_resources.length <= rule.impact_limits.max_affected_resources)
   )
 }
 
@@ -569,12 +570,6 @@ export function hasActiveDelegatedMergeAuthority(
   return !hasDenyOrOwner && hasDelegated
 }
 
-const POLICY_STRICTNESS = {
-  delegated: 0,
-  owner_required: 1,
-  deny: 2,
-} as const
-
 /** 校验候选路径列表是否已在有效且未撤销的 `DelegationPolicy` 中获明确 `scope:` 委托授权。 */
 export function hasDelegatedScopeExpansionAuthority(
   projectId: string,
@@ -587,51 +582,67 @@ export function hasDelegatedScopeExpansionAuthority(
   if (nowMs === null) return false
   const resources = candidatePaths.map((path) => `scope:${path}`)
 
-  const matching = policies
-    .filter(
-      (policy) =>
-        policy.project_id === projectId &&
-        policy.approved_by_owner.trim() !== '' &&
-        isRecordActiveAt(
-          policy.valid_from,
-          policy.valid_until,
-          policy.revoked_at,
-          policy.superseded_by,
-          nowMs,
-        ),
-    )
-    .flatMap((policy) =>
-      policy.rules.filter((rule) => {
-        const kindMatches =
-          rule.decision_kinds.includes('*') || rule.decision_kinds.includes('design')
-        const envMatches =
-          (rule.environments.includes('*') || rule.environments.includes('local')) &&
-          rule.impact_limits.environments.includes('local')
-        const revAllowed =
-          REVERSIBILITY_RANK.partially_reversible <= REVERSIBILITY_RANK[rule.reversibility] &&
-          rule.impact_limits.reversibilities.includes('partially_reversible')
-        const withinResourceLimit = resources.length <= rule.impact_limits.max_affected_resources
-        const allResourcesMatch = resources.every((resource) =>
-          rule.resource_selectors.some((selector) => selectorMatches(selector, resource)),
-        )
-        return kindMatches && envMatches && revAllowed && withinResourceLimit && allResourcesMatch
-      }),
-    )
-
-  if (matching.length === 0) return false
-  const strictest = matching.reduce<'delegated' | 'owner_required' | 'deny'>(
-    (current, rule) =>
-      POLICY_STRICTNESS[rule.mode] > POLICY_STRICTNESS[current] ? rule.mode : current,
-    'delegated',
-  )
-  if (strictest !== 'delegated') return false
-
-  return matching.some(
-    (rule) =>
-      rule.mode === 'delegated' &&
-      rule.resource_selectors.every(
-        (selector) => selector.startsWith('scope:') && selector.length > 6,
+  const activePolicies = policies.filter(
+    (policy) =>
+      policy.project_id === projectId &&
+      policy.approved_by_owner.trim() !== '' &&
+      isRecordActiveAt(
+        policy.valid_from,
+        policy.valid_until,
+        policy.revoked_at,
+        policy.superseded_by,
+        nowMs,
       ),
+  )
+
+  // deny > owner_required > delegated：任意一条阻断/人工审批规则命中任一候选路径即一票否决，不受 max_affected_resources 或可逆性门槛削弱
+  const hasRestrictiveVeto = activePolicies.some((policy) =>
+    policy.rules.some((rule) => {
+      if (rule.mode !== 'deny' && rule.mode !== 'owner_required') return false
+      const kindMatches =
+        rule.decision_kinds.includes('*') ||
+        rule.decision_kinds.includes('design') ||
+        rule.decision_kinds.includes('recovery') ||
+        rule.decision_kinds.includes('clarification') ||
+        rule.decision_kinds.includes('preference')
+      const actionMatches =
+        rule.actions.includes('*') ||
+        rule.actions.includes('scope_expansion') ||
+        rule.actions.includes('workflow_scope_expansion')
+      const envMatches = rule.environments.includes('*') || rule.environments.includes('local')
+      const anyResourceMatches = resources.some((resource) =>
+        rule.resource_selectors.some((selector) => selectorMatches(selector, resource)),
+      )
+      return kindMatches && actionMatches && envMatches && anyResourceMatches
+    }),
+  )
+  if (hasRestrictiveVeto) return false
+
+  const matchingDelegated = activePolicies.flatMap((policy) =>
+    policy.rules.filter((rule) => {
+      if (rule.mode !== 'delegated') return false
+      const kindMatches =
+        rule.decision_kinds.includes('*') || rule.decision_kinds.includes('design')
+      const envMatches =
+        (rule.environments.includes('*') || rule.environments.includes('local')) &&
+        rule.impact_limits.environments.includes('local')
+      const revAllowed =
+        REVERSIBILITY_RANK.partially_reversible <= REVERSIBILITY_RANK[rule.reversibility] &&
+        rule.impact_limits.reversibilities.includes('partially_reversible')
+      const withinResourceLimit =
+        rule.impact_limits.max_affected_resources === undefined ||
+        resources.length <= rule.impact_limits.max_affected_resources
+      const allResourcesMatch = resources.every((resource) =>
+        rule.resource_selectors.some((selector) => selectorMatches(selector, resource)),
+      )
+      return kindMatches && envMatches && revAllowed && withinResourceLimit && allResourcesMatch
+    }),
+  )
+
+  return matchingDelegated.some((rule) =>
+    rule.resource_selectors.every(
+      (selector) => selector.startsWith('scope:') && selector.length > 6,
+    ),
   )
 }
 
@@ -1278,8 +1289,10 @@ export function evaluateHumanReevalTrigger(input: {
   readonly maxReevals?: number
   readonly hasHumanConfirmed?: boolean
   readonly maxDeterministicRechecks?: number
+  readonly highAutonomy?: boolean
   readonly deterministicCooldownMs?: number
 }): HumanReevalTriggerMode {
+  if (input.hasHumanConfirmed === true) return 'none'
   const maxReevals = input.maxReevals ?? MAX_HUMAN_REEVALS_PER_REQUEST
   const prior = input.prior
   if (prior === null || prior.request_id !== input.requestId) {
@@ -1302,17 +1315,10 @@ export function evaluateHumanReevalTrigger(input: {
     }
     return 'none'
   }
-  if (input.hasHumanConfirmed === true) {
-    return 'none'
-  }
   const deterministicCount = prior.deterministic_recheck_count ?? 0
   const maxDeterministic =
     input.maxDeterministicRechecks ?? MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST
-  if (deterministicCount >= maxDeterministic) {
-    return 'none'
-  }
-  const seen = new Set(prior.seen_fact_fingerprints ?? [])
-  if (prior.fact_epoch_tag === input.factEpochTag || seen.has(input.factEpochTag)) {
+  if (!input.highAutonomy && deterministicCount >= maxDeterministic) {
     return 'none'
   }
   const lastDeterministicMs = parseMs(prior.last_deterministic_recheck_at ?? null)
@@ -1321,6 +1327,18 @@ export function evaluateHumanReevalTrigger(input: {
   if (lastDeterministicMs !== null && nowMs !== null && nowMs - lastDeterministicMs < cooldownMs) {
     return 'none'
   }
+  // 新委托需要按新权限重新判定。只有事实变化时仍限于确定性复查。
+  if (
+    input.highAutonomy &&
+    (prior.repo_config_tag !== input.repoConfigTag ||
+      prior.policy_epoch_tag !== input.policyEpochTag)
+  )
+    return 'full_reeval'
+  if (
+    prior.fact_epoch_tag === input.factEpochTag ||
+    prior.seen_fact_fingerprints?.includes(input.factEpochTag)
+  )
+    return 'none'
   return 'deterministic_fact_recheck'
 }
 

@@ -1,0 +1,1321 @@
+import type { PoolClient } from 'pg'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { ManagedWorkflowEvidence, ManagedWorkflowNode } from '../../contracts/managed.js'
+import { asRole } from '../../fact/db.js'
+import type { JstackRoutePlan } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+
+export const MAX_RAW_REQUEST_CHARS = 256_000
+export const WORKFLOW_REQUEST_PREVIEW_MAX_CHARS = 16_000
+export const SOURCE_CHUNK_SIZE = 8_000
+
+export type ObligationSourceKind = 'intake' | 'trusted_body_edit' | 'trusted_comment' | 'inherited'
+export type ObligationOrigin =
+  | 'acceptance_section'
+  | 'requirements_checklist'
+  | 'prose_clause'
+  | 'trusted_supplement'
+  | 'fallback_title'
+export type ObligationStatus = 'ACTIVE' | 'SUPERSEDED'
+export type ObligationCoverageStatus = 'UNCOVERED' | 'ASSIGNED' | 'SATISFIED' | 'STALE_REVISION'
+
+export interface RequirementSourceRef {
+  readonly source_revision: number
+  readonly source_kind: ObligationSourceKind
+  readonly source_digest: string
+  readonly section_heading: string | null
+  readonly line_start: number
+  readonly line_end: number
+  readonly char_start: number
+  readonly char_end: number
+  readonly comment_id?: number | null
+  readonly author?: string | null
+}
+
+export interface RequirementNonGoal {
+  readonly non_goal_id: string
+  readonly text: string
+  readonly text_digest: string
+  readonly source_kind: ObligationSourceKind
+  readonly source_revision: number
+  readonly source_ref: RequirementSourceRef
+}
+
+export interface ObligationEvidenceBinding {
+  readonly node_id: string
+  readonly node_key: string
+  readonly stage: ManagedWorkflowEvidence['stage']
+  readonly commit_sha: string
+  readonly evidence_digest: string
+  readonly ledger_revision: number
+  readonly verified_at: string
+}
+
+export interface RequirementObligationEntry {
+  readonly obligation_id: string
+  readonly text: string
+  readonly text_digest: string
+  readonly origin: ObligationOrigin
+  readonly status: ObligationStatus
+  readonly source_kind: ObligationSourceKind
+  readonly source_revision: number
+  readonly source_ref: RequirementSourceRef
+  readonly checkbox_initially_checked?: boolean
+  readonly min_valid_ledger_revision: number
+  readonly assigned_node_keys: readonly string[]
+  readonly assigned_node_ids: readonly string[]
+  readonly satisfied_by: ObligationEvidenceBinding | null
+}
+
+export interface ManagedWorkflowObligationLedgerSnapshot {
+  readonly ledger_revision: number
+  readonly source_revision: number
+  readonly source_kind: ObligationSourceKind
+  readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly obligations: readonly RequirementObligationEntry[]
+  readonly non_goals: readonly RequirementNonGoal[]
+  readonly reason: string
+  readonly updated_at: string
+  readonly inherited_from?: {
+    readonly workflow_id: string
+    readonly task_id?: string | null
+    readonly reason?: string | null
+  }
+}
+
+export interface RequirementObligationView extends RequirementObligationEntry {
+  readonly coverage_status: ObligationCoverageStatus
+}
+
+export interface WorkflowObligationLedgerQueryResult {
+  readonly workflow_id: string
+  readonly ledger_revision: number
+  readonly source_revision: number
+  readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly source_chunks_count: number
+  readonly total_source_chars: number
+  readonly obligations: readonly RequirementObligationView[]
+  readonly non_goals: readonly RequirementNonGoal[]
+  readonly uncovered_obligation_ids: readonly string[]
+  readonly stale_obligation_ids: readonly string[]
+  readonly active_count: number
+  readonly satisfied_count: number
+  readonly superseded_count: number
+}
+
+export interface WorkflowObligationProjectionSummary {
+  readonly ledger_revision: number
+  readonly source_revision: number
+  readonly total_active: number
+  readonly covered_count: number
+  readonly uncovered_obligation_ids: readonly string[]
+  readonly stale_obligation_ids: readonly string[]
+  readonly non_goals_count: number
+  readonly total_source_chars: number
+  readonly obligations: readonly RequirementObligationView[]
+  readonly non_goals: readonly RequirementNonGoal[]
+}
+
+const NON_GOAL_HEADING_RE =
+  /^(?:non[-\s]?goals?|out[-\s]+of[-\s]+scope|explicit\s+non[-\s]?goals?|not\s+in\s+scope|excluded|非目标|不在范围(?:内)?|不做什么|排除项|范围外)(?:$|[\s:：·—(-])/i
+const ACCEPTANCE_HEADING_RE =
+  /^(?:acceptance(?:\s+criteria)?|dod|definition\s+of\s+done|verification(?:\s+criteria)?|完成检查|验收(?:标准|条件)?|交付标准|完成标准|测试与验收)(?:$|[\s:：·—(-])/i
+const BACKGROUND_HEADING_RE =
+  /^(?:background|context|motivation|history|prior\s+art|problem\s+statement|examples?|references?|背景(?:与历史(?:上下文)?|说明|信息)?|问题背景|现状|历史(?:背景)?|上下文|前置背景|参考(?:资料)?|示例(?:参考|说明|案例)?|相关背景)(?:$|[\s:：·—(-])/i
+
+const CHECKLIST_OR_BULLET_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/
+const METADATA_LINE_RE =
+  /^(?:GitHub issue\s+[^：:\n]+[：:]|来源[：:]\s*https?:\/\/|(?:Part of|Blocked by|Parent|Depends on|Tracking)\s*[:：]?\s*#?\d+)/i
+
+/** 将原始全文截断为不超过 16000 字符的数据库摘要视图，完整内容另行无损分片保存。 */
+export function buildBoundedRequestPreview(rawText: string): Result<string> {
+  const trimmed = rawText.trim()
+  if (trimmed === '') {
+    return err(makeError('SCHEMA_VIOLATION', 'workflow request 不能为空'))
+  }
+  if (trimmed.length > MAX_RAW_REQUEST_CHARS) {
+    return err(
+      makeError(
+        'CONTEXT_BUDGET_EXCEEDED',
+        `workflow request 超过最大容量 ${MAX_RAW_REQUEST_CHARS} 字符（实际 ${trimmed.length} 字符）`,
+      ),
+    )
+  }
+  if (trimmed.length <= WORKFLOW_REQUEST_PREVIEW_MAX_CHARS) {
+    return ok(trimmed)
+  }
+  const notice = `\n\n[...完整原文共 ${trimmed.length} 字符，已按分片无损持久化]`
+  const head = trimmed.slice(0, WORKFLOW_REQUEST_PREVIEW_MAX_CHARS - notice.length)
+  return ok(`${head}${notice}`)
+}
+
+export function normalizeObligationText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim()
+}
+
+function makeUniqueDigestId(
+  prefix: string,
+  digest: string,
+  seenCounts: Map<string, number>,
+): string {
+  const base = `${prefix}-${digest.slice(0, 12)}`
+  const prev = seenCounts.get(base) ?? 0
+  seenCounts.set(base, prev + 1)
+  return prev === 0 ? base : `${base}-${prev + 1}`
+}
+
+type SectionRole = 'acceptance' | 'non_goal' | 'background' | 'general'
+
+function classifyHeadingRole(heading: string | null): SectionRole {
+  if (heading === null) return 'general'
+  const clean = heading.trim()
+  if (NON_GOAL_HEADING_RE.test(clean)) return 'non_goal'
+  if (ACCEPTANCE_HEADING_RE.test(clean)) return 'acceptance'
+  if (BACKGROUND_HEADING_RE.test(clean)) return 'background'
+  return 'general'
+}
+
+interface ParsedSectionLine {
+  readonly lineNumber: number
+  readonly charStart: number
+  readonly charEnd: number
+  readonly rawLine: string
+  readonly heading: string | null
+  readonly role: SectionRole
+}
+
+function parseLinesWithSections(text: string): readonly ParsedSectionLine[] {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const rawLines = normalized.split('\n')
+  const out: ParsedSectionLine[] = []
+  let currentHeading: string | null = null
+  let currentRole: SectionRole = 'general'
+  let inFence = false
+  let offset = 0
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i] ?? ''
+    const charStart = offset
+    const charEnd = offset + rawLine.length
+    offset = charEnd + 1
+
+    const trimmed = rawLine.trim()
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence
+    }
+    const headingMatch = !inFence ? /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed) : null
+    if (headingMatch !== null) {
+      currentHeading = (headingMatch[2] ?? '').trim()
+      currentRole = classifyHeadingRole(currentHeading)
+      continue
+    }
+    out.push({
+      lineNumber: i + 1,
+      charStart,
+      charEnd,
+      rawLine,
+      heading: currentHeading,
+      role: currentRole,
+    })
+  }
+  return out
+}
+
+interface ExtractedBlock {
+  readonly text: string
+  readonly heading: string | null
+  readonly role: SectionRole
+  readonly lineStart: number
+  readonly lineEnd: number
+  readonly charStart: number
+  readonly charEnd: number
+  readonly isBulletOrChecklist: boolean
+  readonly checkboxInitiallyChecked?: boolean
+}
+
+function extractBulletsAndParagraphs(
+  lines: readonly ParsedSectionLine[],
+): readonly ExtractedBlock[] {
+  const blocks: ExtractedBlock[] = []
+  let activeBullet: {
+    heading: string | null
+    role: SectionRole
+    lineStart: number
+    lineEnd: number
+    charStart: number
+    charEnd: number
+    parts: string[]
+    checkboxInitiallyChecked?: boolean
+  } | null = null
+  let activeParagraph: {
+    heading: string | null
+    role: SectionRole
+    lineStart: number
+    lineEnd: number
+    charStart: number
+    charEnd: number
+    parts: string[]
+  } | null = null
+
+  const flushBullet = () => {
+    if (activeBullet === null) return
+    const text = normalizeObligationText(activeBullet.parts.join('\n'))
+    if (text !== '') {
+      blocks.push({
+        text,
+        heading: activeBullet.heading,
+        role: activeBullet.role,
+        lineStart: activeBullet.lineStart,
+        lineEnd: activeBullet.lineEnd,
+        charStart: activeBullet.charStart,
+        charEnd: activeBullet.charEnd,
+        isBulletOrChecklist: true,
+        ...(activeBullet.checkboxInitiallyChecked === undefined
+          ? {}
+          : { checkboxInitiallyChecked: activeBullet.checkboxInitiallyChecked }),
+      })
+    }
+    activeBullet = null
+  }
+
+  const flushParagraph = () => {
+    if (activeParagraph === null) return
+    const text = normalizeObligationText(activeParagraph.parts.join(' '))
+    if (text !== '' && !METADATA_LINE_RE.test(text)) {
+      blocks.push({
+        text,
+        heading: activeParagraph.heading,
+        role: activeParagraph.role,
+        lineStart: activeParagraph.lineStart,
+        lineEnd: activeParagraph.lineEnd,
+        charStart: activeParagraph.charStart,
+        charEnd: activeParagraph.charEnd,
+        isBulletOrChecklist: false,
+      })
+    }
+    activeParagraph = null
+  }
+
+  for (const entry of lines) {
+    const trimmed = entry.rawLine.trim()
+    if (trimmed === '') {
+      flushBullet()
+      flushParagraph()
+      continue
+    }
+    if (METADATA_LINE_RE.test(trimmed)) {
+      flushBullet()
+      flushParagraph()
+      continue
+    }
+    const bulletMatch = CHECKLIST_OR_BULLET_RE.exec(entry.rawLine)
+    if (bulletMatch !== null) {
+      flushBullet()
+      flushParagraph()
+      const checkChar = bulletMatch[2]
+      const bodyText = (bulletMatch[3] ?? '').trim()
+      if (bodyText !== '') {
+        activeBullet = {
+          heading: entry.heading,
+          role: entry.role,
+          lineStart: entry.lineNumber,
+          lineEnd: entry.lineNumber,
+          charStart: entry.charStart,
+          charEnd: entry.charEnd,
+          parts: [bodyText],
+          ...(checkChar === undefined
+            ? {}
+            : { checkboxInitiallyChecked: checkChar.toLowerCase() === 'x' }),
+        }
+      }
+      continue
+    }
+    if (activeBullet !== null && entry.heading === activeBullet.heading) {
+      activeBullet.parts.push(trimmed)
+      activeBullet.lineEnd = entry.lineNumber
+      activeBullet.charEnd = entry.charEnd
+      continue
+    }
+    if (activeParagraph !== null && entry.heading === activeParagraph.heading) {
+      activeParagraph.parts.push(trimmed)
+      activeParagraph.lineEnd = entry.lineNumber
+      activeParagraph.charEnd = entry.charEnd
+    } else {
+      flushParagraph()
+      activeParagraph = {
+        heading: entry.heading,
+        role: entry.role,
+        lineStart: entry.lineNumber,
+        lineEnd: entry.lineNumber,
+        charStart: entry.charStart,
+        charEnd: entry.charEnd,
+        parts: [trimmed],
+      }
+    }
+  }
+  flushBullet()
+  flushParagraph()
+  return blocks
+}
+
+function splitProseIntoClauses(paragraph: ExtractedBlock): readonly ExtractedBlock[] {
+  const sentences: string[] = []
+  let buffer = ''
+  let inBacktick = false
+  const src = paragraph.text
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i] ?? ''
+    if (ch === '`') inBacktick = !inBacktick
+    buffer += ch
+    if (inBacktick) continue
+    const isCjkTerm = ch === '。' || ch === '！' || ch === '？' || ch === '；'
+    const isAsciiTerm =
+      (ch === '.' || ch === '!' || ch === '?' || ch === ';') &&
+      (i + 1 >= src.length || /\s/.test(src[i + 1] ?? ''))
+    if (isCjkTerm || isAsciiTerm) {
+      const cleaned = normalizeObligationText(buffer)
+      if (cleaned.length >= 6) {
+        sentences.push(cleaned)
+        buffer = ''
+      }
+    }
+  }
+  const tail = normalizeObligationText(buffer)
+  if (tail.length >= 6) {
+    sentences.push(tail)
+  } else if (tail !== '' && sentences.length > 0) {
+    const last = sentences.pop() ?? ''
+    sentences.push(`${last} ${tail}`.trim())
+  } else if (tail !== '' && sentences.length === 0) {
+    sentences.push(tail)
+  }
+
+  return sentences.map((sentence) => ({
+    ...paragraph,
+    text: sentence,
+  }))
+}
+
+export function extractRequirementObligations(input: {
+  readonly text: string
+  readonly fallbackTitle: string
+  readonly sourceKind: ObligationSourceKind
+  readonly sourceRevision: number
+  readonly ledgerRevision?: number
+  readonly commentId?: number | null
+  readonly author?: string | null
+}): {
+  readonly sourceDigest: string
+  readonly obligations: readonly RequirementObligationEntry[]
+  readonly nonGoals: readonly RequirementNonGoal[]
+} {
+  const normalizedInput = input.text.replace(/\r\n?/g, '\n')
+  const sourceDigest = sha256Text(normalizedInput)
+  const minValidLedgerRevision = input.ledgerRevision ?? 1
+  const lines = parseLinesWithSections(normalizedInput)
+  const blocks = extractBulletsAndParagraphs(lines)
+
+  const seenNonGoalIds = new Map<string, number>()
+  const nonGoalBlocks = blocks.filter((b) => b.role === 'non_goal')
+  const nonGoals: RequirementNonGoal[] = nonGoalBlocks.map((block) => {
+    const textDigest = sha256Text(block.text)
+    return {
+      non_goal_id: makeUniqueDigestId('ngo', textDigest, seenNonGoalIds),
+      text: block.text,
+      text_digest: textDigest,
+      source_kind: input.sourceKind,
+      source_revision: input.sourceRevision,
+      source_ref: {
+        source_revision: input.sourceRevision,
+        source_kind: input.sourceKind,
+        source_digest: sourceDigest,
+        section_heading: block.heading,
+        line_start: block.lineStart,
+        line_end: block.lineEnd,
+        char_start: block.charStart,
+        char_end: block.charEnd,
+        ...(input.commentId === undefined ? {} : { comment_id: input.commentId }),
+        ...(input.author === undefined ? {} : { author: input.author }),
+      },
+    }
+  })
+
+  // 按优先级提取真实交付义务（绝不把 background 或 non_goal 清单混为交付义务，绝不在 15 项或 2000 字符处截断）
+  const acceptanceBullets = blocks.filter((b) => b.role === 'acceptance' && b.isBulletOrChecklist)
+  const acceptanceProse = blocks
+    .filter((b) => b.role === 'acceptance' && !b.isBulletOrChecklist)
+    .flatMap(splitProseIntoClauses)
+  const generalBullets = blocks.filter((b) => b.role === 'general' && b.isBulletOrChecklist)
+  const generalProse = blocks
+    .filter((b) => b.role === 'general' && !b.isBulletOrChecklist)
+    .flatMap(splitProseIntoClauses)
+
+  let selected: readonly { readonly block: ExtractedBlock; readonly origin: ObligationOrigin }[] =
+    []
+  if (acceptanceBullets.length > 0) {
+    selected = acceptanceBullets.map((block) => ({
+      block,
+      origin: input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'acceptance_section',
+    }))
+  } else if (acceptanceProse.length > 0) {
+    selected = acceptanceProse.map((block) => ({
+      block,
+      origin: input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'acceptance_section',
+    }))
+  } else if (generalBullets.length > 0) {
+    selected = generalBullets.map((block) => ({
+      block,
+      origin:
+        input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'requirements_checklist',
+    }))
+  } else if (generalProse.length > 0) {
+    selected = generalProse.map((block) => ({
+      block,
+      origin: input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'prose_clause',
+    }))
+  } else {
+    const fallbackText = normalizeObligationText(
+      `完成需求并通过独立验证与独立评审：${input.fallbackTitle}`,
+    )
+    const fallbackDigest = sha256Text(fallbackText)
+    return {
+      sourceDigest,
+      nonGoals,
+      obligations: [
+        {
+          obligation_id: `obl-${fallbackDigest.slice(0, 12)}`,
+          text: fallbackText,
+          text_digest: fallbackDigest,
+          origin: 'fallback_title',
+          status: 'ACTIVE',
+          source_kind: input.sourceKind,
+          source_revision: input.sourceRevision,
+          source_ref: {
+            source_revision: input.sourceRevision,
+            source_kind: input.sourceKind,
+            source_digest: sourceDigest,
+            section_heading: null,
+            line_start: 1,
+            line_end: 1,
+            char_start: 0,
+            char_end: normalizedInput.length,
+            ...(input.commentId === undefined ? {} : { comment_id: input.commentId }),
+            ...(input.author === undefined ? {} : { author: input.author }),
+          },
+          min_valid_ledger_revision: minValidLedgerRevision,
+          assigned_node_keys: [],
+          assigned_node_ids: [],
+          satisfied_by: null,
+        },
+      ],
+    }
+  }
+
+  const seenOblIds = new Map<string, number>()
+  const obligations: RequirementObligationEntry[] = selected.map(({ block, origin }) => {
+    const textDigest = sha256Text(block.text)
+    return {
+      obligation_id: makeUniqueDigestId('obl', textDigest, seenOblIds),
+      text: block.text,
+      text_digest: textDigest,
+      origin,
+      status: 'ACTIVE',
+      source_kind: input.sourceKind,
+      source_revision: input.sourceRevision,
+      source_ref: {
+        source_revision: input.sourceRevision,
+        source_kind: input.sourceKind,
+        source_digest: sourceDigest,
+        section_heading: block.heading,
+        line_start: block.lineStart,
+        line_end: block.lineEnd,
+        char_start: block.charStart,
+        char_end: block.charEnd,
+        ...(input.commentId === undefined ? {} : { comment_id: input.commentId }),
+        ...(input.author === undefined ? {} : { author: input.author }),
+      },
+      ...(block.checkboxInitiallyChecked === undefined
+        ? {}
+        : { checkbox_initially_checked: block.checkboxInitiallyChecked }),
+      min_valid_ledger_revision: minValidLedgerRevision,
+      assigned_node_keys: [],
+      assigned_node_ids: [],
+      satisfied_by: null,
+    }
+  })
+
+  return { sourceDigest, obligations, nonGoals }
+}
+
+/** 将完整需求原文按固定字符分片无损写入 `managed_workflow_event`。 */
+export async function storeWorkflowSourceInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly sourceRevision: number
+    readonly sourceKind: ObligationSourceKind
+    readonly text: string
+    readonly commentId?: number | null
+    readonly author?: string | null
+  },
+): Promise<{
+  readonly sourceDigest: string
+  readonly chunkCount: number
+  readonly totalChars: number
+}> {
+  const normalized = input.text.replace(/\r\n?/g, '\n').trim()
+  const sourceDigest = sha256Text(normalized)
+  const totalChars = normalized.length
+  const chunkCount = Math.max(1, Math.ceil(totalChars / SOURCE_CHUNK_SIZE))
+  for (let idx = 0; idx < chunkCount; idx++) {
+    const text = normalized.slice(idx * SOURCE_CHUNK_SIZE, (idx + 1) * SOURCE_CHUNK_SIZE)
+    await c.query(
+      `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES($1,$2,$3::jsonb)`,
+      [
+        input.workflowId,
+        'ManagedWorkflowSourceChunk',
+        JSON.stringify({
+          source_revision: input.sourceRevision,
+          source_kind: input.sourceKind,
+          source_digest: sourceDigest,
+          total_chars: totalChars,
+          chunk_count: chunkCount,
+          chunk_index: idx,
+          text,
+          ...(input.commentId === undefined ? {} : { comment_id: input.commentId }),
+          ...(input.author === undefined ? {} : { author: input.author }),
+        }),
+      ],
+    )
+  }
+  return { sourceDigest, chunkCount, totalChars }
+}
+
+interface SourceChunkPayload {
+  readonly source_revision: number
+  readonly source_kind: ObligationSourceKind
+  readonly source_digest: string
+  readonly total_chars: number
+  readonly chunk_count: number
+  readonly chunk_index: number
+  readonly text: string
+}
+
+/** 从分片事件无损重装指定（或最新 `intake`/`trusted_body_edit`）原文，兼容历史无分片工作流。 */
+export async function readWorkflowSourceInTx(
+  c: PoolClient,
+  workflowId: string,
+  options: { readonly sourceRevision?: number } = {},
+): Promise<{
+  readonly text: string
+  readonly sourceRevision: number
+  readonly chunkCount: number
+  readonly totalChars: number
+}> {
+  const res = await c.query<{ payload: SourceChunkPayload }>(
+    `SELECT payload
+     FROM managed_workflow_event
+     WHERE workflow_id = $1 AND type = 'ManagedWorkflowSourceChunk'
+     ORDER BY seq ASC`,
+    [workflowId],
+  )
+  const chunks = res.rows.map((r) => r.payload)
+  const targetRev =
+    options.sourceRevision ??
+    chunks
+      .filter((ch) => ch.source_kind !== 'trusted_comment')
+      .reduce((max, ch) => Math.max(max, ch.source_revision), 0)
+  if (targetRev > 0) {
+    const revChunks = chunks
+      .filter((ch) => ch.source_revision === targetRev)
+      .sort((a, b) => a.chunk_index - b.chunk_index)
+    if (revChunks.length > 0) {
+      const text = revChunks.map((ch) => ch.text).join('')
+      return {
+        text,
+        sourceRevision: targetRev,
+        chunkCount: revChunks.length,
+        totalChars: text.length,
+      }
+    }
+  }
+  const wf = (
+    await c.query<{ request: string }>('SELECT request FROM managed_workflow WHERE id=$1', [
+      workflowId,
+    ])
+  ).rows[0]
+  const fallback = wf?.request ?? ''
+  return {
+    text: fallback,
+    sourceRevision: 1,
+    chunkCount: 0,
+    totalChars: fallback.length,
+  }
+}
+
+export async function readLatestObligationLedgerInTx(
+  c: PoolClient,
+  workflowId: string,
+): Promise<ManagedWorkflowObligationLedgerSnapshot | null> {
+  const res = await c.query<{ payload: ManagedWorkflowObligationLedgerSnapshot }>(
+    `SELECT payload
+     FROM managed_workflow_event
+     WHERE workflow_id = $1 AND type = 'ManagedWorkflowObligationLedgerUpdated'
+     ORDER BY seq DESC
+     LIMIT 1`,
+    [workflowId],
+  )
+  return res.rows[0]?.payload ?? null
+}
+
+async function appendLedgerSnapshotInTx(
+  c: PoolClient,
+  workflowId: string,
+  snapshot: ManagedWorkflowObligationLedgerSnapshot,
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  await c.query(
+    `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES($1,$2,$3::jsonb)`,
+    [workflowId, 'ManagedWorkflowObligationLedgerUpdated', JSON.stringify(snapshot)],
+  )
+  return snapshot
+}
+
+export async function initializeWorkflowObligationLedgerInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly fullRequest: string
+    readonly fallbackTitle: string
+    readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly now?: string
+  },
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  await storeWorkflowSourceInTx(c, {
+    workflowId: input.workflowId,
+    sourceRevision: 1,
+    sourceKind: 'intake',
+    text: input.fullRequest,
+  })
+  const extracted = extractRequirementObligations({
+    text: input.fullRequest,
+    fallbackTitle: input.fallbackTitle,
+    sourceKind: 'intake',
+    sourceRevision: 1,
+    ledgerRevision: 1,
+  })
+  const snapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ledger_revision: 1,
+    source_revision: 1,
+    source_kind: 'intake',
+    completion_target: input.completionTarget,
+    obligations: extracted.obligations,
+    non_goals: extracted.nonGoals,
+    reason: 'intake_initialized',
+    updated_at: input.now ?? new Date().toISOString(),
+  }
+  return appendLedgerSnapshotInTx(c, input.workflowId, snapshot)
+}
+
+function matchAcceptanceItemCoversObligation(
+  acceptanceItems: readonly string[],
+  description: string | undefined,
+  obligation: RequirementObligationEntry,
+): boolean {
+  const oblIdLower = obligation.obligation_id.toLowerCase()
+  const oblNorm = normalizeObligationText(obligation.text).toLowerCase()
+  if (description?.toLowerCase().includes(`[${oblIdLower}]`)) {
+    return true
+  }
+  for (const rawItem of acceptanceItems) {
+    const itemNorm = normalizeObligationText(rawItem).toLowerCase()
+    if (itemNorm.includes(`[${oblIdLower}]`) || itemNorm === oblIdLower) {
+      return true
+    }
+    if (itemNorm === oblNorm) {
+      return true
+    }
+    if (oblNorm.length >= 16 && itemNorm.includes(oblNorm)) {
+      return true
+    }
+    if (
+      itemNorm.length >= 16 &&
+      oblNorm.includes(itemNorm) &&
+      itemNorm.length >= oblNorm.length * 0.75
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export async function bindWorkflowPlanObligationsInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly fallbackTitle: string
+    readonly tickets: readonly JstackRoutePlan['tickets'][number][]
+    readonly nodesByKey: ReadonlyMap<string, string>
+    readonly reason: string
+    readonly now?: string
+  },
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  let current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  if (current === null) {
+    const src = await readWorkflowSourceInTx(c, input.workflowId)
+    const extracted = extractRequirementObligations({
+      text: src.text,
+      fallbackTitle: input.fallbackTitle,
+      sourceKind: 'intake',
+      sourceRevision: 1,
+      ledgerRevision: 1,
+    })
+    current = {
+      ledger_revision: 1,
+      source_revision: 1,
+      source_kind: 'intake',
+      completion_target: input.completionTarget,
+      obligations: extracted.obligations,
+      non_goals: extracted.nonGoals,
+      reason: 'synthesized_from_request',
+      updated_at: input.now ?? new Date().toISOString(),
+    }
+  }
+
+  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
+    if (obl.status !== 'ACTIVE') return obl
+    const matchedKeys: string[] = []
+    const matchedNodeIds: string[] = []
+    for (const ticket of input.tickets) {
+      if (matchAcceptanceItemCoversObligation(ticket.acceptance, ticket.description, obl)) {
+        matchedKeys.push(ticket.key)
+        const nid = input.nodesByKey.get(ticket.key)
+        if (nid !== undefined) matchedNodeIds.push(nid)
+      }
+    }
+    return {
+      ...obl,
+      assigned_node_keys: matchedKeys,
+      assigned_node_ids: matchedNodeIds,
+    }
+  })
+
+  const nextSnapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ...current,
+    ledger_revision: current.ledger_revision + 1,
+    obligations: nextObligations,
+    reason: input.reason,
+    updated_at: input.now ?? new Date().toISOString(),
+  }
+  return appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+}
+
+export async function inheritWorkflowObligationLedgerInTx(
+  c: PoolClient,
+  input: {
+    readonly parentWorkflowId: string
+    readonly parentTaskId?: string | null
+    readonly childWorkflowId: string
+    readonly childCompletionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly fallbackTitle: string
+    readonly tickets: readonly JstackRoutePlan['tickets'][number][]
+    readonly nodesByKey: ReadonlyMap<string, string>
+    readonly reason: string
+    readonly now?: string
+  },
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  const src = await readWorkflowSourceInTx(c, input.parentWorkflowId)
+  await storeWorkflowSourceInTx(c, {
+    workflowId: input.childWorkflowId,
+    sourceRevision: 1,
+    sourceKind: 'inherited',
+    text: src.text,
+  })
+  const parentLedger = await readLatestObligationLedgerInTx(c, input.parentWorkflowId)
+  const baseObligations =
+    parentLedger !== null
+      ? parentLedger.obligations.filter((o) => o.status === 'ACTIVE' && o.satisfied_by === null)
+      : extractRequirementObligations({
+          text: src.text,
+          fallbackTitle: input.fallbackTitle,
+          sourceKind: 'inherited',
+          sourceRevision: 1,
+          ledgerRevision: 1,
+        }).obligations
+  const baseNonGoals = parentLedger?.non_goals ?? []
+
+  const boundObligations: RequirementObligationEntry[] = baseObligations.map((obl) => {
+    const matchedKeys: string[] = []
+    const matchedNodeIds: string[] = []
+    for (const ticket of input.tickets) {
+      if (matchAcceptanceItemCoversObligation(ticket.acceptance, ticket.description, obl)) {
+        matchedKeys.push(ticket.key)
+        const nid = input.nodesByKey.get(ticket.key)
+        if (nid !== undefined) matchedNodeIds.push(nid)
+      }
+    }
+    return {
+      ...obl,
+      min_valid_ledger_revision: 1,
+      assigned_node_keys: matchedKeys,
+      assigned_node_ids: matchedNodeIds,
+      satisfied_by: null,
+    }
+  })
+
+  const snapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ledger_revision: 1,
+    source_revision: 1,
+    source_kind: 'inherited',
+    completion_target: input.childCompletionTarget,
+    obligations: boundObligations,
+    non_goals: baseNonGoals,
+    reason: input.reason,
+    updated_at: input.now ?? new Date().toISOString(),
+    inherited_from: {
+      workflow_id: input.parentWorkflowId,
+      ...(input.parentTaskId === undefined ? {} : { task_id: input.parentTaskId }),
+      reason: input.reason,
+    },
+  }
+  return appendLedgerSnapshotInTx(c, input.childWorkflowId, snapshot)
+}
+
+function preserveOrDiffObligations(
+  prior: readonly RequirementObligationEntry[],
+  nextBodyObligations: readonly RequirementObligationEntry[],
+  nextLedgerRevision: number,
+): {
+  readonly obligations: readonly RequirementObligationEntry[]
+  readonly invalidatedObligationIds: readonly string[]
+  readonly affectedNodeIds: readonly string[]
+} {
+  const commentObligations = prior.filter(
+    (o) => o.status === 'ACTIVE' && o.source_kind === 'trusted_comment',
+  )
+  const priorBodyByDigest = new Map<string, RequirementObligationEntry[]>()
+  for (const obl of prior) {
+    if (obl.status !== 'ACTIVE' || obl.source_kind === 'trusted_comment') continue
+    const list = priorBodyByDigest.get(obl.text_digest) ?? []
+    list.push(obl)
+    priorBodyByDigest.set(obl.text_digest, list)
+  }
+
+  const matchedPriorIds = new Set<string>()
+  const nextList: RequirementObligationEntry[] = []
+  const invalidatedIds: string[] = []
+  const affectedNodes = new Set<string>()
+
+  for (const candidate of nextBodyObligations) {
+    const queue = priorBodyByDigest.get(candidate.text_digest)
+    const reused = queue?.shift()
+    if (reused !== undefined) {
+      matchedPriorIds.add(reused.obligation_id)
+      // 内容未变：保留原有 ID、最小有效修订号及已有节点绑定与证据！
+      nextList.push({
+        ...reused,
+        source_revision: candidate.source_revision,
+        source_ref: candidate.source_ref,
+      })
+    } else {
+      // 新增或改写的需求：强制要求 >= nextLedgerRevision 的新验证证据
+      nextList.push({
+        ...candidate,
+        min_valid_ledger_revision: nextLedgerRevision,
+      })
+      invalidatedIds.push(candidate.obligation_id)
+    }
+  }
+
+  for (const obl of prior) {
+    if (obl.status !== 'ACTIVE' || obl.source_kind === 'trusted_comment') continue
+    if (!matchedPriorIds.has(obl.obligation_id)) {
+      nextList.push({
+        ...obl,
+        status: 'SUPERSEDED',
+      })
+      invalidatedIds.push(obl.obligation_id)
+      for (const nid of obl.assigned_node_ids) affectedNodes.add(nid)
+    }
+  }
+  for (const commentObl of commentObligations) {
+    nextList.push(commentObl)
+  }
+
+  return {
+    obligations: nextList,
+    invalidatedObligationIds: invalidatedIds,
+    affectedNodeIds: [...affectedNodes],
+  }
+}
+
+export async function applySourceRevisionToObligationLedgerInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly fallbackTitle: string
+    readonly bodyRevision: number
+    readonly sanitizedBody: string
+    readonly author: string
+    readonly nodes: readonly ManagedWorkflowNode[]
+    readonly now: string
+  },
+): Promise<{
+  readonly snapshot: ManagedWorkflowObligationLedgerSnapshot
+  readonly affectedNodeIds: readonly string[]
+}> {
+  const sourceRevision = input.bodyRevision + 1
+  await storeWorkflowSourceInTx(c, {
+    workflowId: input.workflowId,
+    sourceRevision,
+    sourceKind: 'trusted_body_edit',
+    text: input.sanitizedBody,
+    author: input.author,
+  })
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  const nextLedgerRevision = (current?.ledger_revision ?? 0) + 1
+  const extracted = extractRequirementObligations({
+    text: input.sanitizedBody,
+    fallbackTitle: input.fallbackTitle,
+    sourceKind: 'trusted_body_edit',
+    sourceRevision,
+    ledgerRevision: nextLedgerRevision,
+    author: input.author,
+  })
+  const diffed =
+    current === null
+      ? {
+          obligations: extracted.obligations,
+          invalidatedObligationIds: extracted.obligations.map((o) => o.obligation_id),
+          affectedNodeIds: [] as readonly string[],
+        }
+      : preserveOrDiffObligations(current.obligations, extracted.obligations, nextLedgerRevision)
+
+  // 将新增/保留义务重新映射到当前活动节点
+  const rebound = diffed.obligations.map((obl) => {
+    if (obl.status !== 'ACTIVE' || obl.assigned_node_keys.length > 0) return obl
+    const matchedKeys: string[] = []
+    const matchedIds: string[] = []
+    for (const node of input.nodes) {
+      if (matchAcceptanceItemCoversObligation(node.acceptance, undefined, obl)) {
+        matchedKeys.push(node.node_key)
+        matchedIds.push(node.id)
+      }
+    }
+    return {
+      ...obl,
+      assigned_node_keys: matchedKeys,
+      assigned_node_ids: matchedIds,
+    }
+  })
+
+  const commentNonGoals = (current?.non_goals ?? []).filter(
+    (ng) => ng.source_kind === 'trusted_comment',
+  )
+  const nextSnapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ledger_revision: nextLedgerRevision,
+    source_revision: sourceRevision,
+    source_kind: 'trusted_body_edit',
+    completion_target: current?.completion_target ?? input.completionTarget,
+    obligations: rebound,
+    non_goals: [...extracted.nonGoals, ...commentNonGoals],
+    reason: `trusted_body_edit:v${input.bodyRevision}`,
+    updated_at: input.now,
+  }
+  await appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+  return {
+    snapshot: nextSnapshot,
+    affectedNodeIds: diffed.affectedNodeIds,
+  }
+}
+
+export async function applyTrustedCommentToObligationLedgerInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly fallbackTitle: string
+    readonly commentId: number
+    readonly sanitizedBody: string
+    readonly author: string
+    readonly nodes: readonly ManagedWorkflowNode[]
+    readonly now: string
+  },
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  const nextLedgerRevision = (current?.ledger_revision ?? 0) + 1
+  const sourceRevision = (current?.source_revision ?? 1) + 1
+  await storeWorkflowSourceInTx(c, {
+    workflowId: input.workflowId,
+    sourceRevision,
+    sourceKind: 'trusted_comment',
+    text: input.sanitizedBody,
+    commentId: input.commentId,
+    author: input.author,
+  })
+  const extracted = extractRequirementObligations({
+    text: input.sanitizedBody,
+    fallbackTitle: input.fallbackTitle,
+    sourceKind: 'trusted_comment',
+    sourceRevision,
+    ledgerRevision: nextLedgerRevision,
+    commentId: input.commentId,
+    author: input.author,
+  })
+
+  const priorObls = [...(current?.obligations ?? [])]
+  const priorNonGoals = [...(current?.non_goals ?? [])]
+  const existingDigests = new Set(
+    priorObls.filter((o) => o.status === 'ACTIVE').map((o) => o.text_digest),
+  )
+
+  for (const added of extracted.obligations) {
+    if (added.origin === 'fallback_title') continue
+    if (existingDigests.has(added.text_digest)) continue
+    existingDigests.add(added.text_digest)
+    const matchedKeys: string[] = []
+    const matchedIds: string[] = []
+    for (const node of input.nodes) {
+      if (matchAcceptanceItemCoversObligation(node.acceptance, undefined, added)) {
+        matchedKeys.push(node.node_key)
+        matchedIds.push(node.id)
+      }
+    }
+    priorObls.push({
+      ...added,
+      min_valid_ledger_revision: nextLedgerRevision,
+      assigned_node_keys: matchedKeys,
+      assigned_node_ids: matchedIds,
+    })
+  }
+  const existingNgDigests = new Set(priorNonGoals.map((ng) => ng.text_digest))
+  for (const ng of extracted.nonGoals) {
+    if (!existingNgDigests.has(ng.text_digest)) {
+      existingNgDigests.add(ng.text_digest)
+      priorNonGoals.push(ng)
+    }
+  }
+
+  const nextSnapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ledger_revision: nextLedgerRevision,
+    source_revision: sourceRevision,
+    source_kind: 'trusted_comment',
+    completion_target: current?.completion_target ?? input.completionTarget,
+    obligations: priorObls,
+    non_goals: priorNonGoals,
+    reason: `trusted_comment:#${input.commentId}`,
+    updated_at: input.now,
+  }
+  return appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+}
+
+/**
+ * 在事务内校验并绑定一条验证/评审证据到指定需求义务。
+ * 若证据对应的账本版本低于义务 `min_valid_ledger_revision`，拒绝覆盖新需求（防止旧版迟到回执关闭新版要求）。
+ */
+export async function recordObligationEvidenceInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly nodeId: string
+    readonly nodeKey: string
+    readonly obligationIds?: readonly string[]
+    readonly stage: ManagedWorkflowEvidence['stage']
+    readonly commitSha: string
+    readonly evidenceDigest: string
+    readonly evidenceLedgerRevision: number
+    readonly verifiedAt: string
+  },
+): Promise<{
+  readonly acceptedIds: readonly string[]
+  readonly rejectedStaleIds: readonly string[]
+}> {
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  if (current === null) {
+    return { acceptedIds: [], rejectedStaleIds: [] }
+  }
+  const targetSet = input.obligationIds === undefined ? null : new Set<string>(input.obligationIds)
+  const acceptedIds: string[] = []
+  const rejectedStaleIds: string[] = []
+
+  const updatedObligations = current.obligations.map((obl) => {
+    if (obl.status !== 'ACTIVE') return obl
+    const targetsThisObl =
+      targetSet !== null
+        ? targetSet.has(obl.obligation_id)
+        : obl.assigned_node_ids.includes(input.nodeId) ||
+          obl.assigned_node_keys.includes(input.nodeKey)
+    if (!targetsThisObl) return obl
+    if (input.evidenceLedgerRevision < obl.min_valid_ledger_revision) {
+      rejectedStaleIds.push(obl.obligation_id)
+      return obl
+    }
+    acceptedIds.push(obl.obligation_id)
+    return {
+      ...obl,
+      satisfied_by: {
+        node_id: input.nodeId,
+        node_key: input.nodeKey,
+        stage: input.stage,
+        commit_sha: input.commitSha,
+        evidence_digest: input.evidenceDigest,
+        ledger_revision: input.evidenceLedgerRevision,
+        verified_at: input.verifiedAt,
+      },
+    }
+  })
+
+  if (acceptedIds.length > 0) {
+    await appendLedgerSnapshotInTx(c, input.workflowId, {
+      ...current,
+      obligations: updatedObligations,
+      reason: `evidence_bound:${input.nodeKey}:${input.stage}`,
+      updated_at: input.verifiedAt,
+    })
+  }
+
+  return { acceptedIds, rejectedStaleIds }
+}
+
+export function projectObligationCoverage(
+  obligation: RequirementObligationEntry,
+  currentLedgerRevision: number,
+  validEvidenceByNodeId?: ReadonlyMap<
+    string,
+    ReadonlyArray<Pick<ManagedWorkflowEvidence, 'status' | 'evidence_digest'>>
+  >,
+): RequirementObligationView {
+  if (obligation.status === 'SUPERSEDED') {
+    return { ...obligation, coverage_status: 'UNCOVERED' }
+  }
+  if (obligation.satisfied_by !== null) {
+    if (obligation.satisfied_by.ledger_revision < obligation.min_valid_ledger_revision) {
+      return { ...obligation, coverage_status: 'STALE_REVISION' }
+    }
+    if (validEvidenceByNodeId !== undefined) {
+      const nodeEv = validEvidenceByNodeId.get(obligation.satisfied_by.node_id) ?? []
+      const stillValid = nodeEv.some(
+        (ev) =>
+          ev.status === 'VALID' && ev.evidence_digest === obligation.satisfied_by?.evidence_digest,
+      )
+      if (!stillValid) {
+        return { ...obligation, coverage_status: 'STALE_REVISION' }
+      }
+    }
+    return { ...obligation, coverage_status: 'SATISFIED' }
+  }
+  if (obligation.assigned_node_keys.length === 0) {
+    return {
+      ...obligation,
+      coverage_status:
+        obligation.min_valid_ledger_revision > 1 &&
+        currentLedgerRevision >= obligation.min_valid_ledger_revision
+          ? 'UNCOVERED'
+          : 'UNCOVERED',
+    }
+  }
+  return { ...obligation, coverage_status: 'ASSIGNED' }
+}
+
+export async function queryWorkflowObligationLedgerInTx(
+  c: PoolClient,
+  workflowId: string,
+): Promise<Result<WorkflowObligationLedgerQueryResult>> {
+  const wfRow = (
+    await c.query<{
+      id: string
+      request: string
+      completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+    }>('SELECT id, request, completion_target FROM managed_workflow WHERE id=$1', [workflowId])
+  ).rows[0]
+  if (wfRow === undefined) {
+    return err(makeError('NOT_FOUND', '找不到 managed workflow'))
+  }
+  const sourceInfo = await readWorkflowSourceInTx(c, workflowId)
+  let ledger = await readLatestObligationLedgerInTx(c, workflowId)
+  if (ledger === null) {
+    const extracted = extractRequirementObligations({
+      text: sourceInfo.text,
+      fallbackTitle: wfRow.request.split('\n')[0]?.slice(0, 120) ?? 'workflow',
+      sourceKind: 'intake',
+      sourceRevision: 1,
+      ledgerRevision: 1,
+    })
+    ledger = {
+      ledger_revision: 1,
+      source_revision: 1,
+      source_kind: 'intake',
+      completion_target: wfRow.completion_target,
+      obligations: extracted.obligations,
+      non_goals: extracted.nonGoals,
+      reason: 'readonly_fallback',
+      updated_at: new Date().toISOString(),
+    }
+  }
+
+  const evidenceRows = (
+    await c.query<ManagedWorkflowEvidence>(
+      'SELECT * FROM managed_workflow_evidence WHERE workflow_id=$1 ORDER BY created_at ASC',
+      [workflowId],
+    )
+  ).rows
+  const evidenceByNode = new Map<string, ManagedWorkflowEvidence[]>()
+  for (const ev of evidenceRows) {
+    const list = evidenceByNode.get(ev.node_id) ?? []
+    list.push(ev)
+    evidenceByNode.set(ev.node_id, list)
+  }
+
+  const views = ledger.obligations.map((obl) =>
+    projectObligationCoverage(obl, ledger.ledger_revision, evidenceByNode),
+  )
+  const active = views.filter((o) => o.status === 'ACTIVE')
+  const uncovered = active
+    .filter((o) => o.coverage_status === 'UNCOVERED')
+    .map((o) => o.obligation_id)
+  const stale = active
+    .filter((o) => o.coverage_status === 'STALE_REVISION')
+    .map((o) => o.obligation_id)
+  const satisfiedCount = active.filter((o) => o.coverage_status === 'SATISFIED').length
+
+  return ok({
+    workflow_id: workflowId,
+    ledger_revision: ledger.ledger_revision,
+    source_revision: ledger.source_revision,
+    completion_target: ledger.completion_target,
+    source_chunks_count: sourceInfo.chunkCount,
+    total_source_chars: sourceInfo.totalChars,
+    obligations: views,
+    non_goals: ledger.non_goals,
+    uncovered_obligation_ids: uncovered,
+    stale_obligation_ids: stale,
+    active_count: active.length,
+    satisfied_count: satisfiedCount,
+    superseded_count: views.length - active.length,
+  })
+}
+
+export async function queryWorkflowObligationLedger(
+  workflowId: string,
+): Promise<Result<WorkflowObligationLedgerQueryResult>> {
+  return asRole('keel_control', (c) => queryWorkflowObligationLedgerInTx(c, workflowId))
+}
+
+export function summarizeObligationQuery(
+  query: WorkflowObligationLedgerQueryResult,
+): WorkflowObligationProjectionSummary {
+  const active = query.obligations.filter((o) => o.status === 'ACTIVE')
+  return {
+    ledger_revision: query.ledger_revision,
+    source_revision: query.source_revision,
+    total_active: active.length,
+    covered_count: active.length - query.uncovered_obligation_ids.length,
+    uncovered_obligation_ids: query.uncovered_obligation_ids,
+    stale_obligation_ids: query.stale_obligation_ids,
+    non_goals_count: query.non_goals.length,
+    total_source_chars: query.total_source_chars,
+    obligations: query.obligations,
+    non_goals: query.non_goals,
+  }
+}

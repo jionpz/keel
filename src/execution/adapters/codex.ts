@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -56,7 +57,11 @@ export interface CodexOptions extends CliAdapterOptions {
   readonly thinking?: string
 }
 
-export class CodexAdapter extends BaseCliHarnessAdapter {
+interface CodexRunState extends CliRunState {
+  parser: CodexStreamParser | null
+}
+
+export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
   private readonly thinking: string | undefined
 
   constructor(private readonly opts: CodexOptions = {}) {
@@ -94,9 +99,13 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       )
     }
 
+    const resumeSessionRef = spec.resume_session_ref?.trim()
     const argv = buildCodexArgv(spec, {
       ...(this.model === undefined ? {} : { fallbackModel: this.model }),
       ...(this.thinking === undefined ? {} : { fallbackThinking: this.thinking }),
+      ...(resumeSessionRef === undefined || resumeSessionRef === ''
+        ? {}
+        : { sessionRef: resumeSessionRef }),
     })
     if (!argv.ok) return argv
 
@@ -106,6 +115,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       (handle, baseSha) => ({
         handle,
         spec,
+        parser: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -116,13 +126,19 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
     )
   }
 
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    return state?.parser?.peekTelemetry() ?? null
+  }
+
   private async exec(
     spec: RunSpec,
-    state: CliRunState,
+    state: CodexRunState,
     argv: readonly string[],
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
-    const parser = new CodexStreamParser()
+    const parser = new CodexStreamParser(undefined, spec.workspace.path)
+    state.parser = parser
     const progress = createCliProgressTracker<CodexProgressEvent>(
       hooks,
       'item.updated',
@@ -137,6 +153,9 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
         for (const event of parser.push(chunk)) progress.emit(event)
+        if (!state.aborted && parser.shouldInterruptStalledProbe()) {
+          void this.interrupt(state.handle, 'stalled')
+        }
       },
       this.opts.env,
     )
@@ -145,7 +164,12 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
 
     if (state.aborted) {
       const parsed = parser.end()
+      const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
       return ok({
+        ...probe,
+        ...(state.timeout && state.interruptReason !== undefined
+          ? { interrupt_reason: state.interruptReason }
+          : {}),
         status: state.timeout ? 'TIMEOUT' : 'CANCELLED',
         text: null,
         proposals: [],
@@ -153,6 +177,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
         session_ref: parsed.sessionRef,
         session_refs_observed: parsed.sessionRefsObserved,
         session_ref_changed: parsed.sessionRefChanged,
+        turn_observation: parsed.turnObservation,
       })
     }
 
@@ -177,6 +202,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
         session_ref: parsed.sessionRef,
         session_refs_observed: parsed.sessionRefsObserved,
         session_ref_changed: parsed.sessionRefChanged,
+        turn_observation: parsed.turnObservation,
       })
     }
 
@@ -192,6 +218,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       session_ref: parsed.sessionRef,
       session_refs_observed: parsed.sessionRefsObserved,
       session_ref_changed: parsed.sessionRefChanged,
+      turn_observation: parsed.turnObservation,
     })
   }
 }

@@ -461,4 +461,152 @@ describe('inspectWork PR 快照与 local binding', () => {
     })
     expect(inspectPullRequest).not.toHaveBeenCalled()
   })
+
+  it('#511 对带需求账本与根验证事件的工作流展示逐项义务与 root_verification 证据', async () => {
+    const repo = await seedRepo()
+    const workflow = await seedWorkflow(repo, 'acme/widget#511', 'DONE')
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload)
+         VALUES($1,'ManagedWorkflowObligationLedgerUpdated',$2::jsonb)`,
+        [
+          workflow,
+          JSON.stringify({
+            ledger_revision: 2,
+            source_revision: 2,
+            source_kind: 'intake',
+            completion_target: 'merged',
+            obligations: [
+              {
+                obligation_id: 'obl-511a',
+                text: '导出 CSV 幂等',
+                text_digest: '1'.repeat(64),
+                origin: 'acceptance_section',
+                status: 'ACTIVE',
+                source_kind: 'intake',
+                source_revision: 1,
+                source_ref: {
+                  source_revision: 1,
+                  source_kind: 'intake',
+                  source_digest: '2'.repeat(64),
+                  section_heading: '验收标准',
+                  line_start: 1,
+                  line_end: 1,
+                  char_start: 0,
+                  char_end: 10,
+                },
+                min_valid_ledger_revision: 1,
+                assigned_node_keys: ['main'],
+                assigned_node_ids: ['00000000-0000-4000-8000-000000000001'],
+                satisfied_by: null,
+              },
+            ],
+            non_goals: [],
+            reason: 'test',
+            updated_at: NOW,
+          }),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload)
+         VALUES($1,'ManagedWorkflowRootVerificationPassed',$2::jsonb)`,
+        [
+          workflow,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 2,
+            ledger_revision: 2,
+            completion_target: 'merged',
+            integrated_commit: BASELINE,
+            reused_single_node: true,
+            items: [],
+            verified_at: NOW,
+          }),
+        ],
+      )
+    })
+    const res = await inspectWork(`workflow:${workflow}`)
+    expect(res).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'workflow',
+        managed: {
+          evidence: {
+            graph_version: 2,
+            obligations: {
+              ledger_revision: 2,
+              active: 1,
+              uncovered: 0,
+              stale: 0,
+            },
+            root_verification: {
+              status: 'PASSED',
+              integrated_commit: BASELINE,
+              reused_single_node: true,
+            },
+          },
+        },
+      },
+    })
+  })
+
+  it('#512 inspectWork 为非终态与暂停工作流/工单展示下一步与最后进展（过滤纯心跳）', async () => {
+    const repo = await seedRepo()
+    const workflow = await seedWorkflow(repo, 'acme/widget#512', 'READY')
+    const task = await seedTicket(repo, 'READY', 'merged')
+    await seedNode(workflow, 2, task, '#512-1', 'PR_READY')
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET created_at='2026-10-01T11:00:00.000Z' WHERE id=$1`,
+        [task],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+         VALUES($1,'ManagedWorkflowGraphCommitted','{}'::jsonb,'2026-10-01T11:55:00.000Z')`,
+        [workflow],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+         VALUES($1,'ManagedTicketStageCompleted','{"stage":"land"}'::jsonb,'2026-10-01T11:58:00.000Z'),
+               ($1,'ManagedTicketProgress','{"kind":"heartbeat"}'::jsonb,'2026-10-01T11:59:30.000Z')`,
+        [task],
+      )
+    })
+
+    const wfRes = await inspectWork(`workflow:${workflow}`)
+    expect(wfRes).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'workflow',
+        managed: {
+          next_step: expect.stringContaining('归档'),
+          evidence: {
+            last_progress: {
+              at: '2026-10-01T11:58:00.000Z',
+              event: 'ManagedTicketStageCompleted',
+              node_key: 'node',
+            },
+          },
+        },
+      },
+    })
+
+    const tkRes = await inspectWork(`ticket:${task}`)
+    expect(tkRes).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'ticket',
+        managed: {
+          next_step: expect.any(String),
+          evidence: {
+            liveness: {
+              last_progress_at: '2026-10-01T11:58:00.000Z',
+              next_eligible_action: 'claim_stage',
+              owner: 'ticket_worker',
+            },
+          },
+        },
+      },
+    })
+  })
 })

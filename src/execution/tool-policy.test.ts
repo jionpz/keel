@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
+import { CLAUDE_TOOL_INVENTORY_2_1_337 } from './adapters/claude-code.js'
 import {
   parseToolPolicy,
   resolveNeedsToolPolicy,
@@ -269,5 +270,71 @@ describe('tool policy 解析与解析器', () => {
 
     expect(stageNeedsHaveShell(['read', 'shell'])).toBe(true)
     expect(stageNeedsHaveShell(['read', 'network'])).toBe(false)
+  })
+
+  it('#488：Claude 2.1.337 清单下 plan/review 只读与 execute 搜索均原生解析为 Read/Grep/Glob（0 降级）', () => {
+    const planReadOnly = resolveNeedsToolPolicy(['read'], {
+      stage: 'plan',
+      harness: 'claude-code',
+      inventory: [...CLAUDE_TOOL_INVENTORY_2_1_337],
+      allowShellFallback: false,
+    })
+    expect(planReadOnly.ok).toBe(true)
+    if (planReadOnly.ok) {
+      expect(planReadOnly.value.native_tools).toEqual(['Read', 'Grep', 'Glob'])
+      expect(planReadOnly.value.native_tools).not.toContain('Bash')
+      expect(planReadOnly.value.degradations).toEqual([])
+    }
+
+    const executeTools = resolveNeedsToolPolicy(['read', 'edit', 'shell'], {
+      stage: 'execute',
+      harness: 'claude-code',
+      inventory: [...CLAUDE_TOOL_INVENTORY_2_1_337],
+      allowShellFallback: true,
+    })
+    expect(executeTools.ok).toBe(true)
+    if (executeTools.ok) {
+      expect(executeTools.value.native_tools).toEqual([
+        'Read',
+        'Grep',
+        'Glob',
+        'Edit',
+        'Write',
+        'Bash',
+      ])
+      expect(executeTools.value.degradations).toEqual([])
+    }
+
+    // 即便持久化包内 harnesses['claude-code'].ls 仅写 native: ['LS']，2.1.337 仍复用 Glob 不退化 Bash
+    const body = {
+      protocol_version: '1.0' as const,
+      source_commit: 'a'.repeat(40),
+      stages: { execute: 'exec' },
+      profiles: {
+        exec: { role: 'execute', capabilities: ['read', 'ls'], optional_capabilities: [] },
+      },
+      harnesses: {
+        'claude-code': {
+          read: { native: ['Read'] },
+          ls: { native: ['LS'], fallback: 'Bash' },
+          bash: { native: ['Bash'] },
+        },
+      },
+    }
+    const parsed = parseToolPolicy({ ...body, content_digest: sha256CanonicalJson(body) })
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      const legacyPkg = resolveToolPolicy(parsed.value, {
+        stage: 'execute',
+        harness: 'claude-code',
+        inventory: [...CLAUDE_TOOL_INVENTORY_2_1_337],
+        allowShellFallback: false,
+      })
+      expect(legacyPkg.ok).toBe(true)
+      if (legacyPkg.ok) {
+        expect(legacyPkg.value.native_tools).toEqual(['Read', 'Glob'])
+        expect(legacyPkg.value.degradations).toEqual([])
+      }
+    }
   })
 })

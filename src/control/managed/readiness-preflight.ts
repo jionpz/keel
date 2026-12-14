@@ -567,7 +567,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     if (legacyV1Route || conservativeThreshold) {
       const mergedRemediation = [
         legacyV1Route
-          ? `jstack managed export --route --protocol-version 2.0 --completion-target merged --output ${routePath || '<route-package.json>'}`
+          ? `jstack managed export --route --protocol-version 2.0 --planning-contract advisory --completion-target merged --output ${routePath || '<route-package.json>'}`
           : null,
         `keel register-repo ${repo.remote_url}${routePath ? ` --route-package ${routePath}` : ''} --autonomy-preset high-autonomy --owner <owner> --confirm${conservativeThreshold ? ' --max-auto-merge-files 0' : ''}`,
       ]

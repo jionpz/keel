@@ -186,7 +186,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
                           [--delete-branch-on-merge true|false]
-                          [--autonomy-preset conservative|high-autonomy [--owner OWNER --confirm]]
+                          [--autonomy-preset conservative|high-autonomy [--owner OWNER --confirm] [--max-cost-usd <usd>] [--max-tokens <count>]]
                           [--protected-paths GLOB[,GLOB]|none]
                           [--max-auto-merge-files <0..1000>]
                           [--elevated-review off|on]
@@ -230,6 +230,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            合并后是否删除远端 ai/* 分支（默认 true）。重复执行不传保留原值。
   --autonomy-preset conservative|high-autonomy
                            仓库风险自治预设（默认 conservative）；设为 high-autonomy 需同时传 --owner 与 --confirm，并将自动清空默认静态路径红线（除非显式传 --protected-paths）、设文件上限为 0，以及为已配 profile 开启敏感代码加强评审并发布高自治 DelegationPolicy。
+  --max-cost-usd <usd>     高自治预算硬上限（美元，>=0）；未传时不设默认美元封顶。需配合 --autonomy-preset high-autonomy。
+  --max-tokens <count>     高自治预算硬上限（token 总数，>=0 整数）；未传时不设默认 token 封顶。订阅席位可仅配此项。需配合 --autonomy-preset high-autonomy。
   --protected-paths GLOB[,GLOB]|none
                            自动合并红线路径（默认系统基线，none 表示显式清空路径红线）。重复执行不传保留原值。
   --max-auto-merge-files <0..1000>
@@ -375,6 +377,48 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       autonomyOwner = rawOwner.trim()
     }
+  }
+  let autonomyMaxCostUsd: number | undefined
+  if (flags['max-cost-usd'] !== undefined) {
+    const raw = flags['max-cost-usd']
+    const val =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw.trim())
+          : Number.NaN
+    if (!Number.isFinite(val) || val < 0) {
+      console.error('register-repo: --max-cost-usd 必须是非负有限数字')
+      process.exitCode = 1
+      return
+    }
+    autonomyMaxCostUsd = val
+  }
+  let autonomyMaxTokens: number | undefined
+  if (flags['max-tokens'] !== undefined) {
+    const raw = flags['max-tokens']
+    const val =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw.trim())
+          : Number.NaN
+    if (!Number.isSafeInteger(val) || val < 0) {
+      console.error('register-repo: --max-tokens 必须是非负整数')
+      process.exitCode = 1
+      return
+    }
+    autonomyMaxTokens = val
+  }
+  if (
+    (autonomyMaxCostUsd !== undefined || autonomyMaxTokens !== undefined) &&
+    autonomyPreset !== 'high_autonomy'
+  ) {
+    console.error(
+      'register-repo: --max-cost-usd / --max-tokens 需要配合 --autonomy-preset high-autonomy 使用',
+    )
+    process.exitCode = 1
+    return
   }
   let protectedPaths: readonly string[] | undefined
   if (flags['protected-paths'] !== undefined) {
@@ -845,6 +889,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         projectId: outcome.id,
         owner: autonomyOwner,
         now: new Date().toISOString(),
+        ...(autonomyMaxCostUsd === undefined ? {} : { maxCostUsd: autonomyMaxCostUsd }),
+        ...(autonomyMaxTokens === undefined ? {} : { maxTokens: autonomyMaxTokens }),
       })
       if (!published.ok) {
         console.error(`register-repo: ${published.error.detail}`)
