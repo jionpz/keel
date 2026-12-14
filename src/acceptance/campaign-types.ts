@@ -162,6 +162,8 @@ export interface AcceptanceCampaignScenarioResult {
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
+  readonly new_run_writes?: number
+  readonly historical_duplicate_actions?: number
   readonly evidence_refs: readonly string[]
   readonly failure_reason: string | null
   readonly cohort_sample_outcomes?: readonly CohortSampleExecutionOutcome[]

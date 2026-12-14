@@ -9,13 +9,14 @@
  */
 
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { probeGitMergeProofCapability } from '../fact/git-merge-proof.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { ReleaseManifest } from '../generated/managed.js'
+import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import {
   validateReleaseManifest,
   verifyInstalledReleaseManifest,
@@ -266,6 +267,12 @@ export interface AcceptanceScenarioExecutionContext {
   readonly targetBranch: string
   readonly installDir: string
   readonly runtimeDigest: string | null
+  readonly releaseTag?: string | null
+  readonly sourceCommit?: string | null
+  readonly manifestSha256?: string | null
+  readonly cohortDigest?: string
+  readonly scenarioContractDigest?: string
+  readonly expectedExecutionMode?: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
   readonly harness: string
   readonly runId: string
   readonly stateDir?: string
@@ -288,6 +295,8 @@ export interface ScenarioExecutionOutcome {
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
+  readonly new_run_writes?: number
+  readonly historical_duplicate_actions?: number
   readonly evidence_refs: readonly string[]
   readonly failure_reason: string | null
   readonly cohort_sample_outcomes?: readonly CohortSampleExecutionOutcome[]
@@ -444,7 +453,9 @@ export function summarizeCohortDeliveryOutcomes(
     }
     const validEvidenceCount = explicit.evidence_refs.filter((r) => r.trim().length > 0).length
     if (validEvidenceCount < sample.min_evidence_refs) {
-      reasons.push(`缺少有效证据引用（至少 ${sample.min_evidence_refs} 条，实际 ${validEvidenceCount} 条）`)
+      reasons.push(
+        `缺少有效证据引用（至少 ${sample.min_evidence_refs} 条，实际 ${validEvidenceCount} 条）`,
+      )
     }
     if (
       explicit.duration_ms !== undefined &&
@@ -671,6 +682,7 @@ export async function runAcceptanceCampaign(
   let sourceCommit: string | null = runtimeIdentity.sourceCommit
   let runtimeDigest: string | null = runtimeIdentity.runtimeDigest
   let archiveSha256: string | null = null
+  let manifestSha256: string | null = null
   let manifestStatus: string = runtimeIdentity.manifestStatus
 
   const preflightBlockers: string[] = []
@@ -701,6 +713,10 @@ export async function runAcceptanceCampaign(
       sourceCommit = verified.manifest.source_commit
       runtimeDigest = verified.manifest.runtime_digest
       manifestStatus = 'verified'
+      const installedManifestPath = join(resolve(options.installDir), 'RELEASE_MANIFEST.json')
+      if (existsSync(installedManifestPath)) {
+        manifestSha256 = `sha256:${createHash('sha256').update(readFileSync(installedManifestPath)).digest('hex')}`
+      }
       if (archiveSha256 === null) archiveSha256 = verified.manifest.archive?.sha256 ?? null
     } else {
       manifestStatus = verified.status
@@ -918,6 +934,14 @@ export async function runAcceptanceCampaign(
     const remainingTasks = Math.max(1, maxTasks - tasksTotal)
     const remainingCostUsd = Math.max(0.01, Number((maxCostUsd - totalCostUsd).toFixed(4)))
     const remainingDurationMs = Math.max(1_000, maxDurationMs - elapsedMs)
+    const expectedExecutionMode: Exclude<CampaignScenarioExecutionMode, 'not_executed'> =
+      liveGithubScenarios.has(spec.id) ? 'live_github_harness' : 'deterministic_pg_git_replay'
+    const scenarioContractDigest = `sha256:${sha256CanonicalJson({
+      spec,
+      cohort_digest: baselineCohort.cohort_digest,
+      samples: cohort.samples.filter((s) => s.scenario_id === spec.id),
+      expected_execution_mode: expectedExecutionMode,
+    })}`
     executedScenarioIds.add(spec.id)
     const outcome = await deps.executeScenario(spec, {
       acceptanceRepo: repoCheck.canonicalSlug,
@@ -926,6 +950,12 @@ export async function runAcceptanceCampaign(
       targetBranch,
       installDir: options.installDir,
       runtimeDigest,
+      releaseTag,
+      sourceCommit,
+      manifestSha256,
+      cohortDigest: baselineCohort.cohort_digest,
+      scenarioContractDigest,
+      expectedExecutionMode,
       harness: harnessName,
       runId,
       ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
@@ -953,6 +983,10 @@ export async function runAcceptanceCampaign(
       duration_ms: outcome.duration_ms,
       recovery_latency_ms: outcome.recovery_latency_ms,
       duplicate_actions: outcome.duplicate_actions,
+      ...(outcome.new_run_writes === undefined ? {} : { new_run_writes: outcome.new_run_writes }),
+      ...(outcome.historical_duplicate_actions === undefined
+        ? {}
+        : { historical_duplicate_actions: outcome.historical_duplicate_actions }),
       evidence_refs: outcome.evidence_refs,
       failure_reason: outcome.failure_reason,
       ...(outcome.cohort_sample_outcomes === undefined
@@ -1035,24 +1069,16 @@ export async function runAcceptanceCampaign(
     executionStatus === 'executed' && contractValidation !== undefined && !contractValidation.valid
   if (hasContractViolation && contractValidation !== undefined) {
     if (contractValidation.missing_sample_ids.length > 0) {
-      unverifiedItems.push(
-        `必测样本缺失: ${contractValidation.missing_sample_ids.join(', ')}`,
-      )
+      unverifiedItems.push(`必测样本缺失: ${contractValidation.missing_sample_ids.join(', ')}`)
     }
     if (contractValidation.duplicate_sample_ids.length > 0) {
-      unverifiedItems.push(
-        `样本 ID 重复: ${contractValidation.duplicate_sample_ids.join(', ')}`,
-      )
+      unverifiedItems.push(`样本 ID 重复: ${contractValidation.duplicate_sample_ids.join(', ')}`)
     }
     if (contractValidation.unknown_sample_ids.length > 0) {
-      unverifiedItems.push(
-        `未知样本 ID: ${contractValidation.unknown_sample_ids.join(', ')}`,
-      )
+      unverifiedItems.push(`未知样本 ID: ${contractValidation.unknown_sample_ids.join(', ')}`)
     }
     for (const mismatch of contractValidation.mismatched_samples) {
-      unverifiedItems.push(
-        `样本契约不符 [${mismatch.sample_id}]: ${mismatch.reasons.join('；')}`,
-      )
+      unverifiedItems.push(`样本契约不符 [${mismatch.sample_id}]: ${mismatch.reasons.join('；')}`)
     }
     for (const gateFailure of contractValidation.group_gate_failures) {
       unverifiedItems.push(`分组门槛未达标: ${gateFailure}`)
@@ -1083,7 +1109,8 @@ export async function runAcceptanceCampaign(
   if (
     (hasDefectViolation ||
       hasContractViolation ||
-      (executionStatus === 'executed' && (residualResources.length > 0 || invalidMetricDetected))) &&
+      (executionStatus === 'executed' &&
+        (residualResources.length > 0 || invalidMetricDetected))) &&
     overallStatus !== 'BLOCKED_MISSING_PREREQ'
   ) {
     overallStatus = 'FAILED'
