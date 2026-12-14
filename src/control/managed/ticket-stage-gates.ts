@@ -938,11 +938,12 @@ export async function validateReviewStageResult(input: {
         }
       }
       const baselineAnchor = await readLiveConflictBaselineAnchor(
-      claim.task.handoff,
-      workflowNode,
-      claim.task.id,
-    )
-      const requiredAnchor = baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
+        claim.task.handoff,
+        workflowNode,
+        claim.task.id,
+      )
+      const requiredAnchor =
+        baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
       if (
         requiredAnchor !== undefined &&
         !(await isAncestor(claim.task.worktree_path, requiredAnchor, after.head))

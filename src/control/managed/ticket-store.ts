@@ -701,9 +701,10 @@ export async function readLiveConflictBaselineAnchor(
       taskId === undefined
         ? undefined
         : (
-            await c.query<{ handoff: unknown }>('SELECT handoff FROM managed_ticket_task WHERE id=$1', [
-              taskId,
-            ])
+            await c.query<{ handoff: unknown }>(
+              'SELECT handoff FROM managed_ticket_task WHERE id=$1',
+              [taskId],
+            )
           ).rows[0]?.handoff
     return { wfBaseline, liveTaskHandoff }
   })

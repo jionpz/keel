@@ -628,6 +628,48 @@ export async function claimManagedWorkflow(
     )
     const workflow = candidates.rows[0]
     if (workflow === undefined) return null
+    if (
+      workflow.status === 'PAUSED' &&
+      (workflow.last_error ?? '').startsWith('ROOT_VERIFY_TRANSIENT:')
+    ) {
+      const policies = await readRepoDelegationPoliciesInTx(c, workflow.repo_id)
+      const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: workflow.id, now })
+      const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+        hardDeadlineAt: usage.ownerHardDeadlineAt,
+      })
+      const revoked =
+        caps.budgetedPolicyRevokedWithoutActive === true || caps.policyRevokedWithoutActive === true
+      const gate = evaluateOwnerBudgetGate(caps, usage, now)
+      if (revoked || gate.exhausted) {
+        const blockCode = revoked ? 'AUTH_BLOCKED' : 'OWNER_BUDGET_EXHAUSTED'
+        const blockDetail = revoked
+          ? '委托策略已被所有者撤销且无有效替代版本，中止根验证自动重观测'
+          : gate.exhausted
+            ? gate.detail
+            : ''
+        const blockReason = `${blockCode}: ${blockDetail}`
+        await c.query(
+          `UPDATE managed_workflow
+           SET last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
+           WHERE id=$1`,
+          [workflow.id, blockReason, now],
+        )
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationFailed', {
+          graphVersion: workflow.current_graph_version,
+          failureCode: blockCode,
+          failureDetail: blockDetail,
+          failure_class: revoked ? 'auth_blocked' : 'owner_budget_exhausted',
+          responsibility: 'owner',
+        })
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowStatusChanged', {
+          from: 'PAUSED',
+          to: 'PAUSED',
+          action: revoked ? 'auth_blocked' : 'budget_exhausted',
+          error: blockReason,
+        })
+        return null
+      }
+    }
     const resumed = ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'].includes(workflow.status)
     // 规划后的 READY 编排协调/节点同步与恢复认领不计入工作流执行尝试预算，防止多 worker 高频空转烧穿预算。
     // 规划期（current_graph_version === 0）重入规划仍需消耗规划尝试预算并在耗尽后收敛 FAILED。

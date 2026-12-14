@@ -276,7 +276,10 @@ async function hasValidStageEvidenceForCommit(input: {
     const syncObj = objectRecord(objectRecord(handoff)?.merge_sync)
     const syncedBase = typeof syncObj?.base_sha === 'string' ? syncObj.base_sha : undefined
     const expectedAnchor = syncedBase ?? workflowNode.workflow_baseline_commit
-    if (expectedAnchor !== undefined && !(await isAncestor(worktreePath, expectedAnchor, inputCommit))) {
+    if (
+      expectedAnchor !== undefined &&
+      !(await isAncestor(worktreePath, expectedAnchor, inputCommit))
+    ) {
       return false
     }
     const provenance = objectRecord(objectRecord(latest.evidence)?.conflict_resolution_provenance)

@@ -871,7 +871,8 @@ export async function validateVerifyStageResult(input: {
         workflowNode,
         claim.task.id,
       )
-      const requiredAnchor = baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
+      const requiredAnchor =
+        baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
       if (
         requiredAnchor !== undefined &&
         !(await isAncestor(claim.task.worktree_path, requiredAnchor, after.head))

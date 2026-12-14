@@ -103,7 +103,6 @@ import {
   decideFailoverAction,
   type TianwenFailoverPolicy,
 } from './tianwen-failover-policy.js'
-import { reconcileStalledRootVerificationWithTianwen } from './workflow-root-verification.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import { workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -112,6 +111,7 @@ import {
   listManagedTicketStagesInTx,
   ticketEvent,
 } from './ticket-store.js'
+import { reconcileStalledRootVerificationWithTianwen } from './workflow-root-verification.js'
 import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,

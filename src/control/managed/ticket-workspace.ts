@@ -1078,7 +1078,13 @@ export type ProbeDependencyIntegrationOutcome =
     }
 
 function sanitizeConflictRefSegment(key: string): string {
-  return key.replace(/[^A-Za-z0-9._-]/g, '-') || 'dep'
+  return (
+    key
+      .replace(/[^A-Za-z0-9._-]/g, '-')
+      .replace(/\.{2,}/g, '-')
+      .replace(/^\.+|\.+$/g, '')
+      .replace(/\.lock$/i, '-lock') || 'dep'
+  )
 }
 
 export function conflictInputRefName(nodeKey: string): string {
@@ -1092,7 +1098,10 @@ async function fetchAndVerifyDependencyCommit(
 ): Promise<Result<void>> {
   if (!VALID_HEX_SHA.test(dep.commit)) {
     return err(
-      makeError('WORKSPACE_ERROR', `DEPENDENCY_OBJECT_MISSING: 依赖 ${dep.key} 输出 commit 无效：${dep.commit}`),
+      makeError(
+        'WORKSPACE_ERROR',
+        `DEPENDENCY_OBJECT_MISSING: 依赖 ${dep.key} 输出 commit 无效：${dep.commit}`,
+      ),
     )
   }
   let branchFetchError: string | null = null
