@@ -1,12 +1,15 @@
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { PullRequestMergeGateway } from '../../contracts/git-provider.js'
-import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { DEFAULT_REVIEW_MAX_ROUNDS } from '../../shared/ids.js'
-import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
+import {
+  enqueueManagedTicketWriteback,
+  enqueueManagedWorkflowWriteback,
+} from '../issue-writeback.js'
 import { sanitizeReviewCommentBody } from '../review-marker.js'
 import { authorizeAction } from './action-authorization.js'
 import { enqueueMergeActionIntent, getManagedActionTask, getRepoBinding } from './action-store.js'
@@ -16,13 +19,23 @@ import {
   openDecisionRequestForTicket,
   resolveDecisionRequestByHumanInTx,
 } from './decision-store.js'
+import { isManualPauseError } from './liveness-policy.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { acquireMergeQueueSlotInTx, attachMergeQueueIntentInTx } from './merge-queue-store.js'
+import { isManagedWorkflowTerminal, resolveWorkflowTransition } from './state-machine.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
-import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
+import { summarizeWorkflowNodes } from './workflow-archive.js'
+import {
+  invalidateNodeEvidence,
+  listWorkflowNodesInTx,
+  releaseSingleNodeIssueClaimsInTx,
+  releaseWorkflowCancellationClaimsInTx,
+  syncManagedWorkflowStatusInTx,
+  workflowEvent,
+} from './workflow-store.js'
 
 const GIT_SHA = /^[a-f0-9]{40}$/
 
@@ -188,10 +201,20 @@ async function resolveBoundPrForTask(
 async function resolveLatestWorkflowNode(
   c: PoolClient,
   taskId: string,
-): Promise<{ readonly id: string; readonly workflow_id: string; readonly status: string } | null> {
+): Promise<{
+  readonly id: string
+  readonly workflow_id: string
+  readonly graph_version: number
+  readonly status: string
+} | null> {
   const row = (
-    await c.query<{ id: string; workflow_id: string; status: string }>(
-      `SELECT id, workflow_id, status
+    await c.query<{
+      id: string
+      workflow_id: string
+      graph_version: number
+      status: string
+    }>(
+      `SELECT id, workflow_id, graph_version, status
        FROM managed_workflow_node
        WHERE ticket_task_id=$1
        ORDER BY graph_version DESC
@@ -200,6 +223,117 @@ async function resolveLatestWorkflowNode(
     )
   ).rows[0]
   return row ?? null
+}
+
+async function hasPrClosedOnRejectEventInTx(
+  c: PoolClient,
+  taskId: string,
+  prNumber: number,
+  headSha: string,
+): Promise<boolean> {
+  const res = await c.query(
+    `SELECT 1 FROM managed_ticket_event
+     WHERE task_id=$1
+       AND type='ManagedPrClosedOnReject'
+       AND (payload->>'prNumber')::int=$2
+       AND payload->>'headSha'=$3
+     LIMIT 1`,
+    [taskId, prNumber, headSha],
+  )
+  return res.rowCount === 1
+}
+
+async function recordPrClosedOnRejectInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId: string
+    readonly prNumber: number
+    readonly headSha: string
+    readonly actorId: string
+    readonly reconciled?: boolean
+  },
+): Promise<void> {
+  if (await hasPrClosedOnRejectEventInTx(c, input.taskId, input.prNumber, input.headSha)) return
+  await ticketEvent(c, input.taskId, 'ManagedPrClosedOnReject', {
+    prNumber: input.prNumber,
+    headSha: input.headSha,
+    actorId: input.actorId,
+    ...(input.reconciled === true ? { reconciled: true } : {}),
+  })
+}
+
+async function convergeParentWorkflowOnRejectInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly graphVersion: number
+    readonly now: string
+    readonly writebackReason?: string | null
+  },
+): Promise<void> {
+  const wf = (
+    await c.query<ManagedWorkflow>(
+      'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
+      [input.workflowId],
+    )
+  ).rows[0]
+  if (wf === undefined) return
+  if (wf.current_graph_version !== input.graphVersion) return
+  if (isManagedWorkflowTerminal(wf.status) || wf.status === 'RUNNING') return
+  const leaseUntilMs = wf.lease_until === null ? Number.NaN : Date.parse(String(wf.lease_until))
+  const nowMs = Date.parse(input.now)
+  if (
+    wf.lease_token !== null &&
+    (!Number.isFinite(leaseUntilMs) || !Number.isFinite(nowMs) || leaseUntilMs > nowMs)
+  ) {
+    return
+  }
+  if (wf.status === 'PAUSED' && isManualPauseError(wf.last_error)) return
+
+  const nodes = await listWorkflowNodesInTx(c, wf.id, wf.current_graph_version)
+  const summary = summarizeWorkflowNodes(nodes)
+  if (summary.status === wf.status) return
+
+  const trigger =
+    summary.status === 'CANCELLED'
+      ? 'WorkflowCancel'
+      : summary.status === 'READY'
+        ? wf.status === 'WAITING_GATEWAY'
+          ? 'GatewaySettled'
+          : wf.status === 'PAUSED'
+            ? 'WorkflowRetry'
+            : 'ResumeReady'
+        : summary.status === 'WAITING_GATEWAY'
+          ? 'AggregateWaitingGateway'
+          : summary.status === 'WAITING_HUMAN'
+            ? 'AggregateWaitingHuman'
+            : null
+  if (trigger === null) return
+  const check = resolveWorkflowTransition(wf.status, summary.status, trigger)
+  if (!check.ok) return
+
+  await syncManagedWorkflowStatusInTx(c, wf.id, summary.status, trigger, {
+    expectedFromStatuses: [wf.status],
+    lastError: summary.lastError,
+    clearLease: true,
+    updatedAt: input.now,
+  })
+  await workflowEvent(c, wf.id, 'ManagedWorkflowStatusChanged', {
+    from: wf.status,
+    to: summary.status,
+    action: 'pr_rejected',
+    error: summary.lastError,
+  })
+  if (summary.status === 'CANCELLED') {
+    await releaseWorkflowCancellationClaimsInTx(c, wf.id, nodes, input.now)
+    await enqueueManagedWorkflowWriteback(c, {
+      workflowId: wf.id,
+      event: 'cancelled',
+      state: 'CANCELLED',
+      now: input.now,
+      reason: input.writebackReason ?? summary.lastError,
+    })
+  }
 }
 
 function optionIndexForDecision(decision: ManagedPrDecisionKind): number {
@@ -253,7 +387,13 @@ export async function resolveManagedPrDecision(
   if (preflightTask === null) {
     return err(makeError('NOT_FOUND', `找不到 ticket task ${input.taskId}`))
   }
-  if (preflightTask.status !== 'WAITING_HUMAN' && preflightTask.status !== 'PR_READY') {
+  const isIdempotentCancelledReject =
+    input.decision === 'reject' && preflightTask.status === 'CANCELLED'
+  if (
+    !isIdempotentCancelledReject &&
+    preflightTask.status !== 'WAITING_HUMAN' &&
+    preflightTask.status !== 'PR_READY'
+  ) {
     return err(
       makeError('CONFLICT', `ticket task 当前是 ${preflightTask.status}，不允许执行 PR 裁决`),
     )
@@ -292,6 +432,7 @@ export async function resolveManagedPrDecision(
   )
   if (!preflightBound.ok) return preflightBound
 
+  let preflightRemotePrClosed = false
   if (input.pullRequestStates?.getPullRequest !== undefined) {
     const remotePr = await input.pullRequestStates.getPullRequest({
       repoId: preflightTask.repo_id,
@@ -312,6 +453,90 @@ export async function resolveManagedPrDecision(
         makeError('CONFLICT', `远端 PR #${preflightBound.value.prNumber} 已关闭，不能放行合并`),
       )
     }
+    preflightRemotePrClosed = remotePr.value.state === 'closed'
+  }
+
+  if (isIdempotentCancelledReject) {
+    const rejection =
+      typeof preflightTask.handoff === 'object' &&
+      preflightTask.handoff !== null &&
+      'pr_decision_rejection' in preflightTask.handoff &&
+      typeof preflightTask.handoff.pr_decision_rejection === 'object' &&
+      preflightTask.handoff.pr_decision_rejection !== null
+        ? (preflightTask.handoff.pr_decision_rejection as {
+            readonly pr_number?: number
+            readonly head_sha?: string
+            readonly pr_closed?: boolean
+            readonly resolution_id?: string
+          })
+        : null
+    if (rejection === null || rejection.head_sha !== input.headSha) {
+      return err(
+        makeError('CONFLICT', `ticket task 当前是 ${preflightTask.status}，不允许执行 PR 裁决`),
+      )
+    }
+    const prNum =
+      typeof rejection.pr_number === 'number' ? rejection.pr_number : preflightBound.value.prNumber
+    const alreadyClosedInDb = await asRole('keel_control', (c) =>
+      hasPrClosedOnRejectEventInTx(c, preflightTask.id, prNum, input.headSha),
+    )
+    let closedNow = alreadyClosedInDb || rejection.pr_closed === true
+    if (!alreadyClosedInDb) {
+      if (preflightRemotePrClosed) {
+        await asRole('keel_control', (c) =>
+          recordPrClosedOnRejectInTx(c, {
+            taskId: preflightTask.id,
+            prNumber: prNum,
+            headSha: input.headSha,
+            actorId,
+            reconciled: true,
+          }),
+        )
+        closedNow = true
+      } else if (input.mergeGateway?.closePullRequest !== undefined) {
+        const closed = await input.mergeGateway.closePullRequest({
+          repoId: preflightTask.repo_id,
+          remoteUrl: repo.remote_url,
+          prNumber: prNum,
+        })
+        if (!closed.ok) return closed
+        if (closed.value) {
+          await asRole('keel_control', (c) =>
+            recordPrClosedOnRejectInTx(c, {
+              taskId: preflightTask.id,
+              prNumber: prNum,
+              headSha: input.headSha,
+              actorId,
+            }),
+          )
+          closedNow = true
+        }
+      }
+    }
+    await asRole('keel_control', async (c) => {
+      const node = await resolveLatestWorkflowNode(c, preflightTask.id)
+      if (node !== null) {
+        await convergeParentWorkflowOnRejectInTx(c, {
+          workflowId: node.workflow_id,
+          graphVersion: node.graph_version,
+          now: input.now,
+        })
+      }
+    })
+    return ok({
+      taskId: preflightTask.id,
+      decision: 'reject',
+      status: 'CANCELLED',
+      prNumber: prNum,
+      headSha: input.headSha,
+      prClosed: closedNow,
+      ...(rejection.resolution_id === undefined ? {} : { resolutionId: rejection.resolution_id }),
+      controlGeneration: Number(preflightTask.control_generation),
+      prReworkCount:
+        'pr_rework_count' in preflightTask
+          ? Number((preflightTask as { readonly pr_rework_count?: number }).pr_rework_count ?? 0)
+          : 0,
+    })
   }
 
   const sanitizedFeedback =
@@ -673,6 +898,7 @@ export async function resolveManagedPrDecision(
 
         if (input.decision === 'reject') {
           const rejectReason = reasonText || rawFeedback
+          const initialPrClosed = preflightRemotePrClosed
           assertManagedTicketStatusTransition(taskRow.status, 'CANCELLED', 'CancelTicket')
           await c.query(
             `UPDATE managed_ticket_task
@@ -694,7 +920,7 @@ export async function resolveManagedPrDecision(
                 pr_decision_rejection: {
                   pr_number: bound.value.prNumber,
                   head_sha: input.headSha,
-                  pr_closed: prClosed,
+                  pr_closed: initialPrClosed,
                   reason: rejectReason,
                   actor_id: actorId,
                   rejected_at: input.now,
@@ -714,32 +940,50 @@ export async function resolveManagedPrDecision(
             [taskRow.id, input.now],
           )
           if (workflowNode !== null) {
+            if (workflowNode.status === 'FAILED') {
+              await c.query(
+                `UPDATE managed_workflow_node
+                 SET status='READY', last_error=NULL, updated_at=$2
+                 WHERE id=$1 AND status='FAILED'`,
+                [workflowNode.id, input.now],
+              )
+            }
             await c.query(
               `UPDATE managed_workflow_node
-             SET status='CANCELLED', last_error=$2, updated_at=$3
-             WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+               SET status='CANCELLED', last_error=$2, updated_at=$3
+               WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
               [workflowNode.id, `PR_REJECTED: ${rejectReason}`, input.now],
             )
+            await releaseSingleNodeIssueClaimsInTx(c, workflowNode.id, input.now)
+            await convergeParentWorkflowOnRejectInTx(c, {
+              workflowId: workflowNode.workflow_id,
+              graphVersion: workflowNode.graph_version,
+              now: input.now,
+              writebackReason: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）已人工否决并取消：${rejectReason}`,
+            })
           }
-          await enqueueManagedTicketWriteback(c, {
-            ticketTaskId: taskRow.id,
-            event: 'cancelled',
-            reason: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）已人工否决并取消：${rejectReason}`,
-            now: input.now,
-          })
+          if (initialPrClosed) {
+            await recordPrClosedOnRejectInTx(c, {
+              taskId: taskRow.id,
+              prNumber: bound.value.prNumber,
+              headSha: input.headSha,
+              actorId,
+              reconciled: true,
+            })
+          }
           await ticketEvent(c, taskRow.id, 'ManagedTicketCancelled', {
             reason: `PR_REJECTED: ${rejectReason}`,
             controlGeneration: nextControlGeneration,
             prNumber: bound.value.prNumber,
             headSha: input.headSha,
-            prClosed,
+            prClosed: initialPrClosed,
             ...boundary,
           })
           await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
             decision: 'reject',
             prNumber: bound.value.prNumber,
             headSha: input.headSha,
-            prClosed,
+            prClosed: initialPrClosed,
             actorId,
             reason: rejectReason,
             resolutionId: resolvedDecision?.resolution_id ?? null,
@@ -752,7 +996,7 @@ export async function resolveManagedPrDecision(
             status: 'CANCELLED',
             prNumber: bound.value.prNumber,
             headSha: input.headSha,
-            prClosed,
+            prClosed: initialPrClosed,
             ...(resolvedDecision === undefined
               ? {}
               : { resolutionId: resolvedDecision.resolution_id }),
@@ -897,7 +1141,11 @@ export async function resolveManagedPrDecision(
     if (!settled.ok) return settled
 
     // 仅在数据库事务已通过锁与 expectedRequestId CAS 提交 CANCELLED 之后再关闭远端 PR，避免竞态误关。
-    if (settled.value.decision === 'reject' && input.mergeGateway?.closePullRequest !== undefined) {
+    if (
+      settled.value.decision === 'reject' &&
+      !settled.value.prClosed &&
+      input.mergeGateway?.closePullRequest !== undefined
+    ) {
       const closed = await input.mergeGateway.closePullRequest({
         repoId: preflightTask.repo_id,
         remoteUrl: repo.remote_url,
@@ -906,13 +1154,14 @@ export async function resolveManagedPrDecision(
       if (!closed.ok) return closed
       prClosed = closed.value
       if (prClosed) {
-        await asRole('keel_control', async (c) => {
-          await ticketEvent(c, settled.value.taskId, 'ManagedPrClosedOnReject', {
+        await asRole('keel_control', (c) =>
+          recordPrClosedOnRejectInTx(c, {
+            taskId: settled.value.taskId,
             prNumber: settled.value.prNumber,
             headSha: input.headSha,
             actorId,
-          })
-        })
+          }),
+        )
         return ok({ ...settled.value, prClosed: true })
       }
     }

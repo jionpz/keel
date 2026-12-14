@@ -1072,6 +1072,81 @@ export async function reconcileWorkflowNodes(
         })
         if (!failed.ok) return failed
       }
+    } else if (
+      (synced.value?.status === 'CANCELLED' || node.status === 'CANCELLED') &&
+      node.ticket_task_id !== null &&
+      pullRequests !== undefined
+    ) {
+      const taskId = node.ticket_task_id
+      const pendingReceipt = await asRole('keel_control', async (c) => {
+        const taskRes = await c.query<{ handoff: Record<string, unknown> | null }>(
+          'SELECT handoff FROM managed_ticket_task WHERE id=$1',
+          [taskId],
+        )
+        const rejection = taskRes.rows[0]?.handoff?.pr_decision_rejection as
+          | {
+              readonly pr_number?: number
+              readonly head_sha?: string
+              readonly actor_id?: string
+            }
+          | undefined
+        if (
+          rejection === undefined ||
+          typeof rejection.pr_number !== 'number' ||
+          typeof rejection.head_sha !== 'string'
+        ) {
+          return null
+        }
+        const closedEv = await c.query(
+          `SELECT 1 FROM managed_ticket_event
+           WHERE task_id=$1
+             AND type='ManagedPrClosedOnReject'
+             AND (payload->>'prNumber')::int=$2
+             AND payload->>'headSha'=$3
+           LIMIT 1`,
+          [taskId, rejection.pr_number, rejection.head_sha],
+        )
+        if (closedEv.rowCount === 1) return null
+        return {
+          taskId,
+          prNumber: rejection.pr_number,
+          headSha: rejection.head_sha,
+          actorId: typeof rejection.actor_id === 'string' ? rejection.actor_id : 'local-operator',
+        }
+      })
+      if (pendingReceipt !== null) {
+        const evidences = await listCheckEvidence({ taskId: pendingReceipt.taskId })
+        const target =
+          evidences.find((e) => e.target.pr_number === pendingReceipt.prNumber)?.target ??
+          evidences[0]?.target
+        if (target !== undefined) {
+          const observed = await observeBoundPullRequest(target, pullRequests, {
+            allowMergedHeadMismatch: true,
+          })
+          if (observed.ok && observed.value.disposition === 'CLOSED_UNMERGED') {
+            const recorded = await withManagedWorkflowClaim(claim, async (c) => {
+              const dup = await c.query(
+                `SELECT 1 FROM managed_ticket_event
+                 WHERE task_id=$1
+                   AND type='ManagedPrClosedOnReject'
+                   AND (payload->>'prNumber')::int=$2
+                   AND payload->>'headSha'=$3
+                 LIMIT 1`,
+                [pendingReceipt.taskId, pendingReceipt.prNumber, pendingReceipt.headSha],
+              )
+              if (dup.rowCount === 0) {
+                await ticketEvent(c, pendingReceipt.taskId, 'ManagedPrClosedOnReject', {
+                  prNumber: pendingReceipt.prNumber,
+                  headSha: pendingReceipt.headSha,
+                  actorId: pendingReceipt.actorId,
+                  reconciled: true,
+                })
+              }
+            })
+            if (!recorded.ok) return recorded
+          }
+        }
+      }
     }
   }
   return ok(undefined)
@@ -1099,6 +1174,7 @@ export function summarizeWorkflowNodes(nodes: readonly ManagedWorkflowNode[]): {
   if (nodes.some((node) => node.status === 'WAITING_GATEWAY')) return result('WAITING_GATEWAY')
   const failed = nodes.find((node) => node.status === 'FAILED')
   if (failed !== undefined) return result('PAUSED', failed.last_error)
-  if (nodes.some((node) => node.status === 'CANCELLED')) return result('CANCELLED')
+  const cancelled = nodes.find((node) => node.status === 'CANCELLED')
+  if (cancelled !== undefined) return result('CANCELLED', cancelled.last_error)
   return result('PAUSED', 'workflow 有未归档节点但没有可调度节点')
 }

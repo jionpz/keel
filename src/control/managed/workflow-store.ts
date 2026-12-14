@@ -392,6 +392,47 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
             ))
           )
       ))
+      OR (${alias}.status = 'WAITING_HUMAN'
+          AND ${alias}.current_graph_version > 0
+          AND EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+              AND n.status='WAITING_HUMAN'
+          ))
+      OR (${alias}.status = 'WAITING_GATEWAY'
+          AND ${alias}.current_graph_version > 0
+          AND EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+              AND n.status='WAITING_GATEWAY'
+          ))
+      OR (${alias}.status = 'PAUSED'
+          AND ${nonManual}
+          AND ${alias}.current_graph_version > 0
+          AND EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+              AND n.status='CANCELLED'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+              AND n.status IN ('READY','RUNNING','PR_READY','WAITING_HUMAN','WAITING_GATEWAY','FAILED')
+          ))
     )`
 }
 
@@ -1043,6 +1084,63 @@ export async function claimIssue(
     }
     throw error
   }
+}
+
+/** 仅释放单个已取消/终止节点名下的 ACTIVE issue claim，不影响独立兄弟节点或父 workflow。 */
+export async function releaseSingleNodeIssueClaimsInTx(
+  c: PoolClient,
+  nodeId: string,
+  now: string,
+): Promise<readonly string[]> {
+  const claims = await c.query<{ id: string; repo_id: string; issue_ref: string }>(
+    `SELECT id, repo_id, issue_ref FROM managed_issue_claim
+     WHERE status='ACTIVE' AND owner_kind='managed_node' AND owner_id=$1
+     ORDER BY repo_id, issue_ref`,
+    [nodeId],
+  )
+  for (const claim of claims.rows) {
+    await lockIssueOwnership(c, claim.repo_id, claim.issue_ref)
+  }
+  if (claims.rows.length === 0) return []
+  const released = await c.query<{ id: string }>(
+    `UPDATE managed_issue_claim SET status='RELEASED', released_at=$2
+     WHERE id=ANY($1::uuid[]) AND status='ACTIVE'
+     RETURNING id`,
+    [claims.rows.map((claim) => claim.id), now],
+  )
+  return released.rows.map((row) => row.id)
+}
+
+/** 当父 workflow 真正收敛到 CANCELLED 时，释放父流程及未归档节点持有的 ACTIVE issue claim。 */
+export async function releaseWorkflowCancellationClaimsInTx(
+  c: PoolClient,
+  workflowId: string,
+  nodes: readonly ManagedWorkflowNode[],
+  now: string,
+): Promise<readonly string[]> {
+  const nonArchivedNodeIds = nodes
+    .filter((node) => node.status !== 'ARCHIVED')
+    .map((node) => node.id)
+  const claims = await c.query<{ id: string; repo_id: string; issue_ref: string }>(
+    `SELECT id, repo_id, issue_ref FROM managed_issue_claim
+     WHERE status='ACTIVE' AND (
+       (owner_kind='managed_workflow' AND owner_id=$1)
+       OR (owner_kind='managed_node' AND owner_id=ANY($2::uuid[]))
+     )
+     ORDER BY repo_id, issue_ref`,
+    [workflowId, nonArchivedNodeIds],
+  )
+  for (const claim of claims.rows) {
+    await lockIssueOwnership(c, claim.repo_id, claim.issue_ref)
+  }
+  if (claims.rows.length === 0) return []
+  const released = await c.query<{ id: string }>(
+    `UPDATE managed_issue_claim SET status='RELEASED', released_at=$2
+     WHERE id=ANY($1::uuid[]) AND status='ACTIVE'
+     RETURNING id`,
+    [claims.rows.map((claim) => claim.id), now],
+  )
+  return released.rows.map((row) => row.id)
 }
 
 /**
