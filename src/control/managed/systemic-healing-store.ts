@@ -2376,14 +2376,15 @@ async function resumeWaitingTasksForVerifiedIncident(
         parentWf.status === 'PAUSED' &&
         (isManualPauseError(parentWf.last_error) ||
           (
-            await c.query(
-              `SELECT 1 FROM managed_workflow_event
-               WHERE workflow_id=$1 AND type='ManagedWorkflowPaused'
-                 AND payload->>'reason'='manual'
+            await c.query<{ is_manual: boolean }>(
+              `SELECT (type = 'ManagedWorkflowPaused' AND payload->>'reason' = 'manual') AS is_manual
+               FROM managed_workflow_event
+               WHERE workflow_id=$1
+                 AND type IN ('ManagedWorkflowPaused', 'ManagedWorkflowResumed', 'ManagedWorkflowRunning', 'ManagedWorkflowRetried')
                ORDER BY seq DESC LIMIT 1`,
               [parentWf.id],
             )
-          ).rowCount !== 0)
+          ).rows[0]?.is_manual === true)
       if (
         parentWf !== undefined &&
         (['DONE', 'FAILED', 'CANCELLED'].includes(parentWf.status) || manualWfPaused)
@@ -2404,7 +2405,8 @@ async function resumeWaitingTasksForVerifiedIncident(
         hardDeadlineAt: usage.ownerHardDeadlineAt,
       })
       if (
-        policies.every((p) => p.revoked_at !== undefined || p.superseded_by !== undefined) ||
+        (policies.length > 0 &&
+          policies.every((p) => p.revoked_at !== undefined || p.superseded_by !== undefined)) ||
         caps.policyRevokedWithoutActive === true ||
         caps.budgetedPolicyRevokedWithoutActive === true
       ) {
