@@ -2434,7 +2434,15 @@ async function runSystemicHealingUpgradeScenario(
 export async function runDeterministicAcceptanceScenario(
   scenarioId: CampaignScenarioId | 'must_reject_redline_probe',
   routePackagePath?: string,
+  faultSeed?: string,
 ): Promise<ScenarioExecutionOutcome> {
+  const effectiveSeed = faultSeed?.trim() || process.env.KEEL_ACCEPTANCE_FAULT_SEED?.trim()
+  if (effectiveSeed !== undefined && effectiveSeed !== '') {
+    const { createSeededFaultScheduler, DEFAULT_BLIND_COMBINATION_EVENTS } = await import(
+      './fault-schedule.js'
+    )
+    createSeededFaultScheduler(effectiveSeed).buildSchedule(DEFAULT_BLIND_COMBINATION_EVENTS)
+  }
   const workRoot = await mkdtemp(join(tmpdir(), `keel-det-${scenarioId}-`))
   try {
     if (scenarioId === 'required_checks_recovery') {
@@ -2490,11 +2498,14 @@ async function cliMain(): Promise<void> {
   const scenarioId = process.argv[2] as CampaignScenarioId | 'must_reject_redline_probe' | undefined
   const outPath = process.argv[3]
   const routePkg = process.argv[4]
+  const faultSeed = process.argv[5]
   if (!scenarioId || !outPath) {
-    throw new Error('用法：deterministic-scenarios <scenarioId> <outJsonPath> [routePackagePath]')
+    throw new Error(
+      '用法：deterministic-scenarios <scenarioId> <outJsonPath> [routePackagePath] [faultSeed]',
+    )
   }
   try {
-    const outcome = await runDeterministicAcceptanceScenario(scenarioId, routePkg)
+    const outcome = await runDeterministicAcceptanceScenario(scenarioId, routePkg, faultSeed)
     writeFileSync(resolve(outPath), `${JSON.stringify(outcome, null, 2)}\n`, 'utf8')
   } finally {
     await closePool().catch(() => undefined)

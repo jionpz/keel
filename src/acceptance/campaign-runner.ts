@@ -44,6 +44,12 @@ import {
   type CohortSampleContractValidation,
   type CohortSampleExecutionOutcome,
 } from './campaign-types.js'
+import { createSeededFaultScheduler, DEFAULT_BLIND_COMBINATION_EVENTS } from './fault-schedule.js'
+import {
+  FROZEN_ORIGINAL_ISSUE_MATRIX_ID,
+  ORIGINAL_ISSUE_ACCEPTANCE_MATRIX,
+  verifyOriginalIssueMatrixCoverage,
+} from './original-issue-matrix.js'
 
 const execFileAsync = promisify(execFile)
 const BLOCKED_PRODUCTION_REPO_SLUGS = new Set(['jionpz/keel'])
@@ -250,6 +256,7 @@ export interface RunAcceptanceCampaignOptions {
   readonly acceptanceDatabaseUrl?: string
   readonly jstackFingerprint?: string
   readonly upgradeAuthorized?: boolean
+  readonly faultSeed?: string
   readonly cohort?: FrozenBaselineCohort
   readonly scenarios?: readonly string[] | 'all'
   readonly maxTasks?: number
@@ -273,6 +280,7 @@ export interface AcceptanceScenarioExecutionContext {
   readonly cohortDigest?: string
   readonly scenarioContractDigest?: string
   readonly expectedExecutionMode?: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
+  readonly faultSeed?: string
   readonly harness: string
   readonly runId: string
   readonly stateDir?: string
@@ -671,6 +679,13 @@ export async function runAcceptanceCampaign(
   const partialSelection = selectedSpecs.length < CAMPAIGN_SCENARIO_CATALOG.length
   const cohort = options.cohort ?? FROZEN_BASELINE_COHORT
   const baselineCohort = summarizeFrozenBaselineCohort(cohort)
+  const matrixCoverage = verifyOriginalIssueMatrixCoverage(ORIGINAL_ISSUE_ACCEPTANCE_MATRIX)
+  const faultSchedule =
+    options.faultSeed !== undefined && options.faultSeed.trim().length > 0
+      ? createSeededFaultScheduler(options.faultSeed.trim()).buildSchedule(
+          DEFAULT_BLIND_COMBINATION_EVENTS,
+        )
+      : undefined
 
   const runtimeIdentity = readRuntimeIdentity({
     ...(options.installDir === undefined ? {} : { rootDir: options.installDir }),
@@ -956,6 +971,7 @@ export async function runAcceptanceCampaign(
       cohortDigest: baselineCohort.cohort_digest,
       scenarioContractDigest,
       expectedExecutionMode,
+      ...(options.faultSeed === undefined ? {} : { faultSeed: options.faultSeed }),
       harness: harnessName,
       runId,
       ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
@@ -1146,6 +1162,20 @@ export async function runAcceptanceCampaign(
     partial_selection: partialSelection,
     skipped_mandatory_scenarios: skippedMandatoryScenarios,
     baseline_cohort: baselineCohort,
+    original_issue_matrix: {
+      matrix_id: FROZEN_ORIGINAL_ISSUE_MATRIX_ID,
+      matrix_digest: matrixCoverage.matrix_digest,
+      sample_count: matrixCoverage.sample_count,
+      complete_ticket_coverage: matrixCoverage.complete,
+    },
+    ...(faultSchedule === undefined
+      ? {}
+      : {
+          fault_schedule: {
+            seed_commitment: faultSchedule.seed_commitment,
+            event_order: faultSchedule.event_order.map((e) => e.event_id),
+          },
+        }),
     provenance: {
       release_tag: releaseTag,
       source_commit: sourceCommit,
