@@ -1,0 +1,277 @@
+/**
+ * 纯项目决定适用性与冲突求值模块：无运行时或协议循环依赖，供决策接纳器、策略归因与检索共用。
+ */
+
+import type { DecisionRequest, ProjectDecision } from '../../generated/managed.js'
+
+function parseTimestampMs(value: string): number | null {
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+export function isDecisionRecordActiveAt(
+  validFrom: string,
+  validUntil: string | undefined,
+  revokedAt: string | undefined,
+  supersededBy: string | undefined,
+  now: number,
+): boolean {
+  const from = parseTimestampMs(validFrom)
+  if (from === null || from > now || revokedAt !== undefined || supersededBy !== undefined)
+    return false
+  if (validUntil === undefined) return true
+  const until = parseTimestampMs(validUntil)
+  return until !== null && now < until
+}
+
+export function decisionFieldMatches(values: readonly string[], value: string): boolean {
+  return values.includes('*') || values.includes(value)
+}
+
+function validResourceSelector(selector: string): boolean {
+  if (selector === '*') return true
+  if (!selector.includes('*')) return selector.length > 0
+  return selector.length > 1 && selector.endsWith('*') && !selector.slice(0, -1).includes('*')
+}
+
+function selectorMatchesResource(selector: string, resource: string): boolean {
+  if (!validResourceSelector(selector)) return false
+  if (selector === '*') return true
+  return selector.endsWith('*') ? resource.startsWith(selector.slice(0, -1)) : resource === selector
+}
+
+export function decisionResourcesMatch(
+  selectors: readonly string[],
+  resources: readonly string[],
+): boolean {
+  return (
+    resources.length > 0 &&
+    resources.every((resource) =>
+      selectors.some((selector) => selectorMatchesResource(selector, resource)),
+    )
+  )
+}
+
+export function decisionScopeCovers(decision: ProjectDecision, request: DecisionRequest): boolean {
+  return (
+    decision.project_id === request.project_id &&
+    decisionFieldMatches(decision.scope.decision_kinds, request.kind) &&
+    decisionFieldMatches(decision.scope.actions, request.action_category) &&
+    decisionFieldMatches(decision.scope.environments, request.impact.environment) &&
+    decisionFieldMatches(decision.scope.reversibilities, request.impact.reversibility) &&
+    decisionResourcesMatch(decision.scope.resource_selectors, request.impact.affected_resources)
+  )
+}
+
+export function decisionScopeMatchesRequest(
+  decision: ProjectDecision,
+  request: DecisionRequest,
+): boolean {
+  return decision.decision_key === request.decision_key && decisionScopeCovers(decision, request)
+}
+
+export type ResolvedDecisionOption =
+  | {
+      readonly kind: 'matched'
+      readonly option: DecisionRequest['options'][number]
+      readonly polarity: 'select' | 'exclude'
+    }
+  | { readonly kind: 'drifted'; readonly decisionId: string }
+
+export function resolveProjectDecisionOption(
+  decision: ProjectDecision,
+  request: DecisionRequest,
+): ResolvedDecisionOption {
+  const decisionOption = decision.options.find(
+    (option) => option.id === decision.selected_option_id,
+  )
+  if (decisionOption === undefined) return { kind: 'drifted', decisionId: decision.id }
+  const byId = request.options.find((option) => option.id === decision.selected_option_id)
+  const polarity = decision.scope.polarity ?? 'select'
+  if (byId !== undefined && byId.text === decisionOption.text) {
+    return { kind: 'matched', option: byId, polarity }
+  }
+  const byUniqueText = request.options.filter((option) => option.text === decisionOption.text)
+  if (byUniqueText.length === 1 && byUniqueText[0] !== undefined) {
+    return { kind: 'matched', option: byUniqueText[0], polarity }
+  }
+  return { kind: 'drifted', decisionId: decision.id }
+}
+
+export interface ApplicableProjectDecisionResult {
+  readonly status: 'none' | 'constrained' | 'unique_select' | 'conflict' | 'drifted'
+  readonly matchingDecisions: readonly ProjectDecision[]
+  readonly selectedOptionId?: string
+  readonly selectedOptionText?: string
+  readonly selectedDecisions: readonly ProjectDecision[]
+  readonly excludeDecisions: readonly ProjectDecision[]
+  readonly excludedOptionIds: readonly string[]
+  readonly conflictingDecisionIds: readonly string[]
+  readonly driftedDecisionIds: readonly string[]
+  readonly reason: string
+}
+
+/** 从完整项目决定集合中求值对当前请求有效且作用域精确匹配的 `owner_confirmed` 决定。 */
+export function evaluateApplicableProjectDecisions(
+  request: DecisionRequest,
+  decisions: readonly ProjectDecision[],
+  nowMs: number,
+): ApplicableProjectDecisionResult {
+  const matching = decisions.filter(
+    (decision) =>
+      decision.source_type === 'owner_confirmed' &&
+      isDecisionRecordActiveAt(
+        decision.valid_from,
+        decision.valid_until,
+        decision.revoked_at,
+        decision.superseded_by,
+        nowMs,
+      ) &&
+      decisionScopeMatchesRequest(decision, request),
+  )
+  if (matching.length === 0) {
+    return {
+      status: 'none',
+      matchingDecisions: [],
+      selectedDecisions: [],
+      excludeDecisions: [],
+      excludedOptionIds: [],
+      conflictingDecisionIds: [],
+      driftedDecisionIds: [],
+      reason: '没有匹配当前请求的有效项目决定',
+    }
+  }
+
+  const driftedDecisionIds: string[] = []
+  const selectGroups = new Map<
+    string,
+    { readonly option: DecisionRequest['options'][number]; readonly decisions: ProjectDecision[] }
+  >()
+  const excludedMap = new Map<string, ProjectDecision[]>()
+  const excludeDecisions: ProjectDecision[] = []
+
+  for (const decision of matching) {
+    const resolved = resolveProjectDecisionOption(decision, request)
+    if (resolved.kind === 'drifted') {
+      driftedDecisionIds.push(resolved.decisionId)
+      continue
+    }
+    if (resolved.polarity === 'select') {
+      const existing = selectGroups.get(resolved.option.id)
+      if (existing === undefined) {
+        selectGroups.set(resolved.option.id, { option: resolved.option, decisions: [decision] })
+      } else {
+        existing.decisions.push(decision)
+      }
+    } else {
+      excludeDecisions.push(decision)
+      const list = excludedMap.get(resolved.option.id) ?? []
+      list.push(decision)
+      excludedMap.set(resolved.option.id, list)
+    }
+  }
+
+  const excludedOptionIds = [...excludedMap.keys()]
+  if (driftedDecisionIds.length > 0) {
+    return {
+      status: 'drifted',
+      matchingDecisions: matching,
+      selectedDecisions: [],
+      excludeDecisions,
+      excludedOptionIds,
+      conflictingDecisionIds: [],
+      driftedDecisionIds,
+      reason: '同一 decision_key 的有效项目决定选项文案发生漂移或无法唯一映射到当前选项',
+    }
+  }
+
+  if (selectGroups.size > 1) {
+    const allSelectIds = [...selectGroups.values()].flatMap((group) =>
+      group.decisions.map((item) => item.id),
+    )
+    return {
+      status: 'conflict',
+      matchingDecisions: matching,
+      selectedDecisions: [],
+      excludeDecisions,
+      excludedOptionIds,
+      conflictingDecisionIds: [...new Set(allSelectIds)],
+      driftedDecisionIds: [],
+      reason: '同一 decision_key 存在多个仍有效但答案冲突的项目决定',
+    }
+  }
+
+  if (selectGroups.size === 1) {
+    const onlyGroup = [...selectGroups.values()][0]
+    if (onlyGroup !== undefined) {
+      const excludedSameOption = excludedMap.get(onlyGroup.option.id)
+      if (excludedSameOption !== undefined && excludedSameOption.length > 0) {
+        return {
+          status: 'conflict',
+          matchingDecisions: matching,
+          selectedDecisions: [],
+          excludeDecisions,
+          excludedOptionIds,
+          conflictingDecisionIds: [
+            ...new Set([
+              ...onlyGroup.decisions.map((item) => item.id),
+              ...excludedSameOption.map((item) => item.id),
+            ]),
+          ],
+          driftedDecisionIds: [],
+          reason: '同一 decision_key 同时存在选择与排除同一选项的有效项目决定',
+        }
+      }
+      const surviving = request.options.filter((option) => !excludedMap.has(option.id))
+      if (surviving.length === 0) {
+        return {
+          status: 'conflict',
+          matchingDecisions: matching,
+          selectedDecisions: [],
+          excludeDecisions,
+          excludedOptionIds,
+          conflictingDecisionIds: [...new Set(matching.map((item) => item.id))],
+          driftedDecisionIds: [],
+          reason: '同一 decision_key 的排除决定已排除全部可用选项',
+        }
+      }
+      return {
+        status: 'unique_select',
+        matchingDecisions: matching,
+        selectedOptionId: onlyGroup.option.id,
+        selectedOptionText: onlyGroup.option.text,
+        selectedDecisions: onlyGroup.decisions,
+        excludeDecisions,
+        excludedOptionIds,
+        conflictingDecisionIds: [],
+        driftedDecisionIds: [],
+        reason: '仍有效且作用域匹配的项目明确决定唯一指定当前选项',
+      }
+    }
+  }
+
+  const surviving = request.options.filter((option) => !excludedMap.has(option.id))
+  if (surviving.length === 0) {
+    return {
+      status: 'conflict',
+      matchingDecisions: matching,
+      selectedDecisions: [],
+      excludeDecisions,
+      excludedOptionIds,
+      conflictingDecisionIds: [...new Set(excludeDecisions.map((item) => item.id))],
+      driftedDecisionIds: [],
+      reason: '同一 decision_key 的排除决定已排除全部可用选项',
+    }
+  }
+
+  return {
+    status: 'constrained',
+    matchingDecisions: matching,
+    selectedDecisions: [],
+    excludeDecisions,
+    excludedOptionIds,
+    conflictingDecisionIds: [],
+    driftedDecisionIds: [],
+    reason: '同一 decision_key 存在有效的排除型项目决定约束',
+  }
+}

@@ -563,7 +563,7 @@ export async function humanDecisions(
      FROM managed_decision_request r
      JOIN managed_decision_resolution res
        ON res.request_id=r.id AND res.request_revision=r.revision
-     WHERE r.managed_ticket_task_id=$1 AND res.answer IS NOT NULL
+     WHERE r.managed_ticket_task_id=$1 AND r.status='RESOLVED' AND res.answer IS NOT NULL
      ORDER BY res.resolved_at`,
     [taskId],
   )

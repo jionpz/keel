@@ -28,6 +28,7 @@ import {
   acceptDecision,
   type DecisionAcceptanceControl,
   type DecisionBudgetUsage,
+  evaluateDeterministicDecisionFulfillment,
   recheckDecisionAuthority,
   type VerifiedObservedFact,
 } from './decision-acceptor.js'
@@ -39,6 +40,8 @@ import {
 } from './decision-protocol.js'
 import {
   currentPolicies,
+  type DecisionOptionControlEffect,
+  type DecisionOptionLike,
   decisionContinues,
   decisionsForProject,
   isStopDecisionOption,
@@ -47,6 +50,7 @@ import {
   listDelegationPoliciesInTx,
   listProjectDecisions,
   lockDecisionScope,
+  optionContinues,
   publishDelegationPolicy,
   recordDelegationPolicy,
   recordProjectDecision,
@@ -57,6 +61,7 @@ import {
 } from './policy-store.js'
 import {
   buildCleanOwnerEscalationSpec,
+  type CleanOwnerOptionSpec,
   isInternalSupervisoryMenuOptions,
 } from './supervisor-handoff.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
@@ -64,12 +69,15 @@ import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store
 
 export {
   currentPolicies,
+  type DecisionOptionControlEffect,
+  type DecisionOptionLike,
   decisionContinues,
   decisionsForProject,
   isStopDecisionOption,
   listDelegationPolicies,
   listDelegationPoliciesInTx,
   listProjectDecisions,
+  optionContinues,
   publishDelegationPolicy,
   recordDelegationPolicy,
   recordProjectDecision,
@@ -119,7 +127,17 @@ export async function getDecisionRequest(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
-function optionList(options: readonly string[]): DecisionRequest['options'] {
+function optionList(
+  options: readonly string[],
+  optionSpecs?: readonly DecisionOptionLike[],
+): DecisionRequest['options'] {
+  if (optionSpecs !== undefined) {
+    return optionSpecs.map((spec, index) => ({
+      id: `option-${index + 1}`,
+      text: spec.text,
+      ...(spec.control_effect === undefined ? {} : { control_effect: spec.control_effect }),
+    })) as unknown as DecisionRequest['options']
+  }
   return options.map((text, index) => ({
     id: `option-${index + 1}`,
     text,
@@ -289,6 +307,44 @@ export async function resolveTianwenProposal(
   )
 }
 
+async function maybeExtendHighAutonomyAttemptsInTx(
+  c: PoolClient,
+  taskId: string,
+  policies: Awaited<ReturnType<typeof currentPolicies>>,
+  now: string,
+): Promise<void> {
+  const taskSlice = (
+    await c.query<{ attempts: number; max_attempts: number; repo_id: string }>(
+      'SELECT attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+      [taskId],
+    )
+  ).rows[0]
+  if (taskSlice === undefined || taskSlice.attempts < taskSlice.max_attempts) return
+  const repoRow = (
+    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+      taskSlice.repo_id,
+    ])
+  ).rows[0]
+  if (repoRow?.autonomy_preset !== 'high_autonomy') return
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+    taskId,
+    now,
+  })
+  const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+  const remainingExplicit =
+    explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
+  if (remainingExplicit !== null && remainingExplicit <= 0) return
+  const desired = Math.max(taskSlice.max_attempts, taskSlice.attempts + 4)
+  const nextMaxAttempts =
+    remainingExplicit === null ? desired : Math.min(desired, taskSlice.attempts + remainingExplicit)
+  if (nextMaxAttempts > taskSlice.max_attempts) {
+    await c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
+      taskId,
+      nextMaxAttempts,
+    ])
+  }
+}
+
 export async function resolveTianwenProposalInTx(
   c: PoolClient,
   requestId: string,
@@ -386,41 +442,7 @@ export async function resolveTianwenProposalInTx(
     resolution.disposition === 'delegated' &&
     request.managed_ticket_task_id !== undefined
   ) {
-    const taskSlice = (
-      await c.query<{ attempts: number; max_attempts: number; repo_id: string }>(
-        'SELECT attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-        [request.managed_ticket_task_id],
-      )
-    ).rows[0]
-    if (taskSlice !== undefined && taskSlice.attempts >= taskSlice.max_attempts) {
-      const repoRow = (
-        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-          taskSlice.repo_id,
-        ])
-      ).rows[0]
-      if (repoRow?.autonomy_preset === 'high_autonomy') {
-        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
-          taskId: request.managed_ticket_task_id,
-          now,
-        })
-        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
-        const remainingExplicit =
-          explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
-        if (remainingExplicit === null || remainingExplicit > 0) {
-          const desired = Math.max(taskSlice.max_attempts, taskSlice.attempts + 4)
-          const nextMaxAttempts =
-            remainingExplicit === null
-              ? desired
-              : Math.min(desired, taskSlice.attempts + remainingExplicit)
-          if (nextMaxAttempts > taskSlice.max_attempts) {
-            await c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
-              request.managed_ticket_task_id,
-              nextMaxAttempts,
-            ])
-          }
-        }
-      }
-    }
+    await maybeExtendHighAutonomyAttemptsInTx(c, request.managed_ticket_task_id, policies, now)
   }
   if (
     nextStatus === 'WAITING_HUMAN' &&
@@ -497,16 +519,44 @@ export async function recheckTicketDecisionAuthority(
       return false
     if (resolution.disposition === 'human_confirmed') return true
     if (resolution.disposition !== 'delegated') return false
+    const recheckPolicies = await currentPolicies(c, request.project_id)
+    const evidence = await acceptanceEvidenceForRequest(c, request, now)
+    if (resolution.actor.type === 'policy') {
+      const deterministic = evaluateDeterministicDecisionFulfillment({
+        request,
+        resolution_id: resolution.id,
+        now,
+        decisions: await decisionsForProject(c, request.project_id),
+        policies: recheckPolicies,
+        ...evidence,
+        control: await controlForRequest(c, request, recheckPolicies, now, { forRecheck: true }),
+        forRecheck: true,
+      })
+      return (
+        deterministic.ok &&
+        deterministic.value !== null &&
+        deterministic.value.disposition === 'delegated' &&
+        deterministic.value.answer_option_id === resolution.answer_option_id
+      )
+    }
     const original = await c.query<{ proposal: TianwenProposal }>(
       `SELECT payload->'proposal' AS proposal FROM managed_ticket_event
        WHERE task_id=$1 AND type='ManagedTicketDecisionDelegated'
          AND payload->'resolution'->>'id'=$2`,
       [taskId, resolution.id],
     )
-    const proposal = original.rows[0]?.proposal
-    if (original.rowCount !== 1 || proposal === undefined) return false
-    const recheckPolicies = await currentPolicies(c, request.project_id)
-    const evidence = await acceptanceEvidenceForRequest(c, request, now)
+    let proposal = original.rows[0]?.proposal
+    if (original.rowCount !== 1 || proposal === undefined) {
+      const storedProposal = await c.query<{ payload: TianwenProposal }>(
+        `SELECT payload FROM managed_tianwen_proposal
+         WHERE request_id=$1 AND request_revision=$2
+           AND actor_type='tianwen' AND source='model_proposal'
+         ORDER BY created_at DESC LIMIT 1`,
+        [request.id, request.revision],
+      )
+      proposal = storedProposal.rows[0]?.payload
+    }
+    if (proposal === undefined) return false
     const checked = recheckDecisionAuthority({
       request,
       proposal,
@@ -529,6 +579,159 @@ export async function recheckTicketDecisionAuthority(
     )
   }
   return client === undefined ? asRole('keel_control', run) : run(client)
+}
+
+async function insertDecisionRequestRevisionInTx(
+  c: PoolClient,
+  next: DecisionRequest,
+): Promise<void> {
+  await c.query(
+    `INSERT INTO managed_decision_request(
+      id, revision, idempotency_key, project_id, repo_id,
+      managed_ticket_task_id, node_id, attempt_id,
+      decision_key, kind, question, options,
+      suggested_option_id, constraints, missing_information, impact,
+      action_category, workflow_digest, observed_memory_epoch, input_digest,
+      status, expires_at, created_at, updated_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,
+      $15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$23
+    )`,
+    [
+      next.id,
+      next.revision,
+      next.idempotency_key,
+      next.project_id,
+      next.repo_id,
+      next.managed_ticket_task_id ?? null,
+      next.node_id ?? null,
+      next.attempt_id ?? null,
+      next.decision_key,
+      next.kind,
+      next.question,
+      JSON.stringify(next.options),
+      next.suggested_option_id ?? null,
+      JSON.stringify(next.constraints),
+      JSON.stringify(next.missing_information),
+      JSON.stringify(next.impact),
+      next.action_category,
+      next.workflow_digest ?? null,
+      next.observed_memory_epoch ?? null,
+      next.input_digest,
+      next.status,
+      next.expires_at ?? null,
+      next.created_at,
+    ],
+  )
+}
+
+export type StageDecisionRecheckResult =
+  | { readonly invalidated: false }
+  | {
+      readonly invalidated: true
+      readonly requestId: string
+      readonly revision: number
+    }
+
+/**
+ * 阶段执行前重验当前阶段关联的已委派决议权限；若期间决定/策略被撤销或出现冲突，
+ * 将旧 revision 标为 `SUPERSEDED`，打开 `revision + 1` 并把任务转回 `WAITING_HUMAN`。
+ */
+export async function recheckAndReopenInvalidatedStageDecisionsInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId: string
+    readonly stage: string
+    readonly claimToken: string
+    readonly now: string
+  },
+): Promise<StageDecisionRecheckResult> {
+  const candidates = await c.query<{
+    request_id: string
+    request_revision: number
+    resolution_id: string
+    digest: string
+  }>(
+    `SELECT r.id AS request_id, r.revision AS request_revision,
+       res.id AS resolution_id, res.context_digest AS digest
+     FROM managed_decision_request r
+     JOIN managed_decision_resolution res
+       ON res.request_id=r.id AND res.request_revision=r.revision
+     WHERE r.managed_ticket_task_id=$1
+       AND r.status='RESOLVED'
+       AND r.action_category <> 'supervisor_recovery'
+       AND res.disposition='delegated'
+       AND (r.node_id IS NULL OR r.node_id=$2 OR r.node_id=$3)
+     ORDER BY r.created_at DESC, r.revision DESC`,
+    [input.taskId, `${input.taskId}:${input.stage}`, input.stage],
+  )
+  for (const row of candidates.rows) {
+    const valid = await recheckTicketDecisionAuthority(input.taskId, row, input.now, c)
+    if (valid) continue
+    const lockedReq = await c.query(
+      `SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 AND status='RESOLVED' FOR UPDATE`,
+      [row.request_id, row.request_revision],
+    )
+    if (lockedReq.rowCount !== 1) return { invalidated: false }
+    const current = await requestBody(c, row.request_id, row.request_revision)
+    if (current === null || current.status !== 'RESOLVED') return { invalidated: false }
+    const lockedTask = (
+      await c.query<{ readonly status: 'RUNNING' }>(
+        `SELECT status FROM managed_ticket_task
+         WHERE id=$1 AND status='RUNNING' AND lease_token=$2 FOR UPDATE`,
+        [input.taskId, input.claimToken],
+      )
+    ).rows[0]
+    if (lockedTask === undefined) return { invalidated: false }
+
+    const nextRevision = current.revision + 1
+    const nextDraft: DecisionRequest = {
+      ...current,
+      revision: nextRevision,
+      idempotency_key: `managed-decision:${current.id}:r${nextRevision}`,
+      status: 'PROCESSING',
+      created_at: input.now,
+    }
+    const next: DecisionRequest = {
+      ...nextDraft,
+      input_digest: decisionRequestDigest(nextDraft),
+    }
+    const checked = validateDecisionRequest(next)
+    if (!checked.ok) throw checked.error
+
+    await c.query(
+      `UPDATE managed_decision_request SET status='SUPERSEDED',updated_at=$3
+       WHERE id=$1 AND revision=$2 AND status='RESOLVED'`,
+      [current.id, current.revision, input.now],
+    )
+    await insertDecisionRequestRevisionInTx(c, next)
+    assertManagedTicketStatusTransition(lockedTask.status, 'WAITING_HUMAN', 'NeedDecision')
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=$3,
+           last_error='DECISION_AUTHORITY_INVALIDATED', lease_token=NULL, lease_until=NULL,
+           handoff=COALESCE(handoff, '{}'::jsonb) - 'last_decision', updated_at=$4
+       WHERE id=$1`,
+      [input.taskId, next.id, next.revision, input.now],
+    )
+    await ticketEvent(c, input.taskId, 'ManagedTicketDecisionAuthorityInvalidated', {
+      stage: input.stage,
+      requestId: current.id,
+      priorRevision: current.revision,
+      newRevision: next.revision,
+      resolutionId: row.resolution_id,
+    })
+    await ticketEvent(c, input.taskId, 'ManagedTicketDecisionRequested', {
+      stage: input.stage,
+      requestId: next.id,
+      requestRevision: next.revision,
+      code: 'DECISION_AUTHORITY_INVALIDATED',
+      question: next.question,
+      options: next.options.map((o) => o.text),
+    })
+    return { invalidated: true, requestId: next.id, revision: next.revision }
+  }
+  return { invalidated: false }
 }
 
 async function resolutionDisposition(
@@ -763,6 +966,7 @@ export async function supersedeForOwnerEscalationInTx(
     readonly current: DecisionRequest
     readonly question: string
     readonly options: readonly string[]
+    readonly optionSpecs?: readonly CleanOwnerOptionSpec[]
     readonly kind?: DecisionRequest['kind']
     readonly actionCategory?: string
     readonly whyOwnerNeeded?: string
@@ -770,10 +974,7 @@ export async function supersedeForOwnerEscalationInTx(
   },
 ): Promise<DecisionRequest> {
   const revision = input.current.revision + 1
-  const cleanOptions = input.options.map((text, index) => ({
-    id: `option-${index + 1}`,
-    text,
-  }))
+  const cleanOptions = optionList(input.options, input.optionSpecs)
   const nextKind = input.kind ?? input.current.kind
   const nextCategory = input.actionCategory ?? input.current.action_category
   const nextMissing = input.whyOwnerNeeded
@@ -852,6 +1053,7 @@ export interface ManagedTicketDecisionInput {
   readonly kind: DecisionRequest['kind']
   readonly question: string
   readonly options: readonly string[]
+  readonly option_specs?: readonly DecisionOptionLike[]
   readonly action_category: string
   readonly impact: {
     readonly environment: DecisionRequest['impact']['environment']
@@ -946,7 +1148,7 @@ export async function openDecisionRequestForTicket(
         return err(makeError('CONFLICT', 'ticket 尚有其他待决请求，不能复用为本次决策'))
       return ok(request)
     }
-    const options = optionList(input.options)
+    const options = optionList(input.options, input.option_specs)
     const request: DecisionRequest = {
       schema_version: '1.0',
       id: randomUUID(),
@@ -1089,7 +1291,7 @@ export async function answerManagedTicketDecision(
       if (task.pending_decision_id !== requestId || task.pending_decision_revision !== revision)
         throw makeError('CONFLICT', 'ticket task 不在等待该决策版本')
       const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
-      const shouldContinue = decisionContinues(option.text, mustStop)
+      const shouldContinue = optionContinues(option, mustStop)
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
       const nextGeneration = Number(task.control_generation) + 1
 
@@ -1145,10 +1347,14 @@ export async function answerManagedTicketDecision(
           }),
         ],
       )
+      const optionControlEffect = (option as DecisionOptionLike).control_effect
       await ticketEvent(c, request.managed_ticket_task_id, 'ManagedTicketDecisionAnswered', {
         requestId,
         revision: target.revision,
         optionId,
+        optionText: option.text,
+        ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
+        approvedContinue: shouldContinue,
         disposition: resolution.disposition,
         taskStatus,
         ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
@@ -1231,7 +1437,7 @@ export async function overrideManagedTicketDecision(
     if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可覆盖`))
     const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
-    const shouldContinue = decisionContinues(option.text, mustStop)
+    const shouldContinue = optionContinues(option, mustStop)
     const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
     const nextGeneration = Number(task.control_generation) + 1
 
@@ -1300,12 +1506,14 @@ export async function overrideManagedTicketDecision(
         }),
       ],
     )
+    const optionControlEffect = (option as DecisionOptionLike).control_effect
     await ticketEvent(c, request.managed_ticket_task_id, 'ManagedTicketDecisionOverridden', {
       requestId,
       priorRevision: revision,
       newRevision: target.revision,
       optionId,
       optionText: option.text,
+      ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
       approvedContinue: shouldContinue,
       reason: reason.trim(),
       disposition: resolution.disposition,
@@ -1469,6 +1677,197 @@ export async function hasHumanConfirmedResolutionInTx(
  * 为策略/事实变化触发的既有人工请求再评估生成新 revision（SUPERSEDED -> revision + 1）。
  * 严格守卫：绝不抢占 PROCESSING 租约，绝不覆写已有 human_confirmed 裁决。
  */
+export interface DeterministicDecisionFulfillmentResult {
+  readonly request: DecisionRequest
+  readonly resolution: DecisionResolution
+  readonly taskStatus: 'READY' | 'CANCELLED'
+  readonly expandedScopePaths: readonly string[] | null
+}
+
+/**
+ * 尝试基于唯一有效且作用域精确匹配的 `owner_confirmed` 项目决定确定性兑现 `DecisionRequest`：
+ * 满足门禁时写入 `delegated / E3 / actor.type='policy'` 决议并将关联任务原子推进到 `READY` 或 `CANCELLED`；
+ * 不满足条件时无副作用返回 `ok(null)`。
+ */
+export async function tryFulfillDecisionDeterministicallyInTx(
+  c: PoolClient,
+  input: {
+    readonly requestId: string
+    readonly revision: number
+    readonly now: string
+    readonly modelUsed?: boolean
+    readonly rejectedProposal?: TianwenProposal
+  },
+): Promise<Result<DeterministicDecisionFulfillmentResult | null>> {
+  if (timestamp(input.now) === null)
+    return err(makeError('SCHEMA_VIOLATION', '接纳时间不是合法时间'))
+  const lockedReq = await c.query(
+    'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+    [input.requestId, input.revision],
+  )
+  if (lockedReq.rowCount !== 1) return ok(null)
+  const request = await requestBody(c, input.requestId, input.revision)
+  if (
+    request === null ||
+    (request.status !== 'OPEN' && request.status !== 'PROCESSING') ||
+    request.managed_ticket_task_id === undefined
+  ) {
+    return ok(null)
+  }
+  const task = (
+    await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+      request.managed_ticket_task_id,
+    ])
+  ).rows[0]
+  if (
+    task === undefined ||
+    task.status !== 'WAITING_HUMAN' ||
+    task.pending_decision_id !== request.id ||
+    task.pending_decision_revision !== request.revision
+  ) {
+    return ok(null)
+  }
+  await lockDecisionScope(c, request.project_id)
+  const decisions = await decisionsForProject(c, request.project_id)
+  const policies = await currentPolicies(c, request.project_id)
+  const control = await controlForRequest(c, request, policies, input.now)
+  const evidence = await acceptanceEvidenceForRequest(c, request, input.now)
+  const evaluated = evaluateDeterministicDecisionFulfillment({
+    request,
+    resolution_id: randomUUID(),
+    now: input.now,
+    decisions,
+    policies,
+    ...evidence,
+    control,
+  })
+  if (!evaluated.ok) return evaluated
+  if (evaluated.value === null) return ok(null)
+  const resolution = evaluated.value
+
+  const answerOption = request.options.find((option) => option.id === resolution.answer_option_id)
+  if (answerOption === undefined) return ok(null)
+  const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
+  const shouldContinue = optionContinues(answerOption, mustStop)
+  const nextGeneration = Number(task.control_generation) + 1
+
+  const inserted = await c.query<{ id: string }>(
+    `INSERT INTO managed_decision_resolution(
+      id, request_id, request_revision, input_digest, disposition,
+      answer_option_id, answer, rationale, evidence_grade, basis_refs, actor,
+      authority_refs, validity_conditions, memory_epoch, delegation_policy_id,
+      delegation_policy_version, context_digest, resolved_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,
+      $13::jsonb,$14,$15,$16,$17,$18
+    ) ON CONFLICT (request_id, request_revision) DO NOTHING
+    RETURNING id`,
+    [
+      resolution.id,
+      resolution.request_id,
+      resolution.request_revision,
+      resolution.input_digest,
+      resolution.disposition,
+      resolution.answer_option_id ?? null,
+      resolution.answer ?? null,
+      resolution.rationale,
+      resolution.evidence_grade,
+      JSON.stringify(resolution.basis_refs),
+      JSON.stringify(resolution.actor),
+      JSON.stringify(resolution.authority_refs),
+      JSON.stringify(resolution.validity_conditions),
+      resolution.memory_epoch ?? null,
+      resolution.delegation_policy_id ?? null,
+      resolution.delegation_policy_version ?? null,
+      resolution.context_digest,
+      resolution.resolved_at,
+    ],
+  )
+  if (inserted.rowCount !== 1) {
+    return err(makeError('CONFLICT', '同一 request revision 已有其他决议'))
+  }
+  const updated = await c.query(
+    `UPDATE managed_decision_request SET status='RESOLVED', updated_at=$3
+     WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING')`,
+    [request.id, request.revision, input.now],
+  )
+  if (updated.rowCount !== 1) throw new Error('decision request CAS update failed')
+
+  let expandedScopePaths: readonly string[] | null = null
+  if (shouldContinue) {
+    const expanded = await applyApprovedScopeExpansionInTx(
+      c,
+      task,
+      request,
+      answerOption,
+      nextGeneration,
+    )
+    if (!expanded.ok) return expanded
+    expandedScopePaths = expanded.value
+    await maybeExtendHighAutonomyAttemptsInTx(c, task.id, policies, input.now)
+  }
+
+  const taskStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
+  assertManagedTicketStatusTransition(
+    task.status,
+    taskStatus,
+    shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+  )
+  await c.query(
+    `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
+       pending_decision_revision=NULL,control_generation=control_generation+1,
+       lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
+       handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $5::jsonb WHERE id=$1`,
+    [
+      task.id,
+      taskStatus,
+      input.now,
+      shouldContinue ? null : 'STOPPED_BY_DECISION',
+      JSON.stringify({
+        last_decision: {
+          request_id: resolution.request_id,
+          request_revision: resolution.request_revision,
+          resolution_id: resolution.id,
+          digest: resolution.context_digest,
+          control_generation: nextGeneration,
+          ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
+        },
+      }),
+    ],
+  )
+  await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
+    requestId: request.id,
+    requestRevision: request.revision,
+    resolution,
+    taskStatus,
+    deterministicFulfillment: true,
+    modelUsed: input.modelUsed ?? false,
+    modelNecessary: false,
+    ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+    ...(input.rejectedProposal === undefined
+      ? {}
+      : { proposal: input.rejectedProposal, deterministicOverride: true }),
+  })
+  return ok({ request, resolution, taskStatus, expandedScopePaths })
+}
+
+export async function tryFulfillDecisionDeterministically(
+  requestId: string,
+  revision: number,
+  now: string,
+  options?: { readonly modelUsed?: boolean },
+): Promise<Result<DeterministicDecisionFulfillmentResult | null>> {
+  if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '接纳时间不是合法时间'))
+  return asRole('keel_control', (c) =>
+    tryFulfillDecisionDeterministicallyInTx(c, {
+      requestId,
+      revision,
+      now,
+      ...(options?.modelUsed === undefined ? {} : { modelUsed: options.modelUsed }),
+    }),
+  )
+}
+
 export async function supersedeDecisionRequestForReevalInTx(
   c: PoolClient,
   input: {
@@ -1480,6 +1879,7 @@ export async function supersedeDecisionRequestForReevalInTx(
       readonly kind?: DecisionRequest['kind']
       readonly question?: string
       readonly options?: readonly string[]
+      readonly option_specs?: readonly DecisionOptionLike[]
       readonly constraints?: readonly string[]
       readonly impact?: DecisionRequest['impact']
       readonly action_category?: string
@@ -1508,7 +1908,9 @@ export async function supersedeDecisionRequestForReevalInTx(
 
   const nextRevision = current.revision + 1
   const nextOptions =
-    input.overrides?.options !== undefined ? optionList(input.overrides.options) : current.options
+    input.overrides?.options !== undefined
+      ? optionList(input.overrides.options, input.overrides.option_specs)
+      : current.options
   const { expires_at: currentExpiresAt, ...currentWithoutExpiry } = current
   const resolvedExpiresAt =
     input.overrides?.expires_at === null

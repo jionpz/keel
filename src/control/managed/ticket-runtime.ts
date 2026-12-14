@@ -21,7 +21,10 @@ import {
 } from '../../shared/project-verification.js'
 import { getRepoBinding } from './action-store.js'
 import { recoverFailedPrChecks } from './check-rework.js'
-import { recheckTicketDecisionAuthority } from './decision-store.js'
+import {
+  recheckAndReopenInvalidatedStageDecisionsInTx,
+  recheckTicketDecisionAuthority,
+} from './decision-store.js'
 import {
   buildCanonicalExecutionIdentity,
   buildManagedExecutionBinding,
@@ -674,6 +677,23 @@ async function runClaimedManagedTicket(
     policyDigest,
     jstackStateDir: join(dirname(claim.task.worktree_path), '.keel-jstack-state', stageId),
   })
+
+  const preExecRecheck = await withManagedTicketClaim(claim, (c) =>
+    recheckAndReopenInvalidatedStageDecisionsInTx(c, {
+      taskId: claim.task.id,
+      stage,
+      claimToken: claim.token,
+      now: new Date().toISOString(),
+    }),
+  )
+  if (!preExecRecheck.ok) return preExecRecheck
+  if (preExecRecheck.value.invalidated) {
+    return resumeAfterDecision(
+      worker,
+      ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage }),
+      claim.task.id,
+    )
+  }
 
   const context = await asRole('keel_control', (c) =>
     buildTicketContext(

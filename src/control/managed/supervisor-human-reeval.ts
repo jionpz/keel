@@ -32,6 +32,7 @@ import {
   readDecisionResolution,
   supersedeDecisionRequestForReevalInTx,
   supersedeForOwnerEscalationInTx,
+  tryFulfillDecisionDeterministicallyInTx,
 } from './decision-store.js'
 import {
   attributeEscalation,
@@ -189,6 +190,7 @@ export async function prepareCleanOwnerEscalationRequestInTx(
       current: targetReq,
       question: spec.question,
       options: spec.options,
+      optionSpecs: spec.optionSpecs,
       kind: spec.kind,
       actionCategory: spec.actionCategory,
       whyOwnerNeeded: spec.whyOwnerNeeded,
@@ -750,6 +752,7 @@ export async function tryReevaluateWaitingHuman(
       nowIso: now,
       hasHumanConfirmed,
       highAutonomy: ctx.repoBinding?.autonomy_preset === 'high_autonomy',
+      hasDeterministicDecision: ctx.attribution.recommendedExit === 'fulfill_project_decision',
     })
     if (triggerMode === 'none') {
       if (priorReeval !== null) {
@@ -1210,6 +1213,94 @@ export async function tryReevaluateWaitingHuman(
           action: 'non_business_terminate_failed',
           status: 'FAILED',
           detail: reasonDetail,
+        },
+      }
+    }
+
+    if (exit === 'fulfill_project_decision') {
+      await c.query('SAVEPOINT keel_reeval_fulfill_decision')
+      const superseded = await supersedeDecisionRequestForReevalInTx(c, {
+        requestId: request.id,
+        revision: request.revision,
+        now,
+        nextStatus: 'PROCESSING',
+      })
+      if (!superseded.ok) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_reeval_fulfill_decision')
+        return { kind: 'noop' as const }
+      }
+      const nextGen = Number(locked.control_generation) + 1
+      const stamped = mergeSupervisionHandoffJson(locked.handoff, {
+        humanReeval: buildHumanReevalStamp({
+          existing: priorReeval,
+          requestId: superseded.value.id,
+          revision: superseded.value.revision,
+          now,
+          attribution: ctx.attribution.attribution,
+          lastReason: reasonDetail,
+          ownerOnly: false,
+          repoConfigTag: ctx.repoConfigTag,
+          policyEpochTag: ctx.policyEpochTag,
+          factEpochTag: ctx.factEpochTag,
+          sqlEpochTag: candidate.task.reeval_epoch_tag,
+          reevalCount: nextCount,
+        }),
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET pending_decision_revision=$2,
+             handoff=$3::jsonb,
+             updated_at=$4
+         WHERE id=$1`,
+        [locked.id, superseded.value.revision, stamped, now],
+      )
+      const fulfilled = await tryFulfillDecisionDeterministicallyInTx(c, {
+        requestId: superseded.value.id,
+        revision: superseded.value.revision,
+        now,
+        modelUsed: false,
+      })
+      if (!fulfilled.ok || fulfilled.value === null) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_reeval_fulfill_decision')
+        return { kind: 'noop' as const }
+      }
+      await moveWorkflowNodeAndSyncInTx(
+        c,
+        locked.id,
+        fulfilled.value.taskStatus,
+        fulfilled.value.taskStatus === 'CANCELLED' ? 'STOPPED_BY_DECISION' : null,
+        now,
+      )
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+        requestId: request.id,
+        revision: request.revision,
+        attribution: ctx.attribution.attribution,
+        ownerOnly: false,
+        ownerOnlyReason: reasonDetail,
+        evidenceSummary: ctx.attribution.evidenceSummary,
+        recommendedExit: exit,
+        reevalCount: nextCount,
+      })
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationReevaluated', {
+        requestId: superseded.value.id,
+        fromRevision: request.revision,
+        toRevision: superseded.value.revision,
+        exit,
+        toStatus: fulfilled.value.taskStatus,
+        controlGeneration: nextGen,
+        reevalCount: nextCount,
+        deterministicFulfillment: true,
+      })
+      return {
+        kind: 'done' as const,
+        result: {
+          kind: 'deterministic_recovery' as const,
+          taskId: locked.id,
+          requestId: superseded.value.id,
+          revision: superseded.value.revision,
+          action: 'reeval_project_decision_fulfilled',
+          status: fulfilled.value.taskStatus,
+          detail: fulfilled.value.resolution.rationale,
         },
       }
     }

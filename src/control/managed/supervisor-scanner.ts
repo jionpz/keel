@@ -531,11 +531,17 @@ export async function selectAnomalyCandidates(
               (handoff->'supervision'->'human_reeval'->>'request_id') IS DISTINCT FROM pending_decision_id::text
               OR COALESCE((handoff->'supervision'->'human_reeval'->>'reeval_count')::int, 0) < $15::int
               OR (
-                (repo_autonomy_preset = 'high_autonomy' OR COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int)
-                AND (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
+                (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
                 AND (
-                  NULLIF(handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at', '') IS NULL
-                  OR (handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at')::timestamptz <= ref_now - ($17::double precision * interval '1 millisecond')
+                  (latest_active_policy_at IS NOT NULL AND latest_active_policy_at >= active_request_created_at)
+                  OR (latest_active_decision_at IS NOT NULL AND latest_active_decision_at >= active_request_created_at)
+                  OR (
+                    (repo_autonomy_preset = 'high_autonomy' OR COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int)
+                    AND (
+                      NULLIF(handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at', '') IS NULL
+                      OR (handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at')::timestamptz <= ref_now - ($17::double precision * interval '1 millisecond')
+                    )
+                  )
                 )
               )
             )
@@ -548,8 +554,8 @@ export async function selectAnomalyCandidates(
                 (handoff->'supervision'->'human_reeval'->>'request_id') IS DISTINCT FROM pending_decision_id::text
                 AND (
                   repo_autonomy_preset = 'high_autonomy'
-                  OR (latest_active_policy_at IS NOT NULL AND latest_active_policy_at > active_request_created_at)
-                  OR (latest_active_decision_at IS NOT NULL AND latest_active_decision_at > active_request_created_at)
+                  OR (latest_active_policy_at IS NOT NULL AND latest_active_policy_at >= active_request_created_at)
+                  OR (latest_active_decision_at IS NOT NULL AND latest_active_decision_at >= active_request_created_at)
                   OR (
                     active_request_category IN ('merge_pr.redline', 'merge_pr.elevated_review')
                     AND (repo_max_auto_merge_files = 0 OR repo_elevated_review = 'on')
