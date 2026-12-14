@@ -1289,6 +1289,57 @@ describe('serveMain', () => {
     }
   })
 
+  it('启动异步预检期收到 SIGTERM 不丢失信号并立即干净退出', async () => {
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id, provider, remote_url, default_branch,
+           elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
+         ) VALUES ($1, 'github', 'https://github.com/acme/early-sigterm.git', 'main', 'on', '["src/auth/**"]'::jsonb, 'missing-elevated-profile', 1)`,
+        [repoId],
+      ),
+    )
+
+    const signals = new FakeSignals()
+    let emitted = false
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      const text = args.map((a) => String(a)).join(' ')
+      if (!emitted && text.includes('elevated_review_profile_warning')) {
+        emitted = true
+        // 在 runService 注册信号前、closePriorShutdownDowntimeOnStartup 执行前立即同步投递 SIGTERM
+        signals.emit('SIGTERM')
+      }
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    let tickCalled = false
+    const noopComponent: ServiceComponent = {
+      name: 'managed',
+      intervalMs: 50,
+      tick: async () => {
+        tickCalled = true
+        return { worked: false, checkpoint: { phase: 'noop' } }
+      },
+    }
+    const previousExitCode = process.exitCode
+    try {
+      await serveMain(['--no-ingress', '--harness', 'pi', '--heartbeat-ms', '50'], {
+        acquireLock: async (role) => ({ role, release: async () => undefined }),
+        signals,
+        worker: dummyWorker,
+        components: [noopComponent],
+        closePool: async () => undefined,
+      })
+      expect(emitted).toBe(true)
+      expect(tickCalled).toBe(false)
+      expect(process.exitCode).toBe(previousExitCode)
+    } finally {
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+      process.exitCode = previousExitCode
+    }
+  })
+
   it('--workers 与 --ingress-concurrency / --concurrency 参数解析、默认值、环境变量覆盖与边界校验', async () => {
     expect(SERVICE_HELP).toContain('--workers <n>')
     expect(SERVICE_HELP).toContain('--ingress-concurrency <n>')

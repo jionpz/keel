@@ -28,6 +28,7 @@ import {
   upsertServiceObservationSegment,
 } from '../control/service/observation.js'
 import {
+  processSignals,
   runService,
   type ServiceComponent,
   type ServiceLaunchProfile,
@@ -404,6 +405,12 @@ export async function serveMain(
   const locks: ResidentLock[] = []
   const instanceId = randomUUID()
   const stop = createStopToken()
+  const startupSignals = deps.signals ?? processSignals
+  const onStartupSignal = (): void => {
+    stop.request()
+  }
+  startupSignals.on('SIGTERM', onStartupSignal)
+  startupSignals.on('SIGINT', onStartupSignal)
   let lockLost = false
   let lockLossHealth: Promise<boolean> | undefined
   let exitDeadline: NodeJS.Timeout | undefined
@@ -637,6 +644,9 @@ export async function serveMain(
           now: now(),
         }).catch(() => new Set<never>())
       : new Set<never>()
+    startupSignals.off('SIGTERM', onStartupSignal)
+    startupSignals.off('SIGINT', onStartupSignal)
+    if (stop.requested) return
     await runService({
       components,
       instanceId,
@@ -682,6 +692,8 @@ export async function serveMain(
     console.error(`serve: ${detail}`)
     process.exitCode = 1
   } finally {
+    startupSignals.off('SIGTERM', onStartupSignal)
+    startupSignals.off('SIGINT', onStartupSignal)
     const drainUpgradeId = drainUpgradeIdPromise === null ? null : await drainUpgradeIdPromise
     for (const lock of locks.reverse()) await lock.release().catch(() => undefined)
     if (

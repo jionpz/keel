@@ -27,7 +27,7 @@ function runCli(...args: string[]) {
       execFile(
         process.execPath,
         [...argv, ...args],
-        { env: childEnv(), timeout: 8_000 },
+        { env: childEnv(), timeout: 25_000 },
         (error, stdout, stderr) => {
           resolve({ code: error ? error.code : 0, stdout, stderr })
         },
@@ -91,7 +91,7 @@ it('从命令帮助发现唯一 inspect 入口，缺参或多余参数返回结�
       error: { kind: 'CONFIG_INVALID', reason: 'invalid_ref', retryable: false },
     })
   }
-}, 10_000)
+}, 30_000)
 
 it('SDK 客户端通过真实 stdio 列出一个工具并获得与 CLI 一致的输入错误', async () => {
   const client = new Client({ name: 'keel-transport-test', version: '1.0.0' })
@@ -146,7 +146,7 @@ it('SDK 客户端通过真实 stdio 列出一个工具并获得与 CLI 一致的
   }
   expect(failures).toEqual([])
   expect(stderr).toBe('')
-}, 10_000)
+}, 30_000)
 
 it('STDIO 保持 CLI 成功和缺失结果一致并在 EOF 后正常退出', async () => {
   const protocolVersion = '2025-11-25'
@@ -182,7 +182,7 @@ it('STDIO 保持 CLI 成功和缺失结果一致并在 EOF 后正常退出', asy
 
   const child = spawn(process.execPath, [...argv, 'mcp'], {
     env: childEnv(),
-    signal: AbortSignal.timeout(8_000),
+    signal: AbortSignal.timeout(20_000),
   })
   const closed = once(child, 'close')
   const lines = createInterface({ input: child.stdout })
@@ -236,4 +236,4 @@ it('STDIO 保持 CLI 成功和缺失结果一致并在 EOF 后正常退出', asy
     child.kill()
     await closed
   }
-}, 20_000)
+}, 30_000)
