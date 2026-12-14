@@ -5,11 +5,14 @@ import type { ProjectDecision } from '../../generated/managed.js'
 import {
   answerManagedTicketDecision,
   openDecisionRequestForTicket,
+  recordDelegationPolicy,
   recordProjectDecision,
   revokeProjectDecision,
+  tryFulfillDecisionDeterministically,
 } from './decision-store.js'
 import {
   promoteHumanAnswerToProjectRule,
+  queryProjectDecisionDetails,
   retrieveActiveProjectDecisions,
 } from './project-decision-query.js'
 
@@ -321,5 +324,380 @@ describe('project-decision-query', () => {
       expect.arrayContaining([exactMatch.id, conflicting.id]),
     )
     expect(conflictTight.value.escalation_reason).not.toBeNull()
+  })
+
+  it('#558：仅本次与同范围沿用（正向/排除）、原话回查、引用追踪、替代撤销、权限与幂等恢复', async () => {
+    const { repoId, taskId } = await seedRepoAndTicket()
+    const task2Id = randomUUID()
+    const task3Id = randomUUID()
+    const digest = 'a'.repeat(64)
+    await asOwner(async (c) => {
+      for (const [tid, label] of [
+        [task2Id, 't-2'],
+        [task3Id, 't-3'],
+      ] as const) {
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+            id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+            worktree_path,current_stage,status
+          ) VALUES($1,$2,$3,$4,$4,$5,'/tmp/wt','execute','WAITING_HUMAN')`,
+          [tid, repoId, digest, label, 'b'.repeat(40)],
+        )
+      }
+    })
+    await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'allow-export-558',
+      version: 1,
+      project_id: repoId,
+      approved_by_owner: 'owner',
+      approved_at: PAST,
+      valid_from: PAST,
+      created_at: PAST,
+      rules: [
+        {
+          id: 'r-export-pref',
+          decision_kinds: ['preference'],
+          actions: ['write_file'],
+          resource_selectors: ['*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'option-2',
+        },
+      ],
+    })
+
+    // 1. 仅本次回答后，另一张同类单看不到新项目规则
+    const req1 = await openDecisionRequestForTicket(
+      {
+        task_id: taskId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'export.style.once',
+        kind: 'preference',
+        question: '导出编码选 UTF-8 还是 GBK？',
+        options: ['UTF-8', 'GBK'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['exports/report.csv'],
+        },
+        workflow_digest: 'd'.repeat(64),
+      },
+      PAST,
+    )
+    expect(req1.ok).toBe(true)
+    if (!req1.ok) return
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1',
+        [taskId, req1.value.id],
+      ),
+    )
+    const onceAns = await answerManagedTicketDecision(req1.value.id, 1, 'option-1', NOW, {
+      answerScope: 'this_time_only',
+      clientRequestId: 'cli-once-1',
+    })
+    expect(onceAns.ok).toBe(true)
+    if (!onceAns.ok) return
+    expect(onceAns.value.appliedScope).toBe('this_time_only')
+    expect(onceAns.value.promotionStatus).toBe('not_requested')
+    const afterOnceDetails = await queryProjectDecisionDetails(repoId, {
+      includeInactive: true,
+      now: NOW,
+    })
+    expect(afterOnceDetails.ok && afterOnceDetails.value).toHaveLength(0)
+
+    // 2. 同范围以后沿用 + 否定排除：“本项目导出一律不用旧格式 CSV”，附幂等重放与并发冲突控制
+    const req2 = await openDecisionRequestForTicket(
+      {
+        task_id: task2Id,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'export.format.pref',
+        kind: 'preference',
+        question: '导出文件采用哪种格式？',
+        options: ['旧格式 CSV', '新格式 Parquet', '新格式 Arrow'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['exports/monthly.parquet'],
+        },
+        workflow_digest: 'e'.repeat(64),
+      },
+      PAST,
+    )
+    expect(req2.ok).toBe(true)
+    if (!req2.ok) return
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1',
+        [task2Id, req2.value.id],
+      ),
+    )
+
+    // 旧修订版本与非法操作者不能提升
+    const staleAns = await answerManagedTicketDecision(req2.value.id, 99, 'option-2', NOW, {
+      answerScope: 'promote_same_scope',
+    })
+    expect(staleAns.ok).toBe(false)
+    const nonHumanPromote = await promoteHumanAnswerToProjectRule({
+      request_id: req2.value.id,
+      revision: 1,
+      decision_key: 'export.format.pref',
+      actor: 'tianwen',
+      now: NOW,
+    })
+    expect(nonHumanPromote.ok).toBe(false)
+
+    // 以排除极性答复并提升（排除了 option-1 旧格式 CSV，本次仍执行 option-2 新格式 Parquet）
+    const promoteExclude = await answerManagedTicketDecision(req2.value.id, 1, 'option-2', NOW, {
+      answerScope: 'promote_same_scope',
+      rulePolarity: 'exclude',
+      excludedOptionId: 'option-1',
+      statement: '本项目导出一律不用旧格式 CSV',
+      actor: 'project-owner',
+      clientRequestId: 'cli-promote-2',
+    })
+    expect(promoteExclude.ok).toBe(true)
+    if (!promoteExclude.ok) return
+    expect(promoteExclude.value.promotionStatus).toBe('promoted')
+    const promotedDecisionId = promoteExclude.value.promotedDecision?.id ?? ''
+    expect(promotedDecisionId).not.toBe('')
+    expect(promoteExclude.value.promotedDecision?.scope.polarity).toBe('exclude')
+    expect(promoteExclude.value.promotedDecision?.selected_option_id).toBe('option-1')
+
+    // 同一 clientRequestId 重试：幂等返回同结果不报错；不同客户端或裸重放报 CONFLICT
+    const idempotentReplay = await answerManagedTicketDecision(req2.value.id, 1, 'option-2', NOW, {
+      answerScope: 'promote_same_scope',
+      rulePolarity: 'exclude',
+      excludedOptionId: 'option-1',
+      clientRequestId: 'cli-promote-2',
+    })
+    expect(idempotentReplay.ok).toBe(true)
+    if (idempotentReplay.ok) {
+      expect(idempotentReplay.value.idempotentReplay).toBe(true)
+      expect(idempotentReplay.value.promotedDecision?.id).toBe(promotedDecisionId)
+    }
+    const bareReplay = await answerManagedTicketDecision(req2.value.id, 1, 'option-2', NOW)
+    expect(bareReplay.ok).toBe(false)
+    if (!bareReplay.ok) expect(bareReplay.error.kind).toBe('CONFLICT')
+
+    // 3. 另一张二选一同类请求：自动引用该 exclude 规则并把唯一存活业务项兑现
+    const req3 = await openDecisionRequestForTicket(
+      {
+        task_id: task3Id,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'export.format.pref',
+        kind: 'preference',
+        question: '第二张单选择导出格式？',
+        options: ['旧格式 CSV', '新格式 Parquet'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['exports/monthly.parquet'],
+        },
+        workflow_digest: 'f'.repeat(64),
+        initial_status: 'PROCESSING',
+      },
+      NOW,
+    )
+    expect(req3.ok).toBe(true)
+    if (!req3.ok) return
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1',
+        [task3Id, req3.value.id],
+      ),
+    )
+    const fulfilled3 = await tryFulfillDecisionDeterministically(req3.value.id, 1, NOW)
+    expect(fulfilled3.ok).toBe(true)
+    expect(fulfilled3.ok && fulfilled3.value).not.toBeNull()
+    if (!fulfilled3.ok || fulfilled3.value === null) return
+    expect(fulfilled3.value.resolution.answer_option_id).toBe('option-2')
+
+    // 从台账详情接口回查原话、排除项、来源与引用该决定的后续处置
+    const detailsBeforeRevoke = await queryProjectDecisionDetails(repoId, { now: NOW })
+    expect(detailsBeforeRevoke.ok).toBe(true)
+    if (!detailsBeforeRevoke.ok) return
+    const excludeDetail = detailsBeforeRevoke.value.find(
+      (d) => d.decision.id === promotedDecisionId,
+    )
+    expect(excludeDetail?.status).toBe('active')
+    expect(excludeDetail?.polarity).toBe('exclude')
+    expect(excludeDetail?.target_option_text).toBe('旧格式 CSV')
+    expect(excludeDetail?.decision.statement).toBe('本项目导出一律不用旧格式 CSV')
+    expect(excludeDetail?.source_trace.question).toBe('导出文件采用哪种格式？')
+    expect(excludeDetail?.citing_resolutions.some((c) => c.request_id === req3.value.id)).toBe(true)
+
+    // 4. 替代规则与撤销后可继续读历史，活跃检索不再命中，且 retryScopePromotion 可恢复 partial_failed
+    const supersedeReq = await openDecisionRequestForTicket(
+      {
+        task_id: task3Id,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 2,
+        decision_key: 'export.format.pref',
+        kind: 'preference',
+        question: '确认新版默认格式？',
+        options: ['旧格式 CSV', '新格式 Parquet'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['exports/monthly.parquet'],
+        },
+        workflow_digest: '1'.repeat(64),
+      },
+      NOW,
+    )
+    expect(supersedeReq.ok).toBe(true)
+    if (!supersedeReq.ok) return
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1, status=$3 WHERE id=$1',
+        [task3Id, supersedeReq.value.id, 'WAITING_HUMAN'],
+      ),
+    )
+    // 非人工 actor（如 tianwen）前置即拒绝，且不得把请求状态改写为 RESOLVED
+    const nonHumanAttempt = await answerManagedTicketDecision(
+      supersedeReq.value.id,
+      1,
+      'option-2',
+      NOW,
+      {
+        answerScope: 'promote_same_scope',
+        actor: 'tianwen',
+      },
+    )
+    expect(nonHumanAttempt.ok).toBe(false)
+    if (!nonHumanAttempt.ok) expect(nonHumanAttempt.error.kind).toBe('PERMISSION_DENIED')
+    const reqStatusAfterDeny = await asOwner((c) =>
+      c.query<{ status: string }>(
+        'SELECT status FROM managed_decision_request WHERE id=$1 AND revision=1',
+        [supersedeReq.value.id],
+      ),
+    )
+    expect(reqStatusAfterDeny.rows[0]?.status).toBe('WAITING_HUMAN')
+
+    // 先仅答复本次（不提升），再通过 retryScopePromotion 从已有 human_confirmed 决议补建并替代旧决定，同时检验跨环境扩权被拒绝
+    const plainAns = await answerManagedTicketDecision(supersedeReq.value.id, 1, 'option-2', NOW, {
+      answerScope: 'this_time_only',
+    })
+    expect(plainAns.ok).toBe(true)
+    const retryPromote = await answerManagedTicketDecision(
+      supersedeReq.value.id,
+      1,
+      'option-2',
+      NOW,
+      {
+        answerScope: 'promote_same_scope',
+        supersedesDecisionId: promotedDecisionId,
+        statement: '统一改为新格式 Parquet',
+        actor: 'project-owner',
+        retryScopePromotion: true,
+      },
+    )
+    expect(retryPromote.ok).toBe(true)
+    if (!retryPromote.ok) return
+    expect(retryPromote.value.promotionStatus).toBe('promoted')
+    const newId = retryPromote.value.promotedDecision?.id ?? ''
+    expect(newId).not.toBe('')
+
+    // 禁止跨环境扩权
+    const widenAttempt = await promoteHumanAnswerToProjectRule({
+      request_id: supersedeReq.value.id,
+      revision: 1,
+      decision_key: 'export.format.other',
+      actor: 'project-owner',
+      now: NOW,
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['write_file'],
+        resource_selectors: ['exports/monthly.parquet'],
+        environments: ['production'],
+        reversibilities: ['reversible'],
+      },
+    })
+    expect(widenAttempt.ok).toBe(false)
+
+    expect((await revokeProjectDecision(newId, 'project-owner', '切回人工确认', NOW)).ok).toBe(true)
+    const afterRevoke = await queryProjectDecisionDetails(repoId, {
+      includeInactive: true,
+      now: NOW,
+    })
+    expect(afterRevoke.ok).toBe(true)
+    if (!afterRevoke.ok) return
+    expect(afterRevoke.value.find((d) => d.decision.id === promotedDecisionId)?.status).toBe(
+      'superseded',
+    )
+    const revokedRec = afterRevoke.value.find((d) => d.decision.id === newId)
+    expect(revokedRec?.status).toBe('revoked')
+    expect(revokedRec?.change_history.some((ch) => ch.change_type === 'revoked')).toBe(true)
+
+    const activeAfterRevoke = await queryProjectDecisionDetails(repoId, {
+      includeInactive: false,
+      now: NOW,
+    })
+    expect(activeAfterRevoke.ok && activeAfterRevoke.value).toHaveLength(0)
+
+    // approval / stop_and_wait / 受保护路径提升直接拒绝
+    const approvalReq = await openDecisionRequestForTicket(
+      {
+        task_id: taskId,
+        repo_id: repoId,
+        stage: 'land',
+        attempt: 1,
+        decision_key: 'merge.confirm',
+        kind: 'approval',
+        question: '确认合入 .github/workflows/ci.yml 吗？',
+        options: ['批准合入', '停止并等待人工处理'],
+        action_category: 'deploy_release',
+        impact: {
+          environment: 'production',
+          reversibility: 'irreversible',
+          affected_resources: ['.github/workflows/ci.yml'],
+        },
+        workflow_digest: '2'.repeat(64),
+      },
+      NOW,
+    )
+    expect(approvalReq.ok).toBe(true)
+    if (!approvalReq.ok) return
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1, status=$3 WHERE id=$1',
+        [taskId, approvalReq.value.id, 'WAITING_HUMAN'],
+      ),
+    )
+    const blockedPromote = await answerManagedTicketDecision(
+      approvalReq.value.id,
+      1,
+      'option-1',
+      NOW,
+      {
+        answerScope: 'promote_same_scope',
+        actor: 'project-owner',
+      },
+    )
+    expect(blockedPromote.ok).toBe(false)
+    if (!blockedPromote.ok) expect(blockedPromote.error.kind).toBe('PERMISSION_DENIED')
   })
 })

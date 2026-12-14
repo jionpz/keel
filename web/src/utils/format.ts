@@ -58,6 +58,30 @@ export function repoBrowserUrl(
   return null
 }
 
+/** 由仓库远端 URL 与 `owner/repo#N` 推导原 GitHub Issue 浏览器链接，供工作台与分诊台一键返回原单。 */
+export function deriveExternalIssueUrl(
+  repoUrl: string | null | undefined,
+  externalIssue: string | null | undefined,
+  provider?: string | null,
+): string | null {
+  const trimmed = externalIssue?.trim() ?? ''
+  const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/.exec(trimmed)
+  if (!match) return null
+  const extOwner = match[1]
+  const extRepo = match[2]
+  const num = match[3]
+  const baseRepo = repoBrowserUrl(repoUrl, provider ?? 'github')
+  if (baseRepo) {
+    try {
+      const origin = new URL(baseRepo).origin
+      return `${origin}/${extOwner}/${extRepo}/issues/${num}`
+    } catch {
+      // 回退默认拼接
+    }
+  }
+  return `https://github.com/${extOwner}/${extRepo}/issues/${num}`
+}
+
 export function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—'
   const ms = Date.parse(iso)

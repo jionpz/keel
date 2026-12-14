@@ -21,6 +21,7 @@ import {
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import {
@@ -28,6 +29,7 @@ import {
   overrideManagedTicketDecision,
   recordDelegationPolicy,
   recordProjectDecision,
+  revokeProjectDecision,
 } from './decision-store.js'
 import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra-backoff.js'
 import { promoteHumanAnswerToProjectRule } from './project-decision-query.js'
@@ -7378,7 +7380,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
         },
       }),
     }
-    let sawExecRequested = true
+    const sawExecRequested = true
     const tickDel = await tickManagedTicket(wDelegated, sDelegated.taskId)
     expect(tickDel.ok && tickDel.value?.status).toBe('READY')
     const delReport = await evaluateAutonomyProductionReadiness({
@@ -7391,5 +7393,409 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(delReport.human_requests).toHaveLength(0)
     expect(delReport.cohorts.all_tasks.human_requests_opened).toBe(0)
     expect(delReport.cohorts.all_tasks.human_actions_completed).toBe(0)
+  })
+
+  it('#550 联合多票回放：仅本次不继承、同范围提升零干预续跑 A/B 且不越权 C、撤销后 D 失效与台账报表对账', async () => {
+    const pkgBranch = fixtureTicketPackage({
+      completionTarget: 'branch_ready',
+      ticketId: 'T-550-CTRL-A',
+    })
+
+    // 对照组：同一项目工单 A0、B0 等待相同偏好；A0 选 this_time_only，仅 A0 恢复 READY，B0 保持 WAITING_HUMAN
+    const ctrlSeed = await seed({ ticketPackage: pkgBranch })
+    const cloneIsolated = async (
+      src: string,
+      baseDir: string,
+      name: string,
+      ticketId: string,
+    ): Promise<{ wt: string; pkg: string }> => {
+      const wtDir = join(baseDir, `wt-${name}`)
+      await run('git', ['clone', '--no-hardlinks', src, wtDir])
+      await git(wtDir, 'config', 'user.name', 'Keel Test')
+      await git(wtDir, 'config', 'user.email', 'keel@example.test')
+      await git(wtDir, 'checkout', '-b', `ai/${name}`)
+      const pkg = join(baseDir, `pkg-${name}.json`)
+      await writeFile(
+        pkg,
+        JSON.stringify(fixtureTicketPackage({ completionTarget: 'branch_ready', ticketId })),
+      )
+      return { wt: wtDir, pkg }
+    }
+    const ctrlSibB = await cloneIsolated(ctrlSeed.root, ctrlSeed.base, 'ctrl-b', 'T-550-CTRL-B')
+    const ctrlBCreated = await createManagedTicketTask(ctrlSeed.repoId, ctrlSibB.pkg, ctrlSibB.wt)
+    expect(ctrlBCreated.ok).toBe(true)
+    if (!ctrlBCreated.ok) return
+    const taskA0 = ctrlSeed.taskId
+    const taskB0 = ctrlBCreated.value
+    const ctrlWorker = workerWith(async () => ({
+      schema_version: '1.0',
+      stage: 'execute',
+      status: 'blocked',
+      summary: '等待导出编码偏好',
+      decision: {
+        decision_key: 'ctrl.export.encoding',
+        kind: 'preference',
+        question: '对照组：导出使用 UTF-8 还是 GBK？',
+        options: ['UTF-8', 'GBK'],
+        action_category: 'ticket_stage',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['docs/ctrl.md'],
+        },
+      },
+    }))
+    await tickManagedTicket(ctrlWorker, taskA0)
+    await tickManagedTicket(ctrlWorker, taskB0)
+    const a0Before = await getManagedTicket(taskA0)
+    const b0Before = await getManagedTicket(taskB0)
+    expect(a0Before.ok && a0Before.value.status).toBe('WAITING_HUMAN')
+    expect(b0Before.ok && b0Before.value.status).toBe('WAITING_HUMAN')
+    const a0ReqId = a0Before.ok ? (a0Before.value.pending_decision_id ?? '') : ''
+    expect(a0ReqId).not.toBe('')
+
+    const ctrlAns = await answerManagedTicketDecision(
+      a0ReqId,
+      1,
+      'option-1',
+      new Date().toISOString(),
+      { answerScope: 'this_time_only', clientRequestId: 'ctrl-once-a0' },
+    )
+    expect(ctrlAns.ok).toBe(true)
+    if (ctrlAns.ok) {
+      expect(ctrlAns.value.appliedScope).toBe('this_time_only')
+      expect(ctrlAns.value.autoResumedSiblingTaskIds ?? []).toHaveLength(0)
+    }
+    const a0After = await getManagedTicket(taskA0)
+    const b0After = await getManagedTicket(taskB0)
+    expect(a0After.ok && a0After.value.status).toBe('READY')
+    expect(b0After.ok && b0After.value.status).toBe('WAITING_HUMAN')
+
+    // 提升组：同一项目下配置有效委托策略；A/B 等待相同偏好（且 A 已耗尽尝试次数 attempts === max_attempts 并带有 last_error），
+    // C 等待独立 approval 审批；另有 workflow + waiting_human writeback 校验撤销与回写取消
+    const seedMain = await seed({
+      files: { 'docs/spec.md': 'init\n' },
+      ticketPackage: fixtureTicketPackage({
+        completionTarget: 'branch_ready',
+        ticketId: 'T-550-A',
+      }),
+    })
+    const [sibB, sibC, sibD] = await Promise.all([
+      cloneIsolated(seedMain.root, seedMain.base, 'b', 'T-550-B'),
+      cloneIsolated(seedMain.root, seedMain.base, 'c', 'T-550-C'),
+      cloneIsolated(seedMain.root, seedMain.base, 'd', 'T-550-D'),
+    ])
+    const wtB = sibB.wt
+    const wtD = sibD.wt
+    const createdB = await createManagedTicketTask(seedMain.repoId, sibB.pkg, sibB.wt)
+    const createdC = await createManagedTicketTask(seedMain.repoId, sibC.pkg, sibC.wt)
+    expect(createdB.ok && createdC.ok).toBe(true)
+    if (!createdB.ok || !createdC.ok) return
+    const taskA = seedMain.taskId
+    const taskB = createdB.value
+    const taskC = createdC.value
+
+    await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'allow-pref-550-replay',
+      version: 1,
+      project_id: seedMain.repoId,
+      approved_by_owner: 'owner',
+      approved_at: new Date(Date.now() - 60_000).toISOString(),
+      valid_from: new Date(Date.now() - 60_000).toISOString(),
+      created_at: new Date().toISOString(),
+      rules: [
+        {
+          id: 'r-pref-550',
+          decision_kinds: ['preference'],
+          actions: ['ticket_stage'],
+          resource_selectors: ['*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'option-1',
+        },
+      ],
+    })
+
+    const askPrefWorker = workerWith(async () => ({
+      schema_version: '1.0',
+      stage: 'execute',
+      status: 'blocked',
+      summary: '确认文档语言偏好',
+      decision: {
+        decision_key: 'doc.lang.joint.550',
+        kind: 'preference',
+        question: '提升组：文档使用中文还是英文？',
+        options: ['中文', '英文'],
+        action_category: 'ticket_stage',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['docs/spec.md'],
+        },
+      },
+    }))
+    const askApprovalWorker = workerWith(async () => ({
+      schema_version: '1.0',
+      stage: 'execute',
+      status: 'blocked',
+      summary: '等待高危发布审批',
+      decision: {
+        decision_key: 'prod.deploy.approval.550',
+        kind: 'approval',
+        question: '独立审批：是否授权本票发布？',
+        options: ['批准发布', '暂缓'],
+        action_category: 'ticket_stage',
+        impact: {
+          environment: 'production',
+          reversibility: 'irreversible',
+          affected_resources: ['deploy/prod.yaml'],
+        },
+      },
+    }))
+
+    await tickManagedTicket(askPrefWorker, taskA)
+    await tickManagedTicket(askPrefWorker, taskB)
+    await tickManagedTicket(askApprovalWorker, taskC)
+
+    // 故意把工单 A 设置为 attempts === max_attempts 且带 last_error，验证无需人工 retry/发“继续”即可自动恢复运行
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET attempts=max_attempts, last_error='NEED_OWNER_DECISION'
+         WHERE id=$1`,
+        [taskA],
+      ),
+    )
+
+    // 同时给 A 与独立审批节点 C 挂接同一工作流（WAITING_HUMAN），并挂载未发出的规范化 waiting_human 回写记录，
+    // 验证答复 A 并自动兑现 B 后：工作流恢复 READY（不因 C 仍等独立审批而被饿死），且 drainIssueWriteback 抑制已解决请求的外推。
+    const wfId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(`UPDATE repo SET issue_writeback='comment' WHERE id=$1`, [seedMain.repoId])
+      const pkgDigestRow = (
+        await c.query<{ package_digest: string }>(
+          'SELECT package_digest FROM managed_ticket_task WHERE id=$1',
+          [taskA],
+        )
+      ).rows[0]
+      await c.query(
+        `INSERT INTO managed_workflow(
+          id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+          request,scope_paths,completion_target,status,current_graph_version
+        ) VALUES($1,$2,$3,$3,'abcdef1',$4,'joint-550','["docs"]','branch_ready','WAITING_HUMAN',1)`,
+        [wfId, seedMain.repoId, pkgDigestRow?.package_digest ?? 'a'.repeat(64), seedMain.base],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
+         VALUES($1,1,$2,'{}')`,
+        [wfId, pkgDigestRow?.package_digest ?? 'a'.repeat(64)],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(id,workflow_id,graph_version,node_key,ticket_task_id,ticket_id,ticket_title,ticket_size,depends_on,scope_paths,acceptance,status)
+         VALUES($1,$2,1,'n-a',$3,'T-550-A','Ticket A','S','[]','["docs"]','["通过"]','WAITING_HUMAN'),
+               ($4,$2,1,'n-c',$5,'T-550-C','Ticket C Approval','S','[]','["deploy"]','["通过"]','WAITING_HUMAN')`,
+        [randomUUID(), wfId, taskA, randomUUID(), taskC],
+      )
+    })
+
+    const aWait = await getManagedTicket(taskA)
+    const bWait = await getManagedTicket(taskB)
+    const cWait = await getManagedTicket(taskC)
+    expect(aWait.ok && aWait.value.status).toBe('WAITING_HUMAN')
+    expect(bWait.ok && bWait.value.status).toBe('WAITING_HUMAN')
+    expect(cWait.ok && cWait.value.status).toBe('WAITING_HUMAN')
+    const reqAId = aWait.ok ? (aWait.value.pending_decision_id ?? '') : ''
+    expect(reqAId).not.toBe('')
+
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO issue_delivery(managed_workflow_id,repo_id,remote_url,issue_number,target_kind,event_name,dedupe_key,body)
+         VALUES($1,$2,'https://github.com/acme/joint.git',550,'issue','waiting_human',$3,'waiting')`,
+        [
+          wfId,
+          seedMain.repoId,
+          `managed-issue:${wfId}:waiting_human:${reqAId}:m-deadbeef:acme/joint#550`,
+        ],
+      ),
+    )
+
+    const sinceIso = new Date(Date.now() - 600_000).toISOString()
+    const ansAtIso = new Date().toISOString()
+    const promoteAns = await answerManagedTicketDecision(reqAId, 1, 'option-1', ansAtIso, {
+      answerScope: 'promote_same_scope',
+      rulePolarity: 'select',
+      statement: '项目文档统一使用中文',
+      actor: 'owner',
+      clientRequestId: 'promote-a-550',
+    })
+    expect(promoteAns.ok).toBe(true)
+    if (!promoteAns.ok) return
+    expect(promoteAns.value.taskStatus).toBe('READY')
+    expect(promoteAns.value.promotionStatus).toBe('promoted')
+    expect(promoteAns.value.autoResumedSiblingTaskIds).toContain(taskB)
+    expect(promoteAns.value.autoResumedSiblingTaskIds).not.toContain(taskC)
+    const promotedDecisionId = promoteAns.value.promotedDecision?.id ?? ''
+    expect(promotedDecisionId).not.toBe('')
+
+    // 验证 A 已自动配额扩容并清空 last_error，B 自动恢复 READY，C 仍保留独立审批 WAITING_HUMAN，
+    // 父工作流恢复 READY（不被 C 饿死），且 drainIssueWriteback 抑制已解决的 waiting_human 通知。
+    const createCommentSpy = vi.fn()
+    const suppressedCount = await drainIssueWriteback(
+      {
+        createIssueComment: async (remoteUrl, _number, body) => {
+          createCommentSpy({ remoteUrl, body })
+          return ok({
+            id: 1,
+            url: 'https://example.test/c/1',
+            body,
+            author: 'bot',
+            createdAt: ansAtIso,
+          })
+        },
+        closeIssue: async () => ok(undefined),
+        listIssueComments: async () => ok({ comments: [], truncated: false }),
+        issueActor: async () => ok('bot'),
+      },
+      ansAtIso,
+      { workflowId: wfId, limit: 10 },
+    )
+    expect(suppressedCount).toBe(0)
+    expect(createCommentSpy).not.toHaveBeenCalled()
+    const suppressedEv = await asOwner((c) =>
+      c.query<{ payload: { suppressed_already_resolved?: boolean } }>(
+        `SELECT payload FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
+         ORDER BY seq DESC LIMIT 1`,
+        [wfId],
+      ),
+    )
+    expect(suppressedEv.rows[0]?.payload?.suppressed_already_resolved).toBe(true)
+
+    const aResumed = await getManagedTicket(taskA)
+    const bResumed = await getManagedTicket(taskB)
+    const cStillWaiting = await getManagedTicket(taskC)
+    expect(aResumed.ok && aResumed.value.status).toBe('READY')
+    expect(aResumed.ok && aResumed.value.last_error).toBeNull()
+    expect(aResumed.ok && Number(aResumed.value.max_attempts)).toBeGreaterThan(
+      aResumed.ok ? Number(aResumed.value.attempts) : 0,
+    )
+    expect(bResumed.ok && bResumed.value.status).toBe('READY')
+    expect(cStillWaiting.ok && cStillWaiting.value.status).toBe('WAITING_HUMAN')
+
+    const wfSynced = await asOwner((c) =>
+      c.query<{ node_key: string; wf_status: string; node_status: string }>(
+        `SELECT n.node_key, w.status AS wf_status, n.status AS node_status
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id
+         WHERE n.workflow_id = $1`,
+        [wfId],
+      ),
+    )
+    expect(wfSynced.rows.find((r) => r.node_key === 'n-a')?.node_status).toBe('READY')
+    expect(wfSynced.rows.find((r) => r.node_key === 'n-c')?.node_status).toBe('WAITING_HUMAN')
+    expect(wfSynced.rows[0]?.wf_status).toBe('READY')
+
+    // 驱动 A 与 B 续跑至 DONE 并核对真实工作树交付物（无需人工 retry）
+    const finishWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const commit = await commitFile(input.workspace_path, 'docs/delivered.txt', '中文交付物\n')
+        return success('execute', { commit, worktree_head: commit })
+      }
+      const current = await head(input.workspace_path)
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: current,
+          checks: [
+            {
+              command: 'test -f docs/delivered.txt',
+              exit_code: 0,
+              passed: true,
+              output_digest: sha256Text('ok'),
+              output_excerpt: 'ok',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return success('review', {
+          review: {
+            reviewed_commit: current,
+            diff_digest: digest.value,
+            findings: [],
+          },
+        })
+      }
+      const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+      return success('land', {
+        land: {
+          branch,
+          commit: current,
+          action_intent: {
+            kind: 'push_and_pr',
+            remote: 'origin',
+            pr_title: 'joint-550',
+            pr_body: 'joint-550 body',
+          },
+        },
+      })
+    })
+    for (const tid of [taskA, taskB]) {
+      for (let step = 0; step < 5; step++) {
+        const tk = await tickManagedTicket(finishWorker, tid)
+        expect(tk.ok).toBe(true)
+      }
+      const done = await getManagedTicket(tid)
+      expect(
+        done.ok
+          ? `${done.value.status}|${done.value.current_stage}|${done.value.last_error}`
+          : done.error,
+      ).toMatch(/^DONE\|/)
+    }
+    expect(await readFile(join(seedMain.root, 'docs/delivered.txt'), 'utf8')).toContain(
+      '中文交付物',
+    )
+    expect(await readFile(join(wtB, 'docs/delivered.txt'), 'utf8')).toContain('中文交付物')
+
+    // 撤销项目决定后，新工单 D 遇到同一偏好必须重新进入 WAITING_HUMAN
+    const revRes = await revokeProjectDecision(
+      promotedDecisionId,
+      'owner',
+      '取消默认语言限制',
+      new Date().toISOString(),
+    )
+    expect(revRes.ok).toBe(true)
+    const createdD = await createManagedTicketTask(seedMain.repoId, sibD.pkg, wtD)
+    expect(createdD.ok).toBe(true)
+    if (!createdD.ok) return
+    await tickManagedTicket(askPrefWorker, createdD.value)
+    const dWait = await getManagedTicket(createdD.value)
+    expect(dWait.ok && dWait.value.status).toBe('WAITING_HUMAN')
+
+    // 核对生产就绪台账报表：全程 1 次人工动作完成 A 的答复，A/B 计入 delivered_with_human（B 引用 E3 且受人类发起影响或统计可对账），C/D 保留待决请求
+    const evalAt48h = new Date(Date.now() + 48 * 3_600_000).toISOString()
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: seedMain.repoId,
+      since: sinceIso,
+      until: evalAt48h,
+      now: () => evalAt48h,
+    })
+    expect(report.cohorts.all_tasks.matured_tasks).toBe(4)
+    expect(report.cohorts.all_tasks.delivered_with_human).toBe(2)
+    expect(report.cohorts.all_tasks.human_actions_completed).toBe(1)
+    expect(report.cohorts.all_tasks.total_tasks).toBe(4)
+    expect(report.human_requests.filter((r) => r.status === 'WAITING_HUMAN')).toHaveLength(2)
   })
 })

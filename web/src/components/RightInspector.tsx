@@ -25,6 +25,7 @@ import {
 import {
   Alert,
   Button,
+  Card,
   Checkbox,
   Collapse,
   Descriptions,
@@ -33,6 +34,7 @@ import {
   Popconfirm,
   Radio,
   Segmented,
+  Select,
   Space,
   Tag,
   Tooltip,
@@ -50,6 +52,7 @@ import {
   useDecisionSubmission,
 } from '../utils/decisionGate.js'
 import type {
+  ActiveDecisionGate,
   NextStepInlineAction,
   PrGovernanceModel,
   RedlineEvidenceModel,
@@ -58,14 +61,30 @@ import type {
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
 import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
 
+export interface PartialPromotionState {
+  readonly itemId: string
+  readonly gateSnapshot: ActiveDecisionGate
+  readonly optionId: string
+  readonly statement?: string
+  readonly polarity: 'select' | 'exclude'
+  readonly excludedOptionId: string
+  readonly error: string
+  readonly recoveryCommand?: string
+}
+
 interface RightInspectorProps {
   readonly itemId: string
   readonly model: WorkspaceDetailModel
+  readonly repoId?: string | null
   readonly remainingNeedsCount?: number
+  readonly partialPromote?: PartialPromotionState | null | undefined
+  readonly onPartialPromoteChange?: (next: PartialPromotionState | null) => void
   readonly onActionSuccess: (opts?: {
     readonly advanceNext?: boolean
     readonly navToken?: number | undefined
   }) => void
+  /** 打开所属仓库的项目决定台账抽屉 */
+  readonly onOpenDecisionsDrawer?: (repoId: string) => void
   /** 提交开始时向 App 领取导航序号；序号失效则成功后不再跳转 */
   readonly onBeginSubmit?: () => number
   /** 取消勾选「自动跳转」时撤销 App 里已排定的跳转 */
@@ -73,7 +92,7 @@ interface RightInspectorProps {
   readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
-type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | 'inline' | null
+type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | 'retry_promote' | 'inline' | null
 
 const DIFF_PREVIEW_LINES = 160
 
@@ -375,7 +394,11 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
 export function RightInspector({
   itemId,
   model,
+  repoId = null,
   remainingNeedsCount = 0,
+  partialPromote: controlledPartialPromote,
+  onPartialPromoteChange,
+  onOpenDecisionsDrawer,
   onBeginSubmit,
   onActionSuccess,
   onCancelPendingAdvance,
@@ -388,11 +411,23 @@ export function RightInspector({
     resolveDefaultGateOption(inspector.gate),
   )
   const [note, setNote] = useState('')
+  const [replyScope, setReplyScope] = useState<'this_time_only' | 'promote_same_scope'>(
+    'this_time_only',
+  )
+  const [rulePolarity, setRulePolarity] = useState<'select' | 'exclude'>('select')
+  const [excludedOptionId, setExcludedOptionId] = useState('')
+  const [localPartialPromote, setLocalPartialPromote] = useState<PartialPromotionState | null>(null)
+  const partialPromote =
+    controlledPartialPromote !== undefined ? controlledPartialPromote : localPartialPromote
+  const setPartialPromote = (next: PartialPromotionState | null) => {
+    if (onPartialPromoteChange) onPartialPromoteChange(next)
+    if (controlledPartialPromote === undefined) setLocalPartialPromote(next)
+  }
   const [autoAdvance, setAutoAdvance] = useState(true)
   const [expandedDiffFiles, setExpandedDiffFiles] = useState<ReadonlySet<string>>(new Set())
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [actionMsg, setActionMsg] = useState<{
-    kind: 'success' | 'error'
+    kind: 'success' | 'error' | 'info'
     text: string
     area?: 'top' | 'gate'
   } | null>(null)
@@ -421,6 +456,17 @@ export function RightInspector({
     setPrevGateKey(gateKey)
     setSelectedOption(resolveDefaultGateOption(gate))
     setShowTianwenDetail(false)
+    setReplyScope('this_time_only')
+    setRulePolarity('select')
+    setExcludedOptionId('')
+    if (
+      controlledPartialPromote === undefined &&
+      partialPromote !== null &&
+      (partialPromote.itemId !== itemId ||
+        (gate?.requestId !== undefined && gate.requestId !== partialPromote.gateSnapshot.requestId))
+    ) {
+      setLocalPartialPromote(null)
+    }
   }
 
   useEffect(() => {
@@ -557,6 +603,26 @@ export function RightInspector({
     return () => window.clearTimeout(timer)
   }, [gateJustDecided])
 
+  const selectedOptionObj = gate?.options.find((opt) => opt.id === selectedOption)
+  const supportsScopeChoice =
+    gate !== null &&
+    gate.kind !== 'managed_pr_decision' &&
+    gate.actionCategory !== 'check_reobservation'
+  const canPromoteRequest = supportsScopeChoice && gate?.promotable !== false
+  const canPromoteSelected = canPromoteRequest && selectedOptionObj?.promotable !== false
+  const effectiveReplyScope: 'this_time_only' | 'promote_same_scope' = canPromoteSelected
+    ? replyScope
+    : 'this_time_only'
+  const excludeCandidateOptions = useMemo(
+    () =>
+      (gate?.options ?? []).filter((opt) => opt.promotable !== false && opt.id !== selectedOption),
+    [gate, selectedOption],
+  )
+  const resolvedExcludedOptionId =
+    rulePolarity === 'exclude' && excludeCandidateOptions.some((opt) => opt.id === excludedOptionId)
+      ? excludedOptionId
+      : (excludeCandidateOptions[0]?.id ?? '')
+
   const handleSubmitGate = async () => {
     const activeGate = inspector.gate
     if (!activeGate || gateAlreadySubmitted || pendingAction === 'submit') return
@@ -564,17 +630,72 @@ export function RightInspector({
     setActionMsg(null)
     setGateJustDecided(false)
     const navToken = onBeginSubmit?.()
+    const ruleStatement = activeGate.kind !== 'managed_override' ? note.trim() : ''
+    const scopePayload = supportsScopeChoice
+      ? {
+          answerScope: effectiveReplyScope,
+          ...(effectiveReplyScope === 'promote_same_scope'
+            ? {
+                rulePolarity,
+                ...(rulePolarity === 'exclude' && resolvedExcludedOptionId
+                  ? { excludedOptionId: resolvedExcludedOptionId }
+                  : {}),
+                ...(ruleStatement ? { statement: ruleStatement } : {}),
+              }
+            : {}),
+        }
+      : undefined
     try {
-      await submitDecisionGateOnce(itemId, activeGate, selectedOption, note)
-      // 已卸载（gate 关闭重挂载或用户切走）：仍上报勾选状态，由 App 核对当前项后决定刷新或跳转
+      const res = await submitDecisionGateOnce(
+        itemId,
+        activeGate,
+        selectedOption,
+        note,
+        scopePayload,
+      )
+      if (res?.promotionStatus === 'partial_failed') {
+        const snapshotGate: ActiveDecisionGate = {
+          ...activeGate,
+          kind: 'managed_decision',
+          ...(res.resolvedRevision === undefined ? {} : { revision: res.resolvedRevision }),
+        }
+        setPendingAction(null)
+        setPartialPromote({
+          itemId,
+          gateSnapshot: snapshotGate,
+          optionId: selectedOption,
+          ...(ruleStatement ? { statement: ruleStatement } : {}),
+          polarity: rulePolarity,
+          excludedOptionId: rulePolarity === 'exclude' ? resolvedExcludedOptionId : '',
+          error: res.promotionError ?? '规则写入发生版本冲突',
+          ...(res.recoveryCommand === undefined ? {} : { recoveryCommand: res.recoveryCommand }),
+        })
+        if (mountedRef.current) {
+          setActionMsg({
+            kind: 'info',
+            text: '本次答复已生效，但同范围长期规则尚未写入，请按下方提示重试。',
+            area: 'gate',
+          })
+        }
+        onActionSuccess()
+        return
+      }
       if (!mountedRef.current) {
         onActionSuccess(autoAdvanceRef.current ? { advanceNext: true, navToken } : undefined)
         return
       }
+      setPartialPromote(null)
       setNote('')
       setGateJustDecided(true)
-      setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      // 只上报最新勾选状态；目的地由 App 按回调时的最新队列决定，避免 POST 在途期间新增的待处理项被忽略
+      const siblingCount = res?.autoResumedSiblingTaskIds?.length ?? 0
+      setActionMsg({
+        kind: 'success',
+        text:
+          siblingCount > 0
+            ? `已提交并沿用同范围规则（已同步唤醒 ${siblingCount} 个同类等待任务），正在同步最新状态…`
+            : '已提交，正在同步最新状态…',
+        area: 'gate',
+      })
       const advanceNext = autoAdvanceRef.current
       if (!advanceNext) {
         onActionSuccess()
@@ -582,9 +703,69 @@ export function RightInspector({
       }
       onActionSuccess({ advanceNext: true, navToken })
     } catch (err) {
+      const errText = err instanceof Error ? err.message : '提交失败'
+      if (
+        errText.includes('HTTP 409') ||
+        errText.includes('不可人工答复') ||
+        errText.includes('已被替代')
+      ) {
+        setActionMsg({
+          kind: 'info',
+          text: '该待决已被其他终端处理或版本已更新，正在同步最新结论…',
+          area: 'gate',
+        })
+        onActionSuccess()
+      } else {
+        setActionMsg({
+          kind: 'error',
+          text: errText,
+          area: 'gate',
+        })
+      }
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  const handleRetryPartialPromote = async () => {
+    if (!partialPromote || pendingAction === 'retry_promote' || pendingAction === 'submit') return
+    setPendingAction('retry_promote')
+    try {
+      const res = await submitDecisionGateOnce(
+        itemId,
+        partialPromote.gateSnapshot,
+        partialPromote.optionId,
+        '',
+        {
+          answerScope: 'promote_same_scope',
+          rulePolarity: partialPromote.polarity,
+          ...(partialPromote.polarity === 'exclude' && partialPromote.excludedOptionId
+            ? { excludedOptionId: partialPromote.excludedOptionId }
+            : {}),
+          ...(partialPromote.statement ? { statement: partialPromote.statement } : {}),
+          retryScopePromotion: true,
+        },
+      )
+      if (res?.promotionStatus === 'promoted') {
+        setPendingAction(null)
+        setPartialPromote(null)
+        setActionMsg({
+          kind: 'success',
+          text: '已补写同范围项目决定，未重复消费人工答复。',
+          area: 'gate',
+        })
+        onActionSuccess()
+      } else if (res?.promotionStatus === 'partial_failed') {
+        setPartialPromote({
+          ...partialPromote,
+          error: res.promotionError ?? partialPromote.error,
+          ...(res.recoveryCommand === undefined ? {} : { recoveryCommand: res.recoveryCommand }),
+        })
+      }
+    } catch (err) {
       setActionMsg({
         kind: 'error',
-        text: err instanceof Error ? err.message : '提交失败',
+        text: err instanceof Error ? err.message : '补写项目决定失败',
         area: 'gate',
       })
     } finally {
@@ -615,6 +796,10 @@ export function RightInspector({
     pendingAction === 'submit' ||
     !isActionableGate ||
     missingRequiredReason ||
+    (supportsScopeChoice &&
+      effectiveReplyScope === 'promote_same_scope' &&
+      rulePolarity === 'exclude' &&
+      !resolvedExcludedOptionId) ||
     (gate.kind === 'managed_override' && !selectedOption) ||
     (gate.kind === 'managed_decision' && !selectedOption) ||
     (gate.kind === 'managed_pr_decision' && (!selectedOption || !gate.headSha))
@@ -761,6 +946,35 @@ export function RightInspector({
     ) : (
       <ClockCircleOutlined />
     )
+
+  const partialPromoteAlert = partialPromote ? (
+    <Alert
+      type="warning"
+      showIcon
+      data-testid="partial-promotion-alert"
+      title="本次答复已生效（仅本次），但同范围规则写入失败"
+      description={
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
+          <div>失败原因：{partialPromote.error}</div>
+          {partialPromote.recoveryCommand ? (
+            <Typography.Text code className="mono" style={{ fontSize: 11 }}>
+              {partialPromote.recoveryCommand}
+            </Typography.Text>
+          ) : null}
+          <div>
+            <Button
+              size="small"
+              type="primary"
+              loading={pendingAction === 'retry_promote'}
+              onClick={() => void handleRetryPartialPromote()}
+            >
+              重试写入规则（不重复答复）
+            </Button>
+          </div>
+        </div>
+      }
+    />
+  ) : null
 
   const dockGate = effectiveTab !== 'diff' && gate !== null
   const dockClass = `keel-gate-dock${
@@ -912,6 +1126,12 @@ export function RightInspector({
                   aria-pressed={isSel}
                   onClick={() => {
                     setSelectedOption(opt.id)
+                    if (opt.promotable === false) {
+                      setReplyScope('this_time_only')
+                    }
+                    if (excludedOptionId === opt.id) {
+                      setExcludedOptionId('')
+                    }
                     if (
                       gate.kind === 'managed_override' ||
                       (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
@@ -951,6 +1171,135 @@ export function RightInspector({
             })}
           </div>
         )}
+
+      {isActionableGate && supportsScopeChoice && gate?.outreach ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <Tag
+            color={
+              gate.outreach.status === 'delivered'
+                ? 'green'
+                : gate.outreach.status === 'unknown_needs_reconcile'
+                  ? 'warning'
+                  : 'default'
+            }
+            className="keel-compact-tag"
+            data-testid="gate-outreach-badge"
+          >
+            {gate.outreach.label}
+          </Tag>
+        </div>
+      ) : null}
+
+      {isActionableGate && supportsScopeChoice && (
+        <div
+          data-testid="decision-scope-controls"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            padding: '7px 9px',
+            borderRadius: 6,
+            border: '1px solid var(--keel-border-soft)',
+            background: 'var(--keel-surface)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 600 }}>回答适用范围</span>
+            <Segmented
+              size="small"
+              value={effectiveReplyScope}
+              onChange={(v) => setReplyScope(v as 'this_time_only' | 'promote_same_scope')}
+              options={[
+                { label: '仅本次（默认）', value: 'this_time_only' },
+                {
+                  label: '同范围以后沿用',
+                  value: 'promote_same_scope',
+                  disabled: !canPromoteSelected,
+                },
+              ]}
+            />
+          </div>
+          {!canPromoteSelected ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              {gate.unpromotableReason ??
+                '当前所选操作或审批类门禁仅限本次生效，不可转为长期项目决定。'}
+            </Typography.Text>
+          ) : effectiveReplyScope === 'promote_same_scope' ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <Radio.Group
+                size="small"
+                value={rulePolarity}
+                onChange={(e) => setRulePolarity(e.target.value as 'select' | 'exclude')}
+              >
+                <Radio value="select" style={{ fontSize: 11.5 }}>
+                  正向沿用所选项
+                </Radio>
+                <Radio
+                  value="exclude"
+                  disabled={excludeCandidateOptions.length === 0}
+                  style={{ fontSize: 11.5 }}
+                >
+                  记录为排除规则
+                </Radio>
+              </Radio.Group>
+              {rulePolarity === 'exclude' && (
+                <Select
+                  size="small"
+                  data-testid="decision-exclude-option-select"
+                  placeholder="选择要在同范围长期排除的业务选项"
+                  value={resolvedExcludedOptionId || undefined}
+                  onChange={(val) => setExcludedOptionId(val ?? '')}
+                  options={excludeCandidateOptions.map((opt) => ({
+                    value: opt.id,
+                    label: `[${opt.id}] ${opt.text ?? opt.label ?? opt.id}`,
+                  }))}
+                />
+              )}
+              <div
+                data-testid="decision-scope-preview"
+                style={{
+                  fontSize: 11,
+                  lineHeight: 1.5,
+                  color: 'var(--keel-ink-2)',
+                  background: 'var(--keel-surface-well)',
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                }}
+              >
+                <div>
+                  <strong>生效预览（确认前核对）：</strong>
+                  {rulePolarity === 'exclude'
+                    ? `同范围以后禁止选用 [${resolvedExcludedOptionId || '未选'}]（剩余 ${Math.max(0, gate.options.filter((o) => o.promotable !== false).length - (resolvedExcludedOptionId ? 1 : 0))} 个业务选项${
+                        gate.options.filter((o) => o.promotable !== false).length > 2
+                          ? '，存在多个剩余选项时不会擅自推定唯一答案'
+                          : ''
+                      }）`
+                    : `同范围以后自动采用 [${selectedOption || '未选'}]${selectedOptionObj ? `（${selectedOptionObj.text ?? selectedOptionObj.label ?? selectedOptionObj.id}）` : ''}`}
+                </div>
+                <div>
+                  键：{gate.decisionKey ?? '—'} · 类型：{gate.decisionKind ?? '—'} · 动作：
+                  {gate.actionCategory ?? '—'}
+                </div>
+                <div>
+                  环境：{gate.impact?.environment ?? '—'} · 可逆性：
+                  {gate.impact?.reversibility ?? '—'} · 资源：
+                  {gate.impact?.affectedResources.join(', ') || '—'}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {partialPromoteAlert}
 
       {isActionableGate && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1027,7 +1376,23 @@ export function RightInspector({
       <div className="keel-inspector-header">
         <div className="keel-inspector-title-row">
           <h2 className="keel-right-title">{inspector.headerTitle}</h2>
-          <Space size={4}>
+          <Space size={4} wrap>
+            {model.sourceUrl ? (
+              <Button
+                size="small"
+                icon={<ExportOutlined />}
+                href={model.sourceUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {model.sourceIssueLabel ? `返回原单 (${model.sourceIssueLabel})` : '返回原单'}
+              </Button>
+            ) : null}
+            {repoId && onOpenDecisionsDrawer ? (
+              <Button size="small" onClick={() => onOpenDecisionsDrawer(repoId)}>
+                项目决定
+              </Button>
+            ) : null}
             {inspector.canPause &&
               (model.prs.length > 0 ? (
                 <Popconfirm
@@ -1215,6 +1580,60 @@ export function RightInspector({
 
       {/* 2. 中部可滚动证据与遥测槽 */}
       <div className="keel-inspector-body">
+        {!dockGate && partialPromoteAlert ? partialPromoteAlert : null}
+        {(gate === null || gate.kind === 'managed_override') &&
+        inspector.latestResolutionSummary ? (
+          <Card
+            size="small"
+            data-testid="latest-resolution-conclusion"
+            title={
+              <Space size={6}>
+                <Tag color="green" className="keel-compact-tag">
+                  {inspector.latestResolutionSummary.conclusionLabel}
+                </Tag>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  r{inspector.latestResolutionSummary.revision}
+                </Typography.Text>
+              </Space>
+            }
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              {inspector.latestResolutionSummary.chosenOptionText ? (
+                <div>
+                  <strong>裁决选择：</strong>
+                  <span>{inspector.latestResolutionSummary.chosenOptionText}</span>
+                </div>
+              ) : null}
+              <div>
+                <strong>执行结果：</strong>
+                <span>{inspector.latestResolutionSummary.downstreamStatusText}</span>
+              </div>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                决策方：{inspector.latestResolutionSummary.actorLabel} ·{' '}
+                {fmtClock(inspector.latestResolutionSummary.resolvedAt)}
+              </Typography.Text>
+              <Space size={6} wrap style={{ marginTop: 2 }}>
+                {model.sourceUrl ? (
+                  <Button
+                    size="small"
+                    icon={<ExportOutlined />}
+                    href={model.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {model.sourceIssueLabel ? `返回原单 (${model.sourceIssueLabel})` : '返回原单'}
+                  </Button>
+                ) : null}
+                {repoId && onOpenDecisionsDrawer ? (
+                  <Button size="small" onClick={() => onOpenDecisionsDrawer(repoId)}>
+                    查看项目决定
+                  </Button>
+                ) : null}
+              </Space>
+            </div>
+          </Card>
+        ) : null}
+
         {redlineEvidence && (
           <RedlineSpotlightBlock
             evidence={redlineEvidence}

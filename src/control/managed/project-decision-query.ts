@@ -5,18 +5,13 @@
  * 保证强一致、零陈旧窗口与可确定性重放。
  */
 
-import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import { asRole } from '../../fact/db.js'
-import type {
-  DecisionRequest,
-  DecisionResolution,
-  ProjectDecision,
-} from '../../generated/managed.js'
+import type { DecisionRequest, ProjectDecision } from '../../generated/managed.js'
 import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
-import { validateProjectDecision } from './decision-protocol.js'
-import { getDecisionRequest, recordProjectDecisionInTx } from './decision-store.js'
+import { autoFulfillWaitingSiblingDecisions, getDecisionRequest } from './decision-store.js'
+import { promoteHumanResolutionInTx } from './policy-store.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const DEFAULT_BUDGET_ENTRIES = 8
@@ -86,11 +81,55 @@ export interface PromoteHumanAnswerInput {
   readonly decision_key: string
   readonly actor: string
   readonly now: string
+  readonly polarity?: 'select' | 'exclude'
+  readonly excluded_option_id?: string
   readonly statement?: string
   readonly valid_from?: string
   readonly valid_until?: string
   readonly supersedes_id?: string
   readonly scope?: ProjectDecision['scope']
+  readonly auto_fulfill_siblings?: boolean
+}
+
+export interface ProjectDecisionCitation {
+  readonly resolution_id: string
+  readonly request_id: string
+  readonly request_revision: number
+  readonly disposition: string
+  readonly answer_option_id: string | null
+  readonly answer: string | null
+  readonly resolved_at: string
+  readonly ticket_task_id: string | null
+  readonly ticket_id: string | null
+  readonly task_status: string | null
+}
+
+export interface ProjectDecisionChangeEntry {
+  readonly seq: number
+  readonly change_type: 'superseded' | 'revoked'
+  readonly actor: string
+  readonly reason: string | null
+  readonly changed_at: string
+}
+
+export interface ProjectDecisionSourceTrace {
+  readonly request_id: string | null
+  readonly request_revision: number | null
+  readonly question: string | null
+  readonly action_category: string | null
+  readonly ticket_task_id: string | null
+  readonly ticket_id: string | null
+  readonly answered_at: string | null
+}
+
+export interface ProjectDecisionDetailRecord {
+  readonly decision: ProjectDecision
+  readonly status: 'active' | 'revoked' | 'superseded' | 'expired'
+  readonly polarity: 'select' | 'exclude'
+  readonly target_option_text: string
+  readonly source_trace: ProjectDecisionSourceTrace
+  readonly citing_resolutions: readonly ProjectDecisionCitation[]
+  readonly change_history: readonly ProjectDecisionChangeEntry[]
 }
 
 function validTs(value: string): boolean {
@@ -439,6 +478,217 @@ export async function retrieveActiveProjectDecisions(
   return asRole('keel_control', (c) => retrieveActiveProjectDecisionsInTx(c, input))
 }
 
+const SOURCE_REF_RESOLUTION_RE =
+  /^managed-decision-resolution:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):(\d+)$/
+
+/**
+ * 只读查询项目决定完整台账：包含生效状态、正反极性（select/exclude）、
+ * 来源工单/原话追溯、引用该决定的后续决议列表以及替代/撤销审计记录（兼容历史无 source_ref 关联记录）。
+ */
+export async function queryProjectDecisionDetails(
+  projectId: string,
+  options?: { readonly includeInactive?: boolean; readonly now?: string },
+): Promise<Result<readonly ProjectDecisionDetailRecord[]>> {
+  if (!UUID.test(projectId)) {
+    return err(makeError('SCHEMA_VIOLATION', 'project_id 必须是 UUID'))
+  }
+  const nowIso = options?.now ?? new Date().toISOString()
+  if (!validTs(nowIso)) {
+    return err(makeError('SCHEMA_VIOLATION', '查询时间非法'))
+  }
+  const nowMs = Date.parse(nowIso)
+  const includeInactive = options?.includeInactive ?? true
+
+  return asRole('keel_control', async (c) => {
+    const decisionRows = await c.query<{ body: ProjectDecision }>(
+      `SELECT ${DECISION_JSON}
+       WHERE d.project_id=$1
+       ORDER BY d.created_at DESC, d.version DESC, d.id ASC`,
+      [projectId],
+    )
+    const decisions = decisionRows.rows.map((r) => r.body)
+    if (decisions.length === 0) return ok([])
+
+    const decisionIds = decisions.map((d) => d.id)
+    const sourceRefs: Array<{
+      readonly decisionId: string
+      readonly requestId: string
+      readonly revision: number
+    }> = []
+    for (const d of decisions) {
+      const m = SOURCE_REF_RESOLUTION_RE.exec(d.source_ref)
+      if (m?.[1] !== undefined && m[2] !== undefined) {
+        sourceRefs.push({ decisionId: d.id, requestId: m[1], revision: Number(m[2]) })
+      }
+    }
+
+    const sourceMap = new Map<string, ProjectDecisionSourceTrace>()
+    if (sourceRefs.length > 0) {
+      const reqIds = [...new Set(sourceRefs.map((s) => s.requestId))]
+      const srcRows = await c.query<{
+        req_id: string
+        rev: number
+        question: string
+        action_category: string
+        task_id: string | null
+        ticket_id: string | null
+        resolved_at: string | null
+      }>(
+        `SELECT r.id::text AS req_id, r.revision AS rev, r.question, r.action_category,
+                t.id::text AS task_id, t.ticket_id, res.resolved_at::text AS resolved_at
+         FROM managed_decision_request r
+         LEFT JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
+         LEFT JOIN managed_decision_resolution res
+           ON res.request_id = r.id AND res.request_revision = r.revision
+         WHERE r.id = ANY($1::uuid[])`,
+        [reqIds],
+      )
+      for (const s of sourceRefs) {
+        const matched = srcRows.rows.find(
+          (row) => row.req_id === s.requestId && row.rev === s.revision,
+        )
+        sourceMap.set(s.decisionId, {
+          request_id: s.requestId,
+          request_revision: s.revision,
+          question: matched?.question ?? null,
+          action_category: matched?.action_category ?? null,
+          ticket_task_id: matched?.task_id ?? null,
+          ticket_id: matched?.ticket_id ?? null,
+          answered_at: matched?.resolved_at ?? null,
+        })
+      }
+    }
+
+    const changeRows = await c.query<{
+      entity_id: string
+      seq: string | number
+      change_type: 'superseded' | 'revoked'
+      actor: string
+      reason: string | null
+      changed_at: string
+    }>(
+      `SELECT entity_id::text AS entity_id, seq, change_type, actor, reason, changed_at::text AS changed_at
+       FROM managed_decision_change
+       WHERE entity_type='project_decision' AND entity_id = ANY($1::uuid[])
+       ORDER BY seq ASC`,
+      [decisionIds],
+    )
+    const changeMap = new Map<string, ProjectDecisionChangeEntry[]>()
+    for (const ch of changeRows.rows) {
+      const list = changeMap.get(ch.entity_id) ?? []
+      list.push({
+        seq: Number(ch.seq),
+        change_type: ch.change_type,
+        actor: ch.actor,
+        reason: ch.reason,
+        changed_at: ch.changed_at,
+      })
+      changeMap.set(ch.entity_id, list)
+    }
+
+    const citationRows = await c.query<{
+      resolution_id: string
+      request_id: string
+      request_revision: number
+      disposition: string
+      answer_option_id: string | null
+      answer: string | null
+      resolved_at: string
+      ticket_task_id: string | null
+      ticket_id: string | null
+      task_status: string | null
+      authority_refs: unknown
+    }>(
+      `SELECT res.id::text AS resolution_id,
+              res.request_id::text AS request_id,
+              res.request_revision,
+              res.disposition,
+              res.answer_option_id,
+              res.answer,
+              res.resolved_at::text AS resolved_at,
+              t.id::text AS ticket_task_id,
+              t.ticket_id,
+              t.status AS task_status,
+              res.authority_refs
+       FROM managed_decision_resolution res
+       JOIN managed_decision_request req
+         ON req.id = res.request_id AND req.revision = res.request_revision
+       LEFT JOIN managed_ticket_task t ON t.id = req.managed_ticket_task_id
+       WHERE req.project_id=$1
+         AND jsonb_array_length(res.authority_refs) > 0
+       ORDER BY res.resolved_at DESC, res.request_revision DESC`,
+      [projectId],
+    )
+    const citationMap = new Map<string, ProjectDecisionCitation[]>()
+    for (const row of citationRows.rows) {
+      if (!Array.isArray(row.authority_refs)) continue
+      const citedIds = new Set<string>()
+      for (const ref of row.authority_refs) {
+        if (
+          typeof ref === 'object' &&
+          ref !== null &&
+          (ref as { kind?: unknown }).kind === 'project_decision' &&
+          typeof (ref as { id?: unknown }).id === 'string'
+        ) {
+          citedIds.add((ref as { id: string }).id)
+        }
+      }
+      for (const id of citedIds) {
+        const list = citationMap.get(id) ?? []
+        list.push({
+          resolution_id: row.resolution_id,
+          request_id: row.request_id,
+          request_revision: row.request_revision,
+          disposition: row.disposition,
+          answer_option_id: row.answer_option_id,
+          answer: row.answer,
+          resolved_at: row.resolved_at,
+          ticket_task_id: row.ticket_task_id,
+          ticket_id: row.ticket_id,
+          task_status: row.task_status,
+        })
+        citationMap.set(id, list)
+      }
+    }
+
+    const details: ProjectDecisionDetailRecord[] = []
+    for (const d of decisions) {
+      const validFromMs = Date.parse(d.valid_from)
+      const validUntilMs =
+        d.valid_until === undefined ? Number.POSITIVE_INFINITY : Date.parse(d.valid_until)
+      const status: ProjectDecisionDetailRecord['status'] =
+        d.revoked_at !== undefined
+          ? 'revoked'
+          : d.superseded_by !== undefined
+            ? 'superseded'
+            : (Number.isFinite(validFromMs) && validFromMs > nowMs) ||
+                (Number.isFinite(validUntilMs) && nowMs >= validUntilMs)
+              ? 'expired'
+              : 'active'
+      if (!includeInactive && status !== 'active') continue
+      const opt = d.options.find((o) => o.id === d.selected_option_id)
+      details.push({
+        decision: d,
+        status,
+        polarity: d.scope.polarity ?? 'select',
+        target_option_text: opt?.text ?? d.selected_option_id,
+        source_trace: sourceMap.get(d.id) ?? {
+          request_id: null,
+          request_revision: null,
+          question: null,
+          action_category: null,
+          ticket_task_id: null,
+          ticket_id: null,
+          answered_at: null,
+        },
+        citing_resolutions: citationMap.get(d.id) ?? [],
+        change_history: changeMap.get(d.id) ?? [],
+      })
+    }
+    return ok(details)
+  })
+}
+
 export async function promoteHumanAnswerToProjectRule(
   input: PromoteHumanAnswerInput,
 ): Promise<Result<ProjectDecision>> {
@@ -451,90 +701,33 @@ export async function promoteHumanAnswerToProjectRule(
   if (!input.actor.trim() || input.actor.length > 200 || !validTs(input.now))
     return err(makeError('SCHEMA_VIOLATION', 'actor 和时间必须有效'))
   try {
-    return await asRole('keel_control', async (c) => {
+    const result = await asRole<Result<ProjectDecision>>('keel_control', async (c) => {
       const request = await getDecisionRequest(input.request_id, input.revision, c)
       if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
-      if (request.status !== 'RESOLVED')
-        return err(makeError('CONFLICT', '只有已结束的请求可以提升为项目规则'))
-      const row = await c.query<{
-        disposition: DecisionResolution['disposition']
-        actor: unknown
-        answer_option_id: string | null
-        answer: string | null
-      }>(
-        `SELECT disposition, actor, answer_option_id, answer FROM managed_decision_resolution WHERE request_id=$1 AND request_revision=$2`,
-        [input.request_id, input.revision],
-      )
-      const res = row.rows[0]
-      if (res === undefined) return err(makeError('NOT_FOUND', '找不到该请求的决议'))
-      const actorObj =
-        typeof res.actor === 'object' && res.actor !== null
-          ? (res.actor as { type?: unknown; authenticated_id?: unknown })
-          : null
-      if (
-        res.disposition !== 'human_confirmed' ||
-        actorObj?.type !== 'human' ||
-        typeof actorObj.authenticated_id !== 'string' ||
-        actorObj.authenticated_id.trim() === '' ||
-        res.answer_option_id === null ||
-        res.answer === null
-      ) {
-        return err(makeError('PERMISSION_DENIED', '只有真实人工确认的答案才能提升为项目规则'))
-      }
-      const sourceRef = `managed-decision-resolution:${input.request_id}:${input.revision}`
-      const existing = await c.query<{ body: ProjectDecision }>(
-        `SELECT ${DECISION_JSON} WHERE d.project_id=$1 AND d.source_ref=$2 ORDER BY d.version DESC LIMIT 1`,
-        [request.project_id, sourceRef],
-      )
-      if (existing.rows[0] !== undefined) {
-        if (existing.rows[0].body.decision_key !== input.decision_key)
-          return err(makeError('CONFLICT', '该人工答案已提升为另一个 decision_key'))
-        return ok(existing.rows[0].body)
-      }
-      const versionRow = await c.query<{ version: number }>(
-        `SELECT COALESCE(MAX(version),0)+1 AS version FROM managed_project_decision WHERE project_id=$1 AND decision_key=$2`,
-        [request.project_id, input.decision_key],
-      )
-      const validFrom = input.valid_from ?? input.now
-      if (!validTs(validFrom)) return err(makeError('SCHEMA_VIOLATION', 'valid_from 非法'))
-      if (input.valid_until !== undefined && !validTs(input.valid_until))
-        return err(makeError('SCHEMA_VIOLATION', 'valid_until 非法'))
-      const statement = input.statement?.trim() || res.answer
-      if (statement.length > 16000)
-        return err(makeError('SCHEMA_VIOLATION', '项目规则 statement 不能超过 16000 字符'))
-      const decision: ProjectDecision = {
-        schema_version: '1.0',
-        id: randomUUID(),
-        project_id: request.project_id,
-        decision_key: input.decision_key,
-        version: versionRow.rows[0]?.version ?? 1,
-        statement,
-        selected_option_id: res.answer_option_id,
-        options: request.options as unknown as ProjectDecision['options'],
-        scope:
-          input.scope ??
-          ({
-            decision_kinds: [request.kind],
-            actions: [request.action_category],
-            resource_selectors: [...request.impact.affected_resources],
-            environments: [request.impact.environment],
-            reversibilities: [request.impact.reversibility],
-          } as ProjectDecision['scope']),
-        source_type: 'owner_confirmed',
-        source_ref: sourceRef,
-        created_by: input.actor.trim(),
-        valid_from: validFrom,
-        ...(input.valid_until === undefined ? {} : { valid_until: input.valid_until }),
-        ...(input.supersedes_id === undefined ? {} : { supersedes_id: input.supersedes_id }),
-        created_at: input.now,
-      }
-      const checked = validateProjectDecision(decision)
-      if (!checked.ok) return checked
-      if (!decision.options.some((o) => o.id === decision.selected_option_id))
-        return err(makeError('SCHEMA_VIOLATION', '人工答案不在请求选项内'))
-      await recordProjectDecisionInTx(c, decision)
-      return ok(decision)
+      return promoteHumanResolutionInTx(c, {
+        request,
+        decisionKey: input.decision_key,
+        actor: input.actor,
+        now: input.now,
+        ...(input.polarity === undefined ? {} : { polarity: input.polarity }),
+        ...(input.excluded_option_id === undefined
+          ? {}
+          : { excludedOptionId: input.excluded_option_id }),
+        ...(input.statement === undefined ? {} : { statement: input.statement }),
+        ...(input.valid_from === undefined ? {} : { validFrom: input.valid_from }),
+        ...(input.valid_until === undefined ? {} : { validUntil: input.valid_until }),
+        ...(input.supersedes_id === undefined ? {} : { supersedesId: input.supersedes_id }),
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
+      })
     })
+    if (result.ok && input.auto_fulfill_siblings === true) {
+      await autoFulfillWaitingSiblingDecisions(
+        result.value.project_id,
+        result.value.decision_key,
+        input.now,
+      )
+    }
+    return result
   } catch (error) {
     const known = keelError(error)
     if (known !== null) return err(known)

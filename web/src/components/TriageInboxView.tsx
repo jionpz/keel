@@ -4,6 +4,7 @@ import {
   CheckCircleOutlined,
   ClockCircleOutlined,
   ExclamationCircleOutlined,
+  ExportOutlined,
   FireOutlined,
   ReloadOutlined,
   RightOutlined,
@@ -15,7 +16,7 @@ import { Alert, Button, Card, Empty, message, Space, Table, Tag, Typography } fr
 import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
-import { shortRepoTitle } from '../utils/format.js'
+import { deriveExternalIssueUrl, shortRepoTitle } from '../utils/format.js'
 import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
 import { buildTriageEntries, type TriageEntry, type TriageLane } from '../utils/triage.js'
@@ -26,6 +27,8 @@ interface TriageInboxViewProps {
   readonly meta: ConsoleMeta | null
   readonly doctor: DoctorReportResponse | null
   readonly serviceHealth?: readonly WorkerHealthItem[]
+  readonly resolvedInSession?: readonly WorkItem[]
+  readonly onOpenDecisionsDrawer?: (repoId?: string) => void
   readonly onSelectItem: (item: WorkItem) => void
   readonly onOpenOverview: () => void
   readonly onActionSuccess: () => void
@@ -36,6 +39,8 @@ export function TriageInboxView({
   meta,
   doctor,
   serviceHealth = [],
+  resolvedInSession = [],
+  onOpenDecisionsDrawer,
   onSelectItem,
   onOpenOverview,
   onActionSuccess,
@@ -116,6 +121,11 @@ export function TriageInboxView({
             </div>
           </div>
           <Space size={10} style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+            {onOpenDecisionsDrawer ? (
+              <Button size="small" onClick={() => onOpenDecisionsDrawer()}>
+                项目决定台账
+              </Button>
+            ) : null}
             <span>
               <Typography.Text keyboard>N</Typography.Text> 跳下一待处理
             </span>
@@ -237,6 +247,77 @@ export function TriageInboxView({
             onClose={() => setActionFeedback(null)}
             title={actionFeedback.text}
           />
+        )}
+
+        {resolvedInSession.length > 0 && (
+          <Card
+            size="small"
+            data-testid="triage-resolved-in-session"
+            title={`本次已处理结论（${resolvedInSession.length}）`}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {resolvedInSession.map((item) => {
+                const isCancelled = item.status === 'CANCELLED'
+                const isDone = item.status === 'DONE' || item.status === 'PR_READY'
+                const issueHref = deriveExternalIssueUrl(
+                  item.repo,
+                  item.external_issue ?? item.workflow_external_issue,
+                  item.repo_provider,
+                )
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      fontSize: 12,
+                    }}
+                  >
+                    <Space size={6} wrap>
+                      <Tag
+                        color={isCancelled ? 'default' : isDone ? 'green' : 'processing'}
+                        className="keel-compact-tag"
+                      >
+                        {isCancelled
+                          ? '已停止执行'
+                          : isDone
+                            ? '已采纳并完成交付'
+                            : '已采纳·自动续跑中'}
+                      </Tag>
+                      <strong>{item.shortRef || item.title}</strong>
+                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                        {item.title}（{item.status}）
+                      </Typography.Text>
+                    </Space>
+                    <Space size={6}>
+                      {issueHref ? (
+                        <Button
+                          size="small"
+                          icon={<ExportOutlined />}
+                          href={issueHref}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          返回原单
+                        </Button>
+                      ) : null}
+                      {item.pr_url ? (
+                        <Button size="small" href={item.pr_url} target="_blank" rel="noreferrer">
+                          查看 PR
+                        </Button>
+                      ) : null}
+                      <Button size="small" onClick={() => onSelectItem(item)}>
+                        查看详情
+                      </Button>
+                    </Space>
+                  </div>
+                )
+              })}
+            </div>
+          </Card>
         )}
 
         <Card

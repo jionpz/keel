@@ -11,6 +11,11 @@ import {
   evaluateDeterministicDecisionFulfillment,
 } from './decision-acceptor.js'
 import {
+  evaluateApplicableProjectDecisions,
+  evaluateOptionPromotionEligibility,
+  evaluateRequestPromotionEligibility,
+} from './decision-applicability.js'
+import {
   decisionRequestDigest,
   validateTianwenDecision,
   validateTianwenProposal,
@@ -1308,5 +1313,212 @@ describe('确定性决策接纳器', () => {
         control: { state: 'active', task_active: true, budget_available: true },
       }),
     ).toEqual({ ok: true, value: null })
+  })
+
+  it('exclude 排除决定：二选一坍缩为 unique_select 且附 exclude 权威引用，三选一保留 constrained 不擅自推定', () => {
+    const excludeCsvDecision = decision({
+      id: DECISION_ID,
+      decision_key: 'export.format',
+      statement: '本项目导出一律不用旧格式 CSV',
+      selected_option_id: 'csv',
+      options: [
+        { id: 'csv', text: '旧格式 CSV' },
+        { id: 'parquet', text: '新格式 Parquet' },
+      ],
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['write_file'],
+        resource_selectors: ['exports/*'],
+        environments: ['local'],
+        reversibilities: ['reversible'],
+        polarity: 'exclude',
+      },
+    })
+
+    // 1. 二选一业务项 + 1 项 stop_and_wait 控制项：排除 csv 后仅剩 parquet 一个业务选项，应转为 unique_select
+    const binaryReq = request({
+      decision_key: 'export.format',
+      question: '导出文件使用哪种格式？',
+      options: [
+        { id: 'csv', text: '旧格式 CSV' },
+        { id: 'parquet', text: '新格式 Parquet' },
+        { id: 'stop', text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+      ],
+      impact: {
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['exports/daily.parquet'],
+      },
+    })
+    const binaryApplicable = evaluateApplicableProjectDecisions(
+      binaryReq,
+      [excludeCsvDecision],
+      Date.parse(NOW),
+    )
+    expect(binaryApplicable.status).toBe('unique_select')
+    expect(binaryApplicable.selectedOptionId).toBe('parquet')
+    expect(binaryApplicable.excludeDecisions.map((d) => d.id)).toEqual([DECISION_ID])
+
+    const fulfilled = evaluateDeterministicDecisionFulfillment({
+      request: binaryReq,
+      resolution_id: RESOLUTION_ID,
+      now: NOW,
+      decisions: [excludeCsvDecision],
+      policies: [policy()],
+      control: { state: 'active', task_active: true, budget_available: true },
+    })
+    expect(fulfilled.ok).toBe(true)
+    if (!fulfilled.ok || fulfilled.value === null) return
+    expect(fulfilled.value.answer_option_id).toBe('parquet')
+    expect(fulfilled.value.authority_refs).toEqual(
+      expect.arrayContaining([{ kind: 'project_decision', id: DECISION_ID, version: 1 }]),
+    )
+
+    // 2. 三选一业务项：排除 csv 后仍剩 json 和 parquet，必须保持 constrained，绝不擅自推定唯一答案
+    const ternaryReq = request({
+      decision_key: 'export.format',
+      question: '导出文件使用哪种格式？',
+      options: [
+        { id: 'csv', text: '旧格式 CSV' },
+        { id: 'json', text: 'JSON' },
+        { id: 'parquet', text: '新格式 Parquet' },
+      ],
+      impact: {
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['exports/daily.parquet'],
+      },
+    })
+    const ternaryApplicable = evaluateApplicableProjectDecisions(
+      ternaryReq,
+      [excludeCsvDecision],
+      Date.parse(NOW),
+    )
+    expect(ternaryApplicable.status).toBe('constrained')
+    expect(ternaryApplicable.excludedOptionIds).toEqual(['csv'])
+
+    const exportPolicy = policy({
+      rules: [
+        {
+          id: 'report-language',
+          decision_kinds: ['preference'],
+          actions: ['write_file'],
+          resource_selectors: ['exports/*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'parquet',
+        },
+      ],
+    })
+    const rejectExcluded = acceptDecision(
+      input({
+        request: ternaryReq,
+        proposal: proposal(ternaryReq, {
+          answer_option_id: 'csv',
+          rationale: '历史习惯',
+          basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+        }),
+        decisions: [excludeCsvDecision],
+        policy: exportPolicy,
+      }),
+    )
+    expect(rejectExcluded.ok && rejectExcluded.value.disposition).toBe('owner_required')
+
+    const acceptSurviving = acceptDecision(
+      input({
+        request: ternaryReq,
+        proposal: proposal(ternaryReq, {
+          answer_option_id: 'parquet',
+          rationale: '避开被排除的 CSV',
+          basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+        }),
+        decisions: [excludeCsvDecision],
+        policy: exportPolicy,
+      }),
+    )
+    expect(acceptSurviving.ok).toBe(true)
+    if (!acceptSurviving.ok) return
+    expect(acceptSurviving.value.answer_option_id).toBe('parquet')
+    expect(acceptSurviving.value.authority_refs).toEqual(
+      expect.arrayContaining([{ kind: 'project_decision', id: DECISION_ID, version: 1 }]),
+    )
+
+    // 3. approval 请求与 approve_once / stop_and_wait / 红线 / 扩圈不可被提升或折叠为 unique_select
+    const approvalReq = request({
+      kind: 'approval',
+      decision_key: 'release.confirm',
+      options: [
+        { id: 'deny', text: '拒绝' },
+        { id: 'approve', text: '批准合并', control_effect: 'approve_once' },
+      ],
+    })
+    expect(
+      evaluateApplicableProjectDecisions(approvalReq, [excludeCsvDecision], Date.parse(NOW)).status,
+    ).toBe('none')
+    expect(
+      evaluateRequestPromotionEligibility({
+        kind: 'approval',
+        decisionKey: 'release.confirm',
+        actionCategory: 'write_file',
+        constraints: [],
+        affectedResources: ['docs/a.md'],
+      }).promotable,
+    ).toBe(false)
+    expect(
+      evaluateRequestPromotionEligibility({
+        kind: 'preference',
+        decisionKey: 'pr.merge',
+        actionCategory: 'merge_pr.approval',
+        constraints: [],
+        affectedResources: ['docs/a.md'],
+      }).promotable,
+    ).toBe(false)
+    expect(
+      evaluateRequestPromotionEligibility({
+        kind: 'preference',
+        decisionKey: 'ticket.execute.scope_expansion',
+        actionCategory: 'workflow_scope_expansion',
+        constraints: ['scope_expansion:src/'],
+        affectedResources: ['src/index.ts'],
+      }).promotable,
+    ).toBe(false)
+    expect(
+      evaluateRequestPromotionEligibility({
+        kind: 'preference',
+        decisionKey: 'workflow.ci',
+        actionCategory: 'write_file',
+        constraints: [],
+        affectedResources: ['.github/workflows/ci.yml'],
+      }).promotable,
+    ).toBe(false)
+    expect(
+      evaluateRequestPromotionEligibility({
+        kind: 'preference',
+        decisionKey: 'must.stop.gate',
+        actionCategory: 'write_file',
+        constraints: [],
+        affectedResources: ['docs/a.md'],
+        mustStop: true,
+      }).promotable,
+    ).toBe(false)
+    expect(
+      evaluateOptionPromotionEligibility({ text: '批准合并', control_effect: 'approve_once' })
+        .promotable,
+    ).toBe(false)
+    expect(
+      evaluateOptionPromotionEligibility({
+        text: '停止并等待人工处理',
+        control_effect: 'stop_and_wait',
+      }).promotable,
+    ).toBe(false)
   })
 })

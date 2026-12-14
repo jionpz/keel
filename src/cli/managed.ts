@@ -20,17 +20,23 @@ import {
 } from '../control/managed/check-recovery.js'
 import { listCheckEvidence } from '../control/managed/check-store.js'
 import {
+  type AnswerDecisionScopeOptions,
   answerManagedTicketDecision,
+  type DecisionAnswerScopeMode,
   listDelegationPolicies,
   overrideManagedTicketDecision,
   publishDelegationPolicy,
   revokeDelegationPolicy,
+  revokeProjectDecision,
 } from '../control/managed/decision-store.js'
 import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
-import { promoteHumanAnswerToProjectRule } from '../control/managed/project-decision-query.js'
+import {
+  promoteHumanAnswerToProjectRule,
+  queryProjectDecisionDetails,
+} from '../control/managed/project-decision-query.js'
 import {
   applyManagedRecovery,
   diagnoseManagedRecovery,
@@ -275,7 +281,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
     const [command, ...rest] = argv
     if (command === '--help' || command === '-h' || command === undefined) {
       console.log(`keel managed — jstack managed 人工运维与控制面 CLI
-ticket-answer REQUEST_UUID --revision N --option OPTION_ID
+ticket-answer REQUEST_UUID --revision N --option OPTION_ID [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-until TIME] [--supersedes DECISION_UUID]
 ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
 ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
 ticket-pause TASK_UUID --reason TEXT
@@ -295,7 +301,9 @@ action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
 action-retry OUTBOX_UUID
 action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
-rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
+rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
+rule-list --project REPO_UUID [--active-only]
+rule-revoke DECISION_UUID --owner OWNER --reason TEXT --confirm
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
 autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--json] [--markdown]
 systemic-list [--active-only]
@@ -309,16 +317,62 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
     switch (command) {
       case 'ticket-answer': {
         if (rest[0]?.startsWith('--'))
-          throw new Error('用法：managed ticket-answer <request UUID> --revision N --option OPTION')
+          throw new Error(
+            '用法：managed ticket-answer <request UUID> --revision N --option OPTION [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION]',
+          )
         const requestId = uuid(rest[0] ?? '', 'request ID')
-        const flags = parseFlags(rest.slice(1), ['revision', 'option'])
+        const flags = parseFlags(rest.slice(1), [
+          'revision',
+          'option',
+          'scope',
+          'polarity',
+          'exclude-option',
+          'statement',
+          'valid-until',
+          'supersedes',
+        ])
         const revision = positiveInteger(required(flags, 'revision'), '--revision')
         const optionId = required(flags, 'option')
+        const scopeRaw = optional(flags, 'scope')
+        if (
+          scopeRaw !== undefined &&
+          scopeRaw !== 'this_time_only' &&
+          scopeRaw !== 'promote_same_scope'
+        ) {
+          throw new Error('--scope 只支持 this_time_only 或 promote_same_scope')
+        }
+        const polarityRaw = optional(flags, 'polarity')
+        if (polarityRaw !== undefined && polarityRaw !== 'select' && polarityRaw !== 'exclude') {
+          throw new Error('--polarity 只支持 select 或 exclude')
+        }
+        const excludeOption = optional(flags, 'exclude-option')
+        const statement = optional(flags, 'statement')
+        const validUntil = optional(flags, 'valid-until')
+        const supersedesRaw = optional(flags, 'supersedes')
+        const scopeOptions: AnswerDecisionScopeOptions | undefined =
+          scopeRaw === undefined &&
+          polarityRaw === undefined &&
+          excludeOption === undefined &&
+          statement === undefined &&
+          validUntil === undefined &&
+          supersedesRaw === undefined
+            ? undefined
+            : {
+                answerScope: (scopeRaw ?? 'this_time_only') as DecisionAnswerScopeMode,
+                ...(polarityRaw === undefined ? {} : { rulePolarity: polarityRaw }),
+                ...(excludeOption === undefined ? {} : { excludedOptionId: excludeOption }),
+                ...(statement === undefined ? {} : { statement }),
+                ...(validUntil === undefined ? {} : { validUntil }),
+                ...(supersedesRaw === undefined
+                  ? {}
+                  : { supersedesDecisionId: uuid(supersedesRaw, '--supersedes') }),
+              }
         const result = await answerManagedTicketDecision(
           requestId,
           revision,
           optionId,
           new Date().toISOString(),
+          scopeOptions,
         )
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
@@ -707,23 +761,32 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
       case 'rule-promote': {
         if (rest[0]?.startsWith('--'))
           throw new Error(
-            '用法：managed rule-promote <request UUID> --revision N --key DECISION_KEY',
+            '用法：managed rule-promote <request UUID> --revision N --key DECISION_KEY [--polarity select|exclude] [--exclude-option OPTION]',
           )
         const requestId = uuid(rest[0] ?? '', 'request ID')
         const flags = parseFlags(rest.slice(1), [
           'revision',
           'key',
+          'polarity',
+          'exclude-option',
           'statement',
           'valid-from',
           'valid-until',
           'supersedes',
         ])
+        const polarityRaw = optional(flags, 'polarity')
+        if (polarityRaw !== undefined && polarityRaw !== 'select' && polarityRaw !== 'exclude') {
+          throw new Error('--polarity 只支持 select 或 exclude')
+        }
+        const excludeOption = optional(flags, 'exclude-option')
         const result = await promoteHumanAnswerToProjectRule({
           request_id: requestId,
           revision: positiveInteger(required(flags, 'revision'), '--revision'),
           decision_key: required(flags, 'key'),
           actor: 'local-operator',
           now: new Date().toISOString(),
+          ...(polarityRaw === undefined ? {} : { polarity: polarityRaw }),
+          ...(excludeOption === undefined ? {} : { excluded_option_id: excludeOption }),
           ...(optional(flags, 'statement') === undefined
             ? {}
             : { statement: optional(flags, 'statement') as string }),
@@ -736,9 +799,39 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           ...(optional(flags, 'supersedes') === undefined
             ? {}
             : { supersedes_id: uuid(optional(flags, 'supersedes') as string, '--supersedes') }),
+          auto_fulfill_siblings: true,
         })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
+        return
+      }
+      case 'rule-list': {
+        const flags = parseFlags(rest, ['project', 'active-only'], ['active-only'])
+        const projectId = uuid(required(flags, 'project'), '--project')
+        const activeOnly = flags.has('active-only')
+        const result = await queryProjectDecisionDetails(projectId, {
+          includeInactive: !activeOnly,
+        })
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
+      case 'rule-revoke': {
+        if (rest[0]?.startsWith('--'))
+          throw new Error(
+            '用法：managed rule-revoke <decision UUID> --owner OWNER --reason TEXT --confirm',
+          )
+        const decisionId = uuid(rest[0] ?? '', 'decision ID')
+        const flags = parseFlags(rest.slice(1), ['owner', 'reason', 'confirm'], ['confirm'])
+        if (!flags.has('confirm')) throw new Error('rule-revoke 需要显式 --confirm')
+        const result = await revokeProjectDecision(
+          decisionId,
+          required(flags, 'owner'),
+          required(flags, 'reason'),
+          new Date().toISOString(),
+        )
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson({ revoked: decisionId })
         return
       }
       case 'supervise-once': {

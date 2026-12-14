@@ -6,11 +6,13 @@ import { asRole } from '../../fact/db.js'
 import type {
   DecisionRequest,
   DecisionResolution,
+  ProjectDecision,
   TianwenProposal,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   enqueueManagedTicketWriteback,
+  enqueueManagedWorkflowWriteback,
   type ManagedPrGovernanceWritebackContext,
 } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './action-control.js'
@@ -33,6 +35,10 @@ import {
   type VerifiedObservedFact,
 } from './decision-acceptor.js'
 import {
+  evaluateOptionPromotionEligibility,
+  evaluateRequestPromotionEligibility,
+} from './decision-applicability.js'
+import {
   decisionRequestDigest,
   validateDecisionRequest,
   validateDecisionResolution,
@@ -50,7 +56,9 @@ import {
   listDelegationPoliciesInTx,
   listProjectDecisions,
   lockDecisionScope,
+  NON_HUMAN_RULE_ACTORS,
   optionContinues,
+  promoteHumanResolutionInTx,
   publishDelegationPolicy,
   recordDelegationPolicy,
   recordProjectDecision,
@@ -66,6 +74,7 @@ import {
 } from './supervisor-handoff.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { moveWorkflowNodeAndSyncInTx, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 export {
   currentPolicies,
@@ -459,6 +468,10 @@ export async function resolveTianwenProposalInTx(
       now,
       requestId: request.id,
       revision: request.revision,
+      decisionKey: request.decision_key,
+      kind: request.kind,
+      actionCategory: request.action_category,
+      impact: request.impact,
       question: request.question,
       options: request.options.map((o) => o.text),
       rationale: resolution.rationale,
@@ -1244,6 +1257,10 @@ export async function openDecisionRequestForTicket(
         now,
         requestId: persisted.id,
         revision: persisted.revision,
+        decisionKey: persisted.decision_key,
+        kind: persisted.kind,
+        actionCategory: persisted.action_category,
+        impact: persisted.impact,
         question: persisted.question,
         options: persisted.options.map((o) => o.text),
         ...(input.writeback_governance === undefined
@@ -1256,12 +1273,405 @@ export async function openDecisionRequestForTicket(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+export type DecisionAnswerScopeMode = 'this_time_only' | 'promote_same_scope'
+
+export interface AnswerDecisionScopeOptions {
+  readonly answerScope?: DecisionAnswerScopeMode
+  readonly rulePolarity?: 'select' | 'exclude'
+  readonly excludedOptionId?: string
+  readonly statement?: string
+  readonly validUntil?: string
+  readonly supersedesDecisionId?: string
+  readonly actor?: string
+  readonly clientRequestId?: string
+  readonly retryScopePromotion?: boolean
+}
+
 export interface ManagedTicketDecisionAnswer {
   readonly requestId: string
   readonly optionId: string
   readonly taskStatus: 'READY' | 'CANCELLED'
   readonly resolution: DecisionResolution
   readonly expandedScopePaths?: readonly string[]
+  readonly appliedScope: DecisionAnswerScopeMode
+  readonly idempotentReplay?: boolean
+  readonly promotionStatus: 'not_requested' | 'promoted' | 'partial_failed'
+  readonly promotedDecision?: ProjectDecision
+  readonly promotionError?: string
+  readonly recoveryCommand?: string
+  readonly autoResumedSiblingTaskIds?: readonly string[]
+}
+
+async function extendSliceAttemptsOnResumeInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  projectId: string,
+  now: string,
+): Promise<number | null> {
+  const remainingStages =
+    task.current_stage === 'execute'
+      ? 4
+      : task.current_stage === 'verify'
+        ? 3
+        : task.current_stage === 'review'
+          ? 2
+          : 1
+  const currentAttempts = Number(task.attempts)
+  const currentMax = Number(task.max_attempts)
+  const desiredMax = currentAttempts + remainingStages
+  if (currentMax >= desiredMax && currentAttempts < currentMax) return null
+  let nextMax = desiredMax
+  const policies = await currentPolicies(c, projectId)
+  const explicitMax = deriveRepoExplicitMaxAttempts(policies, now)
+  if (explicitMax !== null) {
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: task.id,
+      now,
+    })
+    const remainingCap = explicitMax - rootUsage.knownAttempts
+    if (remainingCap <= 0) return null
+    nextMax = Math.min(desiredMax, currentAttempts + remainingCap)
+  }
+  return nextMax > currentMax ? nextMax : null
+}
+
+async function syncNodeAndCancelWorkflowWritebackInTx(
+  c: PoolClient,
+  taskId: string,
+  taskStatus: 'READY' | 'CANCELLED',
+  reason: string,
+  now: string,
+): Promise<void> {
+  await moveWorkflowNodeAndSyncInTx(
+    c,
+    taskId,
+    taskStatus,
+    taskStatus === 'READY' ? null : 'STOPPED_BY_DECISION',
+    now,
+  )
+  if (taskStatus !== 'CANCELLED') return
+  const wfRow = (
+    await c.query<{ workflow_id: string; wf_status: string; graph_version: number }>(
+      `SELECT w.id AS workflow_id, w.status AS wf_status, w.current_graph_version AS graph_version
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1
+       FOR UPDATE OF w`,
+      [taskId],
+    )
+  ).rows[0]
+  if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.wf_status)) {
+    return
+  }
+  const siblings = (
+    await c.query<{ status: string }>(
+      `SELECT status FROM managed_workflow_node
+       WHERE workflow_id=$1 AND graph_version=$2`,
+      [wfRow.workflow_id, wfRow.graph_version],
+    )
+  ).rows
+  if (
+    siblings.length > 0 &&
+    siblings.every((s) => s.status === 'CANCELLED' || s.status === 'ARCHIVED')
+  ) {
+    const wfTrigger = wfRow.wf_status === 'RUNNING' ? 'AggregateCancelled' : 'WorkflowCancel'
+    await syncManagedWorkflowStatusInTx(c, wfRow.workflow_id, 'CANCELLED', wfTrigger, {
+      expectedFromStatuses:
+        wfRow.wf_status === 'RUNNING'
+          ? ['RUNNING']
+          : ['ROUTING', 'READY', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'],
+      lastError: 'STOPPED_BY_DECISION',
+      clearLease: true,
+      updatedAt: now,
+    })
+    await enqueueManagedWorkflowWriteback(c, {
+      workflowId: wfRow.workflow_id,
+      event: 'cancelled',
+      state: 'CANCELLED',
+      now,
+      reason,
+    })
+  }
+}
+
+async function checkUpfrontPromotionEligibilityInTx(
+  c: PoolClient,
+  input: {
+    readonly request: DecisionRequest
+    readonly chosenOption: DecisionRequest['options'][number]
+    readonly mustStop: boolean
+    readonly scopeOptions?: AnswerDecisionScopeOptions
+  },
+): Promise<Result<true>> {
+  if (input.scopeOptions?.answerScope !== 'promote_same_scope') return ok(true)
+  const actorTrimmed = (input.scopeOptions.actor ?? 'local-operator').trim()
+  if (
+    actorTrimmed === '' ||
+    actorTrimmed.length > 200 ||
+    NON_HUMAN_RULE_ACTORS.has(actorTrimmed.toLowerCase())
+  ) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        '自动提案、天问或系统转述无权生成同范围项目决定，必须由本人操作',
+      ),
+    )
+  }
+  const repoRow = (
+    await c.query<{ protected_paths: unknown }>('SELECT protected_paths FROM repo WHERE id=$1', [
+      input.request.repo_id,
+    ])
+  ).rows[0]
+  const protectedPaths = Array.isArray(repoRow?.protected_paths)
+    ? repoRow.protected_paths.filter((p): p is string => typeof p === 'string')
+    : null
+  const reqElig = evaluateRequestPromotionEligibility({
+    kind: input.request.kind,
+    decisionKey: input.request.decision_key,
+    actionCategory: input.request.action_category,
+    constraints: input.request.constraints,
+    affectedResources: input.request.impact.affected_resources,
+    mustStop: input.mustStop,
+    protectedPaths,
+  })
+  if (!reqElig.promotable) {
+    return err(makeError('PERMISSION_DENIED', reqElig.reason ?? '当前请求不允许提升为长期项目决定'))
+  }
+  const polarity = input.scopeOptions.rulePolarity ?? 'select'
+  if (polarity === 'exclude') {
+    const excludedId = input.scopeOptions.excludedOptionId?.trim() ?? ''
+    if (excludedId === '') {
+      return err(makeError('SCHEMA_VIOLATION', '写入排除规则时必须指定被排除的选项 ID'))
+    }
+    const foundExcluded = input.request.options.find((opt) => opt.id === excludedId)
+    if (foundExcluded === undefined) {
+      return err(makeError('SCHEMA_VIOLATION', '被排除选项不在当前请求选项内'))
+    }
+    const optElig = evaluateOptionPromotionEligibility(foundExcluded, false)
+    if (!optElig.promotable) {
+      return err(
+        makeError('PERMISSION_DENIED', optElig.reason ?? '停机或一次性批准选项不能记为排除规则'),
+      )
+    }
+    if (
+      optionContinues(input.chosenOption, input.mustStop) &&
+      excludedId === input.chosenOption.id
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', '不能对同一次采纳执行的选项同时建立排除规则'))
+    }
+  } else {
+    const optElig = evaluateOptionPromotionEligibility(input.chosenOption, input.mustStop)
+    if (!optElig.promotable) {
+      return err(
+        makeError(
+          'PERMISSION_DENIED',
+          optElig.reason ?? '停机或一次性批准选项不能转为长期项目决定',
+        ),
+      )
+    }
+  }
+  return ok(true)
+}
+
+interface InlinePromotionOutcome {
+  readonly appliedScope: DecisionAnswerScopeMode
+  readonly promotionStatus: 'not_requested' | 'promoted' | 'partial_failed'
+  readonly promotedDecision?: ProjectDecision
+  readonly promotionError?: string
+  readonly recoveryCommand?: string
+}
+
+function quoteShellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+async function applyInlineScopePromotionInTx(
+  c: PoolClient,
+  input: {
+    readonly target: DecisionRequest
+    readonly now: string
+    readonly wasMustStop: boolean
+    readonly scopeOptions?: AnswerDecisionScopeOptions
+  },
+): Promise<InlinePromotionOutcome> {
+  if (input.scopeOptions?.answerScope !== 'promote_same_scope') {
+    return { appliedScope: 'this_time_only', promotionStatus: 'not_requested' }
+  }
+  const polarity = input.scopeOptions.rulePolarity ?? 'select'
+  const excludedOptionId = input.scopeOptions.excludedOptionId?.trim()
+  const cmdParts = [
+    `pnpm keel managed rule-promote ${input.target.id}`,
+    `--revision ${input.target.revision}`,
+    `--key ${input.target.decision_key}`,
+    ...(polarity === 'exclude' && excludedOptionId
+      ? [`--polarity exclude`, `--exclude-option ${quoteShellArg(excludedOptionId)}`]
+      : []),
+    ...(input.scopeOptions.statement?.trim()
+      ? [`--statement ${quoteShellArg(input.scopeOptions.statement.trim())}`]
+      : []),
+    ...(input.scopeOptions.validUntil?.trim()
+      ? [`--valid-until ${quoteShellArg(input.scopeOptions.validUntil.trim())}`]
+      : []),
+    ...(input.scopeOptions.supersedesDecisionId?.trim()
+      ? [`--supersedes ${input.scopeOptions.supersedesDecisionId.trim()}`]
+      : []),
+  ]
+  const recoveryCommand = cmdParts.join(' ')
+
+  await c.query('SAVEPOINT keel_inline_promote')
+  try {
+    const promoted = await promoteHumanResolutionInTx(c, {
+      request: input.target,
+      decisionKey: input.target.decision_key,
+      actor: input.scopeOptions.actor?.trim() || 'local-operator',
+      now: input.now,
+      polarity,
+      ...(excludedOptionId === undefined ? {} : { excludedOptionId }),
+      ...(input.scopeOptions.statement === undefined
+        ? {}
+        : { statement: input.scopeOptions.statement }),
+      ...(input.scopeOptions.validUntil === undefined
+        ? {}
+        : { validUntil: input.scopeOptions.validUntil }),
+      ...(input.scopeOptions.supersedesDecisionId === undefined
+        ? {}
+        : { supersedesId: input.scopeOptions.supersedesDecisionId }),
+      wasMustStop: input.wasMustStop,
+    })
+    if (!promoted.ok) {
+      await c.query('ROLLBACK TO SAVEPOINT keel_inline_promote')
+      return {
+        appliedScope: 'this_time_only',
+        promotionStatus: 'partial_failed',
+        promotionError: promoted.error.detail,
+        recoveryCommand,
+      }
+    }
+    return {
+      appliedScope: 'promote_same_scope',
+      promotionStatus: 'promoted',
+      promotedDecision: promoted.value,
+    }
+  } catch (error) {
+    await c.query('ROLLBACK TO SAVEPOINT keel_inline_promote')
+    const detail =
+      typeof error === 'object' &&
+      error !== null &&
+      'detail' in error &&
+      typeof (error as { detail?: unknown }).detail === 'string'
+        ? (error as { detail: string }).detail
+        : error instanceof Error
+          ? error.message
+          : String(error)
+    return {
+      appliedScope: 'this_time_only',
+      promotionStatus: 'partial_failed',
+      promotionError: detail,
+      recoveryCommand,
+    }
+  }
+}
+
+/**
+ * 项目规则确认提升或替代后，立即重评估同项目、同 decision_key 且仍在 WAITING_HUMAN 的兄弟任务；
+ * 若唯一确定（正向匹配或排除后仅剩 1 个业务选项），则无需等待定时扫尾直接 E3 确定性兑现并唤醒执行。
+ */
+export async function autoFulfillWaitingSiblingDecisions(
+  projectId: string,
+  decisionKey: string,
+  now: string,
+): Promise<readonly string[]> {
+  if (timestamp(now) === null) return []
+  const candidates = await asRole('keel_control', (c) =>
+    c.query<{ request_id: string; revision: number; task_id: string }>(
+      `SELECT r.id::text AS request_id, r.revision, t.id::text AS task_id
+       FROM managed_decision_request r
+       JOIN managed_ticket_task t
+         ON t.pending_decision_id = r.id
+        AND t.pending_decision_revision = r.revision
+       WHERE r.project_id=$1
+         AND r.decision_key=$2
+         AND r.status='WAITING_HUMAN'
+         AND t.status='WAITING_HUMAN'
+         AND r.kind <> 'approval'
+       ORDER BY r.created_at ASC, r.id ASC`,
+      [projectId, decisionKey],
+    ),
+  )
+  const resumedTaskIds: string[] = []
+  for (const cand of candidates.rows) {
+    const resumed = await asRole('keel_control', async (c) => {
+      const taskRow = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+          [cand.task_id],
+        )
+      ).rows[0]
+      if (
+        taskRow === undefined ||
+        taskRow.status !== 'WAITING_HUMAN' ||
+        (taskRow.last_error ?? '').startsWith('MANUAL')
+      ) {
+        return false
+      }
+      if (await hasHumanConfirmedResolutionInTx(c, cand.request_id)) {
+        return false
+      }
+      await c.query('SAVEPOINT keel_sibling_fulfill')
+      const superseded = await supersedeDecisionRequestForReevalInTx(c, {
+        requestId: cand.request_id,
+        revision: cand.revision,
+        now,
+        nextStatus: 'PROCESSING',
+      })
+      if (!superseded.ok) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_sibling_fulfill')
+        return false
+      }
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET pending_decision_revision=$2, updated_at=$3
+         WHERE id=$1`,
+        [cand.task_id, superseded.value.revision, now],
+      )
+      const fulfilled = await tryFulfillDecisionDeterministicallyInTx(c, {
+        requestId: superseded.value.id,
+        revision: superseded.value.revision,
+        now,
+        modelUsed: false,
+      })
+      if (!fulfilled.ok || fulfilled.value === null) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_sibling_fulfill')
+        return false
+      }
+      if (fulfilled.value.taskStatus === 'READY') {
+        const extendedMaxAttempts = await extendSliceAttemptsOnResumeInTx(
+          c,
+          taskRow,
+          projectId,
+          now,
+        )
+        if (extendedMaxAttempts !== null) {
+          await c.query(
+            `UPDATE managed_ticket_task SET max_attempts=$2, updated_at=$3 WHERE id=$1`,
+            [cand.task_id, extendedMaxAttempts, now],
+          )
+        }
+      }
+      await syncNodeAndCancelWorkflowWritebackInTx(
+        c,
+        cand.task_id,
+        fulfilled.value.taskStatus,
+        '同范围项目决定自动兑现停止',
+        now,
+      )
+      return true
+    })
+    if (resumed) resumedTaskIds.push(cand.task_id)
+  }
+  return resumedTaskIds
 }
 
 export async function answerManagedTicketDecision(
@@ -1269,128 +1679,268 @@ export async function answerManagedTicketDecision(
   revision: number,
   optionId: string,
   now: string,
+  options?: AnswerDecisionScopeOptions,
 ): Promise<Result<ManagedTicketDecisionAnswer>> {
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '答复时间不是合法时间'))
   try {
-    return await asRole('keel_control', async (c) => {
-      const locked = await c.query(
-        'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
-        [requestId, revision],
-      )
-      if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
-      const request = await requestBody(c, requestId, revision)
-      if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
-      if (request.managed_ticket_task_id === undefined)
-        return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
-      if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
-        return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
-      if (request.action_category.startsWith('merge_pr.'))
-        return err(makeError('CONFLICT', 'PR 阶段决策需通过 ticket-pr-decide 或 /pr-decision 处理'))
-      if (request.status !== 'WAITING_HUMAN')
-        return err(makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`))
-      const option = request.options.find((entry) => entry.id === optionId)
-      if (option === undefined) return err(makeError('SCHEMA_VIOLATION', '答案不在请求选项内'))
-      const boundary = await blockPendingActionsInTx(
-        c,
-        request.managed_ticket_task_id,
-        `人工答复 ${request.id}`,
-        now,
-      )
-      const task = (
-        await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-          [request.managed_ticket_task_id],
+    const result = await asRole(
+      'keel_control',
+      async (c): Promise<Result<ManagedTicketDecisionAnswer>> => {
+        const locked = await c.query(
+          'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+          [requestId, revision],
         )
-      ).rows[0]
-      if (task === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
-      if (task.status !== 'WAITING_HUMAN')
-        throw makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可答复`)
-      if (task.pending_decision_id !== requestId || task.pending_decision_revision !== revision)
-        throw makeError('CONFLICT', 'ticket task 不在等待该决策版本')
-      const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
-      const shouldContinue = optionContinues(option, mustStop)
-      const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
-      const nextGeneration = Number(task.control_generation) + 1
-
-      await c.query('SAVEPOINT keel_decision_answer')
-      let target: DecisionRequest
-      let resolution: DecisionResolution
-      let expandedScopePaths: readonly string[] | null = null
-      try {
-        const existing = await resolutionDisposition(c, request.id, request.revision)
-        target = existing === null ? request : await supersedeRequest(c, request, now)
-        resolution = await insertHumanResolution(c, target, option, option.text, now)
-        if (shouldContinue) {
-          const expanded = await applyApprovedScopeExpansionInTx(
-            c,
-            task,
-            target,
-            option,
-            nextGeneration,
+        if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
+        const request = await requestBody(c, requestId, revision)
+        if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
+        if (request.managed_ticket_task_id === undefined)
+          return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
+        if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
+          return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
+        if (request.action_category.startsWith('merge_pr.'))
+          return err(
+            makeError('CONFLICT', 'PR 阶段决策需通过 ticket-pr-decide 或 /pr-decision 处理'),
           )
-          if (!expanded.ok) {
-            await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
-            return expanded
-          }
-          expandedScopePaths = expanded.value
-        }
-      } catch (error) {
-        await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
-        throw error
-      }
 
-      assertManagedTicketStatusTransition(
-        task.status,
-        taskStatus,
-        shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
-      )
-      await c.query(
-        `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
+        const option = request.options.find((entry) => entry.id === optionId)
+        if (option === undefined) return err(makeError('SCHEMA_VIOLATION', '答案不在请求选项内'))
+
+        // 断线重试或部分成功恢复幂等路径：仅当携带匹配提交标识或显式规则提升重试时放行，并发第二客户端仍返回 CONFLICT。
+        if (request.status === 'RESOLVED') {
+          const prevRes = await readDecisionResolution(requestId, revision, c)
+          if (
+            prevRes !== null &&
+            prevRes.disposition === 'human_confirmed' &&
+            prevRes.answer_option_id === optionId
+          ) {
+            const clientReqId = options?.clientRequestId?.trim() || null
+            let allowReplay =
+              options?.retryScopePromotion === true && options.answerScope === 'promote_same_scope'
+            if (!allowReplay && clientReqId !== null) {
+              const evMatch = (
+                await c.query<{ matched: boolean }>(
+                  `SELECT EXISTS(
+                   SELECT 1 FROM managed_ticket_event
+                   WHERE task_id=$1
+                     AND type='ManagedTicketDecisionAnswered'
+                     AND payload->>'requestId'=$2
+                     AND payload->>'revision'=$3::text
+                     AND payload->>'clientRequestId'=$4
+                 ) AS matched`,
+                  [request.managed_ticket_task_id, requestId, revision, clientReqId],
+                )
+              ).rows[0]
+              allowReplay = evMatch?.matched === true
+            }
+            if (allowReplay) {
+              const taskRow = (
+                await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+                  request.managed_ticket_task_id,
+                ])
+              ).rows[0]
+              if (taskRow === undefined)
+                return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+              const replayEligibility = await checkUpfrontPromotionEligibilityInTx(c, {
+                request,
+                chosenOption: option,
+                mustStop: false,
+                ...(options === undefined ? {} : { scopeOptions: options }),
+              })
+              if (!replayEligibility.ok) return replayEligibility
+              const promo = await applyInlineScopePromotionInTx(c, {
+                target: { ...request, status: 'RESOLVED' },
+                now,
+                wasMustStop: false,
+                ...(options === undefined ? {} : { scopeOptions: options }),
+              })
+              return ok({
+                requestId,
+                optionId,
+                taskStatus: taskRow.status === 'CANCELLED' ? 'CANCELLED' : 'READY',
+                resolution: prevRes,
+                appliedScope: promo.appliedScope,
+                idempotentReplay: true,
+                promotionStatus: promo.promotionStatus,
+                ...(promo.promotedDecision === undefined
+                  ? {}
+                  : { promotedDecision: promo.promotedDecision }),
+                ...(promo.promotionError === undefined
+                  ? {}
+                  : { promotionError: promo.promotionError }),
+                ...(promo.recoveryCommand === undefined
+                  ? {}
+                  : { recoveryCommand: promo.recoveryCommand }),
+              })
+            }
+          }
+        }
+
+        if (request.status !== 'WAITING_HUMAN')
+          return err(
+            makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`),
+          )
+        const boundary = await blockPendingActionsInTx(
+          c,
+          request.managed_ticket_task_id,
+          `人工答复 ${request.id}`,
+          now,
+        )
+        const task = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+            [request.managed_ticket_task_id],
+          )
+        ).rows[0]
+        if (task === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
+        if (task.status !== 'WAITING_HUMAN')
+          throw makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可答复`)
+        if (task.pending_decision_id !== requestId || task.pending_decision_revision !== revision)
+          throw makeError('CONFLICT', 'ticket task 不在等待该决策版本')
+
+        const mustStop =
+          task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
+        const eligCheck = await checkUpfrontPromotionEligibilityInTx(c, {
+          request,
+          chosenOption: option,
+          mustStop,
+          ...(options === undefined ? {} : { scopeOptions: options }),
+        })
+        if (!eligCheck.ok) return eligCheck
+
+        const shouldContinue = optionContinues(option, mustStop)
+        const taskStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
+        const nextGeneration = Number(task.control_generation) + 1
+
+        await c.query('SAVEPOINT keel_decision_answer')
+        let target: DecisionRequest
+        let resolution: DecisionResolution
+        let expandedScopePaths: readonly string[] | null = null
+        try {
+          const existing = await resolutionDisposition(c, request.id, request.revision)
+          target = existing === null ? request : await supersedeRequest(c, request, now)
+          resolution = await insertHumanResolution(c, target, option, option.text, now)
+          if (shouldContinue) {
+            const expanded = await applyApprovedScopeExpansionInTx(
+              c,
+              task,
+              target,
+              option,
+              nextGeneration,
+            )
+            if (!expanded.ok) {
+              await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+              return expanded
+            }
+            expandedScopePaths = expanded.value
+          }
+        } catch (error) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+          throw error
+        }
+
+        const extendedMaxAttempts = shouldContinue
+          ? await extendSliceAttemptsOnResumeInTx(c, task, request.project_id, now)
+          : null
+
+        assertManagedTicketStatusTransition(
+          task.status,
+          taskStatus,
+          shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+        )
+        await c.query(
+          `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
          control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
-         handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,updated_at=$3 WHERE id=$1`,
-        [
+         last_error=$5,max_attempts=COALESCE($6,max_attempts),
+         handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $4::jsonb,updated_at=$3 WHERE id=$1`,
+          [
+            request.managed_ticket_task_id,
+            taskStatus,
+            now,
+            JSON.stringify({
+              last_decision: {
+                request_id: resolution.request_id,
+                request_revision: resolution.request_revision,
+                resolution_id: resolution.id,
+                digest: resolution.context_digest,
+                control_generation: nextGeneration,
+                ...(expandedScopePaths === null
+                  ? {}
+                  : { expanded_scope_paths: expandedScopePaths }),
+              },
+            }),
+            shouldContinue ? null : 'STOPPED_BY_DECISION',
+            extendedMaxAttempts,
+          ],
+        )
+        await syncNodeAndCancelWorkflowWritebackInTx(
+          c,
           request.managed_ticket_task_id,
           taskStatus,
+          `所有者决策选择了停止（${option.text}）`,
           now,
-          JSON.stringify({
-            last_decision: {
-              request_id: resolution.request_id,
-              request_revision: resolution.request_revision,
-              resolution_id: resolution.id,
-              digest: resolution.context_digest,
-              control_generation: nextGeneration,
-              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
-            },
-          }),
-        ],
-      )
-      const optionControlEffect = (option as DecisionOptionLike).control_effect
-      await ticketEvent(
-        c,
-        request.managed_ticket_task_id,
-        'ManagedTicketDecisionAnswered',
-        {
+        )
+        const promo = await applyInlineScopePromotionInTx(c, {
+          target: { ...target, status: 'RESOLVED' },
+          now,
+          wasMustStop: mustStop,
+          ...(options === undefined ? {} : { scopeOptions: options }),
+        })
+        const optionControlEffect = (option as DecisionOptionLike).control_effect
+        await ticketEvent(
+          c,
+          request.managed_ticket_task_id,
+          'ManagedTicketDecisionAnswered',
+          {
+            requestId,
+            revision: target.revision,
+            optionId,
+            optionText: option.text,
+            ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
+            approvedContinue: shouldContinue,
+            disposition: resolution.disposition,
+            taskStatus,
+            appliedScope: promo.appliedScope,
+            promotionStatus: promo.promotionStatus,
+            ...(options?.clientRequestId?.trim()
+              ? { clientRequestId: options.clientRequestId.trim() }
+              : {}),
+            ...(promo.promotedDecision === undefined
+              ? {}
+              : { promotedDecisionId: promo.promotedDecision.id }),
+            ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+            ...boundary,
+          },
+          now,
+        )
+        return ok({
           requestId,
-          revision: target.revision,
           optionId,
-          optionText: option.text,
-          ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
-          approvedContinue: shouldContinue,
-          disposition: resolution.disposition,
           taskStatus,
+          resolution,
           ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-          ...boundary,
-        },
+          appliedScope: promo.appliedScope,
+          promotionStatus: promo.promotionStatus,
+          ...(promo.promotedDecision === undefined
+            ? {}
+            : { promotedDecision: promo.promotedDecision }),
+          ...(promo.promotionError === undefined ? {} : { promotionError: promo.promotionError }),
+          ...(promo.recoveryCommand === undefined
+            ? {}
+            : { recoveryCommand: promo.recoveryCommand }),
+        })
+      },
+    )
+    if (result.ok && result.value.promotedDecision !== undefined) {
+      const siblingIds = await autoFulfillWaitingSiblingDecisions(
+        result.value.promotedDecision.project_id,
+        result.value.promotedDecision.decision_key,
         now,
       )
-      return ok({
-        requestId,
-        optionId,
-        taskStatus,
-        resolution,
-        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-      })
-    })
+      if (siblingIds.length > 0) {
+        return ok({ ...result.value, autoResumedSiblingTaskIds: siblingIds })
+      }
+    }
+    return result
   } catch (error) {
     const known = keelError(error)
     if (known !== null) return err(known)
@@ -1408,159 +1958,324 @@ export async function overrideManagedTicketDecision(
   optionId: string,
   reason: string,
   now: string,
+  options?: AnswerDecisionScopeOptions,
 ): Promise<Result<ManagedTicketDecisionAnswer>> {
   if (!reason.trim()) return err(makeError('SCHEMA_VIOLATION', '覆盖理由不能为空'))
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '覆盖时间不是合法时间'))
-  return asRole('keel_control', async (c) => {
-    const locked = await c.query(
-      'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
-      [requestId, revision],
-    )
-    if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
-    const request = await requestBody(c, requestId, revision)
-    if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
-    if (request.managed_ticket_task_id === undefined)
-      return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
-    if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
-      return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
-    if (!['OPEN', 'PROCESSING', 'WAITING_HUMAN', 'RESOLVED'].includes(request.status))
-      return err(makeError('CONFLICT', `decision request 当前是 ${request.status}，不可覆盖`))
-    const option = request.options.find((entry) => entry.id === optionId)
-    if (option === undefined) return err(makeError('SCHEMA_VIOLATION', '答案不在请求选项内'))
-    const preview = (
-      await c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
-        request.managed_ticket_task_id,
-      ])
-    ).rows[0]
-    if (preview === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preview.status))
-      return err(makeError('CONFLICT', `ticket task 当前是 ${preview.status}，不可覆盖`))
-
-    let boundary: Awaited<ReturnType<typeof blockPendingActionsInTx>>
-    try {
-      boundary = await blockPendingActionsInTx(
-        c,
-        request.managed_ticket_task_id,
-        `人工覆盖 ${request.id}@${request.revision}：${reason.trim()}`,
-        now,
-        { rejectStatuses: ['DONE', 'FAILED', 'CANCELLED', 'MERGED'] },
+  const result = await asRole(
+    'keel_control',
+    async (c): Promise<Result<ManagedTicketDecisionAnswer>> => {
+      const locked = await c.query(
+        'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+        [requestId, revision],
       )
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'kind' in error && 'detail' in error) {
-        return err(error as ReturnType<typeof makeError>)
-      }
-      throw error
-    }
-    const task = (
-      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
-        request.managed_ticket_task_id,
-      ])
-    ).rows[0]
-    if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status))
-      return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可覆盖`))
-    const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
-    const shouldContinue = optionContinues(option, mustStop)
-    const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
-    const nextGeneration = Number(task.control_generation) + 1
+      if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
+      const request = await requestBody(c, requestId, revision)
+      if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
+      if (request.managed_ticket_task_id === undefined)
+        return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
+      if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
+        return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
+      const option = request.options.find((entry) => entry.id === optionId)
+      if (option === undefined) return err(makeError('SCHEMA_VIOLATION', '答案不在请求选项内'))
 
-    await c.query('SAVEPOINT keel_decision_override')
-    let target: DecisionRequest
-    let resolution: DecisionResolution
-    let expandedScopePaths: readonly string[] | null = null
-    try {
-      await c.query(
-        `UPDATE managed_ticket_stage
+      // 覆盖重试与部分成功补写路径：同请求重放时直接补写项目规则，避免重复 supersede 或返回 CONFLICT。
+      if (request.status === 'RESOLVED' || request.status === 'SUPERSEDED') {
+        const clientReqId = options?.clientRequestId?.trim() || null
+        let replayTarget: DecisionRequest | null = null
+        let replayRes: DecisionResolution | null = null
+        if (
+          request.status === 'RESOLVED' &&
+          options?.retryScopePromotion === true &&
+          options.answerScope === 'promote_same_scope'
+        ) {
+          replayTarget = request
+          replayRes = await readDecisionResolution(requestId, revision, c)
+        } else if (clientReqId !== null) {
+          if (request.status === 'RESOLVED') {
+            const evMatch = (
+              await c.query<{ matched: boolean }>(
+                `SELECT EXISTS(
+                 SELECT 1 FROM managed_ticket_event
+                 WHERE task_id=$1
+                   AND type='ManagedTicketDecisionOverridden'
+                   AND payload->>'requestId'=$2
+                   AND payload->>'newRevision'=$3::text
+                   AND payload->>'clientRequestId'=$4
+               ) AS matched`,
+                [request.managed_ticket_task_id, requestId, revision, clientReqId],
+              )
+            ).rows[0]
+            if (evMatch?.matched === true) {
+              replayTarget = request
+              replayRes = await readDecisionResolution(requestId, revision, c)
+            }
+          } else {
+            const evRow = (
+              await c.query<{ new_revision: number | null }>(
+                `SELECT CASE
+                        WHEN payload->>'newRevision' ~ '^[0-9]+$'
+                        THEN (payload->>'newRevision')::int
+                        ELSE NULL
+                      END AS new_revision
+               FROM managed_ticket_event
+               WHERE task_id=$1
+                 AND type='ManagedTicketDecisionOverridden'
+                 AND payload->>'requestId'=$2
+                 AND payload->>'priorRevision'=$3::text
+                 AND payload->>'clientRequestId'=$4
+               ORDER BY seq DESC
+               LIMIT 1`,
+                [request.managed_ticket_task_id, requestId, revision, clientReqId],
+              )
+            ).rows[0]
+            if (evRow?.new_revision !== null && evRow?.new_revision !== undefined) {
+              const nextReq = await requestBody(c, requestId, evRow.new_revision)
+              if (nextReq !== null && nextReq.status === 'RESOLVED') {
+                replayTarget = nextReq
+                replayRes = await readDecisionResolution(requestId, evRow.new_revision, c)
+              }
+            }
+          }
+        }
+        if (
+          replayTarget !== null &&
+          replayRes !== null &&
+          replayRes.disposition === 'human_confirmed' &&
+          replayRes.answer_option_id === optionId
+        ) {
+          const taskRow = (
+            await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+              request.managed_ticket_task_id,
+            ])
+          ).rows[0]
+          if (taskRow === undefined)
+            return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+          const replayEligibility = await checkUpfrontPromotionEligibilityInTx(c, {
+            request: replayTarget,
+            chosenOption: option,
+            mustStop: false,
+            ...(options === undefined ? {} : { scopeOptions: options }),
+          })
+          if (!replayEligibility.ok) return replayEligibility
+          const promo = await applyInlineScopePromotionInTx(c, {
+            target: { ...replayTarget, status: 'RESOLVED' },
+            now,
+            wasMustStop: false,
+            ...(options === undefined ? {} : { scopeOptions: options }),
+          })
+          return ok({
+            requestId,
+            optionId,
+            taskStatus: taskRow.status === 'CANCELLED' ? 'CANCELLED' : 'READY',
+            resolution: replayRes,
+            appliedScope: promo.appliedScope,
+            idempotentReplay: true,
+            promotionStatus: promo.promotionStatus,
+            ...(promo.promotedDecision === undefined
+              ? {}
+              : { promotedDecision: promo.promotedDecision }),
+            ...(promo.promotionError === undefined ? {} : { promotionError: promo.promotionError }),
+            ...(promo.recoveryCommand === undefined
+              ? {}
+              : { recoveryCommand: promo.recoveryCommand }),
+          })
+        }
+      }
+
+      if (!['OPEN', 'PROCESSING', 'WAITING_HUMAN', 'RESOLVED'].includes(request.status))
+        return err(makeError('CONFLICT', `decision request 当前是 ${request.status}，不可覆盖`))
+      const preview = (
+        await c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
+          request.managed_ticket_task_id,
+        ])
+      ).rows[0]
+      if (preview === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+      if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preview.status))
+        return err(makeError('CONFLICT', `ticket task 当前是 ${preview.status}，不可覆盖`))
+
+      let boundary: Awaited<ReturnType<typeof blockPendingActionsInTx>>
+      try {
+        boundary = await blockPendingActionsInTx(
+          c,
+          request.managed_ticket_task_id,
+          `人工覆盖 ${request.id}@${request.revision}：${reason.trim()}`,
+          now,
+          { rejectStatuses: ['DONE', 'FAILED', 'CANCELLED', 'MERGED'] },
+        )
+      } catch (error) {
+        if (typeof error === 'object' && error !== null && 'kind' in error && 'detail' in error) {
+          return err(error as ReturnType<typeof makeError>)
+        }
+        throw error
+      }
+      const task = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+          [request.managed_ticket_task_id],
+        )
+      ).rows[0]
+      if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+      if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status))
+        return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可覆盖`))
+
+      const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
+      const eligCheck = await checkUpfrontPromotionEligibilityInTx(c, {
+        request,
+        chosenOption: option,
+        mustStop,
+        ...(options === undefined ? {} : { scopeOptions: options }),
+      })
+      if (!eligCheck.ok) return eligCheck
+
+      const shouldContinue = optionContinues(option, mustStop)
+      const taskStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
+      const nextGeneration = Number(task.control_generation) + 1
+
+      await c.query('SAVEPOINT keel_decision_override')
+      let target: DecisionRequest
+      let resolution: DecisionResolution
+      let expandedScopePaths: readonly string[] | null = null
+      try {
+        await c.query(
+          `UPDATE managed_ticket_stage
          SET status='FAILED',error='HUMAN_OVERRIDE',ended_at=$2
          WHERE task_id=$1 AND status='RUNNING'`,
-        [request.managed_ticket_task_id, now],
-      )
-      target = await supersedeRequest(c, request, now)
-      resolution = await insertHumanResolution(
-        c,
-        target,
-        option,
-        option.text,
-        now,
-        `本机操作员人工覆盖原决定：${reason.trim()}`,
-      )
-      if (shouldContinue) {
-        const expanded = await applyApprovedScopeExpansionInTx(
+          [request.managed_ticket_task_id, now],
+        )
+        target = await supersedeRequest(c, request, now)
+        resolution = await insertHumanResolution(
           c,
-          task,
           target,
           option,
-          nextGeneration,
+          option.text,
+          now,
+          `本机操作员人工覆盖原决定：${reason.trim()}`,
         )
-        if (!expanded.ok) {
-          await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
-          return expanded
+        if (shouldContinue) {
+          const expanded = await applyApprovedScopeExpansionInTx(
+            c,
+            task,
+            target,
+            option,
+            nextGeneration,
+          )
+          if (!expanded.ok) {
+            await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
+            return expanded
+          }
+          expandedScopePaths = expanded.value
         }
-        expandedScopePaths = expanded.value
+      } catch (error) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
+        throw error
       }
-    } catch (error) {
-      await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
-      throw error
-    }
 
-    assertManagedTicketStatusTransition(task.status, taskStatus, undefined, {
-      allowSameNonTerminal: true,
-    })
-    await c.query(
-      `UPDATE managed_ticket_task
+      const extendedMaxAttempts = shouldContinue
+        ? await extendSliceAttemptsOnResumeInTx(c, task, request.project_id, now)
+        : null
+
+      assertManagedTicketStatusTransition(task.status, taskStatus, undefined, {
+        allowSameNonTerminal: true,
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
        SET status=$2,control_generation=control_generation+1,
            pending_decision_id=NULL,pending_decision_revision=NULL,
-           lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3,
-           handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb
+           lease_token=NULL,lease_until=NULL,last_error=$5,
+           max_attempts=COALESCE($6,max_attempts),updated_at=$3,
+           handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $4::jsonb
        WHERE id=$1`,
-      [
+        [
+          request.managed_ticket_task_id,
+          taskStatus,
+          now,
+          JSON.stringify({
+            last_decision: {
+              request_id: resolution.request_id,
+              request_revision: resolution.request_revision,
+              resolution_id: resolution.id,
+              digest: resolution.context_digest,
+              control_generation: nextGeneration,
+              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
+            },
+          }),
+          shouldContinue ? null : 'STOPPED_BY_DECISION',
+          extendedMaxAttempts,
+        ],
+      )
+      await syncNodeAndCancelWorkflowWritebackInTx(
+        c,
         request.managed_ticket_task_id,
         taskStatus,
+        `人工覆盖决定了停止（${reason.trim()}）`,
         now,
-        JSON.stringify({
-          last_decision: {
-            request_id: resolution.request_id,
-            request_revision: resolution.request_revision,
-            resolution_id: resolution.id,
-            digest: resolution.context_digest,
-            control_generation: nextGeneration,
-            ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
-          },
-        }),
-      ],
-    )
-    const optionControlEffect = (option as DecisionOptionLike).control_effect
-    await ticketEvent(
-      c,
-      request.managed_ticket_task_id,
-      'ManagedTicketDecisionOverridden',
-      {
+      )
+      const promo = await applyInlineScopePromotionInTx(c, {
+        target: { ...target, status: 'RESOLVED' },
+        now,
+        wasMustStop: mustStop,
+        ...(options === undefined ? {} : { scopeOptions: options }),
+      })
+      const optionControlEffect = (option as DecisionOptionLike).control_effect
+      await ticketEvent(
+        c,
+        request.managed_ticket_task_id,
+        'ManagedTicketDecisionOverridden',
+        {
+          requestId,
+          priorRevision: revision,
+          newRevision: target.revision,
+          optionId,
+          optionText: option.text,
+          ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
+          approvedContinue: shouldContinue,
+          reason: reason.trim(),
+          disposition: resolution.disposition,
+          taskStatus,
+          resolutionId: resolution.id,
+          contextDigest: resolution.context_digest,
+          controlGeneration: nextGeneration,
+          appliedScope: promo.appliedScope,
+          promotionStatus: promo.promotionStatus,
+          ...(options?.clientRequestId?.trim()
+            ? { clientRequestId: options.clientRequestId.trim() }
+            : {}),
+          ...(promo.promotedDecision === undefined
+            ? {}
+            : { promotedDecisionId: promo.promotedDecision.id }),
+          ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+          ...boundary,
+        },
+        now,
+      )
+      return ok({
         requestId,
-        priorRevision: revision,
-        newRevision: target.revision,
         optionId,
-        optionText: option.text,
-        ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
-        approvedContinue: shouldContinue,
-        reason: reason.trim(),
-        disposition: resolution.disposition,
         taskStatus,
-        resolutionId: resolution.id,
-        contextDigest: resolution.context_digest,
-        controlGeneration: nextGeneration,
+        resolution,
         ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-        ...boundary,
-      },
+        appliedScope: promo.appliedScope,
+        promotionStatus: promo.promotionStatus,
+        ...(promo.promotedDecision === undefined
+          ? {}
+          : { promotedDecision: promo.promotedDecision }),
+        ...(promo.promotionError === undefined ? {} : { promotionError: promo.promotionError }),
+        ...(promo.recoveryCommand === undefined ? {} : { recoveryCommand: promo.recoveryCommand }),
+      })
+    },
+  )
+  if (result.ok && result.value.promotedDecision !== undefined) {
+    const siblingIds = await autoFulfillWaitingSiblingDecisions(
+      result.value.promotedDecision.project_id,
+      result.value.promotedDecision.decision_key,
       now,
     )
-    return ok({
-      requestId,
-      optionId,
-      taskStatus,
-      resolution,
-      ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-    })
-  })
+    if (siblingIds.length > 0) {
+      return ok({ ...result.value, autoResumedSiblingTaskIds: siblingIds })
+    }
+  }
+  return result
 }
 
 export async function escalateDecisionRequest(
@@ -1677,6 +2392,10 @@ export async function escalateDecisionRequestInTx(
       now,
       requestId: request.id,
       revision: request.revision,
+      decisionKey: request.decision_key,
+      kind: request.kind,
+      actionCategory: cleanSpec?.actionCategory ?? request.action_category,
+      impact: request.impact,
       question: cleanSpec?.question ?? request.question,
       options: cleanSpec?.options ?? request.options.map((o) => o.text),
       rationale: reason,
