@@ -151,12 +151,17 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
   const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
   const backlog = autonomy.improvement_backlog ?? []
   const rescueIncidents = autonomy.rescue_incidents ?? []
+  const origCert = autonomy.original_issue_delivery?.production_scale_certification
+  const contObs = autonomy.continuous_observation
+  const blockingIssues = origCert?.blocking_issues ?? []
   const provenance = autonomy.provenance_and_coverage
   const hasDiagnostics =
     autonomy.blockers.length > 0 ||
     backlog.length > 0 ||
     autonomy.next_steps.length > 0 ||
-    rescueIncidents.length > 0
+    rescueIncidents.length > 0 ||
+    blockingIssues.length > 0 ||
+    (contObs !== undefined && !contObs.certified)
 
   return (
     <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
@@ -308,6 +313,37 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
               <ul className="keel-autonomy-list">
                 {rescueIncidents.slice(-10).map((inc) => (
                   <li key={inc.incident_id}>{inc.causal_chain}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {(blockingIssues.length > 0 || (contObs !== undefined && !contObs.certified)) && (
+            <div className="keel-autonomy-detail-col">
+              <div className="keel-autonomy-detail-label">
+                原单规模认证阻断与连续观测 (#566/#567)
+              </div>
+              <ul className="keel-autonomy-list">
+                {contObs !== undefined && (
+                  <li key="cont-obs">
+                    运行观测 {contObs.status}：覆盖{' '}
+                    {(contObs.active_coverage_ratio * 100).toFixed(1)}%，最大中断{' '}
+                    {Math.round(contObs.max_unobserved_gap_ms / 1000)}s
+                    {contObs.active_consumers_as_of_until?.known &&
+                    contObs.active_consumers_as_of_until.inactive_roles.length > 0
+                      ? ` · 失联职责 ${contObs.active_consumers_as_of_until.inactive_roles.join(', ')}`
+                      : ''}
+                    {contObs.affected_original_issues.length > 0
+                      ? ` · 受影响原单 ${contObs.affected_original_issues.slice(0, 5).join(', ')}`
+                      : ''}
+                  </li>
+                )}
+                {blockingIssues.slice(0, 10).map((bi) => (
+                  <li key={bi.canonical_key}>
+                    <span className="mono">{bi.canonical_key}</span>（
+                    {bi.authorized_at_intake ? '已授权' : '未授权'}/
+                    {bi.matured ? '已到期' : '未到期'}）：{bi.reasons.join('；')}
+                  </li>
                 ))}
               </ul>
             </div>

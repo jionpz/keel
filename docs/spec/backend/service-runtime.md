@@ -164,6 +164,14 @@ keel restore-verify --backup /path/to/backup [--keep-database]
 恢复只保证数据库、工作流包摘要、checkpoint/blob 和外部 ID 一致；不会自动
 创建 PR、重发 push、替用户回答问题或把 `uncertain` 改成成功。
 
+## 7.5 连续运行观测台账（`#567`）
+
+`managed_service_observation`（迁移 `052`）按「启用职责（`service` / `ingress` / `managed` / `outbox` / `checks` / `ticket_worker`）+ 实例 + 观测类型 + 状态 + 部署制品（`runtime_version` / `runtime_digest`）」记录连续运行分段，用于 30 天自治认证核查：
+
+1. **严格区分存活心跳与真实扫描/消费**：纯 `heartbeat()` 写入 `heartbeat_only`（`scan_completed=false`），仅用于证明进程未卡死；各组件完成一轮真实轮询/扫描/出站/检查/认领后写入 `running_scan`（繁忙时 `work_performed=true, consume_completed=true`，队列空闲正常完成轮询时 `idle_scan=true, scan_completed=true`）。
+2. **可追溯停机与恢复补扫**：`SIGTERM`/`SIGINT` 退出与故障退避分别记入 `shutdown_downtime`（`source_origin='service_shutdown'`）与 `degraded`；恢复后的补扫记为 `recovery_backfill`。
+3. **只增与历史快照不可篡改**：由 `ServiceObservationRecorder` 对同状态连续采样按单调向前分段合批（单段最长 1 小时切段），数据库触发器 `managed_service_observation_guard()` 禁止回退 `segment_ended_at`、减少计数或篡改既有非空 `runtime_version`/`runtime_digest`；`keel_control` 仅具 `SELECT/INSERT/UPDATE` 权限（无 `DELETE`），`keel_execution` 零读写权限。支持通过 `importAuthorizedServiceObservations` 幂等导入已授权外部运维观测证据。
+
 ## 8. 验收命令
 
 ```bash

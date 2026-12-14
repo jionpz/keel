@@ -24,6 +24,10 @@ import {
   tryRecordServiceHealth,
 } from '../control/service/health.js'
 import {
+  closePriorShutdownDowntimeOnStartup,
+  upsertServiceObservationSegment,
+} from '../control/service/observation.js'
+import {
   runService,
   type ServiceComponent,
   type ServiceLaunchProfile,
@@ -54,7 +58,7 @@ import {
 } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
-import { readRuntimeVersion } from '../shared/runtime-version.js'
+import { readRuntimeIdentity, readRuntimeVersion } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { resolveOptionalModel } from './harness-options.js'
@@ -311,9 +315,11 @@ export function buildDefaultComponents(options: {
                     : listFailures[0]?.kind
                 await context.reportHealth?.({
                   ...(reasonCode === undefined
-                    ? { status: 'RUNNING' }
+                    ? { status: 'RUNNING', scanCompleted: true, consumeCompleted: false }
                     : {
                         status: 'DEGRADED',
+                        scanCompleted: false,
+                        consumeCompleted: false,
                         reasonCode,
                         detail: [
                           ...(missingHosts.length
@@ -620,11 +626,25 @@ export async function serveMain(
     }
 
     if (stop.requested) return
+    const rtId = readRuntimeIdentity({ bypassCache: true })
+    const recoveryBackfillRoles = !lockLost
+      ? await closePriorShutdownDowntimeOnStartup({
+          instanceId,
+          pid: process.pid,
+          roles: ['service', ...components.map((c) => c.name)],
+          runtimeVersion: rtId.version,
+          runtimeDigest: rtId.runtimeDigest,
+          now: now(),
+        }).catch(() => new Set<never>())
+      : new Set<never>()
     await runService({
       components,
       instanceId,
       externalStop: stop,
+      recoveryBackfillRoles,
       recordHealth: (record) => (lockLost ? Promise.resolve() : recordServiceHealth(record)),
+      recordObservation: (record) =>
+        lockLost ? Promise.resolve() : upsertServiceObservationSegment(record),
       ...(deps.signals === undefined ? {} : { signals: deps.signals }),
       lockBackendPid: serviceLock.backendPid ?? null,
       launchProfile,

@@ -1,11 +1,11 @@
 /**
- * 数据库契约与角色隔离不变量验证（31 张现行 managed 核心表）。
+ * 数据库契约与角色隔离不变量验证（32 张现行 managed 核心表）。
  *
  * Contract 迁移 `043` 收敛 23 张退役表与孤立 PL/pgSQL 函数后，
- * 迁移 `047`/`048` 新增 `managed_merge_queue_slot` 与升级账本表；
+ * 迁移 `047`/`048`/`052` 新增 `managed_merge_queue_slot`、升级账本与连续服务观测表；
  * 本套件以主动违规尝试与 Schema 盘点确证数据库第一/二道防线完好：
- *   1. public schema 仅存预期 31 张核心业务表，退役表与孤立函数全部清零；
- *   2. `keel_execution` 对全部 31 张表零写入权限，且不可读敏感控制/决策表；
+ *   1. public schema 仅存预期 32 张核心业务表，退役表与孤立函数全部清零；
+ *   2. `keel_execution` 对全部 32 张表零写入权限，且不可读敏感控制/决策表；
  *   3. `keel_control` 不可改写 `repo` 或删除只增审计/事件日志，并可通过受控函数锁定与递增授权 epoch；
  *   4. `repo.local_path` 唯一性与绝对路径检查保持有效。
  */
@@ -32,6 +32,7 @@ const ACTIVE_TABLES = [
   'managed_project_decision',
   'managed_runtime_upgrade',
   'managed_runtime_upgrade_event',
+  'managed_service_observation',
   'managed_spec_supplement',
   'managed_systemic_incident',
   'managed_tianwen_proposal',
@@ -82,7 +83,7 @@ async function expectRejected(fn: () => Promise<unknown>): Promise<string> {
 }
 
 describe('Contract 收缩后 Schema 与函数清单', () => {
-  it('public schema 仅保留预期 31 张核心表，退役表与孤立 PL/pgSQL 函数清零', async () => {
+  it('public schema 仅保留预期 32 张核心表，退役表与孤立 PL/pgSQL 函数清零', async () => {
     const tables = await asOwner((c) =>
       c.query<{ table_name: string }>(
         `SELECT table_name
@@ -110,7 +111,7 @@ describe('Contract 收缩后 Schema 与函数清单', () => {
 })
 
 describe('角色隔离与审计不变量（keel_execution / keel_control）', () => {
-  it('keel_execution 对全部 31 张核心表零 INSERT/UPDATE/DELETE 权限，且不可读敏感控制表', async () => {
+  it('keel_execution 对全部 32 张核心表零 INSERT/UPDATE/DELETE 权限，且不可读敏感控制表', async () => {
     const privs = await asOwner((c) =>
       c.query<{ tbl: string; priv: string }>(
         `SELECT t.table_name AS tbl, p.priv
@@ -134,6 +135,7 @@ describe('角色隔离与审计不变量（keel_execution / keel_control）', ()
       'managed_execution_permit',
       'managed_runtime_upgrade',
       'managed_runtime_upgrade_event',
+      'managed_service_observation',
       'managed_systemic_incident',
       'issue_delivery',
     ]) {
@@ -159,6 +161,7 @@ describe('角色隔离与审计不变量（keel_execution / keel_control）', ()
       'managed_workflow_event',
       'managed_decision_change',
       'managed_runtime_upgrade_event',
+      'managed_service_observation',
       'managed_spec_supplement',
       'issue_delivery',
     ]) {

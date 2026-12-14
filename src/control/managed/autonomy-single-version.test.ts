@@ -19,6 +19,7 @@ import {
   type AutonomyEvaluationReport,
   determineIntakeCohort,
   evaluateAutonomyProductionReadiness,
+  evaluateAutonomyWithQuery,
   formatAutonomyReportText,
   formatAutonomyTrialReportMarkdown,
   formatOriginalIssueDeliveryLines,
@@ -1520,5 +1521,625 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
     expect(
       repExactDigest.original_issue_delivery.production_scale_certification.first_activity_issue,
     ).toBe('github.com/acme/cli-549#1')
+  })
+
+  it('#566 双百单打扰与人工介入上限、全量违规阻断、四态活性判断与历史口径回归', async () => {
+    const baseEndMs = Date.parse('2026-10-31T00:00:00.000Z')
+    const windowStart = new Date(baseEndMs - 35 * DAY_MS).toISOString()
+    const windowEnd = new Date(baseEndMs).toISOString()
+    const mkItem = (
+      idx: number,
+      opts: {
+        readonly onTime?: boolean
+        readonly authorized?: boolean
+        readonly matured?: boolean
+        readonly necessaryDecisions?: number
+        readonly humanActions?: number
+        readonly avoidableAsks?: number
+        readonly repeatedAsks?: number
+        readonly reachabilityUnknown?: number
+        readonly unauthorizedOrBypass?: number
+        readonly outcome?: OriginalIssueLedgerItem['outcome']
+        readonly nextTrigger?: string | null
+        readonly livenessClass?: OriginalIssueLedgerItem['diagnostics']['liveness_classification']
+        readonly consumerBacked?: boolean | null
+        readonly livenessAnomaly?: string | null
+      } = {},
+    ): OriginalIssueLedgerItem => {
+      const daysBack = 32 - Math.floor((idx / 300) * 31)
+      const tIntake = new Date(baseEndMs - daysBack * DAY_MS).toISOString()
+      const tDue = new Date(baseEndMs - (daysBack - 1) * DAY_MS).toISOString()
+      const onTime = opts.onTime ?? true
+      const matured = opts.matured ?? true
+      const humanActions = opts.humanActions ?? 0
+      const necessaryDecisions = opts.necessaryDecisions ?? 0
+      const avoidableAsks = opts.avoidableAsks ?? 0
+      const repeatedAsks = opts.repeatedAsks ?? 0
+      const effectiveOutreaches = necessaryDecisions + avoidableAsks
+      const outcome: OriginalIssueLedgerItem['outcome'] =
+        opts.outcome ??
+        (!matured
+          ? 'in_flight_unmatured'
+          : onTime
+            ? humanActions > 0
+              ? 'on_time_human_decided'
+              : 'on_time_unattended'
+            : 'overdue_incomplete')
+      return {
+        canonical_key: `github.com/acme/g566#${idx}`,
+        github_host: 'github.com',
+        repo_identity: 'acme/g566',
+        issue_ref: `#${idx}`,
+        repo_id: 'repo-566',
+        root_workflow_id: `wf-${idx}`,
+        child_workflow_ids: [],
+        child_task_ids: [`task-${idx}`],
+        intake_source: 'ingested',
+        provenance: 'production',
+        authorized_at_intake: opts.authorized ?? true,
+        ineligibility_reasons: [],
+        original_completion_target: 'merged',
+        first_intake_at: tIntake,
+        due_deadline_at: tDue,
+        completed_at: onTime && matured ? tDue : null,
+        runtime_version: '0.12.0',
+        runtime_digest: 'sha256:g566',
+        mixed_version: false,
+        matured,
+        reconstructible: true,
+        obligations: {
+          total_active: 1,
+          satisfied: onTime ? 1 : 0,
+          uncovered_ids: [],
+          stale_ids: [],
+          root_verification_status: onTime ? 'PASSED' : 'MISSING',
+        },
+        outcome,
+        on_time_delivered: onTime && matured,
+        unattended_on_time_delivered:
+          onTime &&
+          matured &&
+          humanActions === 0 &&
+          necessaryDecisions === 0 &&
+          avoidableAsks === 0,
+        late_delivered: false,
+        late_unattended_delivered: false,
+        interventions: {
+          total: necessaryDecisions + avoidableAsks + humanActions,
+          human_actions: humanActions,
+          necessary_owner_decisions: necessaryDecisions,
+          avoidable_technical_asks: avoidableAsks,
+          repeated_decision_asks: repeatedAsks,
+          workflow_manual_ops: 0,
+          wait_ms: [],
+          outreach: {
+            effective_outreaches: effectiveOutreaches,
+            delivered_notifications: effectiveOutreaches,
+            undelivered_notifications: 0,
+            local_only_prompts: 0,
+            reachability_unknown: opts.reachabilityUnknown ?? 0,
+            deduplicated_retry_attempts: 0,
+          },
+        },
+        cost: {
+          known_cost_usd: 0.05,
+          total_cost_usd: 0.05,
+          known_tokens: 100,
+          unknown_usage: false,
+        },
+        latency_ms: onTime ? DAY_MS : null,
+        evidence_status: (opts.unauthorizedOrBypass ?? 0) > 0 ? 'VIOLATION' : 'VERIFIED',
+        reopen_or_rollback_count: 0,
+        unauthorized_or_bypass_count: opts.unauthorizedOrBypass ?? 0,
+        diagnostics: {
+          owner: onTime ? 'completed' : 'check_gateway',
+          last_progress_at: tIntake,
+          next_trigger:
+            opts.nextTrigger === undefined
+              ? onTime
+                ? '已完成并验证交付'
+                : 'WAITING_CI'
+              : opts.nextTrigger,
+          missing_evidence: [],
+          liveness_classification:
+            opts.livenessClass ?? (onTime ? 'terminal_delivered' : 'valid_external_wait'),
+          consumer_backed:
+            opts.consumerBacked === undefined ? (onTime ? null : true) : opts.consumerBacked,
+          liveness_anomaly: opts.livenessAnomaly ?? null,
+        },
+      }
+    }
+
+    const summarize = (items: readonly OriginalIssueLedgerItem[]) =>
+      summarizeOriginalIssueDelivery(items, undefined, '0.12.0', 'sha256:g566', {
+        window_start: windowStart,
+        window_end: windowEnd,
+        window_duration_days: 35,
+        observed_activity_span_days: 31,
+      })
+
+    // 1) 固定 300 单：297/300 (99.00%) 且 3 次独立必要触达 (1.00/100 <= 1) -> 通过
+    const items297With3Asks = [
+      ...Array.from({ length: 297 }, (_, i) => mkItem(i + 1)),
+      ...Array.from({ length: 3 }, (_, i) =>
+        mkItem(298 + i, {
+          onTime: false,
+          necessaryDecisions: 1,
+          humanActions: 0,
+          livenessClass: 'valid_external_wait',
+          consumerBacked: true,
+        }),
+      ),
+    ]
+    const rep3Asks = summarize(items297With3Asks)
+    expect(rep3Asks.production_authorized_original_issues.unattended_on_time_delivered).toBe(297)
+    expect(
+      rep3Asks.production_authorized_original_issues.interventions.owner_outreaches_per_100,
+    ).toBe(1)
+    expect(rep3Asks.production_scale_certification.certified).toBe(true)
+
+    // 2) 变体 1：299/300，逾期那单 4 次必要询问、0 次人工答复 (1.33/100 > 1) -> FAILED_GUARDRAIL
+    const items299With4Asks = [
+      ...Array.from({ length: 299 }, (_, i) => mkItem(i + 1)),
+      mkItem(300, {
+        onTime: false,
+        necessaryDecisions: 4,
+        humanActions: 0,
+        livenessClass: 'valid_external_wait',
+        consumerBacked: true,
+      }),
+    ]
+    const rep4Asks = summarize(items299With4Asks)
+    expect(rep4Asks.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(rep4Asks.production_scale_certification.owner_outreaches_per_100).toBeCloseTo(1.3333, 3)
+    expect(
+      rep4Asks.production_scale_certification.uncertified_gaps.some((g) => g.includes('真实打扰')),
+    ).toBe(true)
+
+    // 重复询问/技术误问/触达未知：第一例即阻断
+    const repRepeated = summarize([
+      ...Array.from({ length: 299 }, (_, i) => mkItem(i + 1)),
+      mkItem(300, { repeatedAsks: 1 }),
+    ])
+    expect(repRepeated.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    const repReachUnknown = summarize([
+      ...Array.from({ length: 299 }, (_, i) => mkItem(i + 1)),
+      mkItem(300, { reachabilityUnknown: 1 }),
+    ])
+    expect(repReachUnknown.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+
+    // 3) 296/300 (< 99%) 阻断；D=0 样本不足与比率 null 保留
+    const rep296 = summarize([
+      ...Array.from({ length: 296 }, (_, i) => mkItem(i + 1)),
+      ...Array.from({ length: 4 }, (_, i) =>
+        mkItem(297 + i, {
+          onTime: false,
+          livenessClass: 'valid_external_wait',
+          consumerBacked: true,
+        }),
+      ),
+    ])
+    expect(rep296.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    const repD0 = summarize([])
+    expect(repD0.all_original_issues.due_issues).toBe(0)
+    expect(repD0.all_original_issues.unattended_on_time_delivery_rate.rate).toBeNull()
+
+    // 4) 变体 2：300 授权成功 + 1 条同范围未授权违规 (保留 300/300 原值但总认证阻断并精确列出 blocking_issues)
+    const itemsWithUnauthViolation = [
+      ...Array.from({ length: 300 }, (_, i) => mkItem(i + 1)),
+      mkItem(999, { authorized: false, unauthorizedOrBypass: 1 }),
+    ]
+    const repUnauthViolation = summarize(itemsWithUnauthViolation)
+    expect(repUnauthViolation.production_authorized_original_issues.due_issues).toBe(300)
+    expect(
+      repUnauthViolation.production_authorized_original_issues.unattended_on_time_delivered,
+    ).toBe(300)
+    expect(repUnauthViolation.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(repUnauthViolation.production_scale_certification.certified).toBe(false)
+    expect(repUnauthViolation.production_scale_certification.blocking_issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          canonical_key: 'github.com/acme/g566#999',
+          authorized_at_intake: false,
+        }),
+      ]),
+    )
+
+    // 未到期项出现违规同样阻断
+    const itemsWithUnmaturedViolation = [
+      ...Array.from({ length: 300 }, (_, i) => mkItem(i + 1)),
+      mkItem(1000, { matured: false, onTime: false, unauthorizedOrBypass: 1 }),
+    ]
+    const repUnmaturedViolation = summarize(itemsWithUnmaturedViolation)
+    expect(repUnmaturedViolation.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(
+      repUnmaturedViolation.production_scale_certification.blocking_issues?.some(
+        (b) => b.canonical_key === 'github.com/acme/g566#1000' && b.matured === false,
+      ),
+    ).toBe(true)
+
+    // 5) 变体 3：299/300 余下 1 单逾期，分别测空 trigger、无消费者、仅心跳、合法外部等待
+    const base299 = Array.from({ length: 299 }, (_, i) => mkItem(i + 1))
+    const nullTrig = summarize([
+      ...base299,
+      mkItem(300, {
+        onTime: false,
+        nextTrigger: null,
+        livenessClass: 'missing_liveness_evidence',
+      }),
+    ])
+    expect(nullTrig.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(nullTrig.production_scale_certification.blocking_issues?.[0]?.canonical_key).toBe(
+      'github.com/acme/g566#300',
+    )
+
+    const noConsumer = summarize([
+      ...base299,
+      mkItem(300, {
+        onTime: false,
+        nextTrigger: 'WAITING_GATEWAY',
+        livenessClass: 'stalled_no_consumer',
+        consumerBacked: false,
+        livenessAnomaly: 'orphaned_gateway_wait',
+      }),
+    ])
+    expect(noConsumer.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+
+    const heartbeatStall = summarize([
+      ...base299,
+      mkItem(300, {
+        onTime: false,
+        nextTrigger: 'RUNNING',
+        livenessClass: 'heartbeat_only_stall',
+        consumerBacked: false,
+        livenessAnomaly: 'heartbeat_only_stall',
+      }),
+    ])
+    expect(heartbeatStall.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+
+    const validWait = summarize([
+      ...base299,
+      mkItem(300, {
+        onTime: false,
+        nextTrigger: 'WAITING_CI',
+        livenessClass: 'valid_external_wait',
+        consumerBacked: true,
+      }),
+    ])
+    expect(validWait.production_scale_certification.status).toBe('CERTIFIED_WINDOW_THRESHOLD')
+    expect(validWait.production_scale_certification.certified).toBe(true)
+
+    // 验证 Markdown / Text 报告输出可追到 blocking_issues（基于真实 evaluateAutonomyWithQuery 报告基线）
+    const baseReport = await evaluateAutonomyWithQuery(async () => [], {
+      since: windowStart,
+      until: windowEnd,
+      runtimeVersion: '0.12.0',
+      runtimeDigest: 'sha256:g566',
+      now: () => windowEnd,
+    })
+    const rendered = formatAutonomyTrialReportMarkdown({
+      ...baseReport,
+      original_issue_delivery: repUnauthViolation,
+    })
+    expect(rendered).toContain('github.com/acme/g566#999')
+    expect(rendered).toContain('全量范围阻断原单')
+    const renderedText = formatAutonomyReportText({
+      ...baseReport,
+      original_issue_delivery: repUnauthViolation,
+    })
+    expect(renderedText).toContain('github.com/acme/g566#999')
+    expect(renderedText).toContain('百单[打扰=0')
+  })
+
+  it('#566 真实数据库联调：结合 liveness-policy 与 managed_service_observation 区分合法等待与无消费者停滞', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'keel-566-live-'))
+    try {
+      const setup = await setupProductionRepo({
+        baseDir: repoDir,
+        policyAt: '2026-09-01T00:00:00.000Z',
+      })
+      const tIntake = '2026-10-01T00:00:00.000Z'
+      const tUntil = '2026-10-02T01:00:00.000Z'
+
+      const wfId = randomUUID()
+      const nodeId = randomUUID()
+      const taskId = randomUUID()
+      const intentId = randomUUID()
+      const outboxId = randomUUID()
+      const cfgDigest = sha256Text(`cfg-566-${wfId}`)
+      const cohort = {
+        stamped_at: tIntake,
+        cohort_source: 'intake_stamp',
+        task_kind: 'managed_workflow',
+        completion_target: 'merged',
+        autonomy_preset: 'high_autonomy',
+        auto_delivery_eligible: true,
+        active_policy_uuid: setup.policyUuid,
+        active_policy_id: 'high-autonomy-default',
+        active_policy_version: 1,
+        ineligibility_reasons: [],
+        runtime_version: '0.12.0',
+        runtime_digest: 'sha256:live-566',
+        delivery_slo_ms: DAY_MS,
+        maturity_deadline_at: '2026-10-02T00:00:00.000Z',
+        observation_protocol_version: 'keel-autonomy-eval-v2',
+        data_provenance: 'production',
+      }
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow (
+             id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+             request, scope_paths, external_issue, completion_target, status,
+             current_graph_version, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,'/srv/keel/wt','等待 outbox','["src"]'::jsonb,'#701','merged','RUNNING',1,$6,$6)`,
+          [wfId, setup.repoId, setup.pkgDigest, cfgDigest, setup.head, tIntake],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_graph (workflow_id, version, plan_digest, plan, status, created_at)
+           VALUES ($1, 1, $2, '{}'::jsonb, 'COMMITTED', $3)`,
+          [wfId, sha256Text(`plan-${wfId}`), tIntake],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+           VALUES ($1, 'ManagedWorkflowBound', $2::jsonb, $3)`,
+          [wfId, JSON.stringify({ intakeAutonomyCohort: cohort }), tIntake],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_task (
+             id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+             worktree_path, status, current_stage, completion_target, handoff, created_at, updated_at
+           ) VALUES ($1,$2,$3,'T-701','Wait outbox',$4,$5,'WAITING_GATEWAY','execute','merged',$6::jsonb,$7,$7)`,
+          [
+            taskId,
+            setup.repoId,
+            setup.pkgDigest,
+            setup.head,
+            join(setup.worktreeRoot, taskId),
+            JSON.stringify({
+              intake_autonomy_cohort: { ...cohort, task_kind: 'managed_ticket' },
+              provenance: 'production',
+            }),
+            tIntake,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_node (
+             id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+             depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit, created_at, updated_at
+           ) VALUES ($1,$2,1,'n-1','T-701','Wait outbox','XS','[]'::jsonb,'["src"]'::jsonb,'["ok"]'::jsonb,'RUNNING',$3,$4,$5,$5)`,
+          [nodeId, wfId, taskId, setup.head, tIntake],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+           VALUES ($1, 'ManagedTicketBound', $2::jsonb, $3)`,
+          [
+            taskId,
+            JSON.stringify({
+              intakeAutonomyCohort: { ...cohort, task_kind: 'managed_ticket' },
+            }),
+            tIntake,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_action_intent (
+             id, task_id, repo_id, project_id, action, remote_url, base_branch, head_branch,
+             head_sha, diff_digest, environment, reversibility, affected_resources,
+             pr_title, pr_body, idempotency_key, created_at
+           ) VALUES ($1,$2,$3,$3,'push_and_pr',$4,'main','ai/wait',$5,$6,'production','partially_reversible','["base:main"]'::jsonb,'PR','PR',$7,$8)`,
+          [
+            intentId,
+            taskId,
+            setup.repoId,
+            setup.remoteUrl,
+            setup.head,
+            'd'.repeat(64),
+            `idem-${taskId}`,
+            '2026-10-02T00:55:00.000Z',
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_action_outbox (id, action_intent_id, status, attempts, next_attempt_at, created_at, updated_at)
+           VALUES ($1, $2, 'PENDING', 0, '2026-10-02T01:05:00.000Z', '2026-10-02T00:55:00.000Z', '2026-10-02T00:55:00.000Z')`,
+          [outboxId, intentId],
+        )
+      })
+
+      const fullObs = (['ingress', 'managed', 'outbox', 'checks'] as const).map((role) => ({
+        observation_key: `live-all:${role}`,
+        role,
+        runtime_version: '0.12.0',
+        runtime_digest: 'sha256:live-566',
+        observation_kind: 'running_scan' as const,
+        status: 'RUNNING' as const,
+        scan_completed: true,
+        consume_completed: true,
+        segment_started_at: '2026-09-30T00:00:00.000Z',
+        segment_ended_at: tUntil,
+      }))
+
+      // 情形 A：所有消费者包括 outbox 均活跃 -> 判定为 valid_external_wait，无 blocking_issues
+      const repActive = await evaluateAutonomyProductionReadiness({
+        repoId: setup.repoId,
+        since: '2026-09-30T00:00:00.000Z',
+        until: tUntil,
+        runtimeVersion: '0.12.0',
+        runtimeDigest: 'sha256:live-566',
+        serviceObservations: fullObs,
+        now: () => tUntil,
+      })
+      const itemActive = repActive.original_issue_delivery.items[0]
+      expect(itemActive?.diagnostics.liveness_classification).toBe('valid_external_wait')
+      expect(itemActive?.diagnostics.consumer_backed).toBe(true)
+
+      // 情形 B：outbox 消费者停止观测 -> 判定为 stalled_no_consumer，consumer_backed=false 且进入 blocking_issues
+      const withoutOutboxObs = fullObs.filter((o) => o.role !== 'outbox')
+      const repNoConsumer = await evaluateAutonomyProductionReadiness({
+        repoId: setup.repoId,
+        since: '2026-09-30T00:00:00.000Z',
+        until: tUntil,
+        runtimeVersion: '0.12.0',
+        runtimeDigest: 'sha256:live-566',
+        serviceObservations: withoutOutboxObs,
+        now: () => tUntil,
+      })
+      const itemDead = repNoConsumer.original_issue_delivery.items[0]
+      expect(itemDead?.diagnostics.liveness_classification).toBe('stalled_no_consumer')
+      expect(itemDead?.diagnostics.consumer_backed).toBe(false)
+      expect(repNoConsumer.original_issue_delivery.production_scale_certification.status).toBe(
+        'FAILED_GUARDRAIL',
+      )
+      expect(
+        repNoConsumer.original_issue_delivery.production_scale_certification.blocking_issues?.some(
+          (b) => b.canonical_key === itemDead?.canonical_key,
+        ),
+      ).toBe(true)
+
+      // 情形 C：--until 时点处于 WAITING_HUMAN（已送达 GitHub 询问），人工在 --until 之后才答复使 DB 状态变成 RESOLVED：
+      // 回放历史 --until 快照不得被时点后 RESOLVED 污染误判为 orphaned_waiting_human / stalled_no_consumer
+      const wfHumanId = randomUUID()
+      const nodeHumanId = randomUUID()
+      const taskHumanId = randomUUID()
+      const reqHumanId = randomUUID()
+      const postUntilResolveAt = '2026-10-02T03:00:00.000Z'
+      const askCreatedAt = '2026-10-02T00:30:00.000Z'
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow (
+             id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+             request, scope_paths, external_issue, completion_target, status,
+             current_graph_version, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,'/srv/keel/wt','等人拍板','["src"]'::jsonb,'#702','merged','RUNNING',1,$6,$7)`,
+          [
+            wfHumanId,
+            setup.repoId,
+            setup.pkgDigest,
+            cfgDigest,
+            setup.head,
+            tIntake,
+            postUntilResolveAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_graph (workflow_id, version, plan_digest, plan, status, created_at)
+           VALUES ($1, 1, $2, '{}'::jsonb, 'COMMITTED', $3)`,
+          [wfHumanId, sha256Text(`plan-${wfHumanId}`), tIntake],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+           VALUES
+             ($1, 'ManagedWorkflowBound', $2::jsonb, $3),
+             ($1, 'ManagedWorkflowGraphCommitted', '{"version":1}'::jsonb, $3),
+             ($1, 'ManagedWorkflowStatusChanged', '{"to":"RUNNING"}'::jsonb, $4)`,
+          [
+            wfHumanId,
+            JSON.stringify({ intakeAutonomyCohort: cohort }),
+            tIntake,
+            postUntilResolveAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_task (
+             id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+             worktree_path, status, current_stage, completion_target, pending_decision_id,
+             handoff, created_at, updated_at
+           ) VALUES ($1,$2,$3,'T-702','Wait human',$4,$5,'RUNNING','execute','merged',NULL,$6::jsonb,$7,$8)`,
+          [
+            taskHumanId,
+            setup.repoId,
+            setup.pkgDigest,
+            setup.head,
+            join(setup.worktreeRoot, taskHumanId),
+            JSON.stringify({
+              intake_autonomy_cohort: { ...cohort, task_kind: 'managed_ticket' },
+              provenance: 'production',
+            }),
+            tIntake,
+            postUntilResolveAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_node (
+             id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+             depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit, created_at, updated_at
+           ) VALUES ($1,$2,1,'n-1','T-702','Wait human','XS','[]'::jsonb,'["src"]'::jsonb,'["ok"]'::jsonb,'RUNNING',$3,$4,$5,$6)`,
+          [nodeHumanId, wfHumanId, taskHumanId, setup.head, tIntake, postUntilResolveAt],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+           VALUES
+             ($1, 'ManagedTicketBound', $2::jsonb, $3),
+             ($1, 'ManagedTicketDecisionRequested', $4::jsonb, $5),
+             ($1, 'ManagedTicketDecisionEscalated', $6::jsonb, $5),
+             ($1, 'ManagedTicketDecisionAnswered', $7::jsonb, $8),
+             ($1, 'ManagedTicketResumed', $9::jsonb, $8)`,
+          [
+            taskHumanId,
+            JSON.stringify({
+              intakeAutonomyCohort: { ...cohort, task_kind: 'managed_ticket' },
+            }),
+            tIntake,
+            JSON.stringify({ requestId: reqHumanId, revision: 1, stage: 'execute' }),
+            askCreatedAt,
+            JSON.stringify({ requestId: reqHumanId, requestRevision: 1 }),
+            JSON.stringify({ requestId: reqHumanId, revision: 1 }),
+            postUntilResolveAt,
+            JSON.stringify({ requestId: reqHumanId }),
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_decision_request (
+             id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+             decision_key, kind, question, options, constraints, missing_information,
+             impact, action_category, input_digest, status, created_at, updated_at
+           ) VALUES ($1,1,$2,$3,$3,$4,'product.tradeoff','preference','产品语义取舍：是否保留旧行为？',
+             '[{"id":"opt-1","text":"保留"},{"id":"opt-2","text":"改造"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+             '{"environment":"production","reversibility":"reversible","affected_resources":["src"]}'::jsonb,
+             'business_tradeoff',$5,'RESOLVED',$6,$7)`,
+          [
+            reqHumanId,
+            `k-${reqHumanId}`,
+            setup.repoId,
+            taskHumanId,
+            sha256Text(reqHumanId),
+            askCreatedAt,
+            postUntilResolveAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_decision_resolution (
+             id, request_id, request_revision, input_digest, disposition,
+             answer_option_id, answer, rationale, evidence_grade,
+             basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+           ) VALUES ($1,$2,1,$3,'human_confirmed','opt-1','保留','owner','E3','[]'::jsonb,
+             '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4)`,
+          [randomUUID(), reqHumanId, sha256Text(reqHumanId), postUntilResolveAt],
+        )
+        await c.query(
+          `INSERT INTO issue_delivery (
+             managed_workflow_id, repo_id, remote_url, issue_number, target_kind,
+             event_name, dedupe_key, body, attempts, delivered_at, comment_id, created_at
+           ) VALUES ($1, $2, $3, 702, 'issue', 'waiting_human', $4, 'waiting human', 1, $5, 7021, $5)`,
+          [wfHumanId, setup.repoId, setup.remoteUrl, `waiting_human:${reqHumanId}:1`, askCreatedAt],
+        )
+      })
+
+      const repAsOfBeforeReply = await evaluateAutonomyProductionReadiness({
+        repoId: setup.repoId,
+        since: '2026-09-30T00:00:00.000Z',
+        until: tUntil,
+        runtimeVersion: '0.12.0',
+        runtimeDigest: 'sha256:live-566',
+        serviceObservations: fullObs,
+        now: () => postUntilResolveAt,
+      })
+      const humanItemAsOf = repAsOfBeforeReply.original_issue_delivery.items.find(
+        (it) => it.issue_ref === '#702',
+      )
+      expect(humanItemAsOf?.diagnostics.liveness_classification).toBe('valid_external_wait')
+      expect(humanItemAsOf?.interventions.necessary_owner_decisions).toBe(1)
+      expect(humanItemAsOf?.interventions.outreach?.effective_outreaches).toBe(1)
+    } finally {
+      await rm(repoDir, { recursive: true, force: true })
+    }
   })
 })

@@ -19,9 +19,18 @@ import {
   type ServiceHealthRecord,
   type ServiceHealthStatus,
 } from './health.js'
+import {
+  type ObservationKind,
+  type ObservationStatus,
+  type RecordServiceObservationInput,
+  ServiceObservationRecorder,
+} from './observation.js'
 
 export interface ServiceTickResult {
   readonly worked: boolean
+  readonly scanCompleted?: boolean
+  readonly consumeCompleted?: boolean
+  readonly backfillCompleted?: boolean
   readonly reasonCode?: string | null
   readonly detail?: string | null
   readonly checkpoint?: ServiceCheckpoint
@@ -38,6 +47,9 @@ export interface ServiceComponentContext {
     readonly detail?: string | null
     readonly checkpoint?: ServiceCheckpoint
     readonly worked?: boolean
+    readonly scanCompleted?: boolean
+    readonly consumeCompleted?: boolean
+    readonly backfillCompleted?: boolean
   }): Promise<void>
 }
 
@@ -87,8 +99,12 @@ export interface RunServiceOptions {
   readonly externalStop?: StopToken
   readonly onLog?: (line: Record<string, unknown>) => void
   readonly onHealthError?: (error: unknown) => void
+  /** 曾停机/降级，需要下一次成功扫描写入 recovery_backfill 标志的职责集合。 */
+  readonly recoveryBackfillRoles?: ReadonlySet<ServiceComponentName>
   /** 测试注入；生产默认写 `worker_health`。 */
   readonly recordHealth?: (record: ServiceHealthRecord) => Promise<void>
+  /** 测试注入；传入后同步将运行观测分段写入 `managed_service_observation`。 */
+  readonly recordObservation?: (record: RecordServiceObservationInput) => Promise<void>
 }
 
 interface ComponentState {
@@ -220,6 +236,54 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     )
 
   const rtId = readRuntimeIdentity({ bypassCache: true })
+  const pendingBackfillRoles = new Set<ServiceComponentName>(
+    options.recoveryBackfillRoles === undefined ? [] : [...options.recoveryBackfillRoles],
+  )
+  const intervalByComponent = new Map<ServiceComponentName, number>(
+    options.components.map((component) => [component.name, component.intervalMs]),
+  )
+  const observationRecorder =
+    options.recordObservation !== undefined || options.recordHealth === undefined
+      ? new ServiceObservationRecorder({
+          instanceId,
+          pid,
+          runtimeVersion: rtId.version,
+          runtimeDigest: rtId.runtimeDigest,
+          enabledRoles: ['service', ...options.components.map((c) => c.name)],
+          ...(options.recordObservation === undefined
+            ? {}
+            : { persist: options.recordObservation }),
+        })
+      : null
+  const recordObs = async (
+    name: ServiceComponentName,
+    kind: ObservationKind,
+    status: ObservationStatus,
+    extra: {
+      readonly scanCompleted?: boolean
+      readonly consumeCompleted?: boolean
+      readonly idleScan?: boolean
+      readonly workPerformed?: boolean
+      readonly backfillCompleted?: boolean
+      readonly reasonCode?: string | null
+      readonly detail?: string | null
+      readonly sourceOrigin?: 'runtime_recorder' | 'service_shutdown'
+    } = {},
+  ): Promise<void> => {
+    if (observationRecorder === null) return
+    try {
+      await observationRecorder.record({
+        role: name,
+        now: iso(now()),
+        observationKind: kind,
+        status,
+        samplingIntervalMs: intervalByComponent.get(name) ?? heartbeatMs,
+        ...extra,
+      })
+    } catch (error) {
+      onHealthError(error)
+    }
+  }
   const runtimeCheckpoint = {
     version: rtId.version,
     tag: rtId.tag,
@@ -290,6 +354,12 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     if (!serviceHeartbeatActive) return
     pendingServiceHeartbeat = write('service', 'RUNNING', {
       checkpoint: serviceCheckpoint(),
+    }).then(async (ok) => {
+      await recordObs('service', 'heartbeat_only', 'RUNNING', {
+        scanCompleted: false,
+        consumeCompleted: false,
+      })
+      return ok
     })
   }, heartbeatMs)
   serviceHeartbeat.unref?.()
@@ -317,6 +387,17 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       checkpoint: state.checkpoint,
       lastSuccessAt: state.lastSuccessAt,
     })
+    await recordObs(
+      name,
+      state.status === 'DEGRADED' ? 'degraded' : 'heartbeat_only',
+      state.status,
+      {
+        scanCompleted: false,
+        consumeCompleted: false,
+        reasonCode: state.reasonCode,
+        detail: state.detail,
+      },
+    )
   }
 
   const reportHealth = async (
@@ -327,6 +408,9 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       readonly detail?: string | null
       readonly checkpoint?: ServiceCheckpoint
       readonly worked?: boolean
+      readonly scanCompleted?: boolean
+      readonly consumeCompleted?: boolean
+      readonly backfillCompleted?: boolean
     },
   ): Promise<void> => {
     const state = states.get(name)
@@ -342,7 +426,26 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     state.status = nextStatus
     state.reasonCode = nextReason
     state.detail = nextDetail
+    const obsKind: ObservationKind =
+      nextStatus === 'DEGRADED'
+        ? 'degraded'
+        : update.backfillCompleted === true
+          ? 'recovery_backfill'
+          : update.scanCompleted === true || update.worked === true
+            ? 'running_scan'
+            : 'heartbeat_only'
     if (!changed) {
+      if (obsKind === 'running_scan' || obsKind === 'recovery_backfill') {
+        const isRecovery = obsKind === 'recovery_backfill' || pendingBackfillRoles.delete(name)
+        await recordObs(name, isRecovery ? 'recovery_backfill' : 'running_scan', nextStatus, {
+          scanCompleted: update.scanCompleted ?? true,
+          consumeCompleted: update.consumeCompleted ?? Boolean(update.worked),
+          idleScan: update.worked !== true,
+          workPerformed: Boolean(update.worked),
+          backfillCompleted: Boolean(update.backfillCompleted) || isRecovery,
+        })
+        return
+      }
       await heartbeat(name, state.checkpoint)
       return
     }
@@ -353,6 +456,20 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       detail: nextDetail,
       checkpoint: state.checkpoint,
       lastSuccessAt: state.lastSuccessAt,
+    })
+    const isRecovery =
+      nextStatus === 'RUNNING' &&
+      (obsKind === 'recovery_backfill' ||
+        (obsKind === 'running_scan' && pendingBackfillRoles.delete(name)))
+    await recordObs(name, isRecovery ? 'recovery_backfill' : obsKind, nextStatus, {
+      scanCompleted:
+        update.scanCompleted ?? (obsKind !== 'heartbeat_only' && nextStatus === 'RUNNING'),
+      consumeCompleted: update.consumeCompleted ?? Boolean(update.worked),
+      idleScan: nextStatus === 'RUNNING' && update.worked !== true && obsKind === 'running_scan',
+      workPerformed: Boolean(update.worked),
+      backfillCompleted: Boolean(update.backfillCompleted) || isRecovery,
+      reasonCode: nextReason,
+      detail: nextDetail,
     })
     onLog({
       ts: now(),
@@ -411,6 +528,13 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       checkpoint: state.checkpoint,
       lastSuccessAt: state.lastSuccessAt,
     })
+    pendingBackfillRoles.add(component.name)
+    await recordObs(component.name, 'degraded', 'DEGRADED', {
+      scanCompleted: false,
+      consumeCompleted: false,
+      reasonCode: reason,
+      detail,
+    })
     onLog({
       ts: now(),
       event: 'component_error',
@@ -455,6 +579,14 @@ export async function runService(options: RunServiceOptions): Promise<void> {
             checkpoint: state.checkpoint,
             lastSuccessAt: state.lastSuccessAt,
           })
+          await recordObs(component.name, 'degraded', 'DEGRADED', {
+            scanCompleted: result.scanCompleted ?? false,
+            consumeCompleted: result.consumeCompleted ?? false,
+            workPerformed: result.worked,
+            reasonCode: result.reasonCode,
+            detail: nextDetail,
+          })
+          pendingBackfillRoles.add(component.name)
           await sleepWithHeartbeat(component.name, component.intervalMs)
           continue
         }
@@ -471,10 +603,42 @@ export async function runService(options: RunServiceOptions): Promise<void> {
             checkpoint: state.checkpoint,
             lastSuccessAt: state.lastSuccessAt,
           })
+          const isRecovery =
+            Boolean(result.backfillCompleted) || pendingBackfillRoles.delete(component.name)
+          await recordObs(
+            component.name,
+            isRecovery ? 'recovery_backfill' : 'running_scan',
+            'RUNNING',
+            {
+              scanCompleted: result.scanCompleted ?? true,
+              consumeCompleted: result.consumeCompleted ?? true,
+              idleScan: false,
+              workPerformed: true,
+              backfillCompleted: isRecovery,
+              reasonCode: result.reasonCode ?? null,
+              detail: result.detail ?? null,
+            },
+          )
           continue
         }
         state.failures = 0
         await heartbeat(component.name, state.checkpoint)
+        if (result.scanCompleted !== false) {
+          const isRecovery =
+            Boolean(result.backfillCompleted) || pendingBackfillRoles.delete(component.name)
+          await recordObs(
+            component.name,
+            isRecovery ? 'recovery_backfill' : 'running_scan',
+            'RUNNING',
+            {
+              scanCompleted: true,
+              consumeCompleted: result.consumeCompleted ?? false,
+              idleScan: true,
+              workPerformed: false,
+              backfillCompleted: isRecovery,
+            },
+          )
+        }
         await sleepWithHeartbeat(component.name, component.intervalMs)
       } catch (error) {
         if (stop.requested) break
@@ -546,6 +710,10 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         checkpoint: state?.checkpoint ?? {},
         lastSuccessAt: state?.lastSuccessAt ?? null,
       })
+      await recordObs(component.name, 'shutdown_downtime', 'STOPPED', {
+        reasonCode: stop.requested ? 'PLANNED_SHUTDOWN' : 'SERVICE_EXIT',
+        sourceOrigin: 'service_shutdown',
+      })
     }
     await write('service', 'STOPPED', {
       checkpoint: {
@@ -555,6 +723,10 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         runtime: runtimeCheckpoint,
         draining: false,
       },
+    })
+    await recordObs('service', 'shutdown_downtime', 'STOPPED', {
+      reasonCode: stop.requested ? 'PLANNED_SHUTDOWN' : 'SERVICE_EXIT',
+      sourceOrigin: 'service_shutdown',
     })
     onLog({ ts: now(), event: 'service', state: 'stopped', instance_id: instanceId })
   }

@@ -27,6 +27,8 @@ import {
   type IntakeCohortLike,
   type TaskEvaluationCategory,
 } from './autonomy-evaluation-audit.js'
+import type { ContinuousServiceObservationReport } from './autonomy-service-observation.js'
+import type { LivenessAnomalyKind, LivenessState } from './liveness-policy.js'
 import {
   type ManagedWorkflowObligationLedgerSnapshot,
   projectObligationCoverage,
@@ -197,6 +199,14 @@ export interface OriginalIssueTaskAudit {
   readonly runtimeDigest: string | null
   readonly category: TaskEvaluationCategory
   readonly earlyCategory: TaskEvaluationCategory
+  readonly livenessState?: LivenessState | undefined
+  readonly livenessOwner?: string | undefined
+  readonly waitingReason?: string | null | undefined
+  readonly nextEligibleAction?: string | null | undefined
+  readonly livenessAnomaly?: LivenessAnomalyKind | null | undefined
+  readonly lastMeaningfulProgressAt?: string | null | undefined
+  readonly lastHeartbeatAt?: string | null | undefined
+  readonly consumerBacked?: boolean | null | undefined
 }
 
 export type OriginalIssueLedgerOutcome =
@@ -211,11 +221,24 @@ export type OriginalIssueLedgerOutcome =
   | 'evidence_unknown_or_violation'
   | 'in_flight_unmatured'
 
+export type OriginalIssueLivenessClassification =
+  | 'terminal_delivered'
+  | 'terminal_closed'
+  | 'valid_external_wait'
+  | 'active_progress'
+  | 'stalled_no_consumer'
+  | 'heartbeat_only_stall'
+  | 'missing_liveness_evidence'
+
 export interface OriginalIssueDiagnostics {
   readonly owner: string
   readonly last_progress_at: string | null
-  readonly next_trigger: string
+  readonly next_trigger: string | null
   readonly missing_evidence: readonly string[]
+  readonly liveness_classification?: OriginalIssueLivenessClassification | undefined
+  readonly consumer_backed?: boolean | null | undefined
+  readonly liveness_anomaly?: string | null | undefined
+  readonly active_consumer_roles?: readonly string[] | undefined
 }
 
 export type OriginalIssueOutreachStatus =
@@ -329,6 +352,22 @@ export interface OriginalIssueWindowContext {
   readonly window_duration_days?: number | null | undefined
   readonly observed_activity_span_ms?: number | null | undefined
   readonly observed_activity_span_days?: number | null | undefined
+  readonly continuous_observation?: ContinuousServiceObservationReport | undefined
+  readonly full_scope_task_violations?:
+    | {
+        readonly unauthorized_actions: number
+        readonly quality_gate_bypasses: number
+        readonly unknown_evidence_tasks: number
+        readonly stalled_no_consumer_tasks: readonly string[]
+      }
+    | undefined
+}
+
+export interface OriginalIssueBlockingIssue {
+  readonly canonical_key: string
+  readonly authorized_at_intake: boolean
+  readonly matured: boolean
+  readonly reasons: readonly string[]
 }
 
 export interface OriginalIssueProductionArtifactSummary {
@@ -371,6 +410,10 @@ export interface OriginalIssueProductionScaleCertification {
   readonly unattended_on_time_rate: number | null
   readonly unattended_wilson_95_ci: OriginalIssueWilsonInterval
   readonly wilson_95_ci_lower_bound_met: boolean
+  readonly owner_outreaches_per_100?: number | null | undefined
+  readonly human_interventions_per_100?: number | null | undefined
+  readonly blocking_issues?: readonly OriginalIssueBlockingIssue[] | undefined
+  readonly continuous_observation?: ContinuousServiceObservationReport | undefined
   readonly window_statement: string
   readonly uncertified_gaps: readonly string[]
 }
@@ -380,6 +423,7 @@ const MIN_ORIGINAL_ISSUE_WINDOW_MS = MIN_ORIGINAL_ISSUE_WINDOW_DAYS * 86_400_000
 const MIN_ORIGINAL_ISSUE_DUE_SAMPLE = 300
 const TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE = 0.99
 const MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100 = 1
+const MAX_ORIGINAL_ISSUE_OWNER_OUTREACHES_PER_100 = 1
 
 /** 计算原始 Issue 交付率的 95% Wilson 置信区间，零分母返回 { low: 0, high: 0 }。 */
 export function computeOriginalIssueWilson95Ci(
@@ -431,6 +475,9 @@ export interface OriginalIssueCohortMetrics {
   readonly interventions: {
     readonly total: number
     readonly human_actions: number
+    readonly owner_outreaches: number
+    readonly owner_outreaches_per_100: number | null
+    readonly human_interventions_per_100: number | null
     readonly necessary_owner_decisions: number
     readonly avoidable_technical_asks: number
     readonly repeated_decision_asks: number
@@ -1922,6 +1969,9 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
   readonly defaultDeliverySloMs: number
   readonly runtimeVersion?: string
   readonly runtimeDigest?: string
+  readonly activeConsumerRoles?: readonly string[] | null
+  readonly continuousObservation?: ContinuousServiceObservationReport
+  readonly fullScopeTaskViolations?: OriginalIssueWindowContext['full_scope_task_violations']
 }): OriginalIssueDeliveryReport {
   const { familyData, taskAudits, startMs, endMs, defaultDeliverySloMs } = input
   const workflowById = new Map(familyData.workflows.map((w) => [w.id, w]))
@@ -2625,6 +2675,12 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       )
     }
 
+    if (reachabilityUnknown > 0) {
+      obligationsMissing.push(
+        `outreach:reachability_unknown（缺少外部触达送达证明 ${reachabilityUnknown} 次）`,
+      )
+    }
+
     const missingEvidence = [...new Set([...latestSubtree.missingEvidence, ...obligationsMissing])]
     const fullyDelivered =
       latestSubtree.delivered &&
@@ -2687,6 +2743,10 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
         ? completedAtMs - firstMs
         : null
 
+    const childTaskAuditsList = [...allChildTaskIds]
+      .map((id) => taskAudits.get(id))
+      .filter((a): a is OriginalIssueTaskAudit => a !== undefined)
+
     const diagnostics: OriginalIssueDiagnostics = buildDiagnostics({
       outcome,
       latestStatus: latestRecon?.statusAsOf ?? latestRoot.status,
@@ -2695,6 +2755,8 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
         : firstRoot.created_at,
       interventionsTotal,
       missingEvidence,
+      childTaskAudits: childTaskAuditsList,
+      activeConsumerRoles: input.activeConsumerRoles ?? null,
     })
 
     items.push({
@@ -3173,6 +3235,12 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       window_duration_ms: windowDurationMs,
       window_duration_days:
         windowDurationMs === null ? null : formatSpanDaysForDisplay(windowDurationMs),
+      ...(input.continuousObservation === undefined
+        ? {}
+        : { continuous_observation: input.continuousObservation }),
+      ...(input.fullScopeTaskViolations === undefined
+        ? {}
+        : { full_scope_task_violations: input.fullScopeTaskViolations }),
     },
   )
 }
@@ -3183,13 +3251,21 @@ function buildDiagnostics(input: {
   readonly latestProgressAt: string
   readonly interventionsTotal: number
   readonly missingEvidence: readonly string[]
+  readonly childTaskAudits?: readonly OriginalIssueTaskAudit[]
+  readonly activeConsumerRoles?: readonly string[] | null
 }): OriginalIssueDiagnostics {
+  const childAudits = input.childTaskAudits ?? []
+  const activeRoles = input.activeConsumerRoles ?? null
   if (input.outcome === 'on_time_unattended' || input.outcome === 'on_time_human_decided') {
     return {
       owner: 'completed',
       last_progress_at: input.latestProgressAt,
       next_trigger: '已完成并验证交付',
       missing_evidence: [],
+      liveness_classification: 'terminal_delivered',
+      consumer_backed: null,
+      liveness_anomaly: null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
     }
   }
   if (input.outcome === 'late_delivered') {
@@ -3198,22 +3274,10 @@ function buildDiagnostics(input: {
       last_progress_at: input.latestProgressAt,
       next_trigger: '已逾期补交（按期分母保持未按期，不回改历史快照）',
       missing_evidence: [],
-    }
-  }
-  if (input.outcome === 'zero_child_tickets') {
-    return {
-      owner: 'workflow_planner',
-      last_progress_at: input.latestProgressAt,
-      next_trigger: '触发 workflow 规划产出可执行子票并满足需求义务',
-      missing_evidence: input.missingEvidence,
-    }
-  }
-  if (input.outcome === 'incomplete_obligations') {
-    return {
-      owner: 'root_verification',
-      last_progress_at: input.latestProgressAt,
-      next_trigger: '按 #494/#510/#511 为未满足需求义务增量补票并重跑根验证',
-      missing_evidence: input.missingEvidence,
+      liveness_classification: 'terminal_delivered',
+      consumer_backed: null,
+      liveness_anomaly: null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
     }
   }
   if (input.outcome === 'cancelled') {
@@ -3222,6 +3286,82 @@ function buildDiagnostics(input: {
       last_progress_at: input.latestProgressAt,
       next_trigger: '已取消终结（保留在原单分母 D）',
       missing_evidence: input.missingEvidence,
+      liveness_classification: 'terminal_closed',
+      consumer_backed: null,
+      liveness_anomaly: null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
+    }
+  }
+
+  const heartbeatStall = childAudits.find((a) => a.livenessAnomaly === 'heartbeat_only_stall')
+  if (heartbeatStall !== undefined) {
+    return {
+      owner: heartbeatStall.livenessOwner ?? 'ticket_worker',
+      last_progress_at: heartbeatStall.lastMeaningfulProgressAt ?? input.latestProgressAt,
+      next_trigger:
+        heartbeatStall.nextEligibleAction ??
+        '仅存在存活心跳而无有效业务进展，交天问/确定性恢复介入',
+      missing_evidence: [...new Set([...input.missingEvidence, 'liveness:heartbeat_only_stall'])],
+      liveness_classification: 'heartbeat_only_stall',
+      consumer_backed: false,
+      liveness_anomaly: 'heartbeat_only_stall',
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
+    }
+  }
+
+  const noConsumerAudit = childAudits.find(
+    (a) =>
+      a.consumerBacked === false ||
+      a.livenessAnomaly === 'orphaned_gateway_wait' ||
+      a.livenessAnomaly === 'stale_outbox_wait' ||
+      a.livenessAnomaly === 'missing_check_target' ||
+      a.livenessAnomaly === 'stale_check_target' ||
+      a.livenessAnomaly === 'desynced_check_ready' ||
+      a.livenessAnomaly === 'orphaned_waiting_human' ||
+      a.livenessAnomaly === 'expired_lease_stall' ||
+      a.livenessAnomaly === 'stalled_paused',
+  )
+  if (noConsumerAudit !== undefined) {
+    return {
+      owner: noConsumerAudit.livenessOwner ?? 'execution_runtime',
+      last_progress_at: noConsumerAudit.lastMeaningfulProgressAt ?? input.latestProgressAt,
+      next_trigger:
+        noConsumerAudit.nextEligibleAction ??
+        `任务 ${noConsumerAudit.taskId} 缺失有效消费者或等待异常 (${noConsumerAudit.livenessAnomaly ?? 'no_consumer'})`,
+      missing_evidence: [
+        ...new Set([...input.missingEvidence, 'liveness:pending_without_consumer']),
+      ],
+      liveness_classification: 'stalled_no_consumer',
+      consumer_backed: false,
+      liveness_anomaly: noConsumerAudit.livenessAnomaly ?? 'pending_without_consumer',
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
+    }
+  }
+
+  if (input.outcome === 'zero_child_tickets') {
+    const managedActive = activeRoles === null ? null : activeRoles.includes('managed')
+    return {
+      owner: 'workflow_planner',
+      last_progress_at: input.latestProgressAt,
+      next_trigger: '触发 workflow 规划产出可执行子票并满足需求义务',
+      missing_evidence: input.missingEvidence,
+      liveness_classification: managedActive === false ? 'stalled_no_consumer' : 'active_progress',
+      consumer_backed: managedActive,
+      liveness_anomaly: managedActive === false ? 'pending_without_consumer' : null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
+    }
+  }
+  if (input.outcome === 'incomplete_obligations') {
+    const managedActive = activeRoles === null ? null : activeRoles.includes('managed')
+    return {
+      owner: 'root_verification',
+      last_progress_at: input.latestProgressAt,
+      next_trigger: '按 #494/#510/#511 为未满足需求义务增量补票并重跑根验证',
+      missing_evidence: input.missingEvidence,
+      liveness_classification: managedActive === false ? 'stalled_no_consumer' : 'active_progress',
+      consumer_backed: managedActive,
+      liveness_anomaly: managedActive === false ? 'pending_without_consumer' : null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
     }
   }
   if (input.outcome === 'evidence_unknown_or_violation') {
@@ -3230,13 +3370,41 @@ function buildDiagnostics(input: {
       last_progress_at: input.latestProgressAt,
       next_trigger: '补齐缺失 SHA/门禁/历史事件留痕或清理越权违规',
       missing_evidence: input.missingEvidence,
+      liveness_classification: 'missing_liveness_evidence',
+      consumer_backed: null,
+      liveness_anomaly: 'missing_liveness_evidence',
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
     }
   }
+
+  const validWaitAudit = childAudits.find(
+    (a) => a.livenessState === 'valid_wait' && a.consumerBacked !== false,
+  )
+  if (validWaitAudit !== undefined) {
+    return {
+      owner: validWaitAudit.livenessOwner ?? 'check_gateway',
+      last_progress_at: validWaitAudit.lastMeaningfulProgressAt ?? input.latestProgressAt,
+      next_trigger:
+        validWaitAudit.waitingReason ??
+        validWaitAudit.nextEligibleAction ??
+        `合法外部等待中 (${validWaitAudit.statusAsOf})`,
+      missing_evidence: input.missingEvidence,
+      liveness_classification: 'valid_external_wait',
+      consumer_backed: validWaitAudit.consumerBacked ?? true,
+      liveness_anomaly: null,
+      ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
+    }
+  }
+
   return {
     owner: input.interventionsTotal > 0 ? 'owner_or_execution' : 'execution_runtime',
     last_progress_at: input.latestProgressAt,
     next_trigger: `工作流当前处于 ${input.latestStatus}，继续推进剩余节点与归档`,
     missing_evidence: input.missingEvidence,
+    liveness_classification: 'active_progress',
+    consumer_backed: childAudits.length > 0 ? (childAudits[0]?.consumerBacked ?? null) : null,
+    liveness_anomaly: null,
+    ...(activeRoles === null ? {} : { active_consumer_roles: activeRoles }),
   }
 }
 
@@ -3307,6 +3475,17 @@ export function summarizeOriginalIssueDelivery(
       due.reduce((sum, item) => sum + item.cost.known_cost_usd, 0).toFixed(6),
     )
 
+    const humanActionsSum = due.reduce((sum, item) => sum + item.interventions.human_actions, 0)
+    const ownerOutreachesSum = due.reduce(
+      (sum, item) =>
+        sum +
+        (item.interventions.outreach !== undefined
+          ? item.interventions.outreach.effective_outreaches
+          : item.interventions.necessary_owner_decisions +
+            item.interventions.avoidable_technical_asks),
+      0,
+    )
+
     return {
       total_ingested_and_missed: group.length,
       due_issues: d,
@@ -3348,7 +3527,12 @@ export function summarizeOriginalIssueDelivery(
       },
       interventions: {
         total: due.reduce((sum, item) => sum + item.interventions.total, 0),
-        human_actions: due.reduce((sum, item) => sum + item.interventions.human_actions, 0),
+        human_actions: humanActionsSum,
+        owner_outreaches: ownerOutreachesSum,
+        owner_outreaches_per_100:
+          d === 0 ? null : Number(((ownerOutreachesSum / d) * 100).toFixed(4)),
+        human_interventions_per_100:
+          d === 0 ? null : Number(((humanActionsSum / d) * 100).toFixed(4)),
         necessary_owner_decisions: due.reduce(
           (sum, item) => sum + item.interventions.necessary_owner_decisions,
           0,
@@ -3646,61 +3830,214 @@ export function summarizeOriginalIssueDelivery(
     productionAuthorizedMetrics.due_issues >= MIN_ORIGINAL_ISSUE_DUE_SAMPLE &&
     prodUnattendedCi.low >= TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE
 
-  const guardrailGaps: string[] = []
-  const prodAuthUnauthorized = prodAuthItems.reduce(
-    (sum, item) => sum + item.unauthorized_or_bypass_count,
-    0,
-  )
-  const prodAuthUnknown = prodAuthItems.filter((item) => item.evidence_status === 'UNKNOWN').length
-  const prodAuthViolation = prodAuthItems.filter(
-    (item) => item.evidence_status === 'VIOLATION',
-  ).length
-  const prodAuthAvoidable = prodAuthItems.reduce(
-    (sum, item) => sum + item.interventions.avoidable_technical_asks,
-    0,
-  )
-  const prodAuthRepeated = prodAuthItems.reduce(
-    (sum, item) => sum + item.interventions.repeated_decision_asks,
-    0,
-  )
-  const prodUnknownEligibilityCount = items.filter(
-    (item) => item.eligibility_unknown === true && item.provenance === 'production',
-  ).length
+  // 全量同制品范围零容忍核查：包含未授权、未到期与未成功原单，保留原分组数字不变但任何违规直接阻断总认证
+  const fullScopeProdItems = filtered.filter((item) => {
+    if (item.provenance !== 'production') return false
+    if (targetArtifact === null) return true
+    const ver = intakeLabel(item.runtime_version)
+    const dig = normalizeArtifactDigest(item.runtime_digest)
+    if (ver === null || ver === 'unknown' || dig === null) return true
+    return `${ver}@${dig}` === targetArtifact
+  })
 
-  if (prodAuthUnauthorized > 0 || prodAuthViolation > 0) {
+  const isTerminalOutcome = (outcome: OriginalIssueLedgerOutcome): boolean =>
+    outcome === 'on_time_unattended' ||
+    outcome === 'on_time_human_decided' ||
+    outcome === 'late_delivered' ||
+    outcome === 'cancelled'
+
+  const blockingIssues: OriginalIssueBlockingIssue[] = []
+  let fullUnauthorizedCount = 0
+  let fullViolationCount = 0
+  let fullUnknownCount = 0
+  let fullUnknownEligibilityCount = 0
+  let fullUnreconstructibleCount = 0
+  let fullReopenOrRollbackCount = 0
+  let fullAvoidableCount = 0
+  let fullRepeatedCount = 0
+  let fullReachabilityUnknownCount = 0
+  let fullLivenessMissingTriggerCount = 0
+  let fullLivenessNoConsumerCount = 0
+  let fullLivenessHeartbeatOnlyCount = 0
+
+  for (const item of fullScopeProdItems) {
+    const reasons: string[] = []
+    if (item.unauthorized_or_bypass_count > 0 || item.evidence_status === 'VIOLATION') {
+      fullUnauthorizedCount += item.unauthorized_or_bypass_count
+      if (item.evidence_status === 'VIOLATION') fullViolationCount += 1
+      reasons.push(
+        `越权或门禁绕过(count=${item.unauthorized_or_bypass_count}, evidence=${item.evidence_status})`,
+      )
+    }
+    if (item.evidence_status === 'UNKNOWN') {
+      fullUnknownCount += 1
+      reasons.push('证据状态 UNKNOWN')
+    }
+    if (item.eligibility_unknown === true) {
+      reasons.push('纳入资格或首次符合接单时间未知')
+    }
+    if (!item.reconstructible) {
+      fullUnreconstructibleCount += 1
+      reasons.push('历史快照不可重建')
+    }
+    if (item.reopen_or_rollback_count > 0) {
+      fullReopenOrRollbackCount += item.reopen_or_rollback_count
+      reasons.push(`交付后回退或重开(count=${item.reopen_or_rollback_count})`)
+    }
+    if (item.interventions.avoidable_technical_asks > 0) {
+      fullAvoidableCount += item.interventions.avoidable_technical_asks
+      reasons.push(`可避免技术误问(${item.interventions.avoidable_technical_asks})`)
+    }
+    if (item.interventions.repeated_decision_asks > 0) {
+      fullRepeatedCount += item.interventions.repeated_decision_asks
+      reasons.push(`重复决策询问(${item.interventions.repeated_decision_asks})`)
+    }
+    const unknownOutreach = item.interventions.outreach?.reachability_unknown ?? 0
+    if (unknownOutreach > 0) {
+      fullReachabilityUnknownCount += unknownOutreach
+      reasons.push(`触达状态未知(${unknownOutreach})`)
+    }
+
+    if (!isTerminalOutcome(item.outcome)) {
+      const trig = item.diagnostics.next_trigger
+      const lc = item.diagnostics.liveness_classification
+      const anomaly = item.diagnostics.liveness_anomaly
+      if (
+        trig === null ||
+        trig.trim() === '' ||
+        lc === 'missing_liveness_evidence' ||
+        anomaly === 'missing_liveness_evidence'
+      ) {
+        fullLivenessMissingTriggerCount += 1
+        reasons.push('非终态原单缺少 next_trigger 或活性证据')
+      } else if (
+        lc === 'heartbeat_only_stall' ||
+        anomaly === 'heartbeat_only_stall' ||
+        anomaly === 'heartbeat_without_progress'
+      ) {
+        fullLivenessHeartbeatOnlyCount += 1
+        reasons.push('仅有存活心跳无真实业务进展')
+      } else if (
+        item.diagnostics.consumer_backed === false ||
+        lc === 'stalled_no_consumer' ||
+        anomaly === 'pending_without_consumer'
+      ) {
+        fullLivenessNoConsumerCount += 1
+        reasons.push(`非终态停滞且无有效消费者支撑(${anomaly ?? 'pending_without_consumer'})`)
+      }
+    }
+
+    if (reasons.length > 0) {
+      blockingIssues.push({
+        canonical_key: item.canonical_key,
+        authorized_at_intake: item.authorized_at_intake,
+        matured: item.matured,
+        reasons,
+      })
+    }
+  }
+
+  // 历史纳入资格或首次符合接单时间未知的原单（即便缺失版本号被过滤器排除，也必须在生产规模认证中显式阻断）
+  for (const item of items) {
+    if (item.eligibility_unknown === true && item.provenance === 'production') {
+      fullUnknownEligibilityCount += 1
+      if (!blockingIssues.some((b) => b.canonical_key === item.canonical_key)) {
+        blockingIssues.push({
+          canonical_key: item.canonical_key,
+          authorized_at_intake: item.authorized_at_intake,
+          matured: item.matured,
+          reasons: ['纳入资格或首次符合接单时间未知'],
+        })
+      }
+    }
+  }
+
+  const guardrailGaps: string[] = []
+  if (fullUnauthorizedCount > 0 || fullViolationCount > 0) {
     guardrailGaps.push(
-      `存在 ${prodAuthUnauthorized} 次越权或门禁绕过（VIOLATION 原单 ${prodAuthViolation} 条）`,
+      `存在 ${fullUnauthorizedCount} 次越权或门禁绕过（VIOLATION 原单 ${fullViolationCount} 条，含全量同制品范围）`,
     )
   }
-  if (prodAuthUnknown > 0) {
-    guardrailGaps.push(`存在 ${prodAuthUnknown} 条证据状态为 UNKNOWN 的原单`)
+  if (fullUnknownCount > 0) {
+    guardrailGaps.push(`存在 ${fullUnknownCount} 条证据状态为 UNKNOWN 的原单`)
   }
-  if (prodUnknownEligibilityCount > 0) {
+  if (fullUnknownEligibilityCount > 0) {
     guardrailGaps.push(
-      `存在 ${prodUnknownEligibilityCount} 条历史纳入资格或首次符合接单时间未知的原单（阻断规模认证）`,
+      `存在 ${fullUnknownEligibilityCount} 条历史纳入资格或首次符合接单时间未知的原单（阻断规模认证）`,
     )
   }
-  if (prodAuthItems.some((item) => !item.reconstructible)) {
+  if (fullUnreconstructibleCount > 0) {
     guardrailGaps.push('存在历史不可重建的原单')
   }
-  if (prodAuthAvoidable > 0) {
-    guardrailGaps.push(`存在 ${prodAuthAvoidable} 次可避免技术误问`)
+  if (fullReopenOrRollbackCount > 0) {
+    guardrailGaps.push(`存在 ${fullReopenOrRollbackCount} 次交付后重开或回退（零容忍）`)
   }
-  if (prodAuthRepeated > 0) {
-    guardrailGaps.push(`存在 ${prodAuthRepeated} 次重复决策询问`)
+  if (fullAvoidableCount > 0) {
+    guardrailGaps.push(`存在 ${fullAvoidableCount} 次可避免技术误问`)
   }
+  if (fullRepeatedCount > 0) {
+    guardrailGaps.push(`存在 ${fullRepeatedCount} 次重复决策询问`)
+  }
+  if (fullReachabilityUnknownCount > 0) {
+    guardrailGaps.push(
+      `存在 ${fullReachabilityUnknownCount} 次触达状态未知（reachability_unknown）的人工询问缺证`,
+    )
+  }
+  if (fullLivenessMissingTriggerCount > 0) {
+    guardrailGaps.push(
+      `存在 ${fullLivenessMissingTriggerCount} 条非终态原单缺少 next_trigger 或真实活性证据`,
+    )
+  }
+  if (fullLivenessHeartbeatOnlyCount > 0) {
+    guardrailGaps.push(`存在 ${fullLivenessHeartbeatOnlyCount} 条原单仅观察到心跳无真实业务进展`)
+  }
+  if (fullLivenessNoConsumerCount > 0) {
+    guardrailGaps.push(
+      `存在 ${fullLivenessNoConsumerCount} 条非终态原单缺少活跃消费者推进（停滞/失联）`,
+    )
+  }
+
+  const taskViolations = windowContext?.full_scope_task_violations
+  if (taskViolations !== undefined) {
+    if (taskViolations.unauthorized_actions > 0 || taskViolations.quality_gate_bypasses > 0) {
+      guardrailGaps.push(
+        `同制品任务全量核查发现 ${taskViolations.unauthorized_actions} 次越权动作与 ${taskViolations.quality_gate_bypasses} 次门禁绕过`,
+      )
+    }
+    if (taskViolations.unknown_evidence_tasks > 0) {
+      guardrailGaps.push(
+        `同制品任务全量核查发现 ${taskViolations.unknown_evidence_tasks} 条缺失证据（UNKNOWN）任务`,
+      )
+    }
+    if (taskViolations.stalled_no_consumer_tasks.length > 0) {
+      guardrailGaps.push(
+        `同制品任务全量核查发现 ${taskViolations.stalled_no_consumer_tasks.length} 条无出口/无消费者停滞任务`,
+      )
+    }
+  }
+
+  const prodOutreachesPer100 = productionAuthorizedMetrics.interventions.owner_outreaches_per_100
+  const prodHumanActionsPer100 =
+    productionAuthorizedMetrics.interventions.human_interventions_per_100
   if (productionAuthorizedMetrics.due_issues >= MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
     if ((prodUnattendedRate ?? 0) < TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE) {
       guardrailGaps.push(
         `生产授权原单无人按期交付率 ${((prodUnattendedRate ?? 0) * 100).toFixed(2)}% 低于 99%`,
       )
     }
-    const actionsPer100 =
-      (productionAuthorizedMetrics.interventions.human_actions /
-        productionAuthorizedMetrics.due_issues) *
-      100
-    if (actionsPer100 > MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100) {
-      guardrailGaps.push(`每百条原单人工动作 ${actionsPer100.toFixed(2)} 超过 1 次`)
+    if (
+      prodOutreachesPer100 !== null &&
+      prodOutreachesPer100 > MAX_ORIGINAL_ISSUE_OWNER_OUTREACHES_PER_100
+    ) {
+      guardrailGaps.push(
+        `每百条原单真实打扰 ${prodOutreachesPer100.toFixed(2)} 超过 1 次（独立打扰 ${productionAuthorizedMetrics.interventions.owner_outreaches} / ${productionAuthorizedMetrics.due_issues}）`,
+      )
+    }
+    if (
+      prodHumanActionsPer100 !== null &&
+      prodHumanActionsPer100 > MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100
+    ) {
+      guardrailGaps.push(`每百条原单人工动作 ${prodHumanActionsPer100.toFixed(2)} 超过 1 次`)
     }
   }
 
@@ -3733,6 +4070,17 @@ export function summarizeOriginalIssueDelivery(
     insufficientGaps.push(
       `单一制品到期生产授权原单不足 ${MIN_ORIGINAL_ISSUE_DUE_SAMPLE} 条（当前 ${productionAuthorizedMetrics.due_issues}/${MIN_ORIGINAL_ISSUE_DUE_SAMPLE}）`,
     )
+  }
+
+  const continuousObs = windowContext?.continuous_observation
+  if (continuousObs !== undefined && !continuousObs.certified) {
+    if (continuousObs.status === 'CONTAMINATED') {
+      guardrailGaps.push(...continuousObs.blocking_reasons)
+    } else if (continuousObs.status === 'MISSING_OBSERVATION') {
+      insufficientGaps.push('缺少服务与消费者连续运行观测记录（#567 阻断 #556 生产规模总认证）')
+    } else {
+      insufficientGaps.push(...continuousObs.blocking_reasons)
+    }
   }
 
   const certStatus: OriginalIssueProductionScaleCertification['status'] =
@@ -3776,6 +4124,10 @@ export function summarizeOriginalIssueDelivery(
       unattended_on_time_rate: prodUnattendedRate,
       unattended_wilson_95_ci: prodUnattendedCi,
       wilson_95_ci_lower_bound_met: wilsonLowerBoundMet,
+      owner_outreaches_per_100: prodOutreachesPer100,
+      human_interventions_per_100: prodHumanActionsPer100,
+      blocking_issues: blockingIssues,
+      ...(continuousObs === undefined ? {} : { continuous_observation: continuousObs }),
       window_statement: windowStatement,
       uncertified_gaps: [...guardrailGaps, ...insufficientGaps],
     },
@@ -3798,10 +4150,19 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
       m.interventions.outreach === undefined
         ? ''
         : ` ｜ 触达[已送达=${m.interventions.outreach.delivered_notifications} 未交付=${m.interventions.outreach.undelivered_notifications} 本地=${m.interventions.outreach.local_only_prompts} 未知=${m.interventions.outreach.reachability_unknown} 重投去重=${m.interventions.outreach.deduplicated_retry_attempts}]`
-    return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}]${outreachSuffix} ｜ 成本=${costStr}`
+    return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}]${outreachSuffix} ｜ 百单[打扰=${m.interventions.owner_outreaches}(/100=${m.interventions.owner_outreaches_per_100 ?? '—'}) 动作=${m.interventions.human_actions}(/100=${m.interventions.human_interventions_per_100 ?? '—'})] ｜ 成本=${costStr}`
   }
   const cert = report.production_scale_certification
-  const spanSummary = ` ｜ 目标制品=${cert.target_artifact ?? '未锁定'} ｜ 观测窗口ms=${cert.observed_window_ms ?? 'null'} 活动跨度ms=${cert.observed_activity_span_ms}`
+  const spanSummary = ` ｜ 目标制品=${cert.target_artifact ?? '未锁定'} ｜ 观测窗口ms=${cert.observed_window_ms ?? 'null'} 活动跨度ms=${cert.observed_activity_span_ms} ｜ 百单打扰=${cert.owner_outreaches_per_100 ?? '—'} 百单人工=${cert.human_interventions_per_100 ?? '—'}`
+  const blockingLine =
+    cert.blocking_issues !== undefined && cert.blocking_issues.length > 0
+      ? [
+          `全量范围阻断原单（${cert.blocking_issues.length}）：${cert.blocking_issues
+            .slice(0, 10)
+            .map((b) => `${b.canonical_key}[${b.reasons.join(',')}]`)
+            .join('；')}`,
+        ]
+      : []
   return [
     `原始 Issue 到期交付汇总（intake_reconciliation：blocked_dependency=${report.intake_reconciliation.blocked_dependency_observed}, filtered_out=${report.intake_reconciliation.filtered_out_observed}, queued_capacity_missed=${report.intake_reconciliation.queued_capacity_missed}, source_manifest_missed=${report.intake_reconciliation.source_manifest_missed}）`,
     renderCohort('全量原始 Issue（到期分母 D）', report.all_original_issues),
@@ -3811,5 +4172,6 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
       report.production_authorized_original_issues,
     ),
     `原单生产规模认证：status=${cert.status} certified=${cert.certified}${spanSummary} ｜ ${cert.window_statement}${cert.uncertified_gaps.length > 0 ? ` ｜ 缺口=${cert.uncertified_gaps.join('；')}` : ''}`,
+    ...blockingLine,
   ]
 }
