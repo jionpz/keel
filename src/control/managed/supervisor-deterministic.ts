@@ -1422,6 +1422,10 @@ export async function tryDeterministicRecovery(
                   kind: 'recovery',
                   question: `${reasonPrefix}：${lockedExit.reason}`.slice(0, 15000),
                   options: ['人工确认授权或重建 PR 后继续', '停止并保留现场'],
+                  option_specs: [
+                    { text: '人工确认授权或重建 PR 后继续', control_effect: 'approve_once' },
+                    { text: '停止并保留现场', control_effect: 'stop_and_wait' },
+                  ],
                   action_category: 'ticket.check.reobserve-exhausted',
                   impact: {
                     environment: 'local',

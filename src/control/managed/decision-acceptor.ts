@@ -725,7 +725,7 @@ function evaluateDecision(
     ...input.proposal.assumptions.slice(0, 8).map((item) => `assumption:${item.slice(0, 200)}`),
   ]
 
-  if (literalDecisionRefs.length > 0) {
+  if (literalDecisionRefs.length > 0 && !isScopeExpansion && input.request.kind !== 'approval') {
     return finish(
       makeResolution(
         input,
@@ -951,11 +951,7 @@ export function evaluateDeterministicDecisionFulfillment(
     input.request.constraints.some((item) => item.startsWith('scope_expansion:')) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.decision_key)
-  const isExpandableScopeExpansion =
-    isScopeExpansion &&
-    (input.request.constraints.includes('scope_expansion:expandable') ||
-      input.request.constraints.includes('scope_expansion:repo_followup_eligible'))
-  if (isScopeExpansion && !isExpandableScopeExpansion) return { ok: true, value: null }
+  if (isScopeExpansion) return { ok: true, value: null }
 
   const applicable = evaluateApplicableProjectDecisions(input.request, input.decisions, now)
   if (
@@ -1003,18 +999,6 @@ export function evaluateDeterministicDecisionFulfillment(
         return { ok: true, value: null }
       }
     }
-  }
-  if (isExpandableScopeExpansion) {
-    const hasExactScopePolicy = gateMatches.some((entry) =>
-      entry.rules.some(
-        (rule) =>
-          rule.mode === 'delegated' &&
-          rule.resource_selectors.every(
-            (selector) => selector.startsWith('scope:') && selector.length > 6,
-          ),
-      ),
-    )
-    if (!hasExactScopePolicy) return { ok: true, value: null }
   }
 
   const resolution: DecisionResolution = {

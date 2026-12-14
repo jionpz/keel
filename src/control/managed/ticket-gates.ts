@@ -1249,8 +1249,8 @@ export async function pauseForDecision(
   const baseOptionSpecs: readonly DecisionOptionLike[] | undefined =
     verifyRecovery !== undefined
       ? [
-          { text: VERIFY_REWORK_DECISION.options[0], control_effect: 'approve_once' },
-          { text: VERIFY_REWORK_DECISION.options[1], control_effect: 'stop_and_wait' },
+          { text: VERIFY_REWORK_DECISION.options[0], control_effect: 'stop_and_wait' },
+          { text: VERIFY_REWORK_DECISION.options[1], control_effect: 'approve_once' },
         ]
       : mustStop || requestedAction !== null || decision === undefined
         ? [
