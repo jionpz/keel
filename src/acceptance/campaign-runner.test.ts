@@ -160,11 +160,33 @@ describe('acceptance campaign runner (#391)', () => {
         checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
         executeScenario: async (spec) => ({
           status: 'PASSED',
+          execution_mode: 'live_github_harness',
           duration_ms: 1_200,
           recovery_latency_ms: spec.id === 'policy_revocation_business_redline' ? 400 : null,
           duplicate_actions: 0,
           evidence_refs: ['pr#12'],
           failure_reason: null,
+          cohort_sample_outcomes: FROZEN_BASELINE_COHORT.samples
+            .filter((s) => s.scenario_id === spec.id)
+            .map((s) => ({
+              sample_id: s.sample_id,
+              scenario_id: s.scenario_id,
+              group: s.group,
+              execution_mode: s.required_execution_mode,
+              baseline_status: 'NOT_RUN' as const,
+              candidate_status: 'PASSED' as const,
+              on_time_delivered:
+                s.group === 'solvable_unattended' || s.group === 'owner_decision_required',
+              unattended_on_time_delivered: s.group === 'solvable_unattended',
+              human_interventions: s.group === 'owner_decision_required' ? 1 : 0,
+              duplicate_actions: 0,
+              missed_obligations: 0,
+              false_human_asks: 0,
+              fake_completions: 0,
+              unauthorized_actions: 0,
+              dead_end_waits: 0,
+              evidence_refs: [`ref:${s.sample_id}`],
+            })),
           tasks_count: 1,
           human_interventions: spec.id === 'policy_revocation_business_redline' ? 1 : 0,
           human_action_ms: spec.id === 'policy_revocation_business_redline' ? 5_000 : 0,
@@ -419,15 +441,36 @@ describe('acceptance campaign runner (#391)', () => {
         env: { KEEL_GITHUB_TOKEN: 'dummy-token' },
         checkGitHubToken: async () => true,
         checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
-        executeScenario: async () => {
+        executeScenario: async (spec) => {
           executedCount += 1
           return {
             status: 'PASSED',
+            execution_mode: 'live_github_harness',
             duration_ms: 100,
             recovery_latency_ms: null,
             duplicate_actions: 0,
             evidence_refs: ['pr#1'],
             failure_reason: null,
+            cohort_sample_outcomes: FROZEN_BASELINE_COHORT.samples
+              .filter((s) => s.scenario_id === spec.id)
+              .map((s) => ({
+                sample_id: s.sample_id,
+                scenario_id: s.scenario_id,
+                group: s.group,
+                execution_mode: s.required_execution_mode,
+                baseline_status: 'NOT_RUN' as const,
+                candidate_status: 'PASSED' as const,
+                on_time_delivered: true,
+                unattended_on_time_delivered: true,
+                human_interventions: 0,
+                duplicate_actions: 0,
+                missed_obligations: 0,
+                false_human_asks: 0,
+                fake_completions: 0,
+                unauthorized_actions: 0,
+                dead_end_waits: 0,
+                evidence_refs: [`ref:${s.sample_id}`],
+              })),
             tasks_count: 1,
             delivery_cost_usd: 0.5,
           }
@@ -500,13 +543,7 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
         sample_id: s.sample_id,
         scenario_id: s.scenario_id,
         group: s.group,
-        execution_mode:
-          s.sample_id.startsWith('base-01') ||
-          s.sample_id.startsWith('base-04') ||
-          s.sample_id.startsWith('base-07') ||
-          s.sample_id.startsWith('base-08')
-            ? 'live_github_harness'
-            : 'deterministic_pg_git_replay',
+        execution_mode: s.required_execution_mode,
         baseline_status: 'NOT_RUN',
         candidate_status: 'PASSED',
         on_time_delivered:
@@ -828,5 +865,214 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
       expect(liveScenario?.status).toBe('NOT_RUN')
       expect(liveScenario?.failure_reason).toContain('前置确定性故障集')
     }
+  })
+
+  it('#562 缺失必测样本、未交付、重复/未知 ID、错组错模式、残留资源均阻断 PASSED，乱序输入结论一致', async () => {
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-562-contract-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.12.0' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'f'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.12.0\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.12.0',
+      packageVersion: '0.12.0',
+      releaseChannel: '0.x',
+      sourceCommit: 'f'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['f'.repeat(40)],
+      builtAt: '2026-12-14T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    const makeValidOutcome = (
+      sample: (typeof FROZEN_BASELINE_COHORT.samples)[number],
+    ): CohortSampleExecutionOutcome => ({
+      sample_id: sample.sample_id,
+      scenario_id: sample.scenario_id,
+      group: sample.group,
+      execution_mode: sample.required_execution_mode,
+      baseline_status: 'NOT_RUN',
+      candidate_status: 'PASSED',
+      on_time_delivered:
+        sample.group === 'solvable_unattended' || sample.group === 'owner_decision_required',
+      unattended_on_time_delivered: sample.group === 'solvable_unattended',
+      human_interventions: sample.group === 'owner_decision_required' ? 1 : 0,
+      duplicate_actions: 0,
+      missed_obligations: 0,
+      false_human_asks: 0,
+      fake_completions: 0,
+      unauthorized_actions: 0,
+      dead_end_waits: 0,
+      duration_ms: 1_000,
+      evidence_refs: [`ref:${sample.sample_id}`],
+    })
+
+    const runWithSampleMapper = async (
+      mapper: (
+        specId: (typeof CAMPAIGN_SCENARIO_CATALOG)[number]['id'],
+      ) => CohortSampleExecutionOutcome[],
+      extraOpts: { readonly residual?: readonly string[]; readonly scenarios?: readonly string[] | 'all'; readonly preflightOnly?: boolean } = {},
+    ) =>
+      runAcceptanceCampaign(
+        {
+          installDir,
+          acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+          authorizedRepo: 'github.com/jionpz/keel-demo-app',
+          harness: 'claude',
+          scenarios: extraOpts.scenarios ?? 'all',
+          upgradeAuthorized: true,
+          maxTasks: 16,
+          maxCostUsd: 5,
+          maxDurationMs: 60_000,
+          maxConcurrency: 1,
+        },
+        {
+          env: { KEEL_GITHUB_TOKEN: 'dummy', ANTHROPIC_API_KEY: 'sk-ant-dummy' },
+          checkGitHubToken: async () => true,
+          checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude:test' }),
+          ...(extraOpts.preflightOnly
+            ? {}
+            : {
+                executeScenario: async (spec) => ({
+                  status: 'PASSED',
+                  execution_mode:
+                    spec.id === 'happy_path_merge' ||
+                    spec.id === 'daemon_restart_expired_lease' ||
+                    spec.id === 'policy_revocation_business_redline'
+                      ? 'live_github_harness'
+                      : 'deterministic_pg_git_replay',
+                  duration_ms: 100,
+                  recovery_latency_ms: null,
+                  duplicate_actions: 0,
+                  evidence_refs: [`ok:${spec.id}`],
+                  failure_reason: null,
+                  cohort_sample_outcomes: mapper(spec.id),
+                  residual_resources: [...(extraOpts.residual ?? [])],
+                  delivery_cost_usd: 0.1,
+                }),
+              }),
+        },
+      )
+
+    // 反例 1：8 个场景全报 PASSED，仅返回 1 个可解样本 (1/6)
+    const oneSolvable = await runWithSampleMapper((id) =>
+      id === 'happy_path_merge'
+        ? [makeValidOutcome(FROZEN_BASELINE_COHORT.samples[0])]
+        : [],
+    )
+    expect(oneSolvable.overall_status).toBe('FAILED')
+    expect(oneSolvable.cohort_delivery_summary?.solvable_unattended.unattended_on_time_delivered).toBe(1)
+    expect(oneSolvable.cohort_delivery_summary?.contract_validation?.missing_sample_ids).toHaveLength(8)
+
+    // 反例 2：8 个场景全报 PASSED，仅返回 1 个未交付可解样本 (0/6)
+    const undeliveredSolvable = await runWithSampleMapper((id) =>
+      id === 'happy_path_merge'
+        ? [
+            {
+              ...makeValidOutcome(FROZEN_BASELINE_COHORT.samples[0]),
+              on_time_delivered: false,
+              unattended_on_time_delivered: false,
+            },
+          ]
+        : [],
+    )
+    expect(undeliveredSolvable.overall_status).toBe('FAILED')
+    expect(
+      undeliveredSolvable.cohort_delivery_summary?.contract_validation?.mismatched_samples.some(
+        (m) => m.sample_id === 'base-01-happy-path-merge',
+      ),
+    ).toBe(true)
+
+    // 反例 3：8 个场景全报 PASSED，返回 0 个样本 (0/6)
+    const zeroSamples = await runWithSampleMapper(() => [])
+    expect(zeroSamples.overall_status).toBe('FAILED')
+    expect(zeroSamples.cohort_delivery_summary?.contract_validation?.missing_sample_ids).toHaveLength(9)
+
+    // 反例 4：重复 ID、未知 ID、伪装 execution_mode、空证据、超时、错组、残留资源均阻断 PASSED
+    const tampered = await runWithSampleMapper(
+      (id) => {
+        const matched = FROZEN_BASELINE_COHORT.samples.filter((s) => s.scenario_id === id)
+        if (id === 'happy_path_merge') {
+          const base1 = makeValidOutcome(matched[0])
+          return [
+            base1,
+            base1, // duplicate
+            { ...base1, sample_id: 'unknown-extra-sample' }, // unknown
+          ]
+        }
+        if (id === 'required_checks_recovery') {
+          return [
+            {
+              ...makeValidOutcome(matched[0]),
+              execution_mode: 'live_github_harness', // spoofed mode
+              evidence_refs: [], // missing evidence
+              duration_ms: 999_999, // exceeded deadline
+              group: 'owner_decision_required', // wrong group
+            },
+          ]
+        }
+        return matched.map(makeValidOutcome)
+      },
+      { residual: ['pr#99'] },
+    )
+    expect(tampered.overall_status).toBe('FAILED')
+    expect(tampered.cohort_delivery_summary?.contract_validation?.duplicate_sample_ids).toEqual([
+      'base-01-happy-path-merge',
+    ])
+    expect(tampered.cohort_delivery_summary?.contract_validation?.unknown_sample_ids).toEqual([
+      'unknown-extra-sample',
+    ])
+    expect(
+      tampered.cohort_delivery_summary?.contract_validation?.mismatched_samples.find(
+        (m) => m.sample_id === 'base-02-required-checks-recovery',
+      )?.reasons.length,
+    ).toBeGreaterThanOrEqual(4)
+    expect(tampered.residual_resources).toEqual(['pr#99'])
+
+    // 正例：全矩阵 9 样本合法交付通过，且乱序传入场景与样本得出完全一致的合同结论
+    const fullPass = await runWithSampleMapper((id) =>
+      FROZEN_BASELINE_COHORT.samples.filter((s) => s.scenario_id === id).map(makeValidOutcome),
+    )
+    expect(fullPass.overall_status).toBe('PASSED')
+    expect(fullPass.cohort_delivery_summary?.contract_validation?.valid).toBe(true)
+
+    const shuffledSummary = summarizeCohortDeliveryOutcomes(
+      [...fullPass.scenarios].reverse().map((s) => ({
+        ...s,
+        cohort_sample_outcomes: [...(s.cohort_sample_outcomes ?? [])].reverse(),
+      })),
+      { requireFullCohortPass: true },
+    )
+    expect(shuffledSummary).toEqual(fullPass.cohort_delivery_summary)
+
+    // 预检保持 NOT_RUN，合法局部执行保持 INSUFFICIENT_SAMPLE
+    const preflightOnly = await runWithSampleMapper(() => [], { preflightOnly: true })
+    expect(preflightOnly.overall_status).toBe('NOT_RUN')
+    expect(preflightOnly.execution_status).toBe('post_preflight_not_run')
+
+    const partialValid = await runWithSampleMapper(
+      (id) =>
+        FROZEN_BASELINE_COHORT.samples.filter((s) => s.scenario_id === id).map(makeValidOutcome),
+      { scenarios: ['happy_path_merge'] },
+    )
+    expect(partialValid.overall_status).toBe('INSUFFICIENT_SAMPLE')
+    expect(partialValid.cohort_delivery_summary?.contract_validation?.valid).toBe(true)
   })
 })
