@@ -127,6 +127,7 @@ import {
   confirmWriterProcessExited,
   diffDigest,
   inspectTicketWorktree,
+  worktreeStateFingerprint,
 } from './ticket-workspace.js'
 import {
   buildWorkTurnHandoff,
@@ -160,6 +161,10 @@ export {
 export interface TickManagedTicketOptions {
   /** 仅用于缩时单元测试覆盖心跳刷新间隔；生产按租约 1/3（封顶 30 秒）自动续约。 */
   readonly heartbeatIntervalMs?: number
+  /** 可选确定性时钟，用于固定时钟回放 `infra_backoff.retry_after` 与预算门禁。 */
+  readonly now?: string
+  /** 即使传入定向 `taskId`（如 workflow 内联推进）仍强制遵守 `infra_backoff.retry_after` 冷却窗口。 */
+  readonly respectInfraBackoff?: boolean
 }
 
 export async function tickManagedTicket(
@@ -176,7 +181,12 @@ export async function tickManagedTicket(
   if (!recovered.ok || recovered.value !== null) return recovered
 
   const leaseSeconds = managedExecutionLeaseSeconds(worker.maxRunMs)
-  const claim = await claimManagedTicketTask(new Date().toISOString(), taskId, leaseSeconds)
+  const claimNow = options.now ?? new Date().toISOString()
+  const claim = await claimManagedTicketTask(claimNow, taskId, leaseSeconds, {
+    ...(options.respectInfraBackoff === undefined
+      ? {}
+      : { respectInfraBackoff: options.respectInfraBackoff }),
+  })
   if (claim === null) return ok(null)
   const renewIntervalMs =
     options.heartbeatIntervalMs ??
@@ -198,7 +208,7 @@ export async function tickManagedTicket(
   }, renewIntervalMs)
   renewTimer.unref?.()
   try {
-    return await runClaimedManagedTicket(worker, claim)
+    return await runClaimedManagedTicket(worker, claim, options.now)
   } finally {
     clearInterval(renewTimer)
   }
@@ -207,6 +217,7 @@ export async function tickManagedTicket(
 async function runClaimedManagedTicket(
   worker: ManagedTicketWorker,
   claim: ManagedTicketClaim,
+  tickNowIso?: string,
 ): Promise<Result<ManagedTicketTickResult | null>> {
   const loaded = await asRole('keel_control', (c) =>
     loadTicketPackage(c, claim.task.package_digest),
@@ -941,6 +952,12 @@ async function runClaimedManagedTicket(
     let postWorktreeHead = inputCommit
     let postWorktreeClean = true
     let postWorktreeDiffDigest: string | null = null
+    const preRunFingerprint = execution.value.preRunFingerprint ?? null
+    const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
+    const worktreeUnchangedInAttempt =
+      preRunFingerprint !== null &&
+      postRunFingerprint !== null &&
+      preRunFingerprint === postRunFingerprint
     const postWorktree = await inspectTicketWorktree(claim.task.worktree_path)
     if (postWorktree.ok) {
       postWorktreeHead = postWorktree.value.head
@@ -1058,24 +1075,19 @@ async function runClaimedManagedTicket(
       !useHarnessBackoff && !('repeated_failure' in repeatedFailurePatch)
         ? (['repeated_failure'] as const)
         : undefined
-    const checkpointOptions =
-      executeCheckpoint === undefined &&
-      Object.keys(handoffPatch).length === 0 &&
-      workTurnRecord === null &&
-      clearHandoffKeys === undefined
-        ? undefined
+    const checkpointOptions = {
+      ...(executeCheckpoint === undefined
+        ? {}
         : {
-            ...(executeCheckpoint === undefined
-              ? {}
-              : {
-                  executeCheckpoint: executeCheckpoint as unknown as Readonly<
-                    Record<string, unknown>
-                  >,
-                }),
-            ...(Object.keys(handoffPatch).length === 0 ? {} : { handoffPatch }),
-            ...(workTurnRecord === null ? {} : { extraEvidence: { work_turn: workTurnRecord } }),
-            ...(clearHandoffKeys === undefined ? {} : { clearHandoffKeys }),
-          }
+            executeCheckpoint: executeCheckpoint as unknown as Readonly<Record<string, unknown>>,
+          }),
+      ...(Object.keys(handoffPatch).length === 0 ? {} : { handoffPatch }),
+      ...(workTurnRecord === null ? {} : { extraEvidence: { work_turn: workTurnRecord } }),
+      ...(clearHandoffKeys === undefined ? {} : { clearHandoffKeys }),
+      ...(provenance === undefined ? {} : { provenance }),
+      worktreeUnchangedInAttempt,
+      ...(tickNowIso === undefined ? {} : { nowIso: tickNowIso }),
+    }
 
     if (useHarnessBackoff) {
       return failNonVerifyHarnessUnavailable(
@@ -1121,8 +1133,28 @@ async function runClaimedManagedTicket(
   void synthesizedProvenance
   const outcomeProvenance = outcome.ok ? outcome.value.provenance : outcome.provenance
   if (!outcome.ok) {
-    if (stage === 'verify')
-      return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
+    if (stage === 'verify') {
+      const preRunFingerprint = execution.value.preRunFingerprint ?? null
+      const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
+      const worktreeUnchangedInAttempt =
+        preRunFingerprint !== null &&
+        postRunFingerprint !== null &&
+        preRunFingerprint === postRunFingerprint
+      return failVerifyRunner(
+        claim,
+        stageId,
+        outcome.error,
+        outcome.usage,
+        binding,
+        verifyHistory,
+        {},
+        {
+          ...(outcomeProvenance === undefined ? {} : { provenance: outcomeProvenance }),
+          worktreeUnchangedInAttempt,
+          ...(tickNowIso === undefined ? {} : { nowIso: tickNowIso }),
+        },
+      )
+    }
     if (outcome.error.kind === 'HARNESS_UNAVAILABLE')
       return captureExecuteCheckpointAndFail(
         'HARNESS_UNAVAILABLE',

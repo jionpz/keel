@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
+  ManagedExecutionProvenance,
   ManagedTicketDecisionRunner,
   ManagedTicketStageName,
   ManagedTicketStageRecord,
@@ -34,10 +35,16 @@ import { redactSecretsInText } from '../../shared/redact.js'
 import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
-import { deriveRepoExplicitMaxAttempts } from './adaptive-rescue-policy.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
+  resolveRootWorkflowIdInTx,
+  type StageAttemptBudgetSettlement,
 } from './budget-evidence.js'
 import {
   defaultTechnicalDecisionExpiresAt,
@@ -46,7 +53,11 @@ import {
   openDecisionRequestForTicket,
 } from './decision-store.js'
 import { extractExecutionIdentity } from './execution-identity.js'
-import { computeInfraBackoffSeconds } from './infra-backoff.js'
+import {
+  computeInfraBackoffSeconds,
+  isPermanentHarnessConfigError,
+  isUpstreamTransientAdmissionSignal,
+} from './infra-backoff.js'
 import {
   stageGateDigest,
   ticketPackageDigest,
@@ -762,6 +773,80 @@ export interface StageFailureCheckpointOptions {
   readonly handoffPatch?: Readonly<Record<string, unknown>>
   readonly extraEvidence?: Readonly<Record<string, unknown>>
   readonly clearHandoffKeys?: readonly string[]
+  readonly provenance?: ManagedExecutionProvenance
+  readonly worktreeUnchangedInAttempt?: boolean
+  readonly admissionExempt?: boolean
+  readonly nowIso?: string
+}
+
+/**
+ * 仅当结构化运行时证据同时证实：
+ * 1) 错误属于上游瞬态准入拒绝（非永久配置/模型/鉴权错误，非通用 HARNESS_UNAVAILABLE）；
+ * 2) 本轮 token 与 cost 均为零或未产生消耗；
+ * 3) 工作区在本轮尝试前后未发生任何改动且未产出新提交；
+ * 4) 遥测确认零工具调用、零文件读写/命令执行且未变更原生会话，
+ * 才允许免扣本轮业务尝试额度。
+ */
+export function isVerifiedUnacceptedAttemptFailure(input: {
+  readonly errorKind: string
+  readonly detail?: string
+  readonly usage: Usage
+  readonly provenance?: ManagedExecutionProvenance
+  readonly worktreeUnchangedInAttempt?: boolean
+  readonly executeCheckpoint?: Readonly<Record<string, unknown>>
+}): boolean {
+  if (input.errorKind !== 'HARNESS_UNAVAILABLE') return false
+  if (!isUpstreamTransientAdmissionSignal(input.detail)) return false
+  const u = input.usage
+  if (
+    (u.tokens_in !== null && u.tokens_in > 0) ||
+    (u.tokens_out !== null && u.tokens_out > 0) ||
+    (u.cost_usd !== null && u.cost_usd > 0 && u.cost_basis !== 'unavailable')
+  ) {
+    return false
+  }
+  if (input.worktreeUnchangedInAttempt !== true) return false
+  if (input.executeCheckpoint !== undefined) {
+    const cp = input.executeCheckpoint
+    if (
+      typeof cp.commit_count === 'number' &&
+      cp.commit_count > 0 &&
+      typeof cp.head_commit === 'string' &&
+      typeof cp.expected_input === 'string' &&
+      cp.head_commit !== cp.expected_input
+    ) {
+      return false
+    }
+  }
+  const prov = input.provenance
+  if (prov !== undefined) {
+    if (prov.session_ref_changed === true) return false
+    const obs = prov.turn_observation
+    if (
+      obs !== undefined &&
+      (obs.tool_call_count > 0 ||
+        obs.edit_or_write_count > 0 ||
+        obs.read_files.length > 0 ||
+        obs.command_categories.length > 0)
+    ) {
+      return false
+    }
+    if (Array.isArray(prov.failover_trace) && prov.failover_trace.length > 0) {
+      for (const hop of prov.failover_trace) {
+        if (hop.ok) return false
+        if (hop.error_kind !== 'HARNESS_UNAVAILABLE') return false
+        if (!isUpstreamTransientAdmissionSignal(hop.error_detail)) return false
+        if (
+          hop.worktree_head_before !== undefined &&
+          hop.worktree_head_after !== undefined &&
+          hop.worktree_head_before !== hop.worktree_head_after
+        ) {
+          return false
+        }
+      }
+    }
+  }
+  return true
 }
 
 export async function failNonVerifyHarnessUnavailable(
@@ -781,42 +866,44 @@ export async function failNonVerifyHarnessUnavailable(
     previous,
   )
   const consecutive = prior + 1
-  const nowMs = Date.now()
+  const parsedNowMs =
+    checkpointOptions?.nowIso !== undefined ? Date.parse(checkpointOptions.nowIso) : Number.NaN
+  const nowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now()
   const nowIso = new Date(nowMs).toISOString()
-  const runtimeLimits = await asRole('keel_control', async (c) => {
+  const admissionExempt =
+    checkpointOptions?.admissionExempt ??
+    isVerifiedUnacceptedAttemptFailure({
+      errorKind: 'HARNESS_UNAVAILABLE',
+      ...(detail === undefined ? {} : { detail }),
+      usage,
+      ...(checkpointOptions?.provenance === undefined
+        ? {}
+        : { provenance: checkpointOptions.provenance }),
+      ...(checkpointOptions?.worktreeUnchangedInAttempt === undefined
+        ? {}
+        : { worktreeUnchangedInAttempt: checkpointOptions.worktreeUnchangedInAttempt }),
+      ...(checkpointOptions?.executeCheckpoint === undefined
+        ? {}
+        : { executeCheckpoint: checkpointOptions.executeCheckpoint }),
+    })
+  const highAutonomy = await asRole('keel_control', async (c) => {
     const repoRow = (
       await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
         claim.task.repo_id,
       ])
     ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
-    if (!highAutonomy) {
-      return {
-        highAutonomy: false,
-        exhaustedExplicitAttempts: claim.attempt >= claim.task.max_attempts,
-      }
-    }
-    const policies = await readRepoDelegationPoliciesInTx(c, claim.task.repo_id)
-    const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, nowIso)
-    if (explicitMaxAttempts === null) {
-      return { highAutonomy: true, exhaustedExplicitAttempts: false }
-    }
-    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
-      taskId: claim.task.id,
-      now: nowIso,
-    })
-    return {
-      highAutonomy: true,
-      exhaustedExplicitAttempts: rootUsage.knownAttempts >= explicitMaxAttempts,
-    }
+    return repoRow?.autonomy_preset === 'high_autonomy'
   })
-  const backoffSeconds = computeInfraBackoffSeconds(consecutive, detail, nowMs, {
-    highAutonomy: runtimeLimits.highAutonomy,
-  })
+  const permanentConfigError = isPermanentHarnessConfigError(detail)
+  const backoffSeconds = permanentConfigError
+    ? undefined
+    : computeInfraBackoffSeconds(consecutive, detail, nowMs, {
+        highAutonomy,
+      })
   const pause =
-    (runtimeLimits.highAutonomy
-      ? runtimeLimits.exhaustedExplicitAttempts
-      : claim.attempt >= claim.task.max_attempts) || backoffSeconds === undefined
+    permanentConfigError ||
+    (!highAutonomy && claim.attempt >= claim.task.max_attempts) ||
+    backoffSeconds === undefined
   const infraBackoff: InfraBackoffState | undefined = pause
     ? undefined
     : {
@@ -833,7 +920,11 @@ export async function failNonVerifyHarnessUnavailable(
     detail,
     undefined,
     infraBackoff,
-    checkpointOptions,
+    {
+      ...checkpointOptions,
+      admissionExempt,
+      nowIso,
+    },
   )
 }
 
@@ -853,10 +944,17 @@ export async function failStage(
   infraBackoff?: InfraBackoffState,
   checkpointOptions?: StageFailureCheckpointOptions,
 ): Promise<Result<ManagedTicketTickResult>> {
-  const status = pause ? 'PAUSED' : 'READY'
   const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
   const safeDetail = cleanDetail === undefined || cleanDetail === '' ? undefined : cleanDetail
-  const lastError = safeDetail === undefined ? errorKind : `${errorKind}: ${safeDetail}`
+  const baseLastError = safeDetail === undefined ? errorKind : `${errorKind}: ${safeDetail}`
+  const admissionExempt = checkpointOptions?.admissionExempt === true
+  const budgetSettlement: StageAttemptBudgetSettlement = {
+    attempt: claim.attempt,
+    stage_id: stageId,
+    billable_attempt: !admissionExempt,
+    exempt_reason: admissionExempt ? 'upstream_admission_rejected' : null,
+    verified_zero_execution: admissionExempt,
+  }
   const protocolEvidence =
     recoveryEvidence === undefined &&
     safeDetail !== undefined &&
@@ -879,14 +977,23 @@ export async function failStage(
     checkpointOptions?.extraEvidence === undefined
       ? baseEvidence
       : { ...(baseEvidence ?? {}), ...checkpointOptions.extraEvidence }
-  const storedEvidence =
+  const withCheckpoint =
     checkpointOptions?.executeCheckpoint === undefined
       ? mergedExtra
       : {
           ...(mergedExtra ?? {}),
           execute_checkpoint: checkpointOptions.executeCheckpoint,
         }
+  const storedEvidence: Readonly<Record<string, unknown>> = {
+    ...(withCheckpoint ?? {}),
+    budget_settlement: budgetSettlement,
+  }
+  const settleNowIso = checkpointOptions?.nowIso ?? new Date().toISOString()
   const persisted = await withManagedTicketClaim(claim, async (c) => {
+    const rootWfId = await resolveRootWorkflowIdInTx(c, { taskId: claim.task.id })
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      `owner_budget:${rootWfId ?? claim.task.id}`,
+    ])
     await c.query(
       `UPDATE managed_ticket_stage SET status='FAILED',error=$2,usage=$3::jsonb,ended_at=now(),
          evidence=COALESCE($4::jsonb,evidence),evidence_digest=COALESCE($5,evidence_digest),
@@ -896,29 +1003,75 @@ export async function failStage(
         stageId,
         errorKind,
         JSON.stringify(usage),
-        storedEvidence === undefined ? null : JSON.stringify(storedEvidence),
-        storedEvidence === undefined ? null : sha256CanonicalJson(storedEvidence),
+        JSON.stringify(storedEvidence),
+        sha256CanonicalJson(storedEvidence),
         recoveryEvidence?.output?.commit ?? null,
         recoveryEvidence?.output === undefined
           ? null
           : sha256CanonicalJson(recoveryEvidence.output.result),
       ],
     )
+
+    // 先结算当前 attempt 与 usage，再统一判根预算边界（最后一格先结算再判退避）
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        claim.task.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const policies = await readRepoDelegationPoliciesInTx(c, claim.task.repo_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: claim.task.id,
+      now: settleNowIso,
+      settlingTaskId: claim.task.id,
+    })
+    const budgetCaps = deriveRepoOwnerBudgetCaps(policies, settleNowIso, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    const policyRevokedBlock =
+      highAutonomy && budgetCaps.budgetedPolicyRevokedWithoutActive === true
+    const ownerGate = evaluateOwnerBudgetGate(budgetCaps, rootUsage, settleNowIso)
+    const ownerExhausted = policyRevokedBlock || ownerGate.exhausted
+    const permanentConfigError =
+      errorKind === 'HARNESS_UNAVAILABLE' && isPermanentHarnessConfigError(detail)
+
+    const finalPause = pause || ownerExhausted || permanentConfigError
+    const finalStatus = finalPause ? 'PAUSED' : 'READY'
+    const effectiveBackoff = finalPause ? undefined : infraBackoff
+    const ownerExhaustedReason = policyRevokedBlock
+      ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} 委托策略已被所有者撤销且无有效替代版本，停止自动派发`
+      : ownerGate.exhausted
+        ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerGate.detail}`
+        : null
+    const applyOwnerBudgetPause =
+      ownerExhaustedReason !== null &&
+      (!pause ||
+        (highAutonomy &&
+          !permanentConfigError &&
+          [
+            'HARNESS_UNAVAILABLE',
+            'RUN_TIMEOUT',
+            'RUN_TURN_LIMIT',
+            'RUN_STALLED',
+            'PROTOCOL_ERROR',
+          ].includes(errorKind)))
+    const finalLastError = applyOwnerBudgetPause ? ownerExhaustedReason : baseLastError
+
     assertManagedTicketStatusTransition(
       claim.task.status,
-      status,
-      pause ? 'PauseTicket' : 'AdvanceStage',
+      finalStatus,
+      finalPause ? 'PauseTicket' : 'AdvanceStage',
     )
     const handoffPatch: Record<string, unknown> = {
       ...(checkpointOptions?.handoffPatch ?? {}),
       ...(checkpointOptions?.executeCheckpoint === undefined
         ? {}
         : { execute_checkpoint: checkpointOptions.executeCheckpoint }),
-      ...(!pause && infraBackoff !== undefined ? { infra_backoff: infraBackoff } : {}),
+      ...(effectiveBackoff !== undefined ? { infra_backoff: effectiveBackoff } : {}),
     }
     const patchKeys = Object.keys(handoffPatch)
     const clearKeys = [
-      ...(!pause && infraBackoff !== undefined ? [] : ['infra_backoff']),
+      ...(effectiveBackoff !== undefined ? [] : ['infra_backoff']),
       ...(checkpointOptions?.clearHandoffKeys ?? []).filter((k) => !(k in handoffPatch)),
     ]
     let handoffBaseSql = `COALESCE(handoff,'{}'::jsonb)`
@@ -928,15 +1081,16 @@ export async function failStage(
       }
     }
     const nextHandoffExpr = patchKeys.length > 0 ? `${handoffBaseSql} || $4::jsonb` : handoffBaseSql
-    const refundInfraAttempt = !pause && infraBackoff !== undefined
+    const refundInfraAttempt = !finalPause && effectiveBackoff !== undefined
     const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=max_attempts + 1' : ''
+    const bumpGenSql = applyOwnerBudgetPause ? ', control_generation=control_generation + 1' : ''
     await c.query(
-      `UPDATE managed_ticket_task SET status=$3,last_error=$2${maxAttemptsSql},
+      `UPDATE managed_ticket_task SET status=$3,last_error=$2${maxAttemptsSql}${bumpGenSql},
          handoff=${nextHandoffExpr},
          lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
       patchKeys.length > 0
-        ? [claim.task.id, lastError, status, JSON.stringify(handoffPatch)]
-        : [claim.task.id, lastError, status],
+        ? [claim.task.id, finalLastError, finalStatus, JSON.stringify(handoffPatch)]
+        : [claim.task.id, finalLastError, finalStatus],
     )
     await ticketEvent(c, claim.task.id, 'ManagedTicketStageFailed', {
       stageId,
@@ -946,16 +1100,42 @@ export async function failStage(
       ...(recoveryEvidence === undefined
         ? {}
         : { recovery: recoveryEvidence.evidence.recovery.selection }),
-      ...(!pause && infraBackoff !== undefined ? { infraBackoff } : {}),
+      ...(effectiveBackoff === undefined ? {} : { infraBackoff: effectiveBackoff }),
       ...(checkpointOptions?.executeCheckpoint === undefined
         ? {}
         : {
             executeCheckpointDigest: checkpointOptions.executeCheckpoint.checkpoint_digest,
             executeCheckpointHead: checkpointOptions.executeCheckpoint.head_commit,
           }),
-      status,
+      budgetSettlement,
+      rawAttempts: rootUsage.rawAttempts,
+      knownAttempts: rootUsage.knownAttempts,
+      exemptedAttempts: rootUsage.exemptedAttempts,
+      status: finalStatus,
       usage,
     })
+    if (applyOwnerBudgetPause) {
+      await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', {
+        reason: ownerExhaustedReason,
+        code: 'OWNER_BUDGET_EXHAUSTED',
+        dimension: policyRevokedBlock
+          ? 'policy_revoked'
+          : ownerGate.exhausted
+            ? ownerGate.dimension
+            : 'unknown',
+        rootWorkflowId: rootUsage.rootWorkflowId,
+        knownCostUsd: rootUsage.knownCostUsd,
+        knownTokens: rootUsage.knownTokens,
+        knownAttempts: rootUsage.knownAttempts,
+        rawAttempts: rootUsage.rawAttempts,
+        exemptedAttempts: rootUsage.exemptedAttempts,
+        maxCostUsd: budgetCaps.maxCostUsd,
+        maxTokens: budgetCaps.maxTokens,
+        explicitMaxAttempts: budgetCaps.explicitMaxAttempts ?? null,
+        hardDeadlineAt: budgetCaps.hardDeadlineAt ?? null,
+        controlGeneration: Number(claim.task.control_generation) + 1,
+      })
+    }
     if (checkpointOptions?.executeCheckpoint !== undefined) {
       await ticketEvent(c, claim.task.id, 'ManagedTicketCheckpointRecorded', {
         stageId,
@@ -964,9 +1144,10 @@ export async function failStage(
         checkpoint: checkpointOptions.executeCheckpoint,
       })
     }
+    return finalStatus
   })
   if (!persisted.ok) return persisted
-  return ok({ taskId: claim.task.id, status, stage: claim.task.current_stage })
+  return ok({ taskId: claim.task.id, status: persisted.value, stage: claim.task.current_stage })
 }
 
 export async function pauseForDecision(

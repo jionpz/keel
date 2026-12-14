@@ -98,6 +98,7 @@ import {
   isAncestor,
   resolveCommit,
   resolveSemanticCommitMessage,
+  worktreeStateFingerprint,
 } from './ticket-workspace.js'
 import {
   buildWorkTurnHandoff,
@@ -1248,6 +1249,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
   }
 
+  const preRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
   let verifyRun: VerifyExecRun | null = null
   let reviewRun: Awaited<ReturnType<ManagedTicketStageWorker['run']>> | null = null
   try {
@@ -1266,6 +1268,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         ? reviewRun.value.usage
         : (reviewRun.usage ?? DETERMINISTIC_STAGE_ZERO_USAGE)
 
+  const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
+  const worktreeUnchangedInAttempt =
+    preRunFingerprint !== null &&
+    postRunFingerprint !== null &&
+    preRunFingerprint === postRunFingerprint
   const after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok || !after.value.clean || after.value.head !== inputCommit) {
     const errKind = !after.ok
@@ -1436,6 +1443,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
     if (!verifyRun.outcome.ok) {
       await tryPersistCompletedReviewBeforeVerifyExit()
+      const verifyProvenance = verifyRun.outcome.provenance
       return failVerifyRunner(
         claim,
         verifyBranch.stageId,
@@ -1443,6 +1451,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         verifyRun.outcome.usage,
         verifyBinding,
         [],
+        {},
+        {
+          ...(verifyProvenance === undefined ? {} : { provenance: verifyProvenance }),
+          worktreeUnchangedInAttempt,
+        },
       )
     }
     const parsedVerify = validateTicketStageResult(verifyRun.outcome.value.output)
@@ -1881,7 +1894,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           updatedPrevious,
           reviewRun.usage,
           reviewRun.error.detail,
-          { extraEvidence: { work_turn: workTurnRecord } },
+          {
+            extraEvidence: { work_turn: workTurnRecord },
+            ...(reviewProvenance === undefined ? {} : { provenance: reviewProvenance }),
+            worktreeUnchangedInAttempt,
+          },
         )
       }
       const pause =

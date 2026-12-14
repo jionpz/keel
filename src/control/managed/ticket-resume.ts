@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { type ErrorKind, err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
+  ManagedExecutionProvenance,
   ManagedTicketStageInput,
   ManagedTicketStageName,
   ManagedTicketStageRecord,
@@ -31,6 +32,7 @@ import {
   failedChecks,
   failNonVerifyHarnessUnavailable,
   failStage,
+  isVerifiedUnacceptedAttemptFailure,
   isVerifyEnvMissingToolsFailure,
   lastDecisionFromHandoff,
   loadTicketPackage,
@@ -71,6 +73,7 @@ import {
   resolveCommit,
   resolveSemanticCommitMessage,
   type TicketWorktreeState,
+  worktreeStateFingerprint,
 } from './ticket-workspace.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 
@@ -186,6 +189,11 @@ export async function failVerifyRunner(
   binding: RecoveryBinding,
   history: readonly RecoveryAttempt[],
   evidence: Record<string, unknown> = {},
+  options?: {
+    readonly provenance?: ManagedExecutionProvenance
+    readonly worktreeUnchangedInAttempt?: boolean
+    readonly nowIso?: string
+  },
 ): Promise<Result<ManagedTicketTickResult>> {
   const failure: RecoveryFailure = {
     kind: ['HARNESS_UNAVAILABLE', 'RUN_TIMEOUT', 'RUN_STALLED', 'CONFLICT'].includes(error.kind)
@@ -194,6 +202,60 @@ export async function failVerifyRunner(
     error: error.kind,
     fingerprint: error.kind,
     evidenceRef: stageId,
+  }
+  const admissionExempt = isVerifiedUnacceptedAttemptFailure({
+    errorKind: error.kind,
+    detail: error.detail,
+    usage,
+    ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+    ...(options?.worktreeUnchangedInAttempt === undefined
+      ? {}
+      : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+  })
+  if (admissionExempt && binding.commit !== null) {
+    const highAutonomy = await asRole('keel_control', async (c) => {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          claim.task.repo_id,
+        ])
+      ).rows[0]
+      return repoRow?.autonomy_preset === 'high_autonomy'
+    })
+    if (highAutonomy) {
+      const previousStages = await asRole('keel_control', (c) =>
+        listManagedTicketStagesInTx(c, claim.task.id),
+      )
+      return failNonVerifyHarnessUnavailable(
+        claim,
+        'verify',
+        stageId,
+        binding.commit,
+        previousStages,
+        usage,
+        error.detail,
+        {
+          admissionExempt: true,
+          ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+          ...(options?.worktreeUnchangedInAttempt === undefined
+            ? {}
+            : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+          ...(options?.nowIso === undefined ? {} : { nowIso: options.nowIso }),
+          extraEvidence: {
+            ...evidence,
+            recovery: {
+              binding,
+              failure,
+              selection: {
+                action: 'retry_stage',
+                reason: 'transient_infrastructure',
+                evidenceRef: stageId,
+                budget: 'infrastructure',
+              },
+            },
+          },
+        },
+      )
+    }
   }
   const selection = selectRecovery({
     stage: 'verify',
@@ -216,6 +278,15 @@ export async function failVerifyRunner(
     error.detail,
     {
       evidence: { ...evidence, recovery: { binding, failure, selection } },
+    },
+    undefined,
+    {
+      admissionExempt,
+      ...(options?.provenance === undefined ? {} : { provenance: options.provenance }),
+      ...(options?.worktreeUnchangedInAttempt === undefined
+        ? {}
+        : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
+      ...(options?.nowIso === undefined ? {} : { nowIso: options.nowIso }),
     },
   )
 }
@@ -491,6 +562,7 @@ export interface ManagedStageExecutionOutcome {
   readonly tickResult?: ManagedTicketTickResult
   readonly outcome?: Awaited<ReturnType<ManagedTicketStageRunner>>
   readonly projectResults: readonly ProjectCheckResult[] | null
+  readonly preRunFingerprint?: string | null
 }
 
 /** 挂载进度与人工控制轮询，执行隔离 `verify` 检查或调用阶段 worker。 */
@@ -556,6 +628,7 @@ export async function runManagedStageExecution(input: {
   let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
   let projectResults: readonly ProjectCheckResult[] | null = null
   const verifyTimeoutMs = stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
+  const preRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
   try {
     let projectOutcome: ManagedTicketStageResult | null = null
     if (stage === 'verify' && configuredVerification) {
@@ -624,6 +697,11 @@ export async function runManagedStageExecution(input: {
         ? { ok: true, value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome } }
         : await stageWorker.run(stageInput)
   } catch (error) {
+    const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
+    const worktreeUnchangedInAttempt =
+      preRunFingerprint !== null &&
+      postRunFingerprint !== null &&
+      preRunFingerprint === postRunFingerprint
     if (stage === 'verify') {
       const failed = await failVerifyRunner(
         claim,
@@ -632,6 +710,8 @@ export async function runManagedStageExecution(input: {
         ZERO_USAGE,
         binding,
         verifyHistory,
+        {},
+        { worktreeUnchangedInAttempt },
       )
       return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
     }
@@ -643,13 +723,14 @@ export async function runManagedStageExecution(input: {
       previous,
       ZERO_USAGE,
       error instanceof Error ? error.message : String(error),
+      { worktreeUnchangedInAttempt },
     )
     return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
   } finally {
     clearInterval(controlTimer)
     setProgressClosed(true)
   }
-  return ok({ outcome, projectResults })
+  return ok({ outcome, projectResults, preRunFingerprint })
 }
 
 /** 校验并处理 `verify` 阶段输出：头部/分支绑定、失败恢复策略与自动/定向返工分流。 */

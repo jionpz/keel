@@ -1,6 +1,36 @@
 /** 基础设施退避上限（2 小时），防止解析出异常长时间戳阻塞任务。 */
 const MAX_RESET_WAIT_MS = 2 * 3600 * 1000
 
+const PERMANENT_HARNESS_CONFIG_ERROR_RE =
+  /\[claude-code:unrecognized_model\]|\bunrecognized[_ -]?model\b|\bmodel[_ -]?not[_ -]?found\b|\binvalid[_ -]?model\b|\bunknown model\b|does not exist or you do not have access|找不到可用的 .* CLI|\bcommand not found\b|\bENOENT\b|\binvalid_api_key\b|authentication_error|permission_denied|\bHTTP 40[13]\b|\bunauthorized\b|invalid_request_error|unsupported_parameter|context_length_exceeded/i
+
+const UPSTREAM_TRANSIENT_ADMISSION_SIGNAL_RE =
+  /\b429\b|too many requests|request rejected \(429\)|rate[_ -]?limit|rate limited|\bquota\b|insufficient_quota|resource_exhausted|\b529\b|overloaded|overloaded_error|server_overloaded|\bHTTP 503\b|503 service unavailable|503 channel busy|当前所有已授权.*模型路由均在冷却期内/i
+
+/**
+ * 判断以 `HARNESS_UNAVAILABLE` 上报的错误详情是否属于确定性永久配置/鉴权/模型错误。
+ * 命中时不得写入 `infra_backoff` 热循环重试，也不得豁免有效业务尝试预算。
+ */
+export function isPermanentHarnessConfigError(detail: string | undefined): boolean {
+  if (detail === undefined || detail.trim() === '') return false
+  return PERMANENT_HARNESS_CONFIG_ERROR_RE.test(detail)
+}
+
+/**
+ * 判断错误详情是否携带明确的上游准入限流/配额/过载/路由冷却信号。
+ * 通用 `HARNESS_UNAVAILABLE`、永久配置错误及工作区已变更失败均返回 `false`。
+ */
+export function isUpstreamTransientAdmissionSignal(
+  detail: string | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (detail === undefined || detail.trim() === '') return false
+  if (isPermanentHarnessConfigError(detail)) return false
+  if (detail.includes('工作区已被前一次尝试修改或处于不确定状态')) return false
+  if (UPSTREAM_TRANSIENT_ADMISSION_SIGNAL_RE.test(detail)) return true
+  return parseQuotaResetDelaySeconds(detail, nowMs) !== null
+}
+
 /** 基础设施退避阶梯（秒）：保守模式下未解析出显式重置时间时退回 30s → 120s → 300s，第 4 次转 PAUSED。 */
 export const INFRA_BACKOFF_SECONDS = [30, 120, 300] as const
 
@@ -141,6 +171,9 @@ export function computeInfraBackoffSeconds(
   nowMs: number = Date.now(),
   options: { readonly highAutonomy?: boolean } = {},
 ): number | undefined {
+  if (isPermanentHarnessConfigError(detail)) {
+    return undefined
+  }
   const ladderSeconds = INFRA_BACKOFF_SECONDS[consecutive - 1]
   const resetDelaySeconds = parseQuotaResetDelaySeconds(detail, nowMs)
   if (resetDelaySeconds !== null) {

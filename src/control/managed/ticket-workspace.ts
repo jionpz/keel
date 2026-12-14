@@ -108,6 +108,47 @@ export async function inspectTicketWorktree(path: string): Promise<Result<Ticket
   return inspectGitWorktree(path, true)
 }
 
+/**
+ * 采集工作区当前字节级指纹（HEAD + git status + 已追踪 diff + 未追踪文件内容哈希）。
+ * 用于阶段执行前后精确判定某次尝试是否真实触碰了工作区（即使此前已有未提交 WIP 现场）。
+ */
+export async function worktreeStateFingerprint(path: string): Promise<string | null> {
+  const state = await inspectTicketWorktree(path)
+  if (!state.ok) return null
+  if (state.value.clean) {
+    return sha256CanonicalJson({ head: state.value.head, clean: true })
+  }
+  try {
+    const [statusOut, trackedDiff, untrackedList] = await Promise.all([
+      git(path, ['status', '--porcelain=v1', '-z'], true),
+      gitBuffer(path, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--']),
+      git(path, ['ls-files', '--others', '--exclude-standard', '-z'], true),
+    ])
+    const untrackedFiles = untrackedList
+      .split('\0')
+      .filter((entry) => entry !== '')
+      .sort()
+    const untrackedHashes: Array<readonly [string, string]> = []
+    for (const rel of untrackedFiles) {
+      try {
+        const oid = await git(path, ['hash-object', '--', rel])
+        untrackedHashes.push([rel, oid])
+      } catch {
+        untrackedHashes.push([rel, 'unreadable'])
+      }
+    }
+    return sha256CanonicalJson({
+      head: state.value.head,
+      clean: false,
+      status: statusOut,
+      trackedDiffSha256: sha256Text(trackedDiff.toString('base64')),
+      untrackedHashes,
+    })
+  } catch {
+    return null
+  }
+}
+
 /** 控制层只读源仓库；它不会成为执行器的可写 workspace。 */
 export async function inspectRepositorySource(path: string): Promise<Result<TicketWorktreeState>> {
   return inspectGitWorktree(path, false)
