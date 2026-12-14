@@ -4634,4 +4634,692 @@ describe('managed ingress remote mirror baseline', () => {
     )
     expect(staleFailedCall.ok && staleFailedCall.value.kind).toBe('blocked')
   })
+
+  it('#542 在隔离精确提交上运行根组合检查：工作树与 TMPDIR 零污染、覆盖串行单叶/单父多子叶/已合并差异/候选缺失/单叶复用', async () => {
+    const baseWorker = happyWorker()
+
+    // 1. 串行双节点 (n1 -> n2，单叶) + 合同检查向 cwd 写 check-output.txt、向 $TMPDIR 写同名临时文件、且核对 HEAD
+    const seededSerial = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#5421',
+      importPlan: false,
+    })
+    const contractSerial = {
+      version: '1',
+      checks: [
+        {
+          id: 'write-and-check-tmpdir-1',
+          kind: 'local',
+          argv: [
+            'node',
+            '-e',
+            "const fs=require('fs'),cp=require('child_process');fs.writeFileSync('check-output.txt','pollute');fs.writeFileSync(require('path').join(process.env.TMPDIR,'same-name.txt'),'one');console.log('HEAD='+cp.execSync('git rev-parse HEAD').toString().trim());",
+          ],
+          paths: ['.'],
+        },
+        {
+          id: 'verify-isolated-tmpdir-2',
+          kind: 'local',
+          argv: [
+            'node',
+            '-e',
+            "const fs=require('fs'),p=require('path').join(process.env.TMPDIR,'same-name.txt');if(fs.existsSync(p)){console.error('TMPDIR COLLISION');process.exit(1);}fs.writeFileSync(p,'two');",
+          ],
+          paths: ['.'],
+        },
+      ],
+    }
+    await asOwner((c) =>
+      c.query('UPDATE repo SET verification_contract=$2::jsonb WHERE id=$1', [
+        seededSerial.repoId,
+        JSON.stringify(contractSerial),
+      ]),
+    )
+    const advPkgPath = join(dirname(seededSerial.repo), 'pkg-542-advisory.json')
+    await writeFile(
+      advPkgPath,
+      JSON.stringify(
+        fixtureRoutePackage({
+          protocolVersion: '2.0',
+          planningContract: 'advisory',
+          completionTarget: 'branch_ready',
+        }),
+      ),
+      'utf8',
+    )
+    const wfSerialRes = await createManagedWorkflow(
+      seededSerial.repoId,
+      advPkgPath,
+      ['GitHub issue acme/widget#5421：串行单叶隔离根验证', '', '## 验收标准', '- [ ] 完成串行交付'].join('\n'),
+      {
+        scopePaths: ['src'],
+        worktreeRoot: join(seededSerial.worktreeRoot, 'serial'),
+        externalIssue: 'acme/widget#54210',
+      },
+    )
+    if (!wfSerialRes.ok) throw new Error(wfSerialRes.error.detail)
+    const wfSerialId = wfSerialRes.value
+    const serialPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'serial n1 -> n2',
+      tickets: [
+        {
+          key: 'n1',
+          ticket_id: 'JT-542-1',
+          title: '前置步骤',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['完成前置提交'],
+        },
+        {
+          key: 'n2',
+          ticket_id: 'JT-542-2',
+          title: '终端单叶',
+          size: 'S',
+          depends_on: ['n1'],
+          scope_paths: ['src'],
+          acceptance: ['完成串行交付'],
+        },
+      ],
+    }
+    const committedSerial = await commitManagedWorkflowPlan(wfSerialId, serialPlan)
+    if (!committedSerial.ok) throw new Error(committedSerial.error.detail)
+
+    // 先把两个串行节点走完并仅让 worker.run 返回 clean（在 verify/review 前不执行根检查）
+    const serialWorker: ManagedTicketWorker = {
+      ...baseWorker,
+      run: async (input) => {
+        const res = await baseWorker.run(input)
+        return res
+      },
+    }
+    const settledSerial = await tickUntil(
+      wfSerialId,
+      serialWorker,
+      (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
+      25,
+    )
+    const lastSerialTick = settledSerial.at(-1)
+    expect(lastSerialTick?.status).toBe('DONE')
+
+    const projSerial = await getManagedWorkflowProjection(wfSerialId)
+    if (!projSerial.ok) throw new Error(projSerial.error.detail)
+    const leafN2 = projSerial.value.nodes.find((n) => n.node_key === 'n2')
+    expect(leafN2?.status).toBe('ARCHIVED')
+    expect(leafN2?.output_commit).toMatch(/^[a-f0-9]{40}$/)
+    expect(leafN2?.worktree_path).not.toBeNull()
+
+    // 确认交付工作树 n2 没有 ?? check-output.txt 等未跟踪文件
+    const cleanAfterPass = await git(leafN2!.worktree_path!, 'status', '--porcelain')
+    expect(cleanAfterPass.trim()).toBe('')
+
+    const passedEv542 = projSerial.value.evidence.find(
+      (e) => e.stage === 'archive',
+    )
+    expect(passedEv542).toBeDefined()
+    const rootPassedRows = await asRole('keel_control', async (c) =>
+      (
+        await c.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+          [wfSerialId],
+        )
+      ).rows,
+    )
+    const rootPayload = rootPassedRows[0]?.payload
+    const realTreeSha = await git(leafN2!.worktree_path!, 'rev-parse', `${leafN2!.output_commit}^{tree}`)
+    expect(rootPayload).toMatchObject({
+      status: 'PASSED',
+      integrated_commit: leafN2!.output_commit,
+      tree_sha: realTreeSha,
+      reused_single_node: false,
+    })
+    expect(typeof rootPayload?.contract_digest).toBe('string')
+    const passedChecks = rootPayload?.checks as Array<{ id: string; exit_code: number; output_excerpt: string }>
+    expect(passedChecks).toHaveLength(2)
+    expect(passedChecks[0]?.output_excerpt).toContain(`HEAD=${leafN2!.output_commit}`)
+
+    // 2. 在选定候选和启动检查之间移动工作分支，并测试失败/超时后 worktree 仍干净且验证仍在原精确候选提交运行
+    const parkAtArchivedReady = async (
+      repoId: string,
+      worktreeRoot: string,
+      externalIssue: string,
+      verificationContract?: Record<string, unknown>,
+    ) => {
+      const parked = await seedWorkflow(fixtureRoutePlan('S', 1), {
+        completionTarget: 'branch_ready',
+        externalIssue,
+      })
+      if (verificationContract !== undefined) {
+        await asOwner((c) =>
+          c.query('UPDATE managed_workflow SET verification_contract=$2::jsonb WHERE id=$1', [
+            parked.workflowId,
+            JSON.stringify(verificationContract),
+          ]),
+        )
+      }
+      void repoId
+      void worktreeRoot
+      // 走完 execute -> verify -> review -> land/archive，并在首次进入 verifyRootIntegration 时令租约过期以停在非终态 READY/ARCHIVED
+      const parkWorker: ManagedWorkflowWorker = {
+        ...baseWorker,
+        verifyRootIntegration: async () => {
+          await asOwner((c) =>
+            c.query(
+              "UPDATE managed_workflow SET lease_until = clock_timestamp() - interval '1 second' WHERE id=$1",
+              [parked.workflowId],
+            ),
+          )
+          return ok(undefined)
+        },
+      }
+      for (let i = 0; i < 6; i += 1) {
+        const res = await tickManagedWorkflow(parkWorker, parked.workflowId)
+        if (!res.ok) break
+      }
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_workflow SET status='READY', lease_token=NULL, lease_until=NULL WHERE id=$1`,
+          [parked.workflowId],
+        ),
+      )
+      const proj = await getManagedWorkflowProjection(parked.workflowId)
+      if (!proj.ok) throw new Error(proj.error.detail)
+      return { parked, proj: proj.value }
+    }
+
+    const { parked: movedPark, proj: projMoved } = await parkAtArchivedReady(
+      seededSerial.repoId,
+      seededSerial.worktreeRoot,
+      'acme/widget#5422',
+    )
+    const movedNode = projMoved.nodes[0]!
+    const movedBaseline = await git(movedNode.worktree_path!, 'rev-parse', 'HEAD')
+    expect(movedBaseline).toBe(movedNode.output_commit)
+
+    let observedHookHead: string | null = null
+    let hookWorktreePath: string | null = null
+    const advPkgParsed = JSON.parse(await (await import('node:fs/promises')).readFile(advPkgPath, 'utf8'))
+    const movedTick = await tickManagedWorkflow(
+      {
+        ...baseWorker,
+        verifyRootIntegration: async ({ workspacePath, integratedCommit }) => {
+          hookWorktreePath = workspacePath
+          // 在已进入根集成校验时移动原交付工作树分支与新增提交，并污染当前临时验证目录
+          await writeFile(join(movedNode.worktree_path!, 'src', 'moved-branch.txt'), 'moved\n')
+          await git(movedNode.worktree_path!, 'add', 'src/moved-branch.txt')
+          await git(movedNode.worktree_path!, 'commit', '-m', 'move worktree branch during root check')
+          observedHookHead = await git(workspacePath, 'rev-parse', 'HEAD')
+          await writeFile(join(workspacePath, 'check-output.txt'), 'from-hook\n')
+          expect(integratedCommit).toBe(movedBaseline)
+          return ok(undefined)
+        },
+      },
+      movedPark.workflowId,
+    )
+    expect(movedTick.ok).toBe(true)
+    if (movedTick.ok) expect(movedTick.value?.status).toBe('DONE')
+    expect(observedHookHead).toBe(movedBaseline)
+    expect(hookWorktreePath).not.toBe(movedNode.worktree_path)
+    // 原工作树不应出现未跟踪 check-output.txt
+    expect((await git(movedNode.worktree_path!, 'status', '--porcelain')).trim()).toBe('')
+
+    // 超时场景（verificationTimeoutMs=250ms）：超时退出后交付 worktree 仍无污染
+    const { parked: timeoutPark, proj: projTimeout0 } = await parkAtArchivedReady(
+      seededSerial.repoId,
+      seededSerial.worktreeRoot,
+      'acme/widget#5422b',
+    )
+    const timeoutNode = projTimeout0.nodes[0]!
+    const timeoutToken = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow
+         SET status='RUNNING',
+             lease_token=$2,
+             lease_until=clock_timestamp()+interval '60 second',
+             verification_contract=$3::jsonb
+         WHERE id=$1`,
+        [
+          timeoutPark.workflowId,
+          timeoutToken,
+          JSON.stringify({
+            version: '1',
+            checks: [
+              {
+                id: 'slow-timeout',
+                kind: 'local',
+                argv: ['node', '-e', 'setTimeout(()=>{}, 10000)'],
+                paths: ['.'],
+              },
+            ],
+          }),
+        ],
+      ),
+    )
+    const projTimeout = await getManagedWorkflowProjection(timeoutPark.workflowId)
+    if (!projTimeout.ok) throw new Error(projTimeout.error.detail)
+    const timeoutRes = await reconcileWorkflowRootDelivery(
+      { workflow: { ...projTimeout.value.workflow, status: 'RUNNING' }, token: timeoutToken, attempt: 1 },
+      advPkgParsed,
+      {
+        deferPassedSettlement: true,
+        verificationTimeoutMs: 250,
+      },
+    )
+    expect(timeoutRes.ok).toBe(true)
+    if (timeoutRes.ok) {
+      expect(timeoutRes.value.kind).toBe('delta_spawned')
+      if (timeoutRes.value.kind === 'delta_spawned') {
+        expect(timeoutRes.value.failureCode).toBe('INTEGRATION_VERIFICATION_FAILED')
+      }
+    }
+    expect((await git(timeoutNode.worktree_path!, 'status', '--porcelain')).trim()).toBe('')
+
+    // 3. 单父节点被双叶子工作流替代（nodes.length === 1 但 childLeafNodes.length === 2）：绝不跳过合流验证
+    const parentSeed = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5423',
+      importPlan: false,
+    })
+    const parentPkgPath = join(dirname(parentSeed.repo), 'pkg-542-parent.json')
+    await writeFile(parentPkgPath, JSON.stringify(advPkgParsed), 'utf8')
+    const parentWfRes = await createManagedWorkflow(
+      parentSeed.repoId,
+      parentPkgPath,
+      ['GitHub issue acme/widget#5423：单父多子叶根合流', '', '## 验收标准', '- [ ] 完成双叶子工作流合流'].join('\n'),
+      { scopePaths: ['src'], worktreeRoot: join(parentSeed.worktreeRoot, 'parent') },
+    )
+    if (!parentWfRes.ok) throw new Error(parentWfRes.error.detail)
+    const parentWfId = parentWfRes.value
+    const childWfRes = await createManagedWorkflow(
+      parentSeed.repoId,
+      parentPkgPath,
+      ['GitHub issue acme/widget#54230：双叶并行子工作流', '', '## 验收标准', '- [ ] 完成子叶 1', '- [ ] 完成子叶 2'].join('\n'),
+      { scopePaths: ['src'], worktreeRoot: join(parentSeed.worktreeRoot, 'child') },
+    )
+    if (!childWfRes.ok) throw new Error(childWfRes.error.detail)
+    const childWfId = childWfRes.value
+    const twoLeafPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'two parallel leaves in child',
+      tickets: [
+        {
+          key: 'c1',
+          ticket_id: 'JT-542-C1',
+          title: '子叶 1',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['完成子叶 1'],
+        },
+        {
+          key: 'c2',
+          ticket_id: 'JT-542-C2',
+          title: '子叶 2',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['完成子叶 2'],
+        },
+      ],
+    }
+    const commitChild = await commitManagedWorkflowPlan(childWfId, twoLeafPlan)
+    if (!commitChild.ok) throw new Error(commitChild.error.detail)
+    const childDone = await tickUntil(
+      childWfId,
+      baseWorker,
+      (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
+      30,
+    )
+    expect(childDone.at(-1)?.status).toBe('DONE')
+
+    const parentSinglePlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'S',
+      summary: 'single parent node',
+      tickets: [
+        {
+          key: 'root-step',
+          ticket_id: 'JT-542-P1',
+          title: '父单节点',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['完成双叶子工作流合流'],
+        },
+      ],
+    }
+    const commitParent = await commitManagedWorkflowPlan(parentWfId, parentSinglePlan)
+    if (!commitParent.ok) throw new Error(commitParent.error.detail)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_workflow_node
+         SET status='ARCHIVED', last_error=$2
+         WHERE workflow_id=$1 AND node_key='root-step'`,
+        [parentWfId, `REPLAN_SUPERSEDED_DELIVERED:${childWfId}`],
+      ),
+    )
+    const projParent = await getManagedWorkflowProjection(parentWfId)
+    if (!projParent.ok) throw new Error(projParent.error.detail)
+    const parentToken = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow SET status='RUNNING', lease_token=$2, lease_until=clock_timestamp()+interval '60 second' WHERE id=$1`,
+        [parentWfId, parentToken],
+      ),
+    )
+    const parentReconcile = await reconcileWorkflowRootDelivery(
+      { workflow: { ...projParent.value.workflow, status: 'RUNNING' }, token: parentToken, attempt: 1 },
+      advPkgParsed,
+    )
+    expect(parentReconcile.ok).toBe(true)
+    if (parentReconcile.ok) {
+      expect(parentReconcile.value).toMatchObject({ kind: 'passed' })
+      if (parentReconcile.value.kind === 'passed') {
+        expect(parentReconcile.value.report.reused_single_node).toBe(false)
+        expect(parentReconcile.value.report.tree_sha).toMatch(/^[a-f0-9]{40}$/)
+      }
+    }
+
+    // 4. 候选提交缺失（交付 worktree 丢失且源镜像未保存该提交）必须返回 CANDIDATE_COMMIT_UNAVAILABLE 且不得 PASSED
+    const { parked: missingPark, proj: projMissing } = await parkAtArchivedReady(
+      seededSerial.repoId,
+      seededSerial.worktreeRoot,
+      'acme/widget#5424',
+    )
+    const missingNode = projMissing.nodes[0]!
+    await rm(missingNode.worktree_path!, { recursive: true, force: true })
+    const projMissing2 = await getManagedWorkflowProjection(missingPark.workflowId)
+    if (!projMissing2.ok) throw new Error(projMissing2.error.detail)
+    const missingToken = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow SET status='RUNNING', lease_token=$2, lease_until=clock_timestamp()+interval '60 second' WHERE id=$1`,
+        [missingPark.workflowId, missingToken],
+      ),
+    )
+    const missingRes = await reconcileWorkflowRootDelivery(
+      { workflow: { ...projMissing2.value.workflow, status: 'RUNNING' }, token: missingToken, attempt: 1 },
+      fixtureRoutePackage(),
+    )
+    expect(missingRes.ok).toBe(true)
+    if (missingRes.ok) {
+      expect(missingRes.value.kind).toBe('delta_spawned')
+      if (missingRes.value.kind === 'delta_spawned') {
+        expect(missingRes.value.failureCode).toBe('CANDIDATE_COMMIT_UNAVAILABLE')
+      }
+    }
+
+    // 5. 合法单叶同提交证据复用（reused_single_node: true）与真实 tree_sha
+    const reuseSeed = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5425',
+    })
+    const reuseTicks = await tickUntil(
+      reuseSeed.workflowId,
+      baseWorker,
+      (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
+      15,
+    )
+    expect(reuseTicks.at(-1)?.status).toBe('DONE')
+    const reuseEvents = await asRole('keel_control', async (c) =>
+      (
+        await c.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+          [reuseSeed.workflowId],
+        )
+      ).rows,
+    )
+    expect(reuseEvents[0]?.payload).toMatchObject({
+      status: 'PASSED',
+      reused_single_node: true,
+    })
+    expect(reuseEvents[0]?.payload.tree_sha).toMatch(/^[a-f0-9]{40}$/)
+
+    // 6. 已合并 SHA 与本地 stage HEAD 不同时：禁止单叶复用，必须在精确 mergeSha 隔离工作区运行检查
+    const squashSeed = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'merged',
+      externalIssue: 'acme/widget#5426',
+    })
+    expect(await recordDelegationPolicy(fixtureDeliveryPolicy(squashSeed.repoId))).toMatchObject({
+      ok: true,
+    })
+    const squashContract = {
+      version: '1',
+      checks: [
+        {
+          id: 'verify-squash-head',
+          kind: 'local',
+          argv: [
+            'node',
+            '-e',
+            "const cp=require('child_process');console.log('SQUASH_HEAD='+cp.execSync('git rev-parse HEAD').toString().trim());",
+          ],
+          paths: ['.'],
+        },
+      ],
+    }
+    await asOwner((c) =>
+      c.query('UPDATE managed_workflow SET verification_contract=$2::jsonb WHERE id=$1', [
+        squashSeed.workflowId,
+        JSON.stringify(squashContract),
+      ]),
+    )
+    const squashWorker = workerWith(async (input) => {
+      const result = await baseWorker.run(input)
+      if (!result.ok) throw new Error(result.error.detail)
+      const output = { ...result.value.output } as Record<string, unknown>
+      delete output.requested_action
+      return output
+    })
+    await tickUntil(
+      squashSeed.workflowId,
+      squashWorker,
+      (r) => r.status === 'WAITING_GATEWAY' || r.status === 'PAUSED' || r.status === 'FAILED',
+      15,
+    )
+    const projBeforeLand = await getManagedWorkflowProjection(squashSeed.workflowId)
+    if (!projBeforeLand.ok) throw new Error(projBeforeLand.error.detail)
+    const squashNode = projBeforeLand.value.nodes[0]!
+    const localStageHead = await git(squashNode.worktree_path!, 'rev-parse', 'HEAD')
+    const squashHeadBranch = await git(squashNode.worktree_path!, 'branch', '--show-current')
+    const squashPrUrl = `https://github.com/acme/widget/pull/5426`
+    expect(
+      await runActionGatewayOnce({
+        push: new GitCliPushGateway(),
+        pullRequests: {
+          async createPullRequest() {
+            return ok({ number: 5426, url: squashPrUrl, created: true })
+          },
+        },
+      }),
+    ).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+
+    // 在远端 bare/local repo 上生成一个与 localStageHead 不同的真实 squash 提交 remoteMergeSha
+    await writeFile(join(squashSeed.repo, 'src', 'squashed.txt'), 'squashed merge commit\n')
+    await git(squashSeed.repo, 'add', 'src/squashed.txt')
+    await git(squashSeed.repo, 'commit', '-m', 'remote squash commit distinct from stage HEAD')
+    const remoteMergeSha = await git(squashSeed.repo, 'rev-parse', 'HEAD')
+    expect(remoteMergeSha).not.toBe(localStageHead)
+
+    await runCheckGatewayOnce({
+      checks: {
+        async observeRequiredChecks(input) {
+          return ok({
+            ...input,
+            repo: 'acme/widget',
+            prUrl: squashPrUrl,
+            prState: 'open',
+            headBranch: squashHeadBranch,
+            baseBranch: 'main',
+            headSha: localStageHead,
+            checks: [
+              {
+                name: 'test',
+                source: 'check_run',
+                conclusion: 'success',
+                externalId: '5426',
+                detailsUrl: null,
+              },
+            ],
+          })
+        },
+      },
+    })
+    await asRole('keel_control', async (c) => {
+      const targetRow = (
+        await c.query<{ diff_digest: string }>(
+          `SELECT diff_digest FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+          [squashNode.ticket_task_id],
+        )
+      ).rows[0]
+      const existingOutbox = (
+        await c.query<{ id: string }>(
+          `SELECT o.id FROM managed_action_outbox o
+           JOIN managed_action_intent i ON i.id = o.action_intent_id
+           WHERE i.task_id=$1 AND i.action='merge_pr'
+           ORDER BY i.created_at DESC LIMIT 1`,
+          [squashNode.ticket_task_id],
+        )
+      ).rows[0]
+      const outboxId =
+        existingOutbox?.id ??
+        (
+          await enqueueActionIntent(c, {
+            task_id: squashNode.ticket_task_id!,
+            project_id: squashSeed.repoId,
+            repo_id: squashSeed.repoId,
+            action: 'merge_pr',
+            remote_url: `file://${squashSeed.repo}`,
+            base_branch: 'main',
+            head_branch: squashHeadBranch,
+            head_sha: localStageHead,
+            diff_digest: targetRow!.diff_digest,
+            environment: 'production',
+            reversibility: 'partially_reversible',
+            affected_resources: [`file://${squashSeed.repo}`, 'base:main'],
+            pr_title: 'merge squash',
+            pr_body: 'merge squash',
+            pr_number: 5426,
+            merge_method: 'squash',
+            delete_branch: false,
+            created_at: new Date().toISOString(),
+          })
+        ).outboxId
+      await c.query(`UPDATE managed_action_outbox SET status='LEASED' WHERE id=$1`, [outboxId])
+      await c.query(`UPDATE managed_action_outbox SET status='EXECUTING' WHERE id=$1`, [outboxId])
+      await c.query(
+        `UPDATE managed_action_outbox SET status='SUCCEEDED', result=$2::jsonb WHERE id=$1`,
+        [outboxId, JSON.stringify({ merge: { merge_sha: remoteMergeSha } })],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='MERGED',
+             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+             updated_at=now()
+         WHERE id=$1`,
+        [
+          squashNode.ticket_task_id,
+          JSON.stringify({
+            merge_gate: {
+              pr_number: 5426,
+              pr_url: squashPrUrl,
+              head_sha: localStageHead,
+              merge_sha: remoteMergeSha,
+              merge_method: 'squash',
+              branch_deleted: false,
+              merged_at: new Date().toISOString(),
+            },
+          }),
+        ],
+      )
+    })
+    const squashReconcile = await tickManagedWorkflow(
+      {
+        ...squashWorker,
+        pullRequests: {
+          async getPullRequest() {
+            return ok({
+              number: 5426,
+              url: squashPrUrl,
+              state: 'closed',
+              merged: true,
+              mergedAt: new Date().toISOString(),
+              mergeSha: remoteMergeSha,
+              closedAt: new Date().toISOString(),
+              headBranch: squashHeadBranch,
+              baseBranch: 'main',
+              headSha: localStageHead,
+            })
+          },
+        },
+      },
+      squashSeed.workflowId,
+    )
+    expect(squashReconcile.ok).toBe(true)
+    if (squashReconcile.ok) {
+      expect(squashReconcile.value).toMatchObject({ status: 'DONE' })
+    }
+    const squashEvents = await asRole('keel_control', async (c) =>
+      (
+        await c.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+          [squashSeed.workflowId],
+        )
+      ).rows,
+    )
+    expect(squashEvents[0]?.payload).toMatchObject({
+      status: 'PASSED',
+      reused_single_node: false,
+      integrated_commit: remoteMergeSha,
+    })
+    const squashChecks = squashEvents[0]?.payload.checks as Array<{ output_excerpt: string }>
+    expect(squashChecks[0]?.output_excerpt).toContain(`SQUASH_HEAD=${remoteMergeSha}`)
+
+    // 7. 无效 verification_contract 必须阻断为 INVALID_VERIFICATION_CONTRACT，不得 PASSED
+    const { parked: badContractPark, proj: projBadContract0 } = await parkAtArchivedReady(
+      seededSerial.repoId,
+      seededSerial.worktreeRoot,
+      'acme/widget#5427',
+    )
+    const badContractToken = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow
+         SET status='RUNNING',
+             lease_token=$2,
+             lease_until=clock_timestamp()+interval '60 second',
+             verification_contract='{"version":"99","checks":[]}'::jsonb
+         WHERE id=$1`,
+        [badContractPark.workflowId, badContractToken],
+      ),
+    )
+    const projBadContract = await getManagedWorkflowProjection(badContractPark.workflowId)
+    if (!projBadContract.ok) throw new Error(projBadContract.error.detail)
+    void projBadContract0
+    const badContractRes = await reconcileWorkflowRootDelivery(
+      {
+        workflow: { ...projBadContract.value.workflow, status: 'RUNNING' },
+        token: badContractToken,
+        attempt: 1,
+      },
+      fixtureRoutePackage(),
+    )
+    expect(badContractRes.ok).toBe(true)
+    if (badContractRes.ok) {
+      expect(badContractRes.value).toMatchObject({
+        kind: 'blocked',
+        code: 'INVALID_VERIFICATION_CONTRACT',
+      })
+    }
+  })
 })

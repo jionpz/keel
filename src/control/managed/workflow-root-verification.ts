@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
@@ -11,14 +13,23 @@ import type {
   ManagedWorkflowEvidence,
   ManagedWorkflowNode,
 } from '../../contracts/managed.js'
+import type {
+  ProjectCheckResult,
+  ProjectVerificationBinding,
+} from '../../contracts/project-verification.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
+import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   applicableProjectChecks,
+  coversLocalProjectChecks,
+  parseProjectVerificationBinding,
   parseRepoVerification,
+  projectVerificationDigest,
 } from '../../shared/project-verification.js'
+import { verifyProjectCommit } from '../project-verification.js'
 import { REPLAN_DELIVERED_ERROR_PREFIX } from './adaptive-rescue-policy.js'
 import { listCheckEvidenceInTx } from './check-store.js'
 import {
@@ -30,6 +41,7 @@ import { routePlanDigest } from './route-protocol.js'
 import {
   changedFiles,
   commitExists,
+  getCommitTreeSha,
   inspectTicketWorktree,
   integrateDependencyCommits,
   isAncestor,
@@ -61,11 +73,21 @@ export interface WorkflowRootVerificationReport {
   readonly ledger_revision: number
   readonly completion_target: ManagedWorkflow['completion_target']
   readonly integrated_commit: string
+  readonly tree_sha?: string
+  readonly contract_digest?: string | null
+  readonly checks?: readonly ProjectCheckResult[]
   readonly reused_single_node: boolean
   readonly failure_code?: string
   readonly failure_detail?: string
   readonly items: readonly RootVerifiedObligationItem[]
   readonly verified_at: string
+}
+
+interface RootVerificationFailureMetadata {
+  readonly integratedCommit?: string
+  readonly treeSha?: string
+  readonly contractDigest?: string | null
+  readonly checks?: readonly ProjectCheckResult[]
 }
 
 export type RootIntegrationVerifyHook = (input: {
@@ -167,6 +189,28 @@ async function runGitStdout(cwd: string, args: readonly string[]): Promise<strin
   }
 }
 
+async function checkoutDetachedCommit(cwd: string, commit: string): Promise<boolean> {
+  try {
+    await runExecFile(
+      'git',
+      ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', cwd, 'checkout', '--detach', commit],
+      {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      },
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function detectTestWeakening(
   workspacePath: string,
   baselineCommit: string,
@@ -248,6 +292,19 @@ function isLegacySingleFixtureCompatible(
   return false
 }
 
+interface VerifiedNodeEvidenceRecord {
+  readonly ok: true
+  readonly archiveEv: ManagedWorkflowEvidence
+  readonly verifyEv: ManagedWorkflowEvidence
+  readonly reviewEv: ManagedWorkflowEvidence
+  readonly stageHeadSha: string
+  readonly outputCommit: string
+  readonly mergeSha: string | null
+  readonly supersededChildDelivered: boolean
+  readonly childLeafNodes: readonly ManagedWorkflowNode[]
+  readonly taskProjectVerification: ProjectVerificationBinding | null
+}
+
 async function verifyNodeEvidenceAndTarget(
   c: PoolClient,
   workflow: ManagedWorkflow,
@@ -256,17 +313,7 @@ async function verifyNodeEvidenceAndTarget(
   pullRequests: PullRequestStateGateway | undefined,
 ): Promise<
   Result<
-    | {
-        readonly ok: true
-        readonly archiveEv: ManagedWorkflowEvidence
-        readonly verifyEv: ManagedWorkflowEvidence
-        readonly reviewEv: ManagedWorkflowEvidence
-        readonly stageHeadSha: string
-        readonly outputCommit: string
-        readonly mergeSha: string | null
-        readonly supersededChildDelivered: boolean
-        readonly childLeafNodes: readonly ManagedWorkflowNode[]
-      }
+    | VerifiedNodeEvidenceRecord
     | {
         readonly ok: false
         readonly kind: 'recoverable' | 'blocked'
@@ -297,16 +344,48 @@ async function verifyNodeEvidenceAndTarget(
         [childWf.id],
       )
     ).rows
-    const childArchive = childValidEv.filter((e) => e.stage === 'archive').at(-1)
-    const childVerify = childValidEv.filter((e) => e.stage === 'verify').at(-1)
-    const childReview = childValidEv.filter((e) => e.stage === 'review').at(-1)
-    const childLeaf = childNodes.filter((n) => n.status === 'ARCHIVED' && n.output_commit !== null)
-    const firstChildLeaf = childLeaf.at(-1)
+    const rawChildLeaves = childNodes.filter(
+      (candidate) => !childNodes.some((other) => other.depends_on.includes(candidate.node_key)),
+    )
+    const fallbackChildLeaf = childNodes.at(-1)
+    const childLeaf =
+      rawChildLeaves.length > 0
+        ? rawChildLeaves
+        : fallbackChildLeaf === undefined
+          ? []
+          : [fallbackChildLeaf]
+    if (
+      childLeaf.length === 0 ||
+      childLeaf.some((n) => n.status !== 'ARCHIVED' || n.output_commit === null)
+    ) {
+      return ok({
+        ok: false,
+        kind: 'blocked',
+        code: 'FAKE_OR_MISSING_EVIDENCE',
+        detail: `子工作流 ${childWfId} 存在未归档或缺少输出提交的叶节点`,
+      })
+    }
+    const firstChildLeaf = childLeaf.at(-1)!
+    const childArchive =
+      resolveNodeArchiveEvidence(firstChildLeaf, childValidEv) ??
+      childValidEv.filter((e) => e.stage === 'archive').at(-1)
+    const childArchiveHead =
+      asNonEmptyString(objectRecord(childArchive?.evidence)?.head_sha) ??
+      firstChildLeaf.output_commit
+    const childVerify =
+      childArchive !== undefined && childArchiveHead !== null
+        ? resolveStageEvidenceForArchive(childArchive, 'verify', childArchiveHead, childValidEv) ??
+          childValidEv.filter((e) => e.stage === 'verify').at(-1)
+        : childValidEv.filter((e) => e.stage === 'verify').at(-1)
+    const childReview =
+      childArchive !== undefined && childArchiveHead !== null
+        ? resolveStageEvidenceForArchive(childArchive, 'review', childArchiveHead, childValidEv) ??
+          childValidEv.filter((e) => e.stage === 'review').at(-1)
+        : childValidEv.filter((e) => e.stage === 'review').at(-1)
     if (
       childArchive === undefined ||
       childVerify === undefined ||
       childReview === undefined ||
-      firstChildLeaf === undefined ||
       firstChildLeaf.output_commit === null
     ) {
       return ok({
@@ -316,16 +395,38 @@ async function verifyNodeEvidenceAndTarget(
         detail: `子工作流 ${childWfId} 缺少有效 archive/verify/review 或输出提交`,
       })
     }
+    let childProjectBinding: ProjectVerificationBinding | null = null
+    if (firstChildLeaf.ticket_task_id !== null) {
+      const taskPvRow = (
+        await c.query<{ project_verification: unknown }>(
+          'SELECT project_verification FROM managed_ticket_task WHERE id=$1',
+          [firstChildLeaf.ticket_task_id],
+        )
+      ).rows[0]
+      if (taskPvRow !== undefined && taskPvRow.project_verification != null) {
+        const parsedPv = parseProjectVerificationBinding(taskPvRow.project_verification)
+        if (!parsedPv.ok) {
+          return ok({
+            ok: false,
+            kind: 'blocked',
+            code: 'INVALID_VERIFICATION_CONTRACT',
+            detail: parsedPv.error.detail,
+          })
+        }
+        childProjectBinding = parsedPv.value
+      }
+    }
     return ok({
       ok: true,
       archiveEv: childArchive,
       verifyEv: childVerify,
       reviewEv: childReview,
-      stageHeadSha: firstChildLeaf.output_commit,
+      stageHeadSha: childArchiveHead ?? firstChildLeaf.output_commit,
       outputCommit: firstChildLeaf.output_commit,
       mergeSha: null,
       supersededChildDelivered: true,
       childLeafNodes: childLeaf,
+      taskProjectVerification: childProjectBinding,
     })
   }
 
@@ -356,7 +457,26 @@ async function verifyNodeEvidenceAndTarget(
   }
 
   // 交叉核对 Execution/Control 真实阶段表与检查结论，防止伪造通过或弱化验证结果
+  let taskProjectVerification: ProjectVerificationBinding | null = null
   if (ticketTaskId !== null) {
+    const taskPvRow = (
+      await c.query<{ project_verification: unknown }>(
+        'SELECT project_verification FROM managed_ticket_task WHERE id=$1',
+        [ticketTaskId],
+      )
+    ).rows[0]
+    if (taskPvRow !== undefined && taskPvRow.project_verification != null) {
+      const parsedPv = parseProjectVerificationBinding(taskPvRow.project_verification)
+      if (!parsedPv.ok) {
+        return ok({
+          ok: false,
+          kind: 'blocked',
+          code: 'INVALID_VERIFICATION_CONTRACT',
+          detail: parsedPv.error.detail,
+        })
+      }
+      taskProjectVerification = parsedPv.value
+    }
     const stageRows = (
       await c.query<ManagedTicketStageRecord>(
         `SELECT * FROM managed_ticket_stage
@@ -496,26 +616,92 @@ async function verifyNodeEvidenceAndTarget(
     mergeSha,
     supersededChildDelivered: false,
     childLeafNodes: [],
+    taskProjectVerification,
   })
 }
+
+function createRootVerifyTempRoot(): Promise<string> {
+  const baseTmpDir =
+    process.platform !== 'win32' && tmpdir().length > 24 && existsSync('/tmp') ? '/tmp' : tmpdir()
+  return mkdtemp(join(baseTmpDir, 'keel-root-verify-'))
+}
+
+async function canReuseSingleLeafContractEvidence(input: {
+  readonly gitDir: string
+  readonly workflow: ManagedWorkflow
+  readonly candidateCommit: string
+  readonly leafEvidence: VerifiedNodeEvidenceRecord
+  readonly contract: NonNullable<ProjectVerificationBinding['contract']>
+}): Promise<{ readonly matched: true; readonly checks: readonly ProjectCheckResult[] } | { readonly matched: false }> {
+  const binding = input.leafEvidence.taskProjectVerification
+  if (binding === null || binding.contract === null) return { matched: false }
+  if (canonicalJson(binding.contract) !== canonicalJson(input.contract)) return { matched: false }
+  const pv = objectRecord(objectRecord(input.leafEvidence.verifyEv.evidence)?.project_verification)
+  if (pv?.status !== 'executed' || pv.contract_digest !== projectVerificationDigest(binding)) {
+    return { matched: false }
+  }
+  const filesRes = await changedFiles(input.gitDir, input.workflow.baseline_commit, input.candidateCommit)
+  const localChecks = input.contract.checks.filter((ch) => ch.kind === 'local')
+  if (localChecks.length === 0) {
+    return { matched: true, checks: [] }
+  }
+  const applicable = filesRes.ok
+    ? applicableProjectChecks(
+        { baseline: input.workflow.baseline_commit, contract: input.contract, rules: [] },
+        filesRes.value,
+      )
+    : ok(localChecks)
+  const requiredLocal = (applicable.ok ? applicable.value : localChecks).filter(
+    (ch) => ch.kind === 'local',
+  )
+  if (!coversLocalProjectChecks(requiredLocal, pv.local)) {
+    return { matched: false }
+  }
+  const passedAll = pv.local.every((ch) => ch.exit_code === 0)
+  return passedAll ? { matched: true, checks: pv.local } : { matched: false }
+}
+
+type CombinedCandidateVerificationOutcome =
+  | {
+      readonly ok: true
+      readonly integratedCommit: string
+      readonly treeSha: string
+      readonly contractDigest: string | null
+      readonly checks: readonly ProjectCheckResult[]
+      readonly reusedSingleNode: boolean
+    }
+  | {
+      readonly ok: false
+      readonly kind: 'recoverable' | 'blocked'
+      readonly code: string
+      readonly detail: string
+      readonly metadata?: RootVerificationFailureMetadata
+    }
 
 async function runCombinedCandidateVerification(
   claim: ManagedWorkflowClaim,
   nodes: readonly ManagedWorkflowNode[],
+  nodeEvidenceMap: ReadonlyMap<string, VerifiedNodeEvidenceRecord>,
   childLeafNodesMap: ReadonlyMap<string, readonly ManagedWorkflowNode[]>,
   verifyHook: RootIntegrationVerifyHook | undefined,
-): Promise<
-  Result<
-    | { readonly ok: true; readonly integratedCommit: string; readonly reusedSingleNode: boolean }
-    | {
-        readonly ok: false
-        readonly kind: 'recoverable' | 'blocked'
-        readonly code: string
-        readonly detail: string
-      }
-  >
-> {
+  timeoutMs: number,
+): Promise<Result<CombinedCandidateVerificationOutcome>> {
   const workflow = claim.workflow
+  const parsedContract =
+    workflow.verification_contract == null
+      ? null
+      : parseRepoVerification(workflow.verification_contract)
+  if (parsedContract !== null && !parsedContract.ok) {
+    return ok({
+      ok: false,
+      kind: 'blocked',
+      code: 'INVALID_VERIFICATION_CONTRACT',
+      detail: `工作流验证契约无效：${parsedContract.error.detail}`,
+    })
+  }
+  const contract = parsedContract === null ? null : parsedContract.value
+  const contractDigest = contract === null ? null : sha256CanonicalJson(contract)
+
   const leafNodes = nodes.filter(
     (candidate) => !nodes.some((other) => other.depends_on.includes(candidate.node_key)),
   )
@@ -533,7 +719,11 @@ async function runCombinedCandidateVerification(
   }
 
   const firstLeaf = effectiveLeaves[0]
-  if (firstLeaf === undefined || firstLeaf.output_commit === null) {
+  if (
+    firstLeaf === undefined ||
+    effectiveLeaves.some((leaf) => leaf.output_commit === null) ||
+    firstLeaf.output_commit === null
+  ) {
     return ok({
       ok: false,
       kind: 'blocked',
@@ -545,202 +735,392 @@ async function runCombinedCandidateVerification(
   const repoRes = await repoLocation(workflow.repo_id)
   const localRepoPath = repoRes.ok ? repoRes.value.local_path : null
   const primaryWorktree = firstLeaf.worktree_path
-
-  // 单节点且无外部集成 hook：核查回滚与测试弱化后直接复用独立 verify/review 证据
-  if (nodes.length === 1 && verifyHook === undefined) {
-    if (
-      primaryWorktree !== null &&
-      (await commitExists(primaryWorktree, firstLeaf.output_commit)) &&
-      (await commitExists(primaryWorktree, workflow.baseline_commit))
-    ) {
-      if (!(await isAncestor(primaryWorktree, workflow.baseline_commit, firstLeaf.output_commit))) {
-        return ok({
-          ok: false,
-          kind: 'blocked',
-          code: 'UNAUTHORIZED_ROLLBACK',
-          detail: `节点 ${firstLeaf.node_key} 提交 ${firstLeaf.output_commit.slice(0, 7)} 未包含工作流基线 ${workflow.baseline_commit.slice(0, 7)}（拒绝非授权回滚）`,
-        })
-      }
-      const weakened = await detectTestWeakening(
-        primaryWorktree,
-        workflow.baseline_commit,
-        firstLeaf.output_commit,
-      )
-      if (weakened !== null) {
-        return ok({
-          ok: false,
-          kind: 'blocked',
-          code: 'TEST_WEAKENING_DETECTED',
-          detail: weakened,
-        })
-      }
-    }
-    return ok({
-      ok: true,
-      integratedCommit: firstLeaf.output_commit,
-      reusedSingleNode: true,
-    })
-  }
-
-  // 多节点合流或存在验证契约/集成 hook：构建（或直接检查单叶）集成候选工作区并复核
   const sourceRes = await workflowSource(workflow)
   const fallbackSourcePath = sourceRes.ok
     ? sourceRes.value.path
     : (primaryWorktree ?? localRepoPath)
-  const needsMergeTemp =
-    effectiveLeaves.length >= 2 && effectiveLeaves.every((n) => n.output_commit !== null)
+  const inspectionGitDir = primaryWorktree ?? fallbackSourcePath
 
-  let integratedCommit = firstLeaf.output_commit
-  let tempWorkspace: string | null = null
-  let inspectWorkspace = primaryWorktree ?? fallbackSourcePath
+  // 查找单叶对应的 VerifiedNodeEvidenceRecord（支持单节点直达与单父单子叶拆包）
+  const firstLeafEvidence =
+    nodeEvidenceMap.get(firstLeaf.node_key) ??
+    [...nodeEvidenceMap.values()].find(
+      (entry) =>
+        entry.supersededChildDelivered &&
+        entry.childLeafNodes.some((child) => child.id === firstLeaf.id),
+    )
 
-  try {
-    if (needsMergeTemp && fallbackSourcePath !== null) {
-      tempWorkspace = join(
-        workflow.worktree_root,
-        `.root-verify-${workflow.id.slice(0, 8)}-v${workflow.current_graph_version}-${Date.now()}`,
-      )
-      const firstCommit = firstLeaf.output_commit
-      const baseSource = firstLeaf.worktree_path ?? fallbackSourcePath
-      const cloned = await cloneFromManagedSource(
-        workflow,
-        baseSource,
-        tempWorkspace,
-        `ai/wf-${workflow.id.slice(0, 8)}-root-verify`,
-        firstCommit,
-        undefined,
-        '无法创建根集成候选验证工作树',
-      )
-      if (!cloned.ok) {
+  // 单叶且无外部 hook：仅在实际叶数为 1、提交与 verify stage 匹配、基线/候选存在且无弱化测试、契约匹配已执行证据时复用
+  if (
+    effectiveLeaves.length === 1 &&
+    verifyHook === undefined &&
+    firstLeafEvidence !== undefined &&
+    firstLeaf.output_commit === firstLeafEvidence.stageHeadSha
+  ) {
+    if (
+      inspectionGitDir === null ||
+      !(await commitExists(inspectionGitDir, firstLeaf.output_commit)) ||
+      !(await commitExists(inspectionGitDir, workflow.baseline_commit))
+    ) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: `无法在本地仓库或工作树找到基线 ${workflow.baseline_commit.slice(0, 7)} 或候选提交 ${firstLeaf.output_commit.slice(0, 7)}`,
+        metadata: {
+          integratedCommit: firstLeaf.output_commit,
+          contractDigest,
+        },
+      })
+    }
+    if (!(await isAncestor(inspectionGitDir, workflow.baseline_commit, firstLeaf.output_commit))) {
+      return ok({
+        ok: false,
+        kind: 'blocked',
+        code: 'UNAUTHORIZED_ROLLBACK',
+        detail: `节点 ${firstLeaf.node_key} 提交 ${firstLeaf.output_commit.slice(0, 7)} 未包含工作流基线 ${workflow.baseline_commit.slice(0, 7)}（拒绝非授权回滚）`,
+        metadata: {
+          integratedCommit: firstLeaf.output_commit,
+          contractDigest,
+        },
+      })
+    }
+    for (const archivedNode of nodes) {
+      if (
+        archivedNode.id !== firstLeaf.id &&
+        !(archivedNode.last_error ?? '').startsWith(REPLAN_DELIVERED_ERROR_PREFIX) &&
+        archivedNode.output_commit !== null &&
+        !(await commitExists(inspectionGitDir, archivedNode.output_commit))
+      ) {
+        return ok({
+          ok: false,
+          kind: 'recoverable',
+          code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+          detail: `前驱节点 ${archivedNode.node_key} 提交 ${archivedNode.output_commit.slice(0, 7)} 在工作区不可达`,
+          metadata: {
+            integratedCommit: firstLeaf.output_commit,
+            contractDigest,
+          },
+        })
+      }
+      if (
+        archivedNode.id !== firstLeaf.id &&
+        !(archivedNode.last_error ?? '').startsWith(REPLAN_DELIVERED_ERROR_PREFIX) &&
+        archivedNode.output_commit !== null &&
+        !(await isAncestor(inspectionGitDir, archivedNode.output_commit, firstLeaf.output_commit))
+      ) {
         return ok({
           ok: false,
           kind: 'blocked',
-          code: 'WORKSPACE_ERROR',
-          detail: cloned.error.detail,
+          code: 'UNAUTHORIZED_ROLLBACK',
+          detail: `叶节点 ${firstLeaf.node_key} 未包含前驱节点 ${archivedNode.node_key} 提交 ${archivedNode.output_commit.slice(0, 7)}`,
+          metadata: {
+            integratedCommit: firstLeaf.output_commit,
+            contractDigest,
+          },
         })
       }
-      inspectWorkspace = tempWorkspace
+    }
+    const weakened = await detectTestWeakening(
+      inspectionGitDir,
+      workflow.baseline_commit,
+      firstLeaf.output_commit,
+    )
+    if (weakened !== null) {
+      return ok({
+        ok: false,
+        kind: 'blocked',
+        code: 'TEST_WEAKENING_DETECTED',
+        detail: weakened,
+        metadata: {
+          integratedCommit: firstLeaf.output_commit,
+          contractDigest,
+        },
+      })
+    }
+    const treeSha = await getCommitTreeSha(inspectionGitDir, firstLeaf.output_commit)
+    if (treeSha === null) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: `无法解析候选提交 ${firstLeaf.output_commit.slice(0, 7)} 的 Git tree`,
+        metadata: {
+          integratedCommit: firstLeaf.output_commit,
+          contractDigest,
+        },
+      })
+    }
+    if (contract === null) {
+      return ok({
+        ok: true,
+        integratedCommit: firstLeaf.output_commit,
+        treeSha,
+        contractDigest: null,
+        checks: [],
+        reusedSingleNode: nodes.length === 1,
+      })
+    }
+    const contractReuse = await canReuseSingleLeafContractEvidence({
+      gitDir: inspectionGitDir,
+      workflow,
+      candidateCommit: firstLeaf.output_commit,
+      leafEvidence: firstLeafEvidence,
+      contract,
+    })
+    if (contractReuse.matched) {
+      return ok({
+        ok: true,
+        integratedCommit: firstLeaf.output_commit,
+        treeSha,
+        contractDigest,
+        checks: contractReuse.checks,
+        reusedSingleNode: nodes.length === 1,
+      })
+    }
+  }
+
+  // 非快速复用路径（多叶合流、串行重跑、merged SHA 与本地 HEAD 不同、验证契约未同提交实测、或有外部集成 hook）：
+  // 一律在独立临时克隆与 detached 精确提交上运行，绝不写入 primaryWorktree 或 repo.local_path
+  let tempRoot: string | null = null
+  const firstCandidateCommit = firstLeaf.output_commit
+  const baseCloneSource = primaryWorktree ?? fallbackSourcePath
+  if (baseCloneSource === null) {
+    return ok({
+      ok: false,
+      kind: 'recoverable',
+      code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+      detail: '缺少可用于检出候选提交的仓库或工作树路径',
+      metadata: { integratedCommit: firstCandidateCommit, contractDigest },
+    })
+  }
+
+  try {
+    tempRoot = await createRootVerifyTempRoot()
+    const candidateWorkspace = join(tempRoot, 'candidate')
+    let integratedCommit = firstCandidateCommit
+    const cloneBranch = `ai/wf-${workflow.id.slice(0, 8)}-root-verify`
+    const usingFallbackMirror = primaryWorktree === null && sourceRes.ok
+    const cloned = await cloneFromManagedSource(
+      workflow,
+      baseCloneSource,
+      candidateWorkspace,
+      cloneBranch,
+      (await commitExists(baseCloneSource, firstCandidateCommit))
+        ? firstCandidateCommit
+        : workflow.baseline_commit,
+      usingFallbackMirror ? sourceRes.value.sourceBranch : undefined,
+      '无法创建根集成候选验证工作树',
+    )
+    if (!cloned.ok) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: cloned.error.detail,
+        metadata: { integratedCommit, contractDigest },
+      })
+    }
+
+    // 确保 firstLeaf 提交与 baseline_commit 均在隔离克隆库 reachable（支持 merged 远端合入 SHA）
+    for (const requiredSha of [firstCandidateCommit, workflow.baseline_commit]) {
+      if (!(await commitExists(candidateWorkspace, requiredSha))) {
+        if (repoRes.ok) {
+          await fetchMergedBaseIntoWorktree({
+            worktreePath: candidateWorkspace,
+            remoteUrl: repoRes.value.remote_url,
+            baseBranch: repoRes.value.default_branch,
+            expectedSha: requiredSha,
+          }).catch(() => undefined)
+        }
+        if (!(await commitExists(candidateWorkspace, requiredSha))) {
+          return ok({
+            ok: false,
+            kind: 'recoverable',
+            code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+            detail: `候选验证隔离工作区缺少提交 ${requiredSha.slice(0, 7)}`,
+            metadata: { integratedCommit, contractDigest },
+          })
+        }
+      }
+    }
+
+    if (effectiveLeaves.length >= 2) {
       const deps: { key: string; commit: string; sourcePath: string }[] = []
       for (const leaf of effectiveLeaves) {
         const cSha = leaf.output_commit
         if (cSha === null) continue
-        const sPath = leaf.worktree_path ?? fallbackSourcePath
-        deps.push({ key: leaf.node_key, commit: cSha, sourcePath: sPath })
+        const sPath = leaf.worktree_path ?? fallbackSourcePath ?? baseCloneSource
         if (
-          leaf !== firstLeaf &&
+          !(await commitExists(sPath, cSha)) &&
           workflow.completion_target === 'merged' &&
-          repoRes.ok &&
-          !(await commitExists(sPath, cSha))
+          repoRes.ok
         ) {
           await fetchMergedBaseIntoWorktree({
-            worktreePath: tempWorkspace,
+            worktreePath: candidateWorkspace,
             remoteUrl: repoRes.value.remote_url,
             baseBranch: repoRes.value.default_branch,
             expectedSha: cSha,
           }).catch(() => undefined)
         }
+        deps.push({
+          key: leaf.node_key,
+          commit: cSha,
+          sourcePath: (await commitExists(candidateWorkspace, cSha)) ? candidateWorkspace : sPath,
+        })
       }
-      if (deps.length >= 2) {
-        const integrated = await integrateDependencyCommits(tempWorkspace, deps)
-        if (!integrated.ok) {
-          const isConflict =
-            integrated.error.detail.includes('CONFLICT') || integrated.error.kind === 'CONFLICT'
+      const integrated = await integrateDependencyCommits(candidateWorkspace, deps)
+      if (!integrated.ok) {
+        const detail = integrated.error.detail
+        if (detail.includes('不可达') || detail.includes('无效')) {
           return ok({
             ok: false,
-            kind: isConflict ? 'recoverable' : 'blocked',
-            code: isConflict ? 'INTEGRATION_MERGE_CONFLICT' : integrated.error.kind,
-            detail: integrated.error.detail,
+            kind: 'recoverable',
+            code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+            detail,
+            metadata: { integratedCommit, contractDigest },
           })
         }
-        integratedCommit = integrated.value.commit
+        const isConflict = detail.includes('CONFLICT') || integrated.error.kind === 'CONFLICT'
+        return ok({
+          ok: false,
+          kind: isConflict ? 'recoverable' : 'blocked',
+          code: isConflict ? 'INTEGRATION_MERGE_CONFLICT' : integrated.error.kind,
+          detail,
+          metadata: { integratedCommit, contractDigest },
+        })
+      }
+      integratedCommit = integrated.value.commit
+    }
+
+    if (!(await commitExists(candidateWorkspace, integratedCommit))) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: `最终集成候选提交 ${integratedCommit.slice(0, 7)} 不存在`,
+        metadata: { integratedCommit, contractDigest },
+      })
+    }
+    if (!(await checkoutDetachedCommit(candidateWorkspace, integratedCommit))) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: `无法检出精确候选提交 ${integratedCommit.slice(0, 7)}`,
+        metadata: { integratedCommit, contractDigest },
+      })
+    }
+
+    if (!(await isAncestor(candidateWorkspace, workflow.baseline_commit, integratedCommit))) {
+      return ok({
+        ok: false,
+        kind: 'blocked',
+        code: 'UNAUTHORIZED_ROLLBACK',
+        detail: `组合候选 ${integratedCommit.slice(0, 7)} 未保留基线 ${workflow.baseline_commit.slice(0, 7)}`,
+        metadata: { integratedCommit, contractDigest },
+      })
+    }
+    for (const leaf of effectiveLeaves) {
+      if (
+        leaf.output_commit !== null &&
+        !(await isAncestor(candidateWorkspace, leaf.output_commit, integratedCommit))
+      ) {
+        return ok({
+          ok: false,
+          kind: 'recoverable',
+          code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+          detail: `组合候选 ${integratedCommit.slice(0, 7)} 未包含叶节点 ${leaf.node_key} 的提交 ${leaf.output_commit.slice(0, 7)}`,
+          metadata: { integratedCommit, contractDigest },
+        })
       }
     }
 
-    if (
-      inspectWorkspace !== null &&
-      (await commitExists(inspectWorkspace, integratedCommit)) &&
-      (await commitExists(inspectWorkspace, workflow.baseline_commit))
-    ) {
-      if (!(await isAncestor(inspectWorkspace, workflow.baseline_commit, integratedCommit))) {
-        return ok({
-          ok: false,
-          kind: 'blocked',
-          code: 'UNAUTHORIZED_ROLLBACK',
-          detail: `组合候选 ${integratedCommit.slice(0, 7)} 未保留基线 ${workflow.baseline_commit.slice(0, 7)}`,
-        })
-      }
-      const weakened = await detectTestWeakening(
-        inspectWorkspace,
-        workflow.baseline_commit,
-        integratedCommit,
-      )
-      if (weakened !== null) {
-        return ok({
-          ok: false,
-          kind: 'blocked',
-          code: 'TEST_WEAKENING_DETECTED',
-          detail: weakened,
-        })
-      }
+    const treeSha = await getCommitTreeSha(candidateWorkspace, integratedCommit)
+    if (treeSha === null) {
+      return ok({
+        ok: false,
+        kind: 'recoverable',
+        code: 'CANDIDATE_COMMIT_UNAVAILABLE',
+        detail: `无法计算候选提交 ${integratedCommit.slice(0, 7)} 的 Git tree`,
+        metadata: { integratedCommit, contractDigest },
+      })
+    }
 
-      const parsedContract =
-        workflow.verification_contract == null
-          ? null
-          : parseRepoVerification(workflow.verification_contract)
-      if (parsedContract?.ok) {
-        const localChecks = parsedContract.value.checks.filter((ch) => ch.kind === 'local')
-        if (localChecks.length > 0) {
-          const filesRes = await changedFiles(
-            inspectWorkspace,
-            workflow.baseline_commit,
-            integratedCommit,
-          )
-          const applicable = filesRes.ok
-            ? applicableProjectChecks(
-                { baseline: workflow.baseline_commit, contract: parsedContract.value, rules: [] },
-                filesRes.value,
-              )
-            : ok(localChecks)
-          const checksToRun = (applicable.ok ? applicable.value : localChecks).filter(
-            (ch) => ch.kind === 'local',
-          )
-          for (const check of checksToRun) {
-            if (check.kind !== 'local') continue
-            const [cmd, ...args] = check.argv
-            if (cmd === undefined) continue
-            try {
-              await runExecFile(cmd, args, {
-                cwd: inspectWorkspace,
-                timeout: 60_000,
-                env: {
-                  ...process.env,
-                  PATH: process.env.PATH ?? '/usr/bin:/bin',
-                  GIT_TERMINAL_PROMPT: '0',
-                },
-              })
-            } catch (error) {
-              const errObj = error as { stderr?: string; stdout?: string; message?: string }
-              const excerpt =
-                `${errObj.stdout ?? ''}\n${errObj.stderr ?? ''}\n${errObj.message ?? ''}`
-                  .trim()
-                  .slice(0, 1200)
-              return ok({
-                ok: false,
-                kind: 'recoverable',
-                code: 'INTEGRATION_VERIFICATION_FAILED',
-                detail: `组合集成候选检查 ${check.id} (${check.argv.join(' ')}) 失败：${excerpt}`,
-              })
-            }
+    const weakened = await detectTestWeakening(
+      candidateWorkspace,
+      workflow.baseline_commit,
+      integratedCommit,
+    )
+    if (weakened !== null) {
+      return ok({
+        ok: false,
+        kind: 'blocked',
+        code: 'TEST_WEAKENING_DETECTED',
+        detail: weakened,
+        metadata: { integratedCommit, treeSha, contractDigest },
+      })
+    }
+
+    let executedChecks: readonly ProjectCheckResult[] = []
+    if (contract !== null) {
+      const localChecks = contract.checks.filter((ch) => ch.kind === 'local')
+      if (localChecks.length > 0) {
+        const filesRes = await changedFiles(
+          candidateWorkspace,
+          workflow.baseline_commit,
+          integratedCommit,
+        )
+        const applicable = filesRes.ok
+          ? applicableProjectChecks(
+              { baseline: workflow.baseline_commit, contract, rules: [] },
+              filesRes.value,
+            )
+          : ok(localChecks)
+        const checksToRun = (applicable.ok ? applicable.value : localChecks).filter(
+          (ch) => ch.kind === 'local',
+        )
+        if (checksToRun.length > 0) {
+          const verifiedChecks = await verifyProjectCommit({
+            checks: checksToRun,
+            workspace: candidateWorkspace,
+            commit: integratedCommit,
+            timeoutMs,
+          })
+          if (!verifiedChecks.ok) {
+            return ok({
+              ok: false,
+              kind: 'recoverable',
+              code: 'INTEGRATION_VERIFICATION_FAILED',
+              detail: `组合集成候选检查异常（${verifiedChecks.error.kind}）：${verifiedChecks.error.detail}`,
+              metadata: { integratedCommit, treeSha, contractDigest },
+            })
+          }
+          executedChecks = verifiedChecks.value
+          const failedCheck = executedChecks.find((ch) => ch.exit_code !== 0)
+          if (failedCheck !== undefined) {
+            return ok({
+              ok: false,
+              kind: 'recoverable',
+              code: 'INTEGRATION_VERIFICATION_FAILED',
+              detail: `组合集成候选检查 ${failedCheck.id} (${failedCheck.argv.join(' ')}) 失败：${failedCheck.output_excerpt.slice(0, 1200)}`,
+              metadata: {
+                integratedCommit,
+                treeSha,
+                contractDigest,
+                checks: executedChecks,
+              },
+            })
           }
         }
       }
     }
 
-    if (verifyHook !== undefined && inspectWorkspace !== null) {
+    if (verifyHook !== undefined) {
       const hooked = await verifyHook({
         workflow,
         nodes,
-        workspacePath: inspectWorkspace,
+        workspacePath: candidateWorkspace,
         integratedCommit,
       })
       if (!hooked.ok) {
@@ -749,6 +1129,12 @@ async function runCombinedCandidateVerification(
           kind: 'recoverable',
           code: 'INTEGRATION_VERIFICATION_FAILED',
           detail: hooked.error.detail,
+          metadata: {
+            integratedCommit,
+            treeSha,
+            contractDigest,
+            checks: executedChecks,
+          },
         })
       }
     }
@@ -756,11 +1142,14 @@ async function runCombinedCandidateVerification(
     return ok({
       ok: true,
       integratedCommit,
-      reusedSingleNode: nodes.length === 1,
+      treeSha,
+      contractDigest,
+      checks: executedChecks,
+      reusedSingleNode: false,
     })
   } finally {
-    if (tempWorkspace !== null) {
-      await rm(tempWorkspace, { recursive: true, force: true }).catch(() => undefined)
+    if (tempRoot !== null) {
+      await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 }
@@ -861,6 +1250,7 @@ async function recordRootVerificationBlockedWithLease(
   snapshot: RootVerificationPrecheckSnapshot,
   failureCode: string,
   failureDetail: string,
+  metadata?: RootVerificationFailureMetadata,
 ): Promise<Result<RootDeliveryReconcileResult>> {
   const res = await asRole('keel_control', async (c) => {
     const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
@@ -870,6 +1260,14 @@ async function recordRootVerificationBlockedWithLease(
       ledgerRevision: snapshot.ledgerRevision,
       failureCode,
       failureDetail,
+      ...(metadata?.integratedCommit !== undefined
+        ? { integrated_commit: metadata.integratedCommit }
+        : {}),
+      ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
+      ...(metadata?.contractDigest !== undefined
+        ? { contract_digest: metadata.contractDigest }
+        : {}),
+      ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
     })
     return ok<RootDeliveryReconcileResult>({
       kind: 'blocked',
@@ -890,6 +1288,7 @@ async function spawnRootDeltaRepairInTx(
   acceptanceItems: readonly string[],
   now: string,
   unlockToReady: boolean,
+  metadata?: RootVerificationFailureMetadata,
 ): Promise<Result<{ readonly newGraphVersion: number; readonly deltaNodeKey: string }>> {
   const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
   if (!verified.ok) {
@@ -1053,6 +1452,14 @@ async function spawnRootDeltaRepairInTx(
     failureDetail,
     deltaNodeKey,
     nextGraphVersion: nextVersion,
+    ...(metadata?.integratedCommit !== undefined
+      ? { integrated_commit: metadata.integratedCommit }
+      : {}),
+    ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
+    ...(metadata?.contractDigest !== undefined
+      ? { contract_digest: metadata.contractDigest }
+      : {}),
+    ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
   })
   await workflowEvent(c, workflow.id, 'ManagedWorkflowDeltaRepairSpawned', {
     round,
@@ -1087,6 +1494,7 @@ export async function reconcileWorkflowRootDelivery(
     readonly verifyRootIntegration?: RootIntegrationVerifyHook
     readonly deferPassedSettlement?: boolean
     readonly unlockDeltaToReady?: boolean
+    readonly verificationTimeoutMs?: number
   } = {},
 ): Promise<Result<RootDeliveryReconcileResult>> {
   const workflow = claim.workflow
@@ -1208,18 +1616,7 @@ export async function reconcileWorkflowRootDelivery(
   const { nodes, ledger, validEvidence, precheckSnapshot } = precheck
   const unlockDeltaToReady = options.unlockDeltaToReady === true
 
-  const nodeEvidenceMap = new Map<
-    string,
-    {
-      readonly archiveEv: ManagedWorkflowEvidence
-      readonly verifyEv: ManagedWorkflowEvidence
-      readonly reviewEv: ManagedWorkflowEvidence
-      readonly outputCommit: string
-      readonly stageHeadSha: string
-      readonly supersededChildDelivered: boolean
-      readonly childLeafNodes: readonly ManagedWorkflowNode[]
-    }
-  >()
+  const nodeEvidenceMap = new Map<string, VerifiedNodeEvidenceRecord>()
   const childLeafNodesMap = new Map<string, readonly ManagedWorkflowNode[]>()
   for (const node of nodes) {
     const verified = await asRole('keel_control', (c) =>
@@ -1362,8 +1759,10 @@ export async function reconcileWorkflowRootDelivery(
   const combined = await runCombinedCandidateVerification(
     claim,
     nodes,
+    nodeEvidenceMap,
     childLeafNodesMap,
     options.verifyRootIntegration,
+    options.verificationTimeoutMs ?? 60_000,
   )
   if (!combined.ok) return combined
   const combinedVal = combined.value
@@ -1374,6 +1773,7 @@ export async function reconcileWorkflowRootDelivery(
         precheckSnapshot,
         combinedVal.code,
         combinedVal.detail,
+        combinedVal.metadata,
       )
     }
     const acceptanceForIntegration = [
@@ -1390,6 +1790,7 @@ export async function reconcileWorkflowRootDelivery(
         acceptanceForIntegration,
         now,
         unlockDeltaToReady,
+        combinedVal.metadata,
       ),
     )
     if (!spawned.ok) {
@@ -1435,6 +1836,9 @@ export async function reconcileWorkflowRootDelivery(
     ledger_revision: ledger.ledger_revision,
     completion_target: precheckSnapshot.completionTarget,
     integrated_commit: combinedVal.integratedCommit,
+    tree_sha: combinedVal.treeSha,
+    contract_digest: combinedVal.contractDigest,
+    checks: combinedVal.checks,
     reused_single_node: combinedVal.reusedSingleNode,
     items: verifiedItems,
     verified_at: now,
