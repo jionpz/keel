@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeError, ok } from '../../contracts/errors.js'
+import { err, makeError, ok } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageRunner,
   ManagedWorkflowTickResult,
@@ -4363,5 +4363,275 @@ describe('managed ingress remote mirror baseline', () => {
       mergedPkg,
     )
     expect(fakeArchiveCheck.ok && fakeArchiveCheck.value.kind).toBe('blocked')
+  })
+
+  it('#540 阻止过期租约写入根验收结果、接班者复用旧结论，并拦截晚到旧 worker 覆盖较新事实', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5401',
+    })
+    const wfId = seeded.workflowId
+
+    let rootVerifyCalls = 0
+    let expiredWorkerReturned = false
+    let successorVerifyCalls = 0
+    let staleBlockedSettled = false
+
+    const baseWorker = happyWorker()
+    // 第 1 阶段：worker A 执行并归档节点，在 verifyRootIntegration 返回成功前把租约置为数据库时钟前 1 秒
+    const workerA: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () => {
+        rootVerifyCalls += 1
+        await asOwner((c) =>
+          c.query(
+            "UPDATE managed_workflow SET lease_until = clock_timestamp() - interval '1 second' WHERE id=$1",
+            [wfId],
+          ),
+        )
+        return ok(undefined)
+      },
+    }
+
+    let conflictResult: Awaited<ReturnType<typeof tickManagedWorkflow>> | undefined
+    for (let i = 0; i < 10; i += 1) {
+      const res = await tickManagedWorkflow(workerA, wfId)
+      if (!res.ok) {
+        conflictResult = res
+        break
+      }
+    }
+    expect(conflictResult?.ok).toBe(false)
+    if (conflictResult !== undefined && !conflictResult.ok) {
+      expect(conflictResult.error.kind).toBe('CONFLICT')
+    }
+    expect(rootVerifyCalls).toBe(1)
+
+    // 旧 worker 失租时写入的权威 PASSED 事件必须为 0
+    const passedAfterExpire = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'`,
+        [wfId],
+      )
+      return Number(r.rows[0]?.count ?? 0)
+    })
+    expect(passedAfterExpire).toBe(0)
+
+    // 接班者 worker B 重新认领，必须重新运行根验收（总计 2 次）且完成只有 1 次有效结算 DONE
+    const workerB: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () => {
+        rootVerifyCalls += 1
+        successorVerifyCalls += 1
+        return ok(undefined)
+      },
+    }
+    const tick2 = await tickManagedWorkflow(workerB, wfId)
+    expect(tick2.ok).toBe(true)
+    if (tick2.ok) {
+      expect(tick2.value?.status).toBe('DONE')
+    }
+    expect(successorVerifyCalls).toBe(1)
+    expect(rootVerifyCalls).toBe(2)
+
+    const passedAfterB = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'`,
+        [wfId],
+      )
+      return Number(r.rows[0]?.count ?? 0)
+    })
+    expect(passedAfterB).toBe(1)
+
+    // 场景 2：worker A 在归档后进入 verifyRootIntegration 并失租，接班者 B 失败并推进到 v2 delta-repair-r1 后，A 才晚返回（以及过期 token 写阻塞失败），均不能覆盖新事实或产生多余修复票
+    const seeded2 = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5402',
+    })
+    const wfId2 = seeded2.workflowId
+    const pkgV2 = fixtureRoutePackage({
+      protocolVersion: '1.0',
+      completionTarget: 'branch_ready',
+    })
+    // 先把 ticket 推进到 review 结束（4 ticks: materialize -> execute -> verify -> review；第 5 次 tick 即 land -> archive -> verifyRootIntegration）
+    for (let i = 0; i < 4; i += 1) {
+      const stepRes = await tickManagedWorkflow(baseWorker, wfId2)
+      expect(stepRes.ok).toBe(true)
+    }
+
+    let resolveDelayedA!: () => void
+    let notifyEnteredVerifyA!: () => void
+    const waitDelayedA = new Promise<void>((resolveWait) => {
+      resolveDelayedA = resolveWait
+    })
+    const enteredVerifyA = new Promise<void>((resolveEntered) => {
+      notifyEnteredVerifyA = resolveEntered
+    })
+    const workerDelayedA: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () => {
+        await asOwner((c) =>
+          c.query(
+            "UPDATE managed_workflow SET lease_until = clock_timestamp() - interval '1 second' WHERE id=$1",
+            [wfId2],
+          ),
+        )
+        notifyEnteredVerifyA()
+        await waitDelayedA
+        expiredWorkerReturned = true
+        return ok(undefined)
+      },
+    }
+    const delayedPromise = tickManagedWorkflow(workerDelayedA, wfId2)
+    await enteredVerifyA
+
+    // B 接管并遇到一次真实集成失败 -> 生成 v2 delta-repair-r1
+    const workerFailB: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () =>
+        err(makeError('STAGE_GATE_FAILED', '集成契约失败：生成唯一修复节点')),
+    }
+    const tickFailB = await tickManagedWorkflow(workerFailB, wfId2)
+    expect(tickFailB.ok).toBe(true)
+    if (tickFailB.ok) {
+      expect(tickFailB.value?.status).toBe('READY')
+      expect(tickFailB.value?.nodeKey).toBe('delta-repair-r1')
+    }
+
+    // 放行晚到的 A：必须被租约与图版本围栏拦截为 CONFLICT，且不新增修复节点或 PASSED 事件
+    resolveDelayedA()
+    const lateResA = await delayedPromise
+    expect(lateResA.ok).toBe(false)
+    if (!lateResA.ok) expect(lateResA.error.kind).toBe('CONFLICT')
+    expect(expiredWorkerReturned).toBe(true)
+
+    const projAfterLateA = await getManagedWorkflowProjection(wfId2)
+    if (!projAfterLateA.ok) throw new Error(projAfterLateA.error.detail)
+    expect(projAfterLateA.value.workflow.status).toBe('READY')
+    expect(projAfterLateA.value.workflow.current_graph_version).toBe(2)
+    expect(projAfterLateA.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-r'))).toHaveLength(
+      1,
+    )
+
+    // 场景 3：全部节点 ARCHIVED 时直接用过期租约触发 blocked 根检查失败，以及持活租约期间需求账本漂移（需立即释放锁回 READY）
+    const seeded3 = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5403',
+    })
+    const wfId3 = seeded3.workflowId
+    for (let i = 0; i < 4; i += 1) {
+      const stepRes = await tickManagedWorkflow(baseWorker, wfId3)
+      expect(stepRes.ok).toBe(true)
+    }
+    // 场景 3a：在有效租约期间推进需求修订版本（snapshot 漂移），应返回 CONFLICT 并立即释放租约回 READY，且不写 PASSED
+    const workerDriftInLease: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () => {
+        await asRole('keel_control', async (c) => {
+          const curNodes = (
+            await c.query(
+              'SELECT * FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=1',
+              [wfId3],
+            )
+          ).rows
+          await applyTrustedCommentToObligationLedgerInTx(c, {
+            workflowId: wfId3,
+            completionTarget: 'branch_ready',
+            fallbackTitle: 'deliver fixture',
+            commentId: 9901,
+            sanitizedBody: '- [ ] 租约有效期内新增补充需求条款',
+            author: 'owner',
+            nodes: curNodes as never,
+            now: new Date().toISOString(),
+          })
+        })
+        return ok(undefined)
+      },
+    }
+    const driftRes = await tickManagedWorkflow(workerDriftInLease, wfId3)
+    expect(driftRes.ok).toBe(false)
+    if (!driftRes.ok) expect(driftRes.error.kind).toBe('CONFLICT')
+    const projAfterDrift = await getManagedWorkflowProjection(wfId3)
+    if (!projAfterDrift.ok) throw new Error(projAfterDrift.error.detail)
+    expect(projAfterDrift.value.workflow.status).toBe('READY')
+    expect(projAfterDrift.value.workflow.lease_token).toBeNull()
+    const passedAfterDrift = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'`,
+        [wfId3],
+      )
+      return Number(r.rows[0]?.count ?? 0)
+    })
+    expect(passedAfterDrift).toBe(0)
+
+    // 场景 3b：全部节点 ARCHIVED 且 verifyRootIntegration 返回 blocked（PROTOCOL_ERROR）前先令租约过期，必须被拦为 CONFLICT 且零写入 FAILED
+    const seeded4 = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5404',
+    })
+    const wfId4 = seeded4.workflowId
+    for (let i = 0; i < 4; i += 1) {
+      const stepRes = await tickManagedWorkflow(baseWorker, wfId4)
+      expect(stepRes.ok).toBe(true)
+    }
+    const workerBlockedExpired: ManagedWorkflowWorker = {
+      ...baseWorker,
+      verifyRootIntegration: async () => {
+        await asOwner((c) =>
+          c.query(
+            "UPDATE managed_workflow SET lease_until = clock_timestamp() - interval '1 second' WHERE id=$1",
+            [wfId4],
+          ),
+        )
+        staleBlockedSettled = true
+        return err(makeError('PROTOCOL_ERROR', '过期 worker 的失败结论不得落库'))
+      },
+    }
+    const expiredBlockedTick = await tickManagedWorkflow(workerBlockedExpired, wfId4)
+    expect(staleBlockedSettled).toBe(true)
+    expect(expiredBlockedTick.ok).toBe(false)
+    if (!expiredBlockedTick.ok) expect(expiredBlockedTick.error.kind).toBe('CONFLICT')
+    const failedEvents4 = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationFailed'`,
+        [wfId4],
+      )
+      return Number(r.rows[0]?.count ?? 0)
+    })
+    expect(failedEvents4).toBe(0)
+
+    // 场景 3c：真实 blocked 路径（归档证据被置为 INVALIDATED 且使用过期 token 调用 reconcileWorkflowRootDelivery）同样被租约检查拦为 CONFLICT 且零写入 FAILED
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_workflow_evidence SET status='INVALIDATED' WHERE workflow_id=$1 AND stage='archive'`,
+        [wfId3],
+      ),
+    )
+    const staleArchiveBlockedCall = await reconcileWorkflowRootDelivery(
+      { workflow: projAfterDrift.value.workflow, token: randomUUID(), attempt: 1 },
+      pkgV2,
+    )
+    expect(staleArchiveBlockedCall.ok).toBe(false)
+    if (!staleArchiveBlockedCall.ok) expect(staleArchiveBlockedCall.error.kind).toBe('CONFLICT')
+    const failedEvents3 = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationFailed'`,
+        [wfId3],
+      )
+      return Number(r.rows[0]?.count ?? 0)
+    })
+    expect(failedEvents3).toBe(0)
+
+    // 直接对非全归档工作流调用 reconcileWorkflowRootDelivery，只读返回 blocked 不触及状态
+    const staleFailedCall = await reconcileWorkflowRootDelivery(
+      { workflow: projAfterLateA.value.workflow, token: randomUUID(), attempt: 1 },
+      pkgV2,
+    )
+    expect(staleFailedCall.ok && staleFailedCall.value.kind).toBe('blocked')
   })
 })

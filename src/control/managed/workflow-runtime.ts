@@ -102,7 +102,9 @@ import {
 } from './workflow-archive.js'
 import {
   type RootIntegrationVerifyHook,
+  type RootVerificationPrecheckSnapshot,
   reconcileWorkflowRootDelivery,
+  verifyRootSettlementSnapshotInTx,
   type WorkflowRootVerificationReport,
 } from './workflow-root-verification.js'
 import {
@@ -907,6 +909,19 @@ export async function tickManagedWorkflow(
   const formatWorkflowError = (error: { readonly kind: string; readonly detail: string }): string =>
     `${error.kind}: ${error.detail}`
 
+  const releaseClaimOnConflict = async <T>(res: Result<T>): Promise<Result<T>> => {
+    if (!res.ok && res.error.kind === 'CONFLICT') {
+      const fallbackStatus: ManagedWorkflowStatus =
+        claim.workflow.current_graph_version === 0 ? 'ROUTING' : 'READY'
+      await withManagedWorkflowClaim(claim, async (c) => {
+        await unlockWorkflow(c, claim.workflow.id, fallbackStatus, claim.workflow.last_error, {
+          decrementAttempt: claim.attempt > claim.workflow.attempts,
+        })
+      }).catch(() => undefined)
+    }
+    return res
+  }
+
   const finish = async (
     target: ManagedWorkflowStatus | 'aggregate',
     action: ManagedWorkflowTickResult['action'],
@@ -915,9 +930,24 @@ export async function tickManagedWorkflow(
     options: {
       readonly decrementAttempt?: boolean
       readonly eventPayload?: Record<string, unknown>
+      readonly rootVerificationPassed?: {
+        readonly report: WorkflowRootVerificationReport
+        readonly alreadySettled?: boolean
+        readonly snapshot?: RootVerificationPrecheckSnapshot
+      }
     } = {},
   ): Promise<Result<ManagedWorkflowTickResult>> => {
-    return withManagedWorkflowClaim(claim, async (c) => {
+    const claimed = await withManagedWorkflowClaim(claim, async (c) => {
+      if (options.rootVerificationPassed?.snapshot !== undefined) {
+        const verified = await verifyRootSettlementSnapshotInTx(
+          c,
+          claim,
+          options.rootVerificationPassed.snapshot,
+        )
+        if (!verified.ok) {
+          return { conflict: verified.error }
+        }
+      }
       const aggregatedNodes =
         target === 'aggregate'
           ? await listWorkflowNodesInTx(c, claim.workflow.id, claim.workflow.current_graph_version)
@@ -926,6 +956,25 @@ export async function tickManagedWorkflow(
         aggregatedNodes !== null
           ? summarizeWorkflowNodes(aggregatedNodes)
           : { status: target as ManagedWorkflowStatus, lastError: reason }
+      if (
+        options.rootVerificationPassed !== undefined &&
+        options.rootVerificationPassed.alreadySettled !== true
+      ) {
+        if (status !== 'DONE') {
+          return {
+            conflict: makeError(
+              'CONFLICT',
+              `工作流汇总状态已变为 ${status}，取消写入根验收 PASSED`,
+            ),
+          }
+        }
+        await workflowEvent(
+          c,
+          claim.workflow.id,
+          'ManagedWorkflowRootVerificationPassed',
+          options.rootVerificationPassed.report,
+        )
+      }
       await unlockWorkflow(c, claim.workflow.id, status, error, {
         ...(options.decrementAttempt === undefined
           ? {}
@@ -977,25 +1026,18 @@ export async function tickManagedWorkflow(
         })
       }
       return {
-        workflowId: claim.workflow.id,
-        status,
-        action,
-        ...(error === null ? {} : { error }),
-        ...extra,
+        result: {
+          workflowId: claim.workflow.id,
+          status,
+          action,
+          ...(error === null ? {} : { error }),
+          ...extra,
+        } satisfies ManagedWorkflowTickResult,
       }
     })
-  }
-  const releaseClaimOnConflict = async <T>(res: Result<T>): Promise<Result<T>> => {
-    if (!res.ok && res.error.kind === 'CONFLICT') {
-      const fallbackStatus: ManagedWorkflowStatus =
-        claim.workflow.current_graph_version === 0 ? 'ROUTING' : 'READY'
-      await withManagedWorkflowClaim(claim, async (c) => {
-        await unlockWorkflow(c, claim.workflow.id, fallbackStatus, claim.workflow.last_error, {
-          decrementAttempt: claim.attempt > claim.workflow.attempts,
-        })
-      }).catch(() => undefined)
-    }
-    return res
+    if (!claimed.ok) return claimed
+    if ('conflict' in claimed.value) return releaseClaimOnConflict(err(claimed.value.conflict))
+    return ok(claimed.value.result)
   }
   const loaded = await asRole('keel_control', (c) =>
     readRoutePackage(c, claim.workflow.package_digest),
@@ -1359,15 +1401,29 @@ export async function tickManagedWorkflow(
       claim.workflow.current_graph_version,
     )
     if (latestNodes.length > 0 && latestNodes.every((node) => node.status === 'ARCHIVED')) {
-      const rootChecked = await reconcileWorkflowRootDelivery(claim, routePackage, {
-        ...(worker.pullRequests === undefined ? {} : { pullRequests: worker.pullRequests }),
-        ...(worker.verifyRootIntegration === undefined
-          ? {}
-          : { verifyRootIntegration: worker.verifyRootIntegration }),
-      })
+      const guardedRoot = await withManagedWorkflowHeartbeat(
+        claim,
+        managedExecutionLeaseSeconds(worker.maxRunMs),
+        () =>
+          reconcileWorkflowRootDelivery(claim, routePackage, {
+            ...(worker.pullRequests === undefined ? {} : { pullRequests: worker.pullRequests }),
+            ...(worker.verifyRootIntegration === undefined
+              ? {}
+              : { verifyRootIntegration: worker.verifyRootIntegration }),
+            deferPassedSettlement: true,
+            unlockDeltaToReady: true,
+          }),
+      )
+      if (!guardedRoot.ok) return releaseClaimOnConflict(guardedRoot)
+      const rootChecked = guardedRoot.value
       if (!rootChecked.ok) return releaseClaimOnConflict(rootChecked)
       if (rootChecked.value.kind === 'delta_spawned') {
-        return finish('READY', 'planned', null, { nodeKey: rootChecked.value.deltaNodeKey })
+        return ok({
+          workflowId: claim.workflow.id,
+          status: 'READY',
+          action: 'planned',
+          nodeKey: rootChecked.value.deltaNodeKey,
+        })
       }
       if (rootChecked.value.kind === 'blocked') {
         return finish(
@@ -1376,6 +1432,17 @@ export async function tickManagedWorkflow(
           `${rootChecked.value.code}: ${rootChecked.value.detail}`,
         )
       }
+      return finish('aggregate', action, null, extra, {
+        rootVerificationPassed: {
+          report: rootChecked.value.report,
+          ...(rootChecked.value.alreadySettled === undefined
+            ? {}
+            : { alreadySettled: rootChecked.value.alreadySettled }),
+          ...(rootChecked.value.precheckSnapshot === undefined
+            ? {}
+            : { snapshot: rootChecked.value.precheckSnapshot }),
+        },
+      })
     }
     return finish('aggregate', action, null, extra)
   }
