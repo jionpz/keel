@@ -575,40 +575,6 @@ export async function runTicketTianwen(
       policy: failoverPolicy,
     })
 
-    const fallbackAttempt = await asRole('keel_control', async (c) => {
-      const claimedLock = await lockClaimedTianwenTask(
-        c,
-        task.id,
-        request.id,
-        request.revision,
-        attemptId,
-      )
-      if (!claimedLock.ok) return claimedLock
-      return tryFulfillDecisionDeterministicallyInTx(c, {
-        requestId: request.id,
-        revision: request.revision,
-        now: settleNow,
-        modelUsed: true,
-      })
-    })
-    if (fallbackAttempt.ok && fallbackAttempt.value !== null) {
-      return ok({
-        taskId: task.id,
-        requestId: request.id,
-        revision: request.revision,
-        status: fallbackAttempt.value.taskStatus,
-        disposition: fallbackAttempt.value.resolution.disposition,
-        rationale: fallbackAttempt.value.resolution.rationale,
-        failover: {
-          deferred: false,
-          attemptCount: (prevFailover?.attempt_count ?? 0) + 1,
-          costUsd: Number(((prevFailover?.total_cost_usd ?? 0) + roundCostUsd).toFixed(6)),
-          ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
-          ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
-        },
-      })
-    }
-
     if (failoverDecision.decision === 'retry_after_cooldown') {
       return asRole('keel_control', async (c) => {
         const claimedLock = await lockClaimedTianwenTask(
@@ -674,8 +640,41 @@ export async function runTicketTianwen(
       })
     }
 
-    return asRole('keel_control', (c) =>
-      finalizeUnavailable(
+    return asRole('keel_control', async (c) => {
+      const claimedLock = await lockClaimedTianwenTask(
+        c,
+        task.id,
+        request.id,
+        request.revision,
+        attemptId,
+      )
+      if (claimedLock.ok) {
+        const fulfilled = await tryFulfillDecisionDeterministicallyInTx(c, {
+          requestId: request.id,
+          revision: request.revision,
+          now: settleNow,
+          modelUsed: true,
+          usage: roundUsage,
+        })
+        if (fulfilled.ok && fulfilled.value !== null) {
+          return ok({
+            taskId: task.id,
+            requestId: request.id,
+            revision: request.revision,
+            status: fulfilled.value.taskStatus,
+            disposition: fulfilled.value.resolution.disposition,
+            rationale: fulfilled.value.resolution.rationale,
+            failover: {
+              deferred: false,
+              attemptCount: (prevFailover?.attempt_count ?? 0) + 1,
+              costUsd: Number(((prevFailover?.total_cost_usd ?? 0) + roundCostUsd).toFixed(6)),
+              ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
+              ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
+            },
+          })
+        }
+      }
+      return finalizeUnavailable(
         c,
         task,
         request,
@@ -684,8 +683,8 @@ export async function runTicketTianwen(
         settleNow,
         attemptId,
         failoverDecision.nextState,
-      ),
-    )
+      )
+    })
   }
 
   return asRole('keel_control', async (c) => {
