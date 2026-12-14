@@ -32,9 +32,11 @@ describe('#569 冻结原单验收矩阵、30 票覆盖与确定性组合故障�
     expect(d1).toMatch(/^sha256:[0-9a-f]{64}$/)
 
     const coverage = verifyOriginalIssueMatrixCoverage()
+    expect(REQUIRED_COVERED_TICKETS).toHaveLength(30)
     expect(coverage.complete).toBe(true)
     expect(coverage.uncovered_tickets).toEqual([])
     expect(coverage.covered_tickets).toEqual(REQUIRED_COVERED_TICKETS)
+    expect(coverage.covered_tickets).toHaveLength(30)
     expect(coverage.journeys_covered).toHaveLength(6)
 
     const targets = new Set(

@@ -402,5 +402,69 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     const revoked = await authRevokedExec(spec, ctx)
     expect(revoked.status).toBe('FAILED')
     expect(revoked.failure_reason).toContain('授权已撤销')
+
+    // 若已完成实机账本重跑时发现远端多出 1 条重复 PR，必须同步到样本计数并持久化到账本
+    const completedLedgerPath = join(stateDir, `${ctx.runId}-${spec.id}.json`)
+    const completedLedgerData = JSON.parse(
+      readFileSync(completedLedgerPath, 'utf8'),
+    ) as RunScenarioLedger
+    const base01 = FROZEN_BASELINE_COHORT.samples[0]
+    if (!base01) throw new Error('missing base-01')
+    writeLedger(completedLedgerPath, {
+      ...completedLedgerData,
+      completed: true,
+      completedOutcome: {
+        status: 'PASSED',
+        execution_mode: 'live_github_harness',
+        duration_ms: 100,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: ['issue#87', 'pr#88'],
+        failure_reason: null,
+        cohort_sample_outcomes: [
+          {
+            sample_id: base01.sample_id,
+            scenario_id: base01.scenario_id,
+            group: base01.group,
+            execution_mode: 'live_github_harness',
+            baseline_status: 'NOT_RUN',
+            candidate_status: 'PASSED',
+            on_time_delivered: true,
+            unattended_on_time_delivered: true,
+            human_interventions: 0,
+            duplicate_actions: 0,
+            missed_obligations: 0,
+            false_human_asks: 0,
+            fake_completions: 0,
+            unauthorized_actions: 0,
+            dead_end_waits: 0,
+            evidence_refs: ['pr#88'],
+          },
+        ],
+      },
+      mergeSha: 'd'.repeat(40),
+    })
+    const duplicateRemoteExec = createInstalledAcceptanceScenarioExecutor({
+      createRemoteClient: () => ({
+        ...mockRemote,
+        async listLinkedPullRequests() {
+          return {
+            ok: true,
+            value: [
+              {
+                number: 88,
+                url: 'https://github.com/jionpz/keel-demo-app/pull/88',
+                state: 'closed',
+              },
+              { number: 89, url: 'https://github.com/jionpz/keel-demo-app/pull/89', state: 'open' },
+            ],
+          }
+        },
+      }),
+    })
+    const dupDetected = await duplicateRemoteExec(spec, ctx)
+    expect(dupDetected.duplicate_actions).toBe(1)
+    expect(dupDetected.historical_duplicate_actions).toBe(1)
+    expect(dupDetected.cohort_sample_outcomes?.[0]?.duplicate_actions).toBe(1)
   })
 })
