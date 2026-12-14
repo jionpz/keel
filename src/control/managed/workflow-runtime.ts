@@ -115,6 +115,7 @@ import {
   listWorkflowNodes,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
+  releaseWorkflowCancellationClaimsInTx,
   unlockWorkflow,
   withManagedWorkflowClaim,
   withManagedWorkflowHeartbeat,
@@ -917,16 +918,14 @@ export async function tickManagedWorkflow(
     } = {},
   ): Promise<Result<ManagedWorkflowTickResult>> => {
     return withManagedWorkflowClaim(claim, async (c) => {
-      const { status, lastError: error } =
+      const aggregatedNodes =
         target === 'aggregate'
-          ? summarizeWorkflowNodes(
-              await listWorkflowNodesInTx(
-                c,
-                claim.workflow.id,
-                claim.workflow.current_graph_version,
-              ),
-            )
-          : { status: target, lastError: reason }
+          ? await listWorkflowNodesInTx(c, claim.workflow.id, claim.workflow.current_graph_version)
+          : null
+      const { status, lastError: error } =
+        aggregatedNodes !== null
+          ? summarizeWorkflowNodes(aggregatedNodes)
+          : { status: target as ManagedWorkflowStatus, lastError: reason }
       await unlockWorkflow(c, claim.workflow.id, status, error, {
         ...(options.decrementAttempt === undefined
           ? {}
@@ -939,12 +938,13 @@ export async function tickManagedWorkflow(
         error,
         ...(options.eventPayload ?? {}),
       })
+      const finishNow = new Date().toISOString()
       if (status === 'PAUSED') {
         await enqueueManagedWorkflowWriteback(c, {
           workflowId: claim.workflow.id,
           event: 'paused',
           state: status,
-          now: new Date().toISOString(),
+          now: finishNow,
           attempt: claim.attempt,
           action,
           reason: error,
@@ -954,7 +954,25 @@ export async function tickManagedWorkflow(
           workflowId: claim.workflow.id,
           event: 'failed',
           state: status,
-          now: new Date().toISOString(),
+          now: finishNow,
+          reason: error,
+        })
+      } else if (status === 'CANCELLED') {
+        const nodesForCancel =
+          aggregatedNodes ??
+          (claim.workflow.current_graph_version > 0
+            ? await listWorkflowNodesInTx(
+                c,
+                claim.workflow.id,
+                claim.workflow.current_graph_version,
+              )
+            : [])
+        await releaseWorkflowCancellationClaimsInTx(c, claim.workflow.id, nodesForCancel, finishNow)
+        await enqueueManagedWorkflowWriteback(c, {
+          workflowId: claim.workflow.id,
+          event: 'cancelled',
+          state: 'CANCELLED',
+          now: finishNow,
           reason: error,
         })
       }

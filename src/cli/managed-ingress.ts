@@ -363,6 +363,29 @@ export async function findManagedRedriveCandidate(
   if (wf === undefined || previousStatus === undefined) {
     return undefined
   }
+  if (!isInterruptedRedrive && (previousStatus === 'PAUSED' || previousStatus === 'DONE')) {
+    const hasRejectedOrCancelledTask = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ hit: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM managed_workflow_node n
+           LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+           WHERE n.workflow_id = $1
+             AND n.graph_version = $2
+             AND (
+               n.status = 'CANCELLED'
+               OR t.status = 'CANCELLED'
+               OR COALESCE(t.handoff ? 'pr_decision_rejection', false)
+             )
+         ) AS hit`,
+        [wf.id, wf.current_graph_version],
+      )
+      return r.rows[0]?.hit === true
+    })
+    if (hasRejectedOrCancelledTask) {
+      return undefined
+    }
+  }
 
   const listTargets =
     deps.listBoundTargets ??
