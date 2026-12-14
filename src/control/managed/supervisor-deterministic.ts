@@ -39,7 +39,7 @@ import {
 } from './escalation-policy.js'
 import { DEFAULT_LIVENESS_THRESHOLDS, type LivenessThresholds } from './liveness-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
-import { decisionContinues } from './policy-store.js'
+import { optionContinues } from './policy-store.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
@@ -1065,7 +1065,7 @@ export async function tryDeterministicRecovery(
       const option = req.options.find((entry) => entry.id === resolution.answer_option_id)
       const mustStop =
         locked.last_error === 'MUST_STOP' || locked.last_error === 'UNAUTHORIZED_ACTION'
-      const shouldContinue = decisionContinues(option?.text ?? resolution.answer ?? '', mustStop)
+      const shouldContinue = optionContinues(option ?? resolution.answer ?? '', mustStop)
       const nextGen = Number(locked.control_generation) + 1
 
       if (!shouldContinue) {

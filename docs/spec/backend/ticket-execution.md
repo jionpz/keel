@@ -314,9 +314,7 @@ managed 模式的阶段记账由 Keel 维护；固定 provider 包中的源路�
 
 本机操作员可用 `managed ticket-answer <request-id> --revision N --option ...` 答复。
 如果该 revision 已有 `owner_required` 等决议，store 会创建 `revision + 1`、把旧
-revision 标为 `SUPERSEDED`，再写入 `human_confirmed` 决议。选项按文案语义判断：
-停止类选项一律转 `CANCELLED`；must-stop 只有明确的批准/允许/继续选项才回到
-`READY`，无法识别时 fail closed，不会因为选项 ID 恰好是 `option-2` 就放行。人工
+revision 标为 `SUPERSEDED`，再写入 `human_confirmed` 决议。选项优先消费受信任请求选项上的 `control_effect`（`stop_and_wait` 一律转 `CANCELLED`；must-stop 仅在 `approve_once` 时回到 `READY`），仅旧记录缺少该字段时退回保守文案语义；无法识别时 fail closed，不会因为选项 ID 恰好是 `option-2` 就放行。人工
 覆盖用 `managed ticket-override`，先阻断未开始动作再写新 revision。人工决议与天问
 提案都写入现有 `managed_decision_resolution` 台账。
 

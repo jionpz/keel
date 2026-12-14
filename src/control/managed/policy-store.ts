@@ -376,18 +376,29 @@ export async function revokeDelegationPolicy(
   }
 }
 
-/** 停止类选项必须显式识别；无法识别时按“不继续”处理，避免 must-stop 被默认放行。 */
+export type DecisionOptionControlEffect = 'business_choice' | 'approve_once' | 'stop_and_wait'
+
+export interface DecisionOptionLike {
+  readonly text: string
+  readonly control_effect?: DecisionOptionControlEffect | undefined
+}
+
+const LEGACY_STOP_OPTION_PATTERNS: readonly RegExp[] = [
+  /^停止(?:$|并等待|并取消|并隔离|当前(?:工单|任务)|执行|工单|任务|[，,:：])/,
+  /^取消(?:$|并停止|当前(?:任务|工单)|任务|工单)/,
+  /^拒绝并(?:取消|关闭|停止)/,
+  /^放弃并(?:停止|取消)/,
+  /^终止(?:$|当前(?:任务|工单)|任务|工单|执行)/,
+  /^(?:stop(?:\s+and\s+(?:wait|cancel)|\s+(?:task|ticket|execution))?|cancel(?:\s+(?:task|ticket|execution))?|reject(?:\s+and\s+(?:cancel|stop))?)(?:$|[.,:!(\s])/i,
+]
+
+/** 仅匹配明确的任务级停止/取消控制标签；避免误伤“停止支持旧格式/取消默认勾选/放弃旧接口”等业务选择。 */
 export function isStopDecisionOption(text: string): boolean {
-  const normalized = text.trim().toLowerCase()
-  return (
-    normalized.startsWith('停止并等待人工处理') ||
-    normalized.startsWith('停止') ||
-    normalized.startsWith('取消') ||
-    normalized.startsWith('放弃') ||
-    normalized.startsWith('stop') ||
-    normalized.startsWith('cancel') ||
-    normalized.startsWith('reject')
-  )
+  const normalized = text.trim()
+  if (normalized === '停止并等待人工处理' || normalized.startsWith('停止并等待人工处理（')) {
+    return true
+  }
+  return LEGACY_STOP_OPTION_PATTERNS.some((pattern) => pattern.test(normalized))
 }
 
 function isContinueDecisionOption(text: string): boolean {
@@ -403,8 +414,20 @@ function isContinueDecisionOption(text: string): boolean {
   )
 }
 
-/** must-stop 只有明确的批准选项才能继续；普通问题则只要不是停止选项即可。 */
-export function decisionContinues(text: string, mustStop: boolean): boolean {
+/** 结合受控绑定的 `control_effect`（优先）与历史兼容回退，精确区分任务控制与普通业务选项。 */
+export function optionContinues(option: DecisionOptionLike | string, mustStop: boolean): boolean {
+  const text = typeof option === 'string' ? option : option.text
+  const effect = typeof option === 'string' ? undefined : option.control_effect
+  if (effect === 'stop_and_wait') return false
+  if (effect === 'approve_once') return true
+  if (effect === 'business_choice') {
+    return !mustStop
+  }
   if (isStopDecisionOption(text)) return false
   return mustStop ? isContinueDecisionOption(text) : true
+}
+
+/** 兼容入口：当仅有选项文本而无受控元数据时判定是否继续执行。 */
+export function decisionContinues(text: string, mustStop: boolean): boolean {
+  return optionContinues(text, mustStop)
 }

@@ -693,6 +693,10 @@ export async function tickTianwenSupervisor(
             kind: 'recovery',
             question: `${budgetDecision.reason}（原异常：${sanitizeSystemicText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
             options: ['确认已手工处理现场并继续执行', '停止并取消当前任务'],
+            option_specs: [
+              { text: '确认已手工处理现场并继续执行', control_effect: 'approve_once' },
+              { text: '停止并取消当前任务', control_effect: 'stop_and_wait' },
+            ],
             action_category: SUPERVISOR_ACTION_CATEGORY,
             impact: {
               environment: 'local',

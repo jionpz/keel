@@ -174,9 +174,15 @@ export function isInternalSupervisoryMenuOptions(
   return matched >= 2 || (options.length === 1 && matched === 1)
 }
 
+export interface CleanOwnerOptionSpec {
+  readonly text: string
+  readonly control_effect: 'business_choice' | 'approve_once' | 'stop_and_wait'
+}
+
 export interface CleanOwnerEscalationSpec {
   readonly question: string
   readonly options: readonly string[]
+  readonly optionSpecs: readonly CleanOwnerOptionSpec[]
   readonly whyOwnerNeeded: string
   readonly kind: 'clarification' | 'preference' | 'recovery' | 'budget'
   readonly actionCategory: string
@@ -203,9 +209,17 @@ export function buildCleanOwnerEscalationSpec(input: {
       .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
       .slice(0, 4)
     if (sanitized.length >= 2) {
+      const specs: CleanOwnerOptionSpec[] = sanitized.map((text) => ({
+        text,
+        control_effect:
+          /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(text) && esc.kind !== 'business_tradeoff'
+            ? 'stop_and_wait'
+            : 'business_choice',
+      }))
       return {
         question: esc.question.trim(),
         options: sanitized,
+        optionSpecs: specs,
         whyOwnerNeeded: esc.why_owner_needed.trim(),
         kind:
           esc.kind === 'authorization_or_budget'
@@ -227,22 +241,35 @@ export function buildCleanOwnerEscalationSpec(input: {
     .map((item) => item.trim())
     .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
 
-  const options: string[] = []
+  const optionSpecs: CleanOwnerOptionSpec[] = []
   for (const alt of cleanAlts) {
-    if (!options.includes(alt)) options.push(alt.slice(0, 480))
-    if (options.length >= 2) break
+    if (!optionSpecs.some((entry) => entry.text === alt)) {
+      optionSpecs.push({
+        text: alt.slice(0, 480),
+        control_effect: /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(alt)
+          ? 'stop_and_wait'
+          : 'business_choice',
+      })
+    }
+    if (optionSpecs.length >= 2) break
   }
-  if (options.length === 0) {
-    options.push(
-      missingAuth.length > 0
-        ? '已补充所需授权或配置，允许继续执行'
-        : '确认已按业务目标完成处置，允许继续执行',
-    )
+  if (optionSpecs.length === 0) {
+    optionSpecs.push({
+      text:
+        missingAuth.length > 0
+          ? '已补充所需授权或配置，允许继续执行'
+          : '确认已按业务目标完成处置，允许继续执行',
+      control_effect: 'approve_once',
+    })
   }
-  if (!options.some((opt) => /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(opt))) {
-    options.push('取消并停止当前任务（拒绝本次变更）')
+  if (!optionSpecs.some((opt) => opt.control_effect === 'stop_and_wait')) {
+    optionSpecs.push({
+      text: '取消并停止当前任务（拒绝本次变更）',
+      control_effect: 'stop_and_wait',
+    })
   }
 
+  const finalSpecs = optionSpecs.slice(0, 4)
   const whyOwnerNeeded =
     missingAuth[0] ??
     input.operatorSummary?.trim() ??
@@ -256,7 +283,8 @@ export function buildCleanOwnerEscalationSpec(input: {
 
   return {
     question: cleanSummary.slice(0, 4000),
-    options: options.slice(0, 4),
+    options: finalSpecs.map((entry) => entry.text),
+    optionSpecs: finalSpecs,
     whyOwnerNeeded: whyOwnerNeeded.slice(0, 1000),
     kind: missingAuth.length > 0 ? 'budget' : 'clarification',
     actionCategory: category,

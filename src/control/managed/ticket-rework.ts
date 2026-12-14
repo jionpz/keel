@@ -14,7 +14,7 @@ import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recov
 import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
-import { decisionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
+import { optionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
 import {
   failedChecks,
   formatScopeViolationDetail,
@@ -835,19 +835,23 @@ export function isHumanApprovedRecoveryOption(
   answerOptionId: string,
   answerText?: string | null,
 ): boolean {
-  let matchedText: string | undefined
   if (Array.isArray(options)) {
     for (const item of options) {
       const rec = objectRecord(item)
       if (rec !== null && rec.id === answerOptionId && typeof rec.text === 'string') {
-        matchedText = rec.text
-        break
+        const controlEffect =
+          rec.control_effect === 'business_choice' ||
+          rec.control_effect === 'approve_once' ||
+          rec.control_effect === 'stop_and_wait'
+            ? rec.control_effect
+            : undefined
+        return optionContinues({ text: rec.text, control_effect: controlEffect }, true)
       }
     }
   }
-  const text = matchedText ?? (typeof answerText === 'string' ? answerText : '')
+  const text = typeof answerText === 'string' ? answerText : ''
   if (text.trim() === '') return false
-  return decisionContinues(text, true)
+  return optionContinues(text, true)
 }
 
 export function prReworkForInput(handoff: unknown, inputCommit: string): PrReworkHandoff | null {
@@ -1435,8 +1439,21 @@ export async function interruptedExecuteRecovery(
           payload.controlGeneration === Number(task.control_generation) &&
           payload.disposition === 'human_confirmed'
         ) {
-          if (typeof payload.optionText === 'string') {
-            semanticApproved = decisionContinues(payload.optionText, true)
+          if (
+            typeof payload.controlEffect === 'string' &&
+            (payload.controlEffect === 'business_choice' ||
+              payload.controlEffect === 'approve_once' ||
+              payload.controlEffect === 'stop_and_wait')
+          ) {
+            semanticApproved = optionContinues(
+              {
+                text: typeof payload.optionText === 'string' ? payload.optionText : '',
+                control_effect: payload.controlEffect,
+              },
+              true,
+            )
+          } else if (typeof payload.optionText === 'string') {
+            semanticApproved = optionContinues(payload.optionText, true)
           } else if (typeof payload.approvedContinue === 'boolean') {
             semanticApproved = payload.approvedContinue
           } else if (typeof payload.optionId === 'string') {
