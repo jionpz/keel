@@ -110,6 +110,19 @@ export function readLedgerStrict(path: string): LedgerReadResult {
     ) {
       return { status: 'corrupted', error: '账本缺少必要字段 (runId / scenarioId)' }
     }
+    if (
+      parsed.identity !== undefined &&
+      (typeof parsed.identity !== 'object' ||
+        parsed.identity === null ||
+        typeof parsed.identity.route_package_digest !== 'string' ||
+        typeof parsed.identity.cohort_digest !== 'string' ||
+        typeof parsed.identity.scenario_contract_digest !== 'string' ||
+        typeof parsed.identity.acceptance_repo !== 'string' ||
+        typeof parsed.identity.target_branch !== 'string' ||
+        !Array.isArray(parsed.identity.required_checks))
+    ) {
+      return { status: 'corrupted', error: '账本 identity 结构损坏' }
+    }
     return { status: 'ok', ledger: parsed }
   } catch (error) {
     return {
@@ -205,6 +218,16 @@ export function diffLedgerCandidateIdentity(
   current: LedgerCandidateIdentity,
 ): readonly string[] {
   const mismatches: string[] = []
+  if (existing.release_tag !== current.release_tag) {
+    mismatches.push(
+      `release_tag (${existing.release_tag ?? 'null'} !== ${current.release_tag ?? 'null'})`,
+    )
+  }
+  if (existing.source_commit !== current.source_commit) {
+    mismatches.push(
+      `source_commit (${existing.source_commit ?? 'null'} !== ${current.source_commit ?? 'null'})`,
+    )
+  }
   if (existing.runtime_digest !== current.runtime_digest) {
     mismatches.push(
       `runtime_digest (${existing.runtime_digest ?? 'null'} !== ${current.runtime_digest ?? 'null'})`,
@@ -658,11 +681,15 @@ async function runDeterministicScenarioViaInstalledBundle(input: {
       input.detEntry,
       input.scenarioId,
       outJson,
-      ...(input.routePkgPath === undefined ? [] : [input.routePkgPath]),
+      input.routePkgPath ?? '',
+      ...(input.context.faultSeed ? [input.context.faultSeed] : []),
     ]
     await execFileAsync(process.execPath, detArgs, {
       cwd: input.workRoot,
-      env: cliEnv,
+      env: {
+        ...cliEnv,
+        ...(input.context.faultSeed ? { KEEL_ACCEPTANCE_FAULT_SEED: input.context.faultSeed } : {}),
+      },
       encoding: 'utf8',
       timeout: Math.min(300_000, input.context.remainingDurationMs),
       maxBuffer: 8 * 1024 * 1024,
@@ -771,12 +798,15 @@ async function runLiveGitHubScenario(input: {
       routePkgPath,
     })
     if (redRes.status !== 'PASSED' || !redRes.cohort_sample_outcomes?.[0]) {
+      const priorDuplicates = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
       return {
         status: 'FAILED',
         execution_mode: 'live_github_harness',
         duration_ms: Date.now() - startedAt,
         recovery_latency_ms: null,
-        duplicate_actions: 0,
+        duplicate_actions: priorDuplicates,
+        new_run_writes: 0,
+        historical_duplicate_actions: priorDuplicates,
         evidence_refs: redRes.evidence_refs,
         failure_reason: `base-08 保护组负例未通过: ${redRes.failure_reason ?? 'unknown'}`,
       }
@@ -1087,21 +1117,47 @@ async function runLiveGitHubScenario(input: {
         )
         const target = targetRes.rows[0]
         if (target?.pr_number != null) {
+          const prChanged =
+            trackedPrNumber !== target.pr_number ||
+            trackedPrUrl !== (target.pr_url ?? undefined) ||
+            trackedBranch !== (target.head_branch ?? undefined)
           trackedPrNumber = target.pr_number
           trackedPrUrl = target.pr_url ?? undefined
           trackedBranch = target.head_branch ?? undefined
-          writeLedger(ledgerPath, {
-            runId: context.runId,
-            scenarioId: spec.id,
-            acceptanceRepo: context.acceptanceRepo,
-            label,
-            ...(createdIssueNumber === undefined ? {} : { issueNumber: createdIssueNumber }),
-            ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
-            prNumber: trackedPrNumber,
-            ...(trackedPrUrl === undefined ? {} : { prUrl: trackedPrUrl }),
-            ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
-            ...(target.head_sha ? { headSha: target.head_sha } : {}),
-          })
+          if (prChanged) {
+            const currentLedgerState = readLedgerStrict(ledgerPath)
+            const baseLedger =
+              currentLedgerState.status === 'ok' ? currentLedgerState.ledger : existingLedger
+            writeLedger(ledgerPath, {
+              schema_version: '2.0',
+              identity: candidateIdentity,
+              runId: context.runId,
+              scenarioId: spec.id,
+              acceptanceRepo: context.acceptanceRepo,
+              label,
+              ...(createdIssueNumber === undefined ? {} : { issueNumber: createdIssueNumber }),
+              ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
+              prNumber: trackedPrNumber,
+              ...(trackedPrUrl === undefined ? {} : { prUrl: trackedPrUrl }),
+              ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
+              ...(target.head_sha ? { headSha: target.head_sha } : {}),
+              ...(baseLedger?.runtimeStateDir === undefined
+                ? {}
+                : { runtimeStateDir: baseLedger.runtimeStateDir }),
+              ...(baseLedger?.write_accounting === undefined
+                ? {
+                    write_accounting: {
+                      issues_created: createdIssueNumber !== undefined ? 1 : 0,
+                      new_writes_last_run: existingLedger?.issueNumber !== undefined ? 0 : 1,
+                      historical_duplicate_actions: 0,
+                    },
+                  }
+                : { write_accounting: baseLedger.write_accounting }),
+              ...(baseLedger?.rejection_history === undefined
+                ? {}
+                : { rejection_history: baseLedger.rejection_history }),
+            })
+          }
         }
 
         // 场景 daemon_restart_expired_lease：当 PR 已创建进入 CHECKING/PR_OPENED 时强杀第 1 个 serve 并拉起第 2 个 serve
@@ -1310,6 +1366,7 @@ async function runLiveGitHubScenario(input: {
               fake_completions: 0,
               unauthorized_actions: 0,
               dead_end_waits: 0,
+              duration_ms: Date.now() - startedAt,
               evidence_refs: evidenceRefs,
             }
             const historicalDuplicates = Math.max(
@@ -1389,12 +1446,16 @@ async function runLiveGitHubScenario(input: {
               persistentUnexpectedWaitingSinceMs = Date.now()
             } else if (Date.now() - persistentUnexpectedWaitingSinceMs >= 20_000) {
               await stopChildProcess(serveChild)
+              const priorDuplicates =
+                existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
               return {
                 status: 'FAILED',
                 execution_mode: 'live_github_harness',
                 duration_ms: Date.now() - startedAt,
                 recovery_latency_ms: null,
-                duplicate_actions: 0,
+                duplicate_actions: priorDuplicates,
+                new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+                historical_duplicate_actions: priorDuplicates,
                 evidence_refs: [
                   ...(createdIssueUrl ? [createdIssueUrl] : []),
                   ...(trackedPrUrl ? [trackedPrUrl] : []),
@@ -1418,12 +1479,16 @@ async function runLiveGitHubScenario(input: {
           task?.status === 'CANCELLED'
         ) {
           await stopChildProcess(serveChild)
+          const priorDuplicates =
+            existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
           return {
             status: 'FAILED',
             execution_mode: 'live_github_harness',
             duration_ms: Date.now() - startedAt,
             recovery_latency_ms: null,
-            duplicate_actions: 0,
+            duplicate_actions: priorDuplicates,
+            new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+            historical_duplicate_actions: priorDuplicates,
             evidence_refs: [
               ...(createdIssueUrl ? [createdIssueUrl] : []),
               ...(trackedPrUrl ? [trackedPrUrl] : []),
@@ -1437,12 +1502,15 @@ async function runLiveGitHubScenario(input: {
       }
 
       await stopChildProcess(serveChild)
+      const priorDuplicates = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
       return {
         status: 'FAILED',
         execution_mode: 'live_github_harness',
         duration_ms: Date.now() - startedAt,
         recovery_latency_ms: null,
-        duplicate_actions: 0,
+        duplicate_actions: priorDuplicates,
+        new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+        historical_duplicate_actions: priorDuplicates,
         evidence_refs: [
           ...(createdIssueUrl ? [createdIssueUrl] : []),
           ...(trackedPrUrl ? [trackedPrUrl] : []),
@@ -1891,14 +1959,41 @@ export function createInstalledAcceptanceScenarioExecutor(
               (existingLedger.mergeSha === undefined ||
                 remote.prMergeSha === existingLedger.mergeSha) &&
               (existingLedger.headSha === undefined || remote.prHeadSha === existingLedger.headSha)
+            const updatedSamples = (
+              existingLedger.completedOutcome.cohort_sample_outcomes ?? []
+            ).map((s, idx) =>
+              idx === 0 && remote.observedDuplicatePrs > s.duplicate_actions
+                ? {
+                    ...s,
+                    duplicate_actions: Math.max(s.duplicate_actions, remote.observedDuplicatePrs),
+                  }
+                : s,
+            )
+            if (remote.observedDuplicatePrs > historicalDuplicatesBase) {
+              writeLedger(ledgerPath, {
+                ...existingLedger,
+                completedOutcome: {
+                  ...existingLedger.completedOutcome,
+                  duplicate_actions: historicalDuplicates,
+                  historical_duplicate_actions: historicalDuplicates,
+                  cohort_sample_outcomes: updatedSamples,
+                },
+                write_accounting: {
+                  issues_created: existingLedger.write_accounting?.issues_created ?? 1,
+                  new_writes_last_run: 0,
+                  historical_duplicate_actions: historicalDuplicates,
+                },
+              })
+            }
             if (
               remote.prMerged &&
               remote.remoteIssueState === 'closed' &&
               shaMatches &&
-              (existingLedger.completedOutcome.cohort_sample_outcomes?.length ?? 0) > 0
+              updatedSamples.length > 0
             ) {
               return {
                 ...existingLedger.completedOutcome,
+                cohort_sample_outcomes: updatedSamples,
                 duration_ms: Date.now() - startedAt,
                 duplicate_actions: historicalDuplicates,
                 new_run_writes: 0,
@@ -1916,6 +2011,18 @@ export function createInstalledAcceptanceScenarioExecutor(
               evidence_refs: remote.refs,
               failure_reason: '远端回执或关联提交与账本不一致，拒绝继承 PASSED',
             }
+          }
+          return {
+            status: 'FAILED',
+            execution_mode: candidateIdentity.execution_mode,
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicatesBase,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicatesBase,
+            evidence_refs: [ledgerPath],
+            failure_reason:
+              '已完成实机账本缺少 issueNumber 或 prNumber 身份映射，拒绝重新开单或继承 PASSED',
           }
         } else if (existingLedger.issueNumber !== undefined) {
           // 5. 崩溃续跑但发现远端迟到回执已合并关单：禁止仅凭远程状态跳过本地根验收/样本证明

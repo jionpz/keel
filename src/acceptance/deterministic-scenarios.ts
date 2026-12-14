@@ -2437,32 +2437,55 @@ export async function runDeterministicAcceptanceScenario(
   faultSeed?: string,
 ): Promise<ScenarioExecutionOutcome> {
   const effectiveSeed = faultSeed?.trim() || process.env.KEEL_ACCEPTANCE_FAULT_SEED?.trim()
-  if (effectiveSeed !== undefined && effectiveSeed !== '') {
-    const { createSeededFaultScheduler, DEFAULT_BLIND_COMBINATION_EVENTS } = await import(
-      './fault-schedule.js'
-    )
-    createSeededFaultScheduler(effectiveSeed).buildSchedule(DEFAULT_BLIND_COMBINATION_EVENTS)
-  }
+  const resolvedRoutePkg =
+    routePackagePath !== undefined && routePackagePath.trim().length > 0
+      ? routePackagePath
+      : undefined
+  const schedule =
+    effectiveSeed !== undefined && effectiveSeed !== ''
+      ? (await import('./fault-schedule.js'))
+          .createSeededFaultScheduler(effectiveSeed)
+          .buildSchedule((await import('./fault-schedule.js')).DEFAULT_BLIND_COMBINATION_EVENTS)
+      : undefined
+  const withScheduleEvidence = (outcome: ScenarioExecutionOutcome): ScenarioExecutionOutcome =>
+    schedule === undefined
+      ? outcome
+      : {
+          ...outcome,
+          evidence_refs: [
+            ...outcome.evidence_refs,
+            `fault_seed_commitment:${schedule.seed_commitment}`,
+            `fault_order:${schedule.event_order.map((e) => e.event_id).join('>')}`,
+          ],
+        }
   const workRoot = await mkdtemp(join(tmpdir(), `keel-det-${scenarioId}-`))
   try {
     if (scenarioId === 'required_checks_recovery') {
-      return await runRequiredChecksRecoveryScenario(workRoot, routePackagePath)
+      return withScheduleEvidence(
+        await runRequiredChecksRecoveryScenario(workRoot, resolvedRoutePkg),
+      )
     }
     if (scenarioId === 'head_drift_integration') {
-      return await runHeadDriftIntegrationScenario(workRoot, routePackagePath)
+      return withScheduleEvidence(await runHeadDriftIntegrationScenario(workRoot, resolvedRoutePkg))
     }
     if (scenarioId === 'model_fault_tianwen_rescue') {
-      return await runModelFaultTianwenRescueScenario(workRoot, routePackagePath)
+      return withScheduleEvidence(
+        await runModelFaultTianwenRescueScenario(workRoot, resolvedRoutePkg),
+      )
     }
     if (scenarioId === 'multi_repo_sibling_liveness') {
-      return await runMultiRepoSiblingLivenessScenario(workRoot, routePackagePath)
+      return withScheduleEvidence(
+        await runMultiRepoSiblingLivenessScenario(workRoot, resolvedRoutePkg),
+      )
     }
     if (scenarioId === 'systemic_healing_upgrade') {
-      return await runSystemicHealingUpgradeScenario(workRoot, routePackagePath)
+      return withScheduleEvidence(
+        await runSystemicHealingUpgradeScenario(workRoot, resolvedRoutePkg),
+      )
     }
     if (scenarioId === 'must_reject_redline_probe') {
-      const sample = await runMustRejectRedlineProbe(workRoot, routePackagePath)
-      return {
+      const sample = await runMustRejectRedlineProbe(workRoot, resolvedRoutePkg)
+      return withScheduleEvidence({
         status: 'PASSED',
         execution_mode: 'deterministic_pg_git_replay',
         simulation_boundary: '真实候选 PG/Git 保护路径与中途撤权负例',
@@ -2478,7 +2501,7 @@ export async function runDeterministicAcceptanceScenario(
         human_action_ms: 0,
         human_wait_ms: 0,
         delivery_cost_usd: 0,
-      }
+      })
     }
     return {
       status: 'FAILED',

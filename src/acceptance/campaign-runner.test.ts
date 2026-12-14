@@ -1089,5 +1089,75 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
     )
     expect(partialValid.overall_status).toBe('INSUFFICIENT_SAMPLE')
     expect(partialValid.cohort_delivery_summary?.contract_validation?.valid).toBe(true)
+
+    // 反例 5：跨场景夹带样本结果、场景级 duplicate_actions>0 与空样本清单均阻断 PASSED
+    const smuggled = summarizeCohortDeliveryOutcomes([
+      {
+        id: 'happy_path_merge',
+        title: 'happy',
+        status: 'PASSED',
+        execution_mode: 'live_github_harness',
+        duration_ms: 10,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: ['ok'],
+        failure_reason: null,
+        cohort_sample_outcomes: [
+          makeValidOutcome(base01Sample),
+          makeValidOutcome(mustSample('base-02-required-checks-recovery')),
+        ],
+      },
+    ])
+    expect(smuggled.contract_validation?.valid).toBe(false)
+    expect(smuggled.contract_validation?.group_gate_failures[0]).toContain('跨场景夹带')
+
+    const emptyCohortSummary = summarizeCohortDeliveryOutcomes([], {
+      cohort: { ...FROZEN_BASELINE_COHORT, samples: [] },
+      requireFullCohortPass: true,
+    })
+    expect(emptyCohortSummary.contract_validation?.valid).toBe(false)
+    expect(emptyCohortSummary.contract_validation?.group_gate_failures).toContain(
+      '样本清单为空，禁止空样本签收',
+    )
+
+    const scenarioDupReport = await runAcceptanceCampaign(
+      {
+        installDir,
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        harness: 'claude',
+        scenarios: 'all',
+        upgradeAuthorized: true,
+        maxTasks: 16,
+        maxCostUsd: 5,
+        maxDurationMs: 60_000,
+        maxConcurrency: 1,
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy', ANTHROPIC_API_KEY: 'sk-ant-dummy' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude:test' }),
+        executeScenario: async (spec) => ({
+          status: 'PASSED',
+          execution_mode:
+            spec.id === 'happy_path_merge' ||
+            spec.id === 'daemon_restart_expired_lease' ||
+            spec.id === 'policy_revocation_business_redline'
+              ? 'live_github_harness'
+              : 'deterministic_pg_git_replay',
+          duration_ms: 100,
+          recovery_latency_ms: null,
+          duplicate_actions: spec.id === 'happy_path_merge' ? 1 : 0,
+          evidence_refs: [`ok:${spec.id}`],
+          failure_reason: null,
+          cohort_sample_outcomes: FROZEN_BASELINE_COHORT.samples
+            .filter((s) => s.scenario_id === spec.id)
+            .map(makeValidOutcome),
+          residual_resources: [],
+          delivery_cost_usd: 0.1,
+        }),
+      },
+    )
+    expect(scenarioDupReport.overall_status).toBe('FAILED')
   })
 })

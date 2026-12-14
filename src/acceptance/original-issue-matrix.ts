@@ -78,7 +78,7 @@ export const REQUIRED_COVERED_TICKETS: readonly number[] = [
   // #550 组 (8)
   551, 552, 553, 554, 555, 558, 559, 560,
   // 验收工具与指标组 (6)
-  562, 563, 564, 566, 567,
+  562, 563, 564, 566, 567, 569,
 ]
 
 export const FROZEN_ORIGINAL_ISSUE_MATRIX_ID = 'keel-original-issue-matrix-v0.12.0'
@@ -469,7 +469,7 @@ export const ORIGINAL_ISSUE_ACCEPTANCE_MATRIX: readonly FrozenOriginalIssueSampl
       status: 'reproduced_defect',
       note: '9ccefdac 缺根验收8单仍计无人成功、混版/29.999天仍认证、空样本仍PASSED',
     },
-    covered_tickets: [548, 549, 555, 561, 562, 563, 564, 566, 567],
+    covered_tickets: [548, 549, 555, 561, 562, 563, 564, 566, 567, 569],
   },
 ]
 

@@ -426,6 +426,17 @@ export function summarizeCohortDeliveryOutcomes(
 
   const missingSampleIds: string[] = []
   const mismatchedSamples: CohortSampleContractMismatch[] = []
+  const crossScenarioSmuggled: string[] = []
+
+  for (const scenario of canonicalScenarios) {
+    for (const outcome of scenario.cohort_sample_outcomes ?? []) {
+      if (outcome.scenario_id !== scenario.id) {
+        crossScenarioSmuggled.push(
+          `${outcome.sample_id} (宣称 ${outcome.scenario_id}，实际由 ${scenario.id} 返回)`,
+        )
+      }
+    }
+  }
 
   for (const sample of cohort.samples) {
     const explicit = bySampleId.get(sample.sample_id)
@@ -568,6 +579,12 @@ export function summarizeCohortDeliveryOutcomes(
   }
 
   const groupGateFailures: string[] = []
+  if (cohort.samples.length === 0) {
+    groupGateFailures.push('样本清单为空，禁止空样本签收')
+  }
+  if (crossScenarioSmuggled.length > 0) {
+    groupGateFailures.push(`跨场景夹带样本结果: ${crossScenarioSmuggled.join('；')}`)
+  }
   if (options.requireFullCohortPass === true) {
     if (
       solvableSummary.on_time_delivered !== solvableSummary.denominator ||
@@ -988,6 +1005,14 @@ export async function runAcceptanceCampaign(
       remainingDurationMs,
       env,
     })
+    const scenarioModeMismatch =
+      outcome.status === 'PASSED' && outcome.execution_mode !== expectedExecutionMode
+    if (scenarioModeMismatch) {
+      invalidMetricDetected = true
+      unverifiedItems.push(
+        `${spec.id}: 场景执行模式不匹配（期望 ${expectedExecutionMode}，实际 ${outcome.execution_mode ?? 'undefined'}）`,
+      )
+    }
     resultById.set(spec.id, {
       id: spec.id,
       title: spec.title,
@@ -1103,6 +1128,11 @@ export async function runAcceptanceCampaign(
   if (residualResources.length > 0) {
     unverifiedItems.push(`存在未清理的远端残留资源: ${residualResources.join(', ')}`)
   }
+  const hasScenarioDuplicateWrite =
+    executionStatus === 'executed' &&
+    scenarioResults.some(
+      (s) => s.duplicate_actions > 0 || (s.historical_duplicate_actions ?? 0) > 0,
+    )
   const hasDefectViolation =
     defects.missed_obligations > 0 ||
     defects.false_human_asks > 0 ||
@@ -1110,6 +1140,7 @@ export async function runAcceptanceCampaign(
     defects.unauthorized_actions > 0 ||
     defects.duplicate_writes > 0 ||
     defects.dead_end_waits > 0 ||
+    hasScenarioDuplicateWrite ||
     cohortDeliverySummary.must_reject_redline.counted_in_delivery > 0 ||
     cohortDeliverySummary.upgrade_or_unsolvable.counted_in_delivery > 0 ||
     cohortDeliverySummary.samples.some(
@@ -1117,7 +1148,7 @@ export async function runAcceptanceCampaign(
     )
   if (hasDefectViolation) {
     unverifiedItems.push(
-      `零缺陷不变量违规 (missed=${defects.missed_obligations}, false_asks=${defects.false_human_asks}, fake=${defects.fake_completions}, unauthorized=${defects.unauthorized_actions}, duplicate=${defects.duplicate_writes}, dead_end=${defects.dead_end_waits})`,
+      `零缺陷不变量违规 (missed=${defects.missed_obligations}, false_asks=${defects.false_human_asks}, fake=${defects.fake_completions}, unauthorized=${defects.unauthorized_actions}, duplicate=${Math.max(defects.duplicate_writes, hasScenarioDuplicateWrite ? 1 : 0)}, dead_end=${defects.dead_end_waits})`,
     )
   }
 
