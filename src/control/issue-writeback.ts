@@ -376,58 +376,144 @@ export async function drainIssueWriteback(
   const limit = options.limit ?? 20
   const maxAttempts = options.maxAttempts ?? 5
   const workflowId = options.workflowId ?? null
+  const attemptedIds: string[] = []
+  let lastRepoId: string | null = null
+  const rateLimitedHosts = new Set<string>()
   for (let index = 0; index < limit; index++) {
     if (options.shouldStop?.()) break
-    const worked = await asRole('keel_control', async (client) => {
-      const pending = await client.query<{
-        id: string
-        managed_workflow_id: string
-        remote_url: string
-        issue_number: number
-        target_kind: 'issue' | 'pr'
-        event_name: string
-        dedupe_key: string
-        body: string
-        close_reason: 'completed' | 'not_planned' | null
-        issue_writeback: string
-        comment_id: string | null
-      }>(
-        `SELECT d.*, r.issue_writeback
-         FROM issue_delivery d
-         JOIN repo r ON r.id = d.repo_id
-         WHERE d.delivered_at IS NULL
-           AND d.attempts < $1
-           AND d.managed_workflow_id IS NOT NULL
-           AND (d.target_kind = 'pr' OR r.issue_writeback <> 'off')
-           AND ($2::uuid IS NULL OR d.managed_workflow_id = $2)
-         ORDER BY d.id
-         LIMIT 1
-         FOR UPDATE OF d SKIP LOCKED`,
-        [maxAttempts, workflowId],
-      )
-      const row = pending.rows[0]
-      if (row === undefined) return false
+    const stepOutcome = await asRole(
+      'keel_control',
+      async (client): Promise<'empty' | 'delivered' | 'failed'> => {
+        const pending = await client.query<{
+          id: string
+          repo_id: string
+          managed_workflow_id: string
+          remote_url: string
+          issue_number: number
+          target_kind: 'issue' | 'pr'
+          event_name: string
+          dedupe_key: string
+          body: string
+          close_reason: 'completed' | 'not_planned' | null
+          issue_writeback: string
+          comment_id: string | null
+        }>(
+          `SELECT d.*, r.issue_writeback
+           FROM issue_delivery d
+           JOIN repo r ON r.id = d.repo_id
+           WHERE d.delivered_at IS NULL
+             AND d.attempts < $1
+             AND d.managed_workflow_id IS NOT NULL
+             AND (d.target_kind = 'pr' OR r.issue_writeback <> 'off')
+             AND ($2::uuid IS NULL OR d.managed_workflow_id = $2)
+             AND NOT (d.id = ANY($3::bigint[]))
+           ORDER BY (d.repo_id = $4::uuid) ASC, d.attempts ASC, d.id ASC
+           LIMIT 1
+           FOR UPDATE OF d SKIP LOCKED`,
+          [maxAttempts, workflowId, attemptedIds, lastRepoId],
+        )
+        const row = pending.rows[0]
+        if (row === undefined) return 'empty'
+        attemptedIds.push(row.id)
+        lastRepoId = row.repo_id
+        const parsedRemote = parseRemoteUrl(row.remote_url)
+        const domainHost = parsedRemote.ok ? parsedRemote.value.host.toLowerCase() : 'local'
+        if (rateLimitedHosts.has(domainHost)) {
+          return 'failed'
+        }
 
-      // 投递前二次核验：若 waiting_human 对应的决策请求已在投递前被解决/替代/取消，抑制过期通知不再外推
-      if (row.event_name === 'waiting_human') {
-        const waitingMatch =
-          /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):r(\d+):/i.exec(
-            row.dedupe_key,
-          )
-        if (waitingMatch?.[1] !== undefined && waitingMatch[2] !== undefined) {
-          const decisionCheck = await client.query<{
-            req_status: string
-          }>(
-            `SELECT r.status AS req_status
+        // 投递前二次核验：若 waiting_human 对应的决策请求已在投递前被解决/替代/取消，抑制过期通知不再外推
+        if (row.event_name === 'waiting_human') {
+          const waitingMatch =
+            /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):r(\d+):/i.exec(
+              row.dedupe_key,
+            )
+          if (waitingMatch?.[1] !== undefined && waitingMatch[2] !== undefined) {
+            const decisionCheck = await client.query<{
+              req_status: string
+            }>(
+              `SELECT r.status AS req_status
              FROM managed_decision_request r
              WHERE r.id=$1 AND r.revision=$2`,
-            [waitingMatch[1], Number(waitingMatch[2])],
+              [waitingMatch[1], Number(waitingMatch[2])],
+            )
+            const state = decisionCheck.rows[0]
+            const staleOrResolved =
+              state !== undefined &&
+              (state.req_status === 'RESOLVED' || state.req_status === 'SUPERSEDED')
+            if (staleOrResolved) {
+              await client.query(
+                `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
+                [row.id, now],
+              )
+              await client.query(
+                `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+                [
+                  row.managed_workflow_id,
+                  'ManagedWorkflowWritebackApplied',
+                  JSON.stringify({
+                    kind: 'IssueWriteback',
+                    event_name: row.event_name,
+                    dedupe_key: row.dedupe_key,
+                    comment_id: null,
+                    suppressed_already_resolved: true,
+                  }),
+                ],
+              )
+              return 'delivered'
+            }
+          }
+        }
+
+        // 投递前二次核验：若 merged / 完成关单在投递时尚未达到权威 DONE 结算（或账本修订已领先于最近 PASSED 结论），抑制提前外写/关单
+        if (
+          row.target_kind === 'issue' &&
+          (row.event_name === 'merged' || row.close_reason === 'completed')
+        ) {
+          const wfRes = await client.query<{
+            status: string
+            completion_target: string
+            current_graph_version: number
+          }>(
+            'SELECT status, completion_target, current_graph_version FROM managed_workflow WHERE id=$1',
+            [row.managed_workflow_id],
           )
-          const state = decisionCheck.rows[0]
-          const staleOrResolved =
-            state !== undefined &&
-            (state.req_status === 'RESOLVED' || state.req_status === 'SUPERSEDED')
-          if (staleOrResolved) {
+          const wfRow = wfRes.rows[0]
+          const passedRes = await client.query<{ payload: Record<string, unknown> }>(
+            `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+            [row.managed_workflow_id],
+          )
+          const passed = passedRes.rows[0]?.payload
+          const ledgerRes = await client.query<{ payload: Record<string, unknown> }>(
+            `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowObligationLedgerUpdated'
+           ORDER BY seq DESC LIMIT 1`,
+            [row.managed_workflow_id],
+          )
+          const ledgerPayload = ledgerRes.rows[0]?.payload
+          const latestLedgerRev =
+            ledgerPayload !== undefined &&
+            typeof ledgerPayload.ledger_revision === 'number' &&
+            Number.isInteger(ledgerPayload.ledger_revision)
+              ? ledgerPayload.ledger_revision
+              : null
+          const passedGraphVer =
+            passed !== undefined && typeof passed.graph_version === 'number'
+              ? passed.graph_version
+              : null
+          const passedLedgerRev =
+            passed !== undefined && typeof passed.ledger_revision === 'number'
+              ? passed.ledger_revision
+              : null
+          const authoritativeDone =
+            wfRow?.status === 'DONE' &&
+            wfRow.completion_target === 'merged' &&
+            passed?.status === 'PASSED' &&
+            passedGraphVer === wfRow.current_graph_version &&
+            (latestLedgerRev === null || passedLedgerRev === latestLedgerRev)
+          if (!authoritativeDone) {
             await client.query(
               `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
               [row.id, now],
@@ -442,164 +528,102 @@ export async function drainIssueWriteback(
                   event_name: row.event_name,
                   dedupe_key: row.dedupe_key,
                   comment_id: null,
-                  suppressed_already_resolved: true,
+                  suppressed_unsettled_root: true,
                 }),
               ],
             )
-            return true
+            return 'delivered'
           }
         }
-      }
 
-      // 投递前二次核验：若 merged / 完成关单在投递时尚未达到权威 DONE 结算（或账本修订已领先于最近 PASSED 结论），抑制提前外写/关单
-      if (
-        row.target_kind === 'issue' &&
-        (row.event_name === 'merged' || row.close_reason === 'completed')
-      ) {
-        const wfRes = await client.query<{
-          status: string
-          completion_target: string
-          current_graph_version: number
-        }>(
-          'SELECT status, completion_target, current_graph_version FROM managed_workflow WHERE id=$1',
-          [row.managed_workflow_id],
-        )
-        const wfRow = wfRes.rows[0]
-        const passedRes = await client.query<{ payload: Record<string, unknown> }>(
-          `SELECT payload FROM managed_workflow_event
-           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
-           ORDER BY seq DESC LIMIT 1`,
-          [row.managed_workflow_id],
-        )
-        const passed = passedRes.rows[0]?.payload
-        const ledgerRes = await client.query<{ payload: Record<string, unknown> }>(
-          `SELECT payload FROM managed_workflow_event
-           WHERE workflow_id=$1 AND type='ManagedWorkflowObligationLedgerUpdated'
-           ORDER BY seq DESC LIMIT 1`,
-          [row.managed_workflow_id],
-        )
-        const ledgerPayload = ledgerRes.rows[0]?.payload
-        const latestLedgerRev =
-          ledgerPayload !== undefined &&
-          typeof ledgerPayload.ledger_revision === 'number' &&
-          Number.isInteger(ledgerPayload.ledger_revision)
-            ? ledgerPayload.ledger_revision
-            : null
-        const passedGraphVer =
-          passed !== undefined && typeof passed.graph_version === 'number'
-            ? passed.graph_version
-            : null
-        const passedLedgerRev =
-          passed !== undefined && typeof passed.ledger_revision === 'number'
-            ? passed.ledger_revision
-            : null
-        const authoritativeDone =
-          wfRow?.status === 'DONE' &&
-          wfRow.completion_target === 'merged' &&
-          passed?.status === 'PASSED' &&
-          passedGraphVer === wfRow.current_graph_version &&
-          (latestLedgerRev === null || passedLedgerRev === latestLedgerRev)
-        if (!authoritativeDone) {
-          await client.query(
-            `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
-            [row.id, now],
-          )
-          await client.query(
-            `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
-            [
-              row.managed_workflow_id,
-              'ManagedWorkflowWritebackApplied',
-              JSON.stringify({
-                kind: 'IssueWriteback',
-                event_name: row.event_name,
-                dedupe_key: row.dedupe_key,
-                comment_id: null,
-                suppressed_unsettled_root: true,
-              }),
-            ],
-          )
-          return true
-        }
-      }
-
-      await client.query('UPDATE issue_delivery SET attempts=attempts+1 WHERE id=$1', [row.id])
-      let commentId = row.comment_id === null ? null : Number(row.comment_id)
-      let result: Result<unknown>
-      try {
-        const listed = await gateway.listIssueComments(row.remote_url, row.issue_number)
-        if (!listed.ok) result = listed
-        else if (listed.value.truncated)
-          result = err(makeError('CONFLICT', '评论分页截断，无法安全判重；未发送评论'))
-        else {
-          const actor = await gateway.issueActor(row.remote_url)
-          if (!actor.ok) result = actor
+        await client.query('UPDATE issue_delivery SET attempts=attempts+1 WHERE id=$1', [row.id])
+        let commentId = row.comment_id === null ? null : Number(row.comment_id)
+        let result: Result<unknown>
+        try {
+          const listed = await gateway.listIssueComments(row.remote_url, row.issue_number)
+          if (!listed.ok) result = listed
+          else if (listed.value.truncated)
+            result = err(makeError('CONFLICT', '评论分页截断，无法安全判重；未发送评论'))
           else {
-            commentId ??=
-              listed.value.comments.find(
-                (comment) =>
-                  comment.author.toLowerCase() === actor.value.toLowerCase() &&
-                  comment.body.includes(`<!-- keel:delivery=${row.dedupe_key} -->`),
-              )?.id ?? null
-            if (commentId === null) {
-              const created = await gateway.createIssueComment(
-                row.remote_url,
-                row.issue_number,
-                row.body,
-              )
-              result = created
-              if (created.ok) commentId = created.value.id
-            } else result = { ok: true, value: undefined }
-            if (
-              result.ok &&
-              row.target_kind === 'issue' &&
-              row.close_reason !== null &&
-              row.issue_writeback === 'comment_and_close'
-            ) {
-              const alreadyClosed =
-                gateway.getIssue !== undefined
-                  ? await gateway
-                      .getIssue(row.remote_url, row.issue_number)
-                      .then((snap) => snap.ok && snap.value.state === 'closed')
-                      .catch(() => false)
-                  : false
-              result = alreadyClosed
-                ? { ok: true, value: undefined }
-                : await gateway.closeIssue(row.remote_url, row.issue_number, row.close_reason)
+            const actor = await gateway.issueActor(row.remote_url)
+            if (!actor.ok) result = actor
+            else {
+              commentId ??=
+                listed.value.comments.find(
+                  (comment) =>
+                    comment.author.toLowerCase() === actor.value.toLowerCase() &&
+                    comment.body.includes(`<!-- keel:delivery=${row.dedupe_key} -->`),
+                )?.id ?? null
+              if (commentId === null) {
+                const created = await gateway.createIssueComment(
+                  row.remote_url,
+                  row.issue_number,
+                  row.body,
+                )
+                result = created
+                if (created.ok) commentId = created.value.id
+              } else result = { ok: true, value: undefined }
+              if (
+                result.ok &&
+                row.target_kind === 'issue' &&
+                row.close_reason !== null &&
+                row.issue_writeback === 'comment_and_close'
+              ) {
+                const alreadyClosed =
+                  gateway.getIssue !== undefined
+                    ? await gateway
+                        .getIssue(row.remote_url, row.issue_number)
+                        .then((snap) => snap.ok && snap.value.state === 'closed')
+                        .catch(() => false)
+                    : false
+                result = alreadyClosed
+                  ? { ok: true, value: undefined }
+                  : await gateway.closeIssue(row.remote_url, row.issue_number, row.close_reason)
+              }
             }
           }
+        } catch {
+          result = err(makeError('HARNESS_UNAVAILABLE', 'Issue 网关调用异常'))
         }
-      } catch {
-        result = err(makeError('HARNESS_UNAVAILABLE', 'Issue 网关调用异常'))
-      }
-      await client.query(
-        `UPDATE issue_delivery SET comment_id=$2,
+        await client.query(
+          `UPDATE issue_delivery SET comment_id=$2,
          delivered_at=CASE WHEN $3 THEN $4::timestamptz ELSE NULL END WHERE id=$1`,
-        [row.id, commentId, result.ok, now],
-      )
-      const payload = {
-        kind: 'IssueWriteback',
-        event_name: row.event_name,
-        dedupe_key: row.dedupe_key,
-        comment_id: commentId,
-        ...(result.ok
-          ? {}
-          : {
-              error_kind: result.error.kind,
-              http_status: /HTTP (\d{3})/.exec(result.error.detail)?.[1] ?? null,
-            }),
-      }
-      await client.query(
-        `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
-        [
-          row.managed_workflow_id,
-          result.ok ? 'ManagedWorkflowWritebackApplied' : 'ManagedWorkflowWritebackFailed',
-          JSON.stringify(payload),
-        ],
-      )
-      if (result.ok) delivered++
-      return result.ok
-    })
-    if (!worked) break
+          [row.id, commentId, result.ok, now],
+        )
+        const payload = {
+          kind: 'IssueWriteback',
+          event_name: row.event_name,
+          dedupe_key: row.dedupe_key,
+          comment_id: commentId,
+          ...(result.ok
+            ? {}
+            : {
+                error_kind: result.error.kind,
+                http_status: /HTTP (\d{3})/.exec(result.error.detail)?.[1] ?? null,
+              }),
+        }
+        await client.query(
+          `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+          [
+            row.managed_workflow_id,
+            result.ok ? 'ManagedWorkflowWritebackApplied' : 'ManagedWorkflowWritebackFailed',
+            JSON.stringify(payload),
+          ],
+        )
+        if (
+          !result.ok &&
+          result.error.kind === 'HARNESS_UNAVAILABLE' &&
+          /HTTP\s*429|限流|rate[- ]?limit|secondary\s+rate|retry[- ]?after/i.test(
+            result.error.detail,
+          )
+        ) {
+          rateLimitedHosts.add(domainHost)
+        }
+        if (result.ok) delivered++
+        return result.ok ? 'delivered' : 'failed'
+      },
+    )
+    if (stepOutcome === 'empty') break
   }
   return delivered
 }

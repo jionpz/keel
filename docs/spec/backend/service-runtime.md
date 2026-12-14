@@ -11,7 +11,7 @@
 | `ingress` | 扫描已注册 GitHub repo 的 open issue，创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭，`--ingress-concurrency <n>`（兼容别名 `--concurrency`，默认 3，范围 1–64）控制接入在途驱动并发 |
 | `managed` | 解耦式执行池（`createManagedPoolComponent`）：1 条编排协调协程（`decision` / `investigation` / `workflow`，`inlineTicket=false` 不内联跑 ticket）与 N 条并发 `ticket` 执行协程（`--workers <n>` / `KEEL_TICKET_WORKERS`，默认 1，范围 0–64） |
 | `memory` | 只生成项目摘要 DRAFT，不自动发布 |
-| `outbox` | 回查 `UNCERTAIN` 动作、运行受控 action gateway（`push_and_pr` / `merge_pr`），并投递 `managed` 事件的 `issue_delivery` 回写评论 |
+| `outbox` | 回查 `UNCERTAIN` 动作、按 PR/仓库/限流域隔离轮询外部 PR `review:v1` 并持久化 `head_sha` 绑定观测状态、执行 `head_sha` 对齐的 `merge_pr` 门禁评估、运行受控 action gateway（`push_and_pr` / `merge_pr`），并跨仓非阻塞投递 `issue_delivery` 回写评论 |
 | `checks` | required checks 轮询 |
 | `service` | 统一生命周期与自身心跳，不是业务组件 |
 
@@ -58,6 +58,7 @@
 每类组件独立运行：
 
 - 一个组件异常只把自己写成 `DEGRADED`，附稳定原因码和截断后的 detail；
+- `outbox` 内 `reconcileUncertainActions`、`pollManagedPrReviewReworkDetailedOnce`、`evaluateAndQueueMergeForReadyTicket`、`runActionGatewayOnce`、`drainIssueWriteback` 与 `syncManagedSpecSupplements` 按子阶段隔离：单个仓库或单个 PR 评论分页截断/读取失败/限流仅标为局部退避（将 `external_pr_review` 标为 `incomplete` 并记录 `pr_review_failed_count` / `pr_review_retry_at`），同步通过 `DEGRADED` 上报但**不中止后续阶段与其他域/仓库的交付与回写**，待故障消除后恢复 `RUNNING`；
 - 指数退避有上限，空闲轮询和成功 tick 会清零失败计数；
 - 长 tick 期间由 `withPeriodicHeartbeat` 刷新该组件心跳；
 - `service` 自身另有周期心跳，避免它的长时间运行被误判为 `STALE`；

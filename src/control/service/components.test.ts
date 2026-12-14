@@ -21,6 +21,7 @@ const ticks = vi.hoisted(() => ({
   reconcileActions: vi.fn<() => Promise<Result<readonly unknown[]>>>(),
   runActionOnce: vi.fn<() => Promise<Result<unknown>>>(),
   drainWriteback: vi.fn<() => Promise<number>>(),
+  evaluateMerge: vi.fn<() => Promise<Result<readonly { outcome: string; taskId: string }[]>>>(),
 }))
 vi.mock('../managed/ticket-tianwen.js', () => ({ tickPendingTicketTianwen: ticks.decision }))
 vi.mock('../managed/tianwen-supervisor.js', () => ({ tickTianwenSupervisor: ticks.supervise }))
@@ -32,6 +33,9 @@ vi.mock('../managed/action-gateway.js', () => ({
 }))
 vi.mock('../issue-writeback.js', () => ({
   drainIssueWriteback: ticks.drainWriteback,
+}))
+vi.mock('../managed/merge-controller.js', () => ({
+  evaluateAndQueueMergeForReadyTicket: ticks.evaluateMerge,
 }))
 
 const unavailable = async () => ({
@@ -60,6 +64,7 @@ beforeEach(() => {
   ticks.reconcileActions.mockResolvedValue(ok([]))
   ticks.runActionOnce.mockResolvedValue(ok(null))
   ticks.drainWriteback.mockResolvedValue(0)
+  ticks.evaluateMerge.mockResolvedValue(ok([]))
 })
 
 describe('managed 调度', () => {
@@ -341,5 +346,35 @@ describe('managed 解耦执行池', () => {
     expect(lastRunningBeforeStop).toBeDefined()
     expect(lastRunningBeforeStop?.reasonCode).toBeNull()
     expect(lastRunningBeforeStop?.detail).toBeNull()
+  })
+
+  it('#544 outbox 任一子阶段失败不中止后续 merge/action/writeback，报告 DEGRADED 并随恢复清零', async () => {
+    const issues = {
+      listIssueComments: vi.fn(async () => ok({ comments: [], truncated: false })),
+      getIssue: vi.fn(async () => err(makeError('NOT_FOUND', 'fixture'))),
+      issueActor: vi.fn(),
+      createIssueComment: vi.fn(),
+      closeIssue: vi.fn(),
+    } as unknown as IssueGateway
+    ticks.reconcileActions.mockResolvedValueOnce(err(makeError('CONFLICT', 'reconcile failed')))
+    ticks.evaluateMerge.mockResolvedValueOnce(ok([{ taskId: 't-ok', outcome: 'MERGING' }]))
+    ticks.drainWriteback.mockResolvedValueOnce(1)
+
+    const outbox = createOutboxComponent({ deps: {} as ManagedActionGatewayDeps, issues })
+    const degradedRes = await outbox.tick?.(context)
+    expect(degradedRes).toMatchObject({
+      worked: true,
+      reasonCode: 'CONFLICT',
+      checkpoint: {
+        phase: 'outbox',
+        failed_phases: ['reconcile_uncertain'],
+        merge_evaluated: 1,
+        writebacks_delivered: 1,
+      },
+    })
+
+    ticks.reconcileActions.mockResolvedValueOnce(ok([]))
+    const recoveredRes = await outbox.tick?.(context)
+    expect(recoveredRes?.reasonCode).toBeUndefined()
   })
 })
