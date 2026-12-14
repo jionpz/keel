@@ -36,6 +36,7 @@ import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { getManagedTicketTask } from './ticket-store.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
@@ -399,6 +400,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
           })
         }
         if (input.stage === 'verify') {
+          const snap = extractStageObligationSnapshot(input.context)
           return okStage({
             usage: {
               tokens_in: 10,
@@ -421,6 +423,16 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
                   output_excerpt: 'ok',
                 },
               ],
+              ...(snap.obligations.length > 0
+                ? {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied' as const,
+                      basis: `verified obligation ${o.obligation_id}`,
+                      check_commands: ['pnpm test'],
+                    })),
+                  }
+                : {}),
             },
           })
         }
@@ -431,6 +443,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
             input.input_commit,
           )
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return okStage({
             usage: {
               tokens_in: 10,
@@ -448,6 +461,15 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
                 diff_digest: digest.value,
                 findings: [],
               },
+              ...(snap.obligations.length > 0
+                ? {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied' as const,
+                      basis: `reviewed obligation ${o.obligation_id}`,
+                    })),
+                  }
+                : {}),
             },
           })
         }
@@ -605,6 +627,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
             })
           }
           if (input.stage === 'verify') {
+            const snap = extractStageObligationSnapshot(input.context)
             return okStage({
               usage: {
                 tokens_in: 10,
@@ -627,6 +650,16 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length > 0
+                  ? {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied' as const,
+                        basis: `verified obligation ${o.obligation_id}`,
+                        check_commands: ['pnpm test'],
+                      })),
+                    }
+                  : {}),
               },
             })
           }
@@ -637,6 +670,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
               input.input_commit,
             )
             if (!digest.ok) throw new Error(digest.error.detail)
+            const snap = extractStageObligationSnapshot(input.context)
             return okStage({
               usage: {
                 tokens_in: 10,
@@ -654,6 +688,15 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length > 0
+                  ? {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied' as const,
+                        basis: `reviewed obligation ${o.obligation_id}`,
+                      })),
+                    }
+                  : {}),
               },
             })
           }

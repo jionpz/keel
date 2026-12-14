@@ -1023,11 +1023,7 @@ async function applySingleSpecSupplement(input: {
         lockedPreTickets.push({ task: locked, nodeId: t.node_id })
       }
     }
-    if (
-      lockedPreTickets.length === 0 &&
-      !snapshot.hasUnmaterializedWork &&
-      snapshot.tickets.length === 0
-    ) {
+    if (lockedPreTickets.length === 0 && !snapshot.hasUnmaterializedWork) {
       return null
     }
 

@@ -28,6 +28,7 @@ import {
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { ticketEvent } from './ticket-store.js'
@@ -229,6 +230,7 @@ function createScriptedWorker(
         }
       }
       if (stageInput.stage === 'verify') {
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -248,6 +250,16 @@ function createScriptedWorker(
                   output_excerpt: 'ok',
                 },
               ],
+              ...(snap.obligations.length > 0
+                ? {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied' as const,
+                      basis: `verified obligation ${o.obligation_id}`,
+                      check_commands: ['pnpm test'],
+                    })),
+                  }
+                : {}),
             },
           },
         }
@@ -259,6 +271,7 @@ function createScriptedWorker(
           stageInput.input_commit,
         )
         if (!diff.ok) throw new Error(diff.error.detail)
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -273,6 +286,15 @@ function createScriptedWorker(
                 diff_digest: diff.value,
                 findings: [],
               },
+              ...(snap.obligations.length > 0
+                ? {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied' as const,
+                      basis: `reviewed obligation ${o.obligation_id}`,
+                    })),
+                  }
+                : {}),
             },
           },
         }
