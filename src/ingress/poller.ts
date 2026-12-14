@@ -102,6 +102,8 @@ export interface PollIssueInput {
     readonly worktreeRoot?: string
     readonly redrive?: ManagedRedriveCandidate
     readonly operatorRedrive?: true
+    readonly firstEligibleAt?: string
+    readonly backfill?: boolean
   }
 }
 
@@ -113,6 +115,23 @@ export interface PollIssueOutcome {
 export interface PollerListIssuesOptions {
   readonly startPage?: number
   readonly maxPages?: number
+}
+
+export interface PollerSourceReconcileInput {
+  readonly repos: readonly RepoRow[]
+  readonly scannedOpenRefs: ReadonlySet<string>
+  readonly plannedDriveUrls: ReadonlySet<string>
+  readonly shouldStop: () => boolean
+  readonly canAccessRemote?: (remoteUrl: string) => boolean
+}
+
+export interface PollerSourceReconcileResult {
+  readonly backfillDrives: readonly DriveRequest[]
+  readonly blockedDriveUrls?: ReadonlySet<string>
+  readonly enrichByIssueUrl?: ReadonlyMap<
+    string,
+    { readonly firstEligibleAt: string; readonly backfill: boolean }
+  >
 }
 
 export interface PollerDeps {
@@ -130,6 +149,9 @@ export interface PollerDeps {
     ) => Promise<ManagedRedriveCandidate | undefined>
   }
   readonly reconcile: ReconcileDeps
+  readonly reconcileSources?: (
+    input: PollerSourceReconcileInput,
+  ) => Promise<PollerSourceReconcileResult>
   readonly intakeVisibility?: PollerIntakeVisibilityHooks
   readonly now: () => string
   readonly log: (line: Record<string, unknown>) => void
@@ -179,6 +201,7 @@ export interface DriveRequest {
 }
 
 const driveVisibilityContext = new WeakMap<DriveRequest, IntakeVisibilityIssueContext>()
+const scanRoundRepos = new WeakMap<ScanRoundResult, readonly RepoRow[]>()
 
 export interface ScanRoundResult {
   readonly stats: ScanStats
@@ -460,7 +483,11 @@ export async function scanOnce(
     if (stopped) break
   }
 
-  if (opts.hostCredentials === undefined) return { stats, drives, openRefs: claimed, stopped }
+  if (opts.hostCredentials === undefined) {
+    const res: ScanRoundResult = { stats, drives, openRefs: claimed, stopped }
+    scanRoundRepos.set(res, repos)
+    return res
+  }
   const canAccessRemote = (url: string): boolean => {
     const target = parseRemoteUrl(url)
     return (
@@ -475,12 +502,84 @@ export async function scanOnce(
       [...deniedRepos.values()],
       listFailures,
     )
-  return {
+  const res: ScanRoundResult = {
     stats,
     drives: drives.filter((req) => canAccessRemote(req.input.managed.remoteUrl)),
     openRefs: claimed,
     stopped,
     canAccessRemote,
+  }
+  scanRoundRepos.set(res, repos)
+  return res
+}
+
+function mergeReconciledDrives(
+  drives: readonly DriveRequest[],
+  reconciled: PollerSourceReconcileResult,
+): DriveRequest[] {
+  const blocked = reconciled.blockedDriveUrls ?? new Set<string>()
+  const enrich = reconciled.enrichByIssueUrl
+  const merged: DriveRequest[] = []
+  const seenUrls = new Set<string>()
+
+  for (const req of drives) {
+    const url = req.input.issueUrl
+    if (blocked.has(url) || seenUrls.has(url)) continue
+    seenUrls.add(url)
+    const patch = enrich?.get(url)
+    if (patch === undefined) {
+      merged.push(req)
+      continue
+    }
+    const updated: DriveRequest = {
+      ...req,
+      input: {
+        ...req.input,
+        managed: {
+          ...req.input.managed,
+          firstEligibleAt: patch.firstEligibleAt,
+          ...(patch.backfill ? { backfill: true } : {}),
+        },
+      },
+    }
+    const ctx = driveVisibilityContext.get(req)
+    if (ctx !== undefined) driveVisibilityContext.set(updated, ctx)
+    merged.push(updated)
+  }
+
+  for (const back of reconciled.backfillDrives) {
+    const url = back.input.issueUrl
+    if (blocked.has(url) || seenUrls.has(url)) continue
+    seenUrls.add(url)
+    merged.push(back)
+  }
+  return merged
+}
+
+async function collectReconciledDrives(
+  deps: PollerDeps,
+  scan: ScanRoundResult,
+  shouldStop: () => boolean,
+  safeDetail: (detail: string) => string,
+): Promise<readonly DriveRequest[]> {
+  if (deps.reconcileSources === undefined || shouldStop()) return scan.drives
+  try {
+    const plannedDriveUrls = new Set(scan.drives.map((req) => req.input.issueUrl))
+    const reconciled = await deps.reconcileSources({
+      repos: scanRoundRepos.get(scan) ?? [],
+      scannedOpenRefs: scan.openRefs,
+      plannedDriveUrls,
+      shouldStop,
+      ...(scan.canAccessRemote === undefined ? {} : { canAccessRemote: scan.canAccessRemote }),
+    })
+    return mergeReconciledDrives(scan.drives, reconciled)
+  } catch (error) {
+    deps.log({
+      ts: deps.now(),
+      event: 'source_reconciliation_error',
+      detail: safeDetail(error instanceof Error ? error.message : String(error)),
+    })
+    return scan.drives
   }
 }
 
@@ -551,8 +650,9 @@ export async function pollOnce(
     reconcile,
   }
   let stopped = scan.stopped
+  const effectiveDrives = await collectReconciledDrives(deps, scan, shouldStop, safeDetail)
 
-  for (const req of orderDrivesForRound(scan.drives, new Map())) {
+  for (const req of orderDrivesForRound(effectiveDrives, new Map())) {
     if (shouldStop()) {
       stopped = true
       break
@@ -799,11 +899,17 @@ export async function runPollerForever(
           })
 
       const safeDetail = createSafeDetail()
+      const effectiveDrives = await collectReconciledDrives(
+        deps,
+        scan,
+        () => stop.requested,
+        safeDetail,
+      )
       const concurrency = opts.concurrency ?? DEFAULT_DRIVE_CONCURRENCY
       let scheduled = 0
       let deferred = 0
       let skipped = scan.stats.skipped
-      const orderedDrives = orderDrivesForRound(scan.drives, lastScheduledRound)
+      const orderedDrives = orderDrivesForRound(effectiveDrives, lastScheduledRound)
       const deferredVisibilities: { ctx: IntakeVisibilityIssueContext; activeCount: number }[] = []
       for (const req of orderedDrives) {
         if (stop.requested) break
@@ -831,7 +937,7 @@ export async function runPollerForever(
         )
       }
 
-      const activeRefs = new Set(scan.drives.map((req) => req.input.issueUrl))
+      const activeRefs = new Set(effectiveDrives.map((req) => req.input.issueUrl))
       for (const ref of lastScheduledRound.keys()) {
         if (!activeRefs.has(ref)) lastScheduledRound.delete(ref)
       }

@@ -243,6 +243,8 @@ export interface IssueInfo {
   readonly labels: readonly string[]
   readonly state: 'open' | 'closed'
   readonly stateReason?: IssueStateReason
+  /** GitHub 返回的创建时间戳；缺失时不填 */
+  readonly createdAt?: string
   /** GitHub 返回的关闭时间；open 时为 null。对账把它写进取消证据，不本地推断 */
   readonly closedAt: string | null
   readonly isPullRequest: boolean
@@ -265,6 +267,29 @@ export interface ListedIssue {
   readonly labels: readonly string[]
   /** GitHub 原生未关闭前置依赖数；字段缺失或测试简写未提供时按无前置处理 */
   readonly openBlockers?: number | null
+  readonly createdAt?: string
+  readonly updatedAt?: string
+  readonly closedAt?: string | null
+}
+
+export interface ReconciliationIssueList {
+  readonly issues: readonly ListedIssue[]
+  readonly pagesScanned: number
+  readonly truncated: boolean
+}
+
+export interface IssueLifecycleEvent {
+  readonly id?: number
+  readonly event: string
+  readonly createdAt: string
+  readonly labelName?: string | null
+  readonly sourceUrl?: string | null
+}
+
+export interface IssueLifecycleEventList {
+  readonly events: readonly IssueLifecycleEvent[]
+  readonly pagesScanned: number
+  readonly truncated: boolean
 }
 
 export interface NativeMergeQueueCapability {
@@ -2411,6 +2436,140 @@ export class GitHubProvider
     return ok({ issues: [...byNumber.values()], truncated })
   }
 
+  /**
+   * 为来源独立对账列出全量 Issue（含 open 与 closed、不按 label 预过滤），
+   * 自动过滤 PR 并按 number 去重，完整回报扫描页数与是否触发分页截断。
+   */
+  async listIssuesForReconciliation(
+    remoteUrl: string,
+    opts: {
+      readonly state?: 'all' | 'open' | 'closed'
+      readonly sort?: 'created' | 'updated'
+      readonly direction?: 'asc' | 'desc'
+      readonly since?: string
+      readonly startPage?: number
+      readonly maxPages?: number
+    } = {},
+  ): Promise<Result<ReconciliationIssueList>> {
+    const maxPages = opts.maxPages ?? LIST_MAX_PAGES
+    if (!Number.isInteger(maxPages) || maxPages < 1) {
+      return err(makeError('WORKSPACE_ERROR', `maxPages 必须是正整数，收到:${maxPages}`))
+    }
+    const startPage = opts.startPage ?? 1
+    if (!Number.isInteger(startPage) || startPage < 1) {
+      return err(makeError('WORKSPACE_ERROR', `startPage 必须是正整数，收到:${startPage}`))
+    }
+
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+
+    const byNumber = new Map<number, ListedIssue>()
+    let truncated = false
+    let pagesScanned = 0
+    const endPage = startPage + maxPages - 1
+
+    for (let page = startPage; page <= endPage; page++) {
+      const query = new URLSearchParams({
+        state: opts.state ?? 'all',
+        sort: opts.sort ?? 'created',
+        direction: opts.direction ?? 'asc',
+        per_page: String(LIST_PAGE_SIZE),
+        page: String(page),
+      })
+      if (opts.since !== undefined && opts.since.trim() !== '') {
+        query.set('since', opts.since.trim())
+      }
+      const r = await this.request(parsed.value, `/repos/${slug}/issues?${query.toString()}`)
+      if (!r.ok) return r
+      if (r.value.status !== 200) {
+        return err(
+          makeError('WORKSPACE_ERROR', `来源对账列出 Issue 返回非预期状态 HTTP ${r.value.status}`),
+        )
+      }
+      if (!Array.isArray(r.value.json)) {
+        return err(
+          makeError('PROTOCOL_ERROR', `来源对账 Issue 列表响应不是数组:${slug} page=${page}`),
+        )
+      }
+      pagesScanned += 1
+
+      for (const raw of r.value.json) {
+        const issue = parseListedIssue(raw)
+        if (!issue.ok) return issue
+        if (issue.value.isPullRequest) continue
+        if (!byNumber.has(issue.value.number)) byNumber.set(issue.value.number, issue.value)
+      }
+
+      if (!r.value.hasNextPage && r.value.json.length < LIST_PAGE_SIZE) break
+      if (page === endPage) {
+        truncated = r.value.hasNextPage || r.value.json.length >= LIST_PAGE_SIZE
+      }
+    }
+
+    return ok({ issues: [...byNumber.values()], pagesScanned, truncated })
+  }
+
+  /** 读取单条 Issue 的生命周期事件（labeled/unlabeled/closed/reopened/transferred 等），用于还原首次合资格时刻。 */
+  async listIssueLifecycleEvents(
+    remoteUrl: string,
+    issueNumber: number,
+    opts: { readonly maxPages?: number } = {},
+  ): Promise<Result<IssueLifecycleEventList>> {
+    const maxPages = opts.maxPages ?? LIST_MAX_PAGES
+    if (!Number.isInteger(maxPages) || maxPages < 1) {
+      return err(makeError('WORKSPACE_ERROR', `maxPages 必须是正整数，收到:${maxPages}`))
+    }
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+
+    const events: IssueLifecycleEvent[] = []
+    let truncated = false
+    let pagesScanned = 0
+
+    for (let page = 1; page <= maxPages; page++) {
+      const query = new URLSearchParams({
+        per_page: String(LIST_PAGE_SIZE),
+        page: String(page),
+      })
+      const r = await this.request(
+        parsed.value,
+        `/repos/${slug}/issues/${issueNumber}/events?${query.toString()}`,
+      )
+      if (!r.ok) return r
+      if (r.value.status !== 200) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `读取 Issue 生命周期事件返回非预期状态 HTTP ${r.value.status}`,
+          ),
+        )
+      }
+      if (!Array.isArray(r.value.json)) {
+        return err(
+          makeError('PROTOCOL_ERROR', `Issue 生命周期事件响应不是数组:${slug}#${issueNumber}`),
+        )
+      }
+      pagesScanned += 1
+
+      for (const raw of r.value.json) {
+        const parsedEv = parseIssueLifecycleEvent(raw)
+        if (!parsedEv.ok) return parsedEv
+        events.push(parsedEv.value)
+      }
+
+      if (!r.value.hasNextPage && r.value.json.length < LIST_PAGE_SIZE) break
+      if (page === maxPages) {
+        truncated = r.value.hasNextPage || r.value.json.length >= LIST_PAGE_SIZE
+      }
+    }
+
+    return ok({ events, pagesScanned, truncated })
+  }
+
   async issueActor(remoteUrl: string): Promise<Result<string>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
@@ -2808,6 +2967,7 @@ export class GitHubProvider
       body?: string | null
       state?: string
       state_reason?: unknown
+      created_at?: string | null
       closed_at?: string | null
       updated_at?: string | null
       author_association?: string | null
@@ -2838,6 +2998,10 @@ export class GitHubProvider
       typeof raw.updated_at === 'string' && raw.updated_at.trim() !== ''
         ? raw.updated_at
         : undefined
+    const createdAt =
+      typeof raw.created_at === 'string' && raw.created_at.trim() !== ''
+        ? raw.created_at
+        : undefined
     const stateReason = parseIssueStateReason(raw.state_reason)
 
     return ok({
@@ -2847,6 +3011,7 @@ export class GitHubProvider
       labels: Array.isArray(raw.labels) ? raw.labels.map((l) => l.name) : [],
       state: raw.state === 'closed' ? 'closed' : 'open',
       ...(stateReason === undefined ? {} : { stateReason }),
+      ...(createdAt === undefined ? {} : { createdAt }),
       closedAt: typeof raw.closed_at === 'string' ? raw.closed_at : null,
       isPullRequest: raw.pull_request !== undefined,
       openBlockers: openBlockers.value,
@@ -3050,12 +3215,27 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
     labels?: unknown
     pull_request?: unknown
     issue_dependencies_summary?: unknown
+    created_at?: unknown
+    updated_at?: unknown
+    closed_at?: unknown
   }
   if (typeof item.number !== 'number' || typeof item.title !== 'string') {
     return err(makeError('PROTOCOL_ERROR', 'Issue 列表元素缺少 number/title'))
   }
   const openBlockers = parseOpenBlockers(item.issue_dependencies_summary)
   if (!openBlockers.ok) return openBlockers
+  const createdAt =
+    typeof item.created_at === 'string' && item.created_at.trim() !== ''
+      ? item.created_at
+      : undefined
+  const updatedAt =
+    typeof item.updated_at === 'string' && item.updated_at.trim() !== ''
+      ? item.updated_at
+      : undefined
+  const closedAt =
+    item.closed_at === null || (typeof item.closed_at === 'string' && item.closed_at.trim() !== '')
+      ? item.closed_at
+      : undefined
   return ok({
     number: item.number,
     title: item.title,
@@ -3063,6 +3243,36 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
     isPullRequest: item.pull_request !== undefined,
     labels: labelNames(item.labels),
     openBlockers: openBlockers.value,
+    ...(createdAt === undefined ? {} : { createdAt }),
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(closedAt === undefined ? {} : { closedAt }),
+  })
+}
+
+function parseIssueLifecycleEvent(raw: unknown): Result<IssueLifecycleEvent> {
+  if (typeof raw !== 'object' || raw === null) {
+    return err(makeError('PROTOCOL_ERROR', 'Issue 生命周期事件包含非对象元素'))
+  }
+  const item = raw as {
+    id?: unknown
+    event?: unknown
+    created_at?: unknown
+    label?: { name?: unknown } | null
+    source?: { url?: unknown } | null
+  }
+  if (typeof item.event !== 'string' || typeof item.created_at !== 'string') {
+    return err(makeError('PROTOCOL_ERROR', 'Issue 生命周期事件缺少 event/created_at'))
+  }
+  const labelName =
+    typeof item.label?.name === 'string' && item.label.name.trim() !== '' ? item.label.name : null
+  const sourceUrl =
+    typeof item.source?.url === 'string' && item.source.url.trim() !== '' ? item.source.url : null
+  return ok({
+    ...(typeof item.id === 'number' && Number.isSafeInteger(item.id) ? { id: item.id } : {}),
+    event: item.event,
+    createdAt: item.created_at,
+    ...(labelName === null ? {} : { labelName }),
+    ...(sourceUrl === null ? {} : { sourceUrl }),
   })
 }
 

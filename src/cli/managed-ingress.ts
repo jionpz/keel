@@ -25,6 +25,13 @@ import {
 } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import {
+  isRepoAuthorizationRevoked,
+  markSourceLedgerWorkflowLinked,
+  reconcileRepoSourceIssues,
+  recordSourceLedgerFromVisibility,
+  upsertSourceIssueLedgerRow,
+} from '../control/source-intake-reconciliation.js'
+import {
   loadKnownBotCommentIds,
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
@@ -44,6 +51,8 @@ import {
   type PollerIntakeVisibilityHooks,
   type PollerListIssuesOptions,
   type PollerSignalSource,
+  type PollerSourceReconcileInput,
+  type PollerSourceReconcileResult,
   type PollIssueInput,
   type PollIssueOutcome,
   type RepoRow,
@@ -55,6 +64,7 @@ import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/revi
 import type { HarnessId } from './harness-options.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** 将可能尚未创建的路径按最深已存在祖先做 realpath 归一化，避免符号链接影响包含判断。 */
 async function resolvePathForContainment(targetPath: string): Promise<string> {
@@ -449,9 +459,87 @@ export async function runManagedIssue(
 
   const issue = await deps.getIssue(m.remoteUrl, m.issueNumber)
   if (!issue.ok) return issue
-  if (issue.value.state === 'closed') return ok({ created: false })
-
   const now = (deps.now ?? (() => new Date().toISOString()))()
+  const trimmedLabel = input.label.trim()
+  if (issue.value.state === 'closed') return ok({ created: false })
+  if (!m.operatorRedrive && trimmedLabel !== '' && !issue.value.labels.includes(trimmedLabel)) {
+    if (UUID_RE.test(input.repoId)) {
+      await upsertSourceIssueLedgerRow({
+        repoId: input.repoId,
+        remoteUrl: m.remoteUrl,
+        issueNumber: m.issueNumber,
+        issueTitle: issue.value.title,
+        remoteState: 'open',
+        hasTargetLabel: false,
+        openBlockers: issue.value.openBlockers,
+        openedAt: issue.value.createdAt ?? null,
+        closedAt: null,
+        firstSeenAt: issue.value.createdAt ?? now,
+        firstEligibleAt: null,
+        originalDueDeadlineAt: null,
+        disposition: 'filtered_out',
+        dispositionReason: `接单前目标标签 ${trimmedLabel} 已移除，跳过建单`,
+        wasMissed: false,
+        missedDetectedAt: null,
+        historyReconstructible: true,
+        evidence: { exclusion_basis: `标签 ${trimmedLabel} 已移除`, exclusion_observed_at: now },
+        now,
+      }).catch(() => undefined)
+    }
+    return ok({ created: false })
+  }
+
+  if (UUID_RE.test(input.repoId)) {
+    const depCheckRow = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ issue_dependency_check: string }>(
+        'SELECT issue_dependency_check FROM repo WHERE id = $1 LIMIT 1',
+        [input.repoId],
+      )
+      return r.rows[0]
+    }).catch(() => undefined)
+    if (
+      (depCheckRow?.issue_dependency_check ?? 'on') === 'on' &&
+      issue.value.openBlockers !== null &&
+      issue.value.openBlockers > 0
+    ) {
+      return ok({ created: false, openBlockers: issue.value.openBlockers })
+    }
+    let authRevoked: { readonly revoked: boolean; readonly reason: string }
+    try {
+      authRevoked = await isRepoAuthorizationRevoked(input.repoId, now)
+    } catch (error) {
+      return err(
+        makeError(
+          'HARNESS_UNAVAILABLE',
+          `校验仓库委托授权策略失败，安全拦截建单：${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    }
+    if (authRevoked.revoked) {
+      await upsertSourceIssueLedgerRow({
+        repoId: input.repoId,
+        remoteUrl: m.remoteUrl,
+        issueNumber: m.issueNumber,
+        issueTitle: issue.value.title,
+        remoteState: 'open',
+        hasTargetLabel: trimmedLabel === '' || issue.value.labels.includes(trimmedLabel),
+        openBlockers: issue.value.openBlockers,
+        openedAt: issue.value.createdAt ?? null,
+        closedAt: null,
+        firstSeenAt: issue.value.createdAt ?? now,
+        firstEligibleAt: null,
+        originalDueDeadlineAt: null,
+        disposition: 'revoked_or_unauthorized',
+        dispositionReason: authRevoked.reason,
+        wasMissed: false,
+        missedDetectedAt: null,
+        historyReconstructible: true,
+        evidence: { exclusion_basis: authRevoked.reason, exclusion_observed_at: now },
+        now,
+      }).catch(() => undefined)
+      return err(makeError('PERMISSION_DENIED', authRevoked.reason))
+    }
+  }
   let intakeSupplements: ReturnType<typeof selectTrustedIntakeSupplements> = []
   if (deps.listIssueComments !== undefined) {
     const listed = await deps.listIssueComments(m.remoteUrl, m.issueNumber)
@@ -543,11 +631,52 @@ export async function runManagedIssue(
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
     ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
+    ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
+    ...(m.backfill === true ? { backfillOfMissedIntake: true } : {}),
     intakeIssueBodyDigest,
   })
   if (!created.ok) {
-    if (created.error.kind === 'CONFLICT') return ok({ created: false })
+    if (created.error.kind === 'CONFLICT') {
+      if (UUID_RE.test(input.repoId)) {
+        const existingWf = await asRole('keel_control', async (c) => {
+          const r = await c.query<{ id: string }>(
+            `SELECT id FROM managed_workflow
+             WHERE repo_id = $1 AND external_issue = $2
+             ORDER BY created_at DESC, id DESC LIMIT 1`,
+            [input.repoId, m.externalRef],
+          )
+          return r.rows[0]?.id ?? null
+        }).catch(() => null)
+        if (existingWf !== null) {
+          await markSourceLedgerWorkflowLinked({
+            repoId: input.repoId,
+            remoteUrl: m.remoteUrl,
+            issueNumber: m.issueNumber,
+            issueTitle: issue.value.title,
+            openedAt: issue.value.createdAt ?? null,
+            workflowId: existingWf,
+            ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
+            ...(m.backfill === true ? { isBackfill: true } : {}),
+            now,
+          }).catch(() => undefined)
+        }
+      }
+      return ok({ created: false })
+    }
     return created
+  }
+  if (UUID_RE.test(input.repoId)) {
+    await markSourceLedgerWorkflowLinked({
+      repoId: input.repoId,
+      remoteUrl: m.remoteUrl,
+      issueNumber: m.issueNumber,
+      issueTitle: issue.value.title,
+      openedAt: issue.value.createdAt ?? null,
+      workflowId: created.value,
+      ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
+      ...(m.backfill === true ? { isBackfill: true } : {}),
+      now,
+    }).catch(() => undefined)
   }
   await recordIntakeSpecSupplements({
     repoId: input.repoId,
@@ -608,6 +737,10 @@ export interface PollerMainDeps {
   readonly provider?: GitHubProvider
   readonly intakeVisibility?: PollerIntakeVisibilityHooks
   readonly maintain?: () => Promise<void>
+  readonly reconcileSources?: (
+    input: PollerSourceReconcileInput,
+  ) => Promise<PollerSourceReconcileResult>
+  readonly maxBackfillPerRound?: number
 }
 
 async function missingTokenHosts(
@@ -740,10 +873,61 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
     },
     intakeVisibility:
       deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now, log),
+    ...(deps.reconcileSources !== undefined
+      ? { reconcileSources: deps.reconcileSources }
+      : deps.listIssues === undefined &&
+          deps.managedWorkflowStatus === undefined &&
+          deps.runManagedIssue === undefined
+        ? {
+            reconcileSources: async (recInput: PollerSourceReconcileInput) => {
+              const allBackfills: PollerSourceReconcileResult['backfillDrives'][number][] = []
+              const blockedUrls = new Set<string>()
+              const enrichMap = new Map<
+                string,
+                { readonly firstEligibleAt: string; readonly backfill: boolean }
+              >()
+              for (const repo of recInput.repos) {
+                if (recInput.shouldStop()) break
+                if (!UUID_RE.test(repo.id)) continue
+                if (repo.ingress_engine === 'legacy') continue
+                if (
+                  recInput.canAccessRemote !== undefined &&
+                  !recInput.canAccessRemote(repo.remote_url)
+                ) {
+                  continue
+                }
+                const pf = await (deps.managedPreflight ?? ((r) => managedIngressPreflight(r)))(
+                  repo,
+                )
+                const res = await reconcileRepoSourceIssues({
+                  repo,
+                  managedConfig: pf.ok ? pf.value : null,
+                  listIssuesForReconciliation: (remoteUrl, opts) =>
+                    provider.listIssuesForReconciliation(remoteUrl, opts),
+                  listIssueLifecycleEvents: (remoteUrl, issueNumber) =>
+                    provider.listIssueLifecycleEvents(remoteUrl, issueNumber),
+                  plannedDriveUrls: recInput.plannedDriveUrls,
+                  scannedOpenRefs: recInput.scannedOpenRefs,
+                  ...(deps.maxBackfillPerRound === undefined
+                    ? {}
+                    : { maxBackfillPerRound: deps.maxBackfillPerRound }),
+                  shouldStop: recInput.shouldStop,
+                  now,
+                })
+                allBackfills.push(...res.backfillDrives)
+                for (const u of res.blockedDriveUrls) blockedUrls.add(u)
+                for (const [k, v] of res.enrichByIssueUrl) enrichMap.set(k, v)
+              }
+              return {
+                backfillDrives: allBackfills,
+                blockedDriveUrls: blockedUrls,
+                enrichByIssueUrl: enrichMap,
+              }
+            },
+          }
+        : {}),
   }
 }
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function createDefaultIntakeVisibilityHooks(
   provider: GitHubProvider,
@@ -779,6 +963,17 @@ function createDefaultIntakeVisibilityHooks(
           detail: outcome.errorDetail,
         })
       }
+      await recordSourceLedgerFromVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'blocked_dependency',
+        reason: `存在 ${openBlockers} 个未关闭的前置依赖`,
+        hasTargetLabel: true,
+        openBlockers,
+        now: now(),
+      }).catch(() => undefined)
     },
     onQueuedCapacity: async (ctx, activeCount, concurrencyLimit) => {
       if (!UUID_RE.test(ctx.repoId)) return
@@ -804,6 +999,16 @@ function createDefaultIntakeVisibilityHooks(
           detail: outcome.errorDetail,
         })
       }
+      await recordSourceLedgerFromVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'queued_capacity',
+        reason: '并发槽位已满，等待空闲名额',
+        hasTargetLabel: true,
+        now: now(),
+      }).catch(() => undefined)
     },
     onFilteredOut: async (ctx, reason) => {
       if (!UUID_RE.test(ctx.repoId)) return
@@ -827,6 +1032,16 @@ function createDefaultIntakeVisibilityHooks(
           detail: outcome.errorDetail,
         })
       }
+      await recordSourceLedgerFromVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'filtered_out',
+        reason,
+        hasTargetLabel: false,
+        now: now(),
+      }).catch(() => undefined)
     },
     onAcceptedOrExisting: async (ctx) => {
       if (!UUID_RE.test(ctx.repoId)) return

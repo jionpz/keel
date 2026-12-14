@@ -125,6 +125,7 @@ interface FakePr {
 }
 
 function createFakeGitHub(originBare: string) {
+  const defaultCreatedAt = new Date().toISOString()
   const issues = new Map<number, FakeIssue>()
   const comments: FakeComment[] = []
   const prs: FakePr[] = []
@@ -156,16 +157,28 @@ function createFakeGitHub(originBare: string) {
       const label = url.searchParams.get('labels') ?? ''
       if (page > 1) return respond(200, [])
       const matched = [...issues.values()]
-        .filter((issue) => issue.state === state && (label === '' || issue.labels.includes(label)))
+        .filter(
+          (issue) =>
+            (state === 'all' || issue.state === state) &&
+            (label === '' || issue.labels.includes(label)),
+        )
         .map((issue) => ({
           number: issue.number,
           title: issue.title,
           body: issue.body,
           state: issue.state,
+          created_at: defaultCreatedAt,
+          updated_at: issue.closed_at ?? defaultCreatedAt,
+          closed_at: issue.closed_at,
           html_url: `https://github.com/acme/widget/issues/${issue.number}`,
           labels: issue.labels.map((name) => ({ name })),
         }))
       return respond(200, matched)
+    }
+
+    const eventsMatch = /^\/repos\/acme\/widget\/issues\/(\d+)\/events$/.exec(pathname)
+    if (method === 'GET' && eventsMatch !== null) {
+      return respond(200, [])
     }
 
     const issueMatch = /^\/repos\/acme\/widget\/issues\/(\d+)$/.exec(pathname)

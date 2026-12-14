@@ -136,6 +136,10 @@ export interface CreateManagedWorkflowOptions {
   readonly externalIssue?: string
   readonly intakeIssueBodyDigest?: string
   readonly operatorRedrive?: true
+  /** 来源独立对账还原的首次符合接单条件时间；逾期补接时保留原始时限不顺延 */
+  readonly firstEligibleAt?: string
+  /** 是否属于漏接自动补接 */
+  readonly backfillOfMissedIntake?: boolean
 }
 
 export interface ManagedWorkflowProjection {
@@ -394,6 +398,12 @@ export async function createManagedWorkflow(
               profile: repoPolicyRow.elevated_review_profile,
               passes: repoPolicyRow.elevated_review_passes,
             }
+      const intakeCreatedAt = new Date().toISOString()
+      const validFirstEligibleAt =
+        options.firstEligibleAt !== undefined &&
+        Number.isFinite(Date.parse(options.firstEligibleAt))
+          ? new Date(Date.parse(options.firstEligibleAt)).toISOString()
+          : undefined
       const runtimeIdentity = readRuntimeIdentity()
       const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
         repoId,
@@ -404,7 +414,8 @@ export async function createManagedWorkflow(
         ...(runtimeIdentity.runtimeDigest === null
           ? {}
           : { runtimeDigest: runtimeIdentity.runtimeDigest }),
-        now: new Date().toISOString(),
+        ...(validFirstEligibleAt === undefined ? {} : { firstEligibleAt: validFirstEligibleAt }),
+        now: intakeCreatedAt,
       })
       await workflowEvent(c, id, 'ManagedWorkflowBound', {
         repoId,
@@ -426,6 +437,9 @@ export async function createManagedWorkflow(
         completionTarget: validated.value.package.completion_target,
         intakeAutonomyCohort,
         ...(options.operatorRedrive ? { operatorRedrive: true } : {}),
+        ...(options.backfillOfMissedIntake === true
+          ? { backfillOfMissedIntake: true, backfilledAt: intakeCreatedAt }
+          : {}),
       })
       await enqueueManagedWorkflowWriteback(c, {
         workflowId: id,

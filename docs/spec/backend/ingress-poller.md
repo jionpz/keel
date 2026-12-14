@@ -386,3 +386,11 @@ token.request()                        // 只置位一次并清空订阅者
 2. **`ingress` 即时回写排空**：`createPollerDeps` 在 `managed` 引擎新建 workflow（`accepted`）或因源 issue 外部关闭取消 workflow（`cancelled`）后立即排空 `drainIssueWriteback`，缩短用户打 label 后在 GitHub issue 看到接手确认的延迟。
 3. **帮助与职责一致**：`keel serve --help`（同时运行 ingress 接单与工作流推进，可用 `--no-ingress` 禁用接单）、`keel poller --help`（纯托管接入轮询与对账，不推进阶段）与总帮助（`src/cli/run.ts`）均按纯 managed 路径及 `KEEL_JSTACK_ROUTE_PACKAGE` 全局回退对齐；角色职责与健康语义见 [service-runtime.md](./service-runtime.md)。
 4. **端到端闭环路径**：启用 ingress 运行 `keel serve` 时，仓库打上目标 label → `ingress` 拉取远端默认分支基线创建 `managed_workflow`（`accepted` 回写）→ `managed` 规划并完成 `execute → verify → review → land` → `outbox` 推送并开 PR（`pr_opened` 回写）→ `checks` 监测必需检查通过进入 `PR_READY`（`checks_passed` 回写）；若目标为 `merged` 则等待合并且对账确认已合并后节点归档至 `DONE`。
+
+## 来源独立对账与有界自动补接（#565）
+
+`src/control/source-intake-reconciliation.ts`、`src/fact/github-provider.ts`、`src/ingress/poller.ts` 与 `src/cli/managed-ingress.ts` 在保留 `repo_issue_intake_status` 实时排队视图的同时，建立从 GitHub 源端到所有处置结果的独立可审计台账：
+
+1. **全态分页拉取与生命周期还原**：每轮通过 `listIssuesForReconciliation`（`state=all`、`sort=created`、`direction=asc`，过滤 PR 并跨页去重）扫描已注册仓库，按需调用 `listIssueLifecycleEvents` 获取 `labeled`/`unlabeled`/`closed`/`reopened`/`transferred`/`blocked`/`unblocked` 事件；纯函数 `reconstructSourceIssueEligibility` 精确还原每张原单首次同时满足 `open + 目标标签 + 无阻塞` 的 `first_eligible_at`、`original_due_deadline_at`（默认 +24h）、当时生效策略的授权快照与排除依据。
+2. **持久台账与只增覆盖边界**：`managed_source_issue_ledger` 通过数据库触发器 `managed_source_issue_ledger_guard()` 强制锁定 `first_seen_at`、`first_eligible_at`、`original_due_deadline_at`、`was_missed` 与 `missed_detected_at` 只前移不回退、不抹除；`managed_source_scan_record` 为只增表，记录每次扫描的页数、观察数量、`truncated`/`coverage_complete`、受影响范围与脱敏 `manifest_digest`。
+3. **有界自动补接与安全性守卫**：对本地既无 `managed_workflow` 也无 `ACTIVE managed_issue_claim` 的漏接原单，仅在当前仍为 `open`、携带目标标签、`openBlockers = 0` 且仓库当前委托授权策略有效（`!revokedNow`）时生成 `maxBackfillPerRound` 限流内的补接驱动，并复用 `runIssue` 与数据库唯一 `managed_issue_claim` 保证多 worker/重启/重投幂等不重复建单，同时在 `ManagedWorkflowBound.intakeAutonomyCohort` 冻结保留原始 `first_eligible_at`、`maturity_deadline_at` 与 `backfill_of_missed_intake: true`。已关闭、已移除目标标签或委托策略已撤销/过期的原单仅保留台账记录，绝不误建单或执行；分页截断或事件拉取失败记 `coverage_complete = false` / `history_unknown`，后续成功完整扫描自动回补。

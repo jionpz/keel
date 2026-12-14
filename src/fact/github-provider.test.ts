@@ -2793,4 +2793,113 @@ describe('mergePullRequest / updatePullRequestBranch / deleteBranch / mergeableS
       expect(failed.error.kind).toBe('CONFLICT')
     }
   })
+
+  it('listIssuesForReconciliation 支持全态分页扫描、PR 过滤、truncated 判定与时间字段保留', async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      number: i + 1,
+      title: `issue-${i + 1}`,
+      state: i % 2 === 0 ? 'open' : 'closed',
+      labels: i % 3 === 0 ? [{ name: 'keel' }] : [],
+      created_at: '2026-10-01T00:00:00.000Z',
+      updated_at: '2026-10-02T00:00:00.000Z',
+      closed_at: i % 2 === 1 ? '2026-10-02T00:00:00.000Z' : null,
+      ...(i === 50 ? { pull_request: { url: 'https://example.com/pr/51' } } : {}),
+    }))
+    const page2 = [
+      {
+        number: 100, // 跨页重复去重
+        title: 'dup-100',
+        state: 'closed',
+        labels: [{ name: 'keel' }],
+      },
+      {
+        number: 101,
+        title: 'late-closed',
+        state: 'closed',
+        labels: [],
+        created_at: '2026-10-03T00:00:00.000Z',
+        updated_at: '2026-10-04T00:00:00.000Z',
+        closed_at: '2026-10-04T00:00:00.000Z',
+      },
+    ]
+
+    routes.set(
+      routeKey(
+        'GET',
+        '/repos/acme/widget/issues?state=all&sort=created&direction=asc&per_page=100&page=1',
+      ),
+      () => ({ status: 200, json: page1 }),
+    )
+    routes.set(
+      routeKey(
+        'GET',
+        '/repos/acme/widget/issues?state=all&sort=created&direction=asc&per_page=100&page=2',
+      ),
+      () => ({ status: 200, json: page2 }),
+    )
+
+    const full = await provider().listIssuesForReconciliation(REMOTE, { maxPages: 3 })
+    expect(full.ok).toBe(true)
+    if (full.ok) {
+      expect(full.value.pagesScanned).toBe(2)
+      expect(full.value.truncated).toBe(false)
+      expect(full.value.issues).toHaveLength(100) // 101 含 1 PR
+      expect(full.value.issues[0]?.createdAt).toBe('2026-10-01T00:00:00.000Z')
+      expect(full.value.issues.at(-1)).toMatchObject({
+        number: 101,
+        state: 'closed',
+        closedAt: '2026-10-04T00:00:00.000Z',
+      })
+    }
+
+    const capped = await provider().listIssuesForReconciliation(REMOTE, { maxPages: 1 })
+    expect(capped.ok).toBe(true)
+    if (capped.ok) {
+      expect(capped.value.pagesScanned).toBe(1)
+      expect(capped.value.truncated).toBe(true)
+    }
+  })
+
+  it('listIssueLifecycleEvents 返回标签增删与关闭重开事件并诚实暴露截断或错误', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/issues/15/events?per_page=100&page=1'), () => ({
+      status: 200,
+      json: [
+        {
+          id: 1,
+          event: 'labeled',
+          label: { name: 'keel' },
+          created_at: '2026-10-02T01:00:00.000Z',
+        },
+        {
+          id: 2,
+          event: 'unlabeled',
+          label: { name: 'keel' },
+          created_at: '2026-10-03T01:00:00.000Z',
+        },
+        { id: 3, event: 'closed', created_at: '2026-10-04T01:00:00.000Z' },
+        { id: 4, event: 'reopened', created_at: '2026-10-05T01:00:00.000Z' },
+      ],
+    }))
+
+    const evs = await provider().listIssueLifecycleEvents(REMOTE, 15)
+    expect(evs.ok).toBe(true)
+    if (evs.ok) {
+      expect(evs.value.truncated).toBe(false)
+      expect(evs.value.pagesScanned).toBe(1)
+      expect(evs.value.events).toHaveLength(4)
+      expect(evs.value.events[0]).toEqual({
+        id: 1,
+        event: 'labeled',
+        labelName: 'keel',
+        createdAt: '2026-10-02T01:00:00.000Z',
+      })
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/issues/16/events?per_page=100&page=1'), () => ({
+      status: 503,
+      json: { message: 'Service Unavailable' },
+    }))
+    const errRes = await provider().listIssueLifecycleEvents(REMOTE, 16)
+    expect(errRes.ok).toBe(false)
+  })
 })

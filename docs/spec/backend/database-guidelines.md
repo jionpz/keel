@@ -12,7 +12,7 @@
 不用 ORM 也不用查询构建器，核心理由是直接用 PostgreSQL 角色授权、行级约束、`pg_advisory_xact_lock`、`FOR UPDATE SKIP LOCKED` 与触发器保障控制/执行隔离。
 
 TS 侧手写行类型，Schema 与权限一致性由 [invariants.test.ts](../../../src/fact/invariants.test.ts) 持续校验：
-从 `information_schema` / `pg_proc` / `pg_constraint` 读取实际定义并执行主动越权负例，确保当前 31 张核心表及 `keel_control` / `keel_execution` 权限边界不漂移。
+从 `information_schema` / `pg_proc` / `pg_constraint` 读取实际定义并执行主动越权负例，确保当前 34 张活跃核心表（含 `managed_service_observation`、`managed_source_issue_ledger` 与 `managed_source_scan_record`）及 `keel_control` / `keel_execution` 权限边界不漂移。
 
 ---
 
@@ -30,7 +30,7 @@ await asRole('keel_control', async (c) => { /* ... */ })
 
 | 角色 | 职责与权限边界 |
 |---|---|
-| `keel_control` | Control Plane 唯一运行写入角色；可按状态机与并发锁序读写 workflow/ticket/decision/action/outbox/check 等核心表，不可修改只增事件/证据日志，不可写 `repo` 表 |
+| `keel_control` | Control Plane 唯一运行写入角色；可按状态机与并发锁序读写 workflow/ticket/decision/action/outbox/check 及来源对账台账 `managed_source_issue_ledger`（受不可变触发器约束）与只增表 `managed_source_scan_record`，不可修改只增事件/证据日志，不可写 `repo` 表 |
 | `keel_execution` | **对全部核心业务表零 INSERT/UPDATE/DELETE 权限**，且不可读取敏感控制/决策表 |
 | `keel_ingress` | 仅保留作数据库不变量负例验证，无现行生产消费入口 |
 
