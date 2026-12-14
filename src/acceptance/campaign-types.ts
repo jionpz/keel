@@ -210,6 +210,16 @@ export interface AcceptanceCampaignReport {
   readonly partial_selection: boolean
   readonly skipped_mandatory_scenarios: readonly CampaignScenarioId[]
   readonly baseline_cohort: FrozenBaselineCohortSummary
+  readonly original_issue_matrix?: {
+    readonly matrix_id: string
+    readonly matrix_digest: string
+    readonly sample_count: number
+    readonly complete_ticket_coverage: boolean
+  }
+  readonly fault_schedule?: {
+    readonly seed_commitment: string
+    readonly event_order: readonly string[]
+  }
   readonly provenance: AcceptanceCampaignProvenance
   readonly safety_bounds: {
     readonly allowed_acceptance_repo: string | null

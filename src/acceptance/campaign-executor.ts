@@ -1507,8 +1507,8 @@ export interface InstalledAcceptanceRemoteClient {
         readonly ok: true
         readonly value: ReadonlyArray<{
           readonly number: number
-          readonly url: string
-          readonly state: 'open' | 'closed'
+          readonly url?: string | undefined
+          readonly state?: string | undefined
         }>
       }
     | { readonly ok: false; readonly error: { readonly detail: string } }
@@ -1701,7 +1701,7 @@ export function createInstalledAcceptanceScenarioExecutor(
           if (linkedPrs.ok) {
             observedDuplicatePrs = Math.max(0, linkedPrs.value.length - 1)
             for (const pr of linkedPrs.value) {
-              refs.push(pr.url)
+              refs.push(pr.url ?? `pr#${pr.number}`)
               if (pr.state === 'open') residuals.push(`pr#${pr.number}`)
             }
             const targetPrNum = ledger.prNumber ?? linkedPrs.value[0]?.number

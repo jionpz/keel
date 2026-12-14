@@ -928,7 +928,11 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
       mapper: (
         specId: (typeof CAMPAIGN_SCENARIO_CATALOG)[number]['id'],
       ) => CohortSampleExecutionOutcome[],
-      extraOpts: { readonly residual?: readonly string[]; readonly scenarios?: readonly string[] | 'all'; readonly preflightOnly?: boolean } = {},
+      extraOpts: {
+        readonly residual?: readonly string[]
+        readonly scenarios?: readonly string[] | 'all'
+        readonly preflightOnly?: boolean
+      } = {},
     ) =>
       runAcceptanceCampaign(
         {
@@ -971,22 +975,31 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
         },
       )
 
+    const mustSample = (id: string) => {
+      const found = FROZEN_BASELINE_COHORT.samples.find((s) => s.sample_id === id)
+      if (!found) throw new Error(`missing sample ${id}`)
+      return found
+    }
+    const base01Sample = mustSample('base-01-happy-path-merge')
+
     // 反例 1：8 个场景全报 PASSED，仅返回 1 个可解样本 (1/6)
     const oneSolvable = await runWithSampleMapper((id) =>
-      id === 'happy_path_merge'
-        ? [makeValidOutcome(FROZEN_BASELINE_COHORT.samples[0])]
-        : [],
+      id === 'happy_path_merge' ? [makeValidOutcome(base01Sample)] : [],
     )
     expect(oneSolvable.overall_status).toBe('FAILED')
-    expect(oneSolvable.cohort_delivery_summary?.solvable_unattended.unattended_on_time_delivered).toBe(1)
-    expect(oneSolvable.cohort_delivery_summary?.contract_validation?.missing_sample_ids).toHaveLength(8)
+    expect(
+      oneSolvable.cohort_delivery_summary?.solvable_unattended.unattended_on_time_delivered,
+    ).toBe(1)
+    expect(
+      oneSolvable.cohort_delivery_summary?.contract_validation?.missing_sample_ids,
+    ).toHaveLength(8)
 
     // 反例 2：8 个场景全报 PASSED，仅返回 1 个未交付可解样本 (0/6)
     const undeliveredSolvable = await runWithSampleMapper((id) =>
       id === 'happy_path_merge'
         ? [
             {
-              ...makeValidOutcome(FROZEN_BASELINE_COHORT.samples[0]),
+              ...makeValidOutcome(base01Sample),
               on_time_delivered: false,
               unattended_on_time_delivered: false,
             },
@@ -1003,13 +1016,15 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
     // 反例 3：8 个场景全报 PASSED，返回 0 个样本 (0/6)
     const zeroSamples = await runWithSampleMapper(() => [])
     expect(zeroSamples.overall_status).toBe('FAILED')
-    expect(zeroSamples.cohort_delivery_summary?.contract_validation?.missing_sample_ids).toHaveLength(9)
+    expect(
+      zeroSamples.cohort_delivery_summary?.contract_validation?.missing_sample_ids,
+    ).toHaveLength(9)
 
     // 反例 4：重复 ID、未知 ID、伪装 execution_mode、空证据、超时、错组、残留资源均阻断 PASSED
     const tampered = await runWithSampleMapper(
       (id) => {
         const matched = FROZEN_BASELINE_COHORT.samples.filter((s) => s.scenario_id === id)
-        if (id === 'happy_path_merge') {
+        if (id === 'happy_path_merge' && matched[0] !== undefined) {
           const base1 = makeValidOutcome(matched[0])
           return [
             base1,
@@ -1017,7 +1032,7 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
             { ...base1, sample_id: 'unknown-extra-sample' }, // unknown
           ]
         }
-        if (id === 'required_checks_recovery') {
+        if (id === 'required_checks_recovery' && matched[0] !== undefined) {
           return [
             {
               ...makeValidOutcome(matched[0]),
