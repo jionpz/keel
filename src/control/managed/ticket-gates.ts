@@ -559,9 +559,7 @@ export async function tryReuseStage(
     ) {
       return ok(false)
     }
-    const provenance = objectRecord(
-      objectRecord(evidence.evidence)?.conflict_resolution_provenance,
-    )
+    const provenance = objectRecord(objectRecord(evidence.evidence)?.conflict_resolution_provenance)
     if (
       (node.workflow_baseline_commit !== undefined &&
         typeof provenance?.workflow_baseline_commit === 'string' &&

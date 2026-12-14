@@ -1717,7 +1717,8 @@ export async function getManagedWorkflowProjection(
             ? (failureClassRaw as RootVerificationFailureClass)
             : undefined
         parsedRoot = {
-          status: rootEvent.type === 'ManagedWorkflowRootVerificationDeferred' ? 'DEFERRED' : 'FAILED',
+          status:
+            rootEvent.type === 'ManagedWorkflowRootVerificationDeferred' ? 'DEFERRED' : 'FAILED',
           graph_version: Number(rootEvent.payload.graphVersion ?? workflow.current_graph_version),
           ledger_revision: oblQuery.ok ? oblQuery.value.ledger_revision : 1,
           completion_target: workflow.completion_target,
@@ -1911,7 +1912,10 @@ export async function retryManagedWorkflow(
           }
           if (budgetCheck.caps.policyRevokedWithoutActive === true) {
             return err(
-              makeError('CONFLICT', 'AUTH_BLOCKED: 委托策略已被所有者撤销且无有效替代版本，无法重试根验证门'),
+              makeError(
+                'CONFLICT',
+                'AUTH_BLOCKED: 委托策略已被所有者撤销且无有效替代版本，无法重试根验证门',
+              ),
             )
           }
           let extendedMaxAttempts: number | null = null

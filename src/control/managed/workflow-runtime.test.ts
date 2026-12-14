@@ -16,19 +16,26 @@ import { runProjectChecks } from '../../execution/project-verification.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
-import type { DelegationPolicyVersion, JstackRoutePlan, TianwenDecision } from '../../generated/managed.js'
+import type {
+  DelegationPolicyVersion,
+  JstackRoutePlan,
+  TianwenDecision,
+} from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { waitForTicketLockWaiter } from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { claimActionOutbox, enqueueActionIntent, issuePermit, retryAction } from './action-store.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import { listCheckEvidence } from './check-store.js'
-import { answerManagedTicketDecision, recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
-import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { tickTianwenSupervisor } from './tianwen-supervisor.js'
+import {
+  answerManagedTicketDecision,
+  recordDelegationPolicy,
+  revokeDelegationPolicy,
+} from './decision-store.js'
 import { computeStagePolicyDigest } from './execution-identity.js'
 import { inspectWork } from './inspect-work.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
@@ -44,6 +51,7 @@ import {
   validateStageObligationVerifications,
 } from './requirement-obligations.js'
 import { syncManagedSpecSupplements } from './spec-supplement-sync.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { elevatedReviewSnapshotFromHandoff } from './ticket-context.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
@@ -6136,7 +6144,13 @@ describe('managed ingress remote mirror baseline', () => {
               await git(input.workspace_path, 'commit', '-m', 'part-1-commit')
               const sha = await head(input.workspace_path)
               branchCommits.set('ticket-1', sha)
-              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+              return {
+                ok: true,
+                value: {
+                  output: success('execute', { commit: sha, worktree_head: sha }) as never,
+                  usage: ZERO_USAGE,
+                },
+              }
             }
             if (input.package.ticket.id === parallelConflictPlan.tickets[1]!.ticket_id) {
               await mkdir(join(input.workspace_path, 'src'), { recursive: true })
@@ -6145,7 +6159,13 @@ describe('managed ingress remote mirror baseline', () => {
               await git(input.workspace_path, 'commit', '-m', 'part-2-commit')
               const sha = await head(input.workspace_path)
               branchCommits.set('ticket-2', sha)
-              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+              return {
+                ok: true,
+                value: {
+                  output: success('execute', { commit: sha, worktree_head: sha }) as never,
+                  usage: ZERO_USAGE,
+                },
+              }
             }
             // delta-repair-r1：确认上下文收到 integration_conflict 事实 JSON 与提示段
             const hasSection = input.context.sections.some((s) => s.id === 'integration_conflict')
@@ -6154,23 +6174,59 @@ describe('managed ingress remote mirror baseline', () => {
               sawIntegrationConflictContext = true
             }
             if (repairMode === 'drop_side') {
-              const sha = await commitFile(input.workspace_path, 'src/shared.txt', 'FROM_P1\nONLY_ONE\n')
-              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+              const sha = await commitFile(
+                input.workspace_path,
+                'src/shared.txt',
+                'FROM_P1\nONLY_ONE\n',
+              )
+              return {
+                ok: true,
+                value: {
+                  output: success('execute', { commit: sha, worktree_head: sha }) as never,
+                  usage: ZERO_USAGE,
+                },
+              }
             }
             if (repairMode === 'merge_ours') {
-              await git(input.workspace_path, 'merge', '--no-edit', '-s', 'ours', 'refs/keel/conflict-inputs/ticket-2')
+              await git(
+                input.workspace_path,
+                'merge',
+                '--no-edit',
+                '-s',
+                'ours',
+                'refs/keel/conflict-inputs/ticket-2',
+              )
               const sha = await head(input.workspace_path)
-              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+              return {
+                ok: true,
+                value: {
+                  output: success('execute', { commit: sha, worktree_head: sha }) as never,
+                  usage: ZERO_USAGE,
+                },
+              }
             }
             // proper：合并两侧并发提交并合并前移基线（若已注入 merge_sync），同时在 src/shared.txt 保留双方需求
             try {
-              await git(input.workspace_path, 'merge', '--no-edit', 'refs/keel/conflict-inputs/ticket-2')
+              await git(
+                input.workspace_path,
+                'merge',
+                '--no-edit',
+                'refs/keel/conflict-inputs/ticket-2',
+              )
             } catch {
               // 解决内容冲突：保留 FROM_P1 与 FROM_P2
             }
             if (driftedBase !== null) {
-              await git(input.workspace_path, 'fetch', '--no-tags', seeded.repo, driftedBase).catch(() => undefined)
-              const baseMerged = await git(input.workspace_path, 'merge-base', '--is-ancestor', driftedBase, 'HEAD')
+              await git(input.workspace_path, 'fetch', '--no-tags', seeded.repo, driftedBase).catch(
+                () => undefined,
+              )
+              const baseMerged = await git(
+                input.workspace_path,
+                'merge-base',
+                '--is-ancestor',
+                driftedBase,
+                'HEAD',
+              )
                 .then(() => true)
                 .catch(() => false)
               if (!baseMerged) {
@@ -6181,10 +6237,22 @@ describe('managed ingress remote mirror baseline', () => {
             await writeFile(join(input.workspace_path, 'src', 'shared.txt'), 'FROM_P1\nFROM_P2\n')
             await git(input.workspace_path, 'add', 'src/shared.txt')
             if ((await git(input.workspace_path, 'status', '--porcelain')).trim() !== '') {
-              await git(input.workspace_path, 'commit', '--no-edit', '-m', 'fix(integration): merge both sides cleanly')
+              await git(
+                input.workspace_path,
+                'commit',
+                '--no-edit',
+                '-m',
+                'fix(integration): merge both sides cleanly',
+              )
             }
             const sha = await head(input.workspace_path)
-            return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+            return {
+              ok: true,
+              value: {
+                output: success('execute', { commit: sha, worktree_head: sha }) as never,
+                usage: ZERO_USAGE,
+              },
+            }
           }
           const current = await head(input.workspace_path)
           if (input.stage === 'verify') {
@@ -6219,9 +6287,17 @@ describe('managed ingress remote mirror baseline', () => {
             }
           }
           if (input.stage === 'review') {
-            if (injectDriftOnDeltaReview && driftedBase === null && input.package.ticket.id.includes('DELTA')) {
+            if (
+              injectDriftOnDeltaReview &&
+              driftedBase === null &&
+              input.package.ticket.id.includes('DELTA')
+            ) {
               injectDriftOnDeltaReview = false
-              driftedBase = await commitFile(seeded.repo, 'src/upstream_546.txt', 'upstream main advance\n')
+              driftedBase = await commitFile(
+                seeded.repo,
+                'src/upstream_546.txt',
+                'upstream main advance\n',
+              )
               const deltaRow = (
                 await asRole('keel_control', (c) =>
                   c.query<{ id: string }>(
@@ -6271,7 +6347,12 @@ describe('managed ingress remote mirror baseline', () => {
                 land: {
                   branch,
                   commit: current,
-                  action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: '546', pr_body: '546' },
+                  action_intent: {
+                    kind: 'push_and_pr',
+                    remote: 'origin',
+                    pr_title: '546',
+                    pr_body: '546',
+                  },
                 },
               }) as never,
               usage: ZERO_USAGE,
@@ -6302,7 +6383,9 @@ describe('managed ingress remote mirror baseline', () => {
     if (!projMat.ok) throw new Error(projMat.error.detail)
     const deltaNode = projMat.value.nodes.find((n) => n.node_key === 'delta-repair-r1')!
     expect(deltaNode.ticket_task_id).toBeTruthy()
-    expect(projMat.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-'))).toHaveLength(1)
+    expect(projMat.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-'))).toHaveLength(
+      1,
+    )
     const deltaTask = await asRole('keel_control', (c) =>
       c.query<{ id: string; handoff: unknown; worktree_path: string }>(
         'SELECT id, handoff, worktree_path FROM managed_ticket_task WHERE id=$1',
@@ -6317,10 +6400,22 @@ describe('managed ingress remote mirror baseline', () => {
       `ticket-2:${p2Sha}`,
     ])
     expect(
-      (await git(deltaTask.rows[0]!.worktree_path, 'rev-parse', 'refs/keel/conflict-inputs/ticket-1')).trim(),
+      (
+        await git(
+          deltaTask.rows[0]!.worktree_path,
+          'rev-parse',
+          'refs/keel/conflict-inputs/ticket-1',
+        )
+      ).trim(),
     ).toBe(p1Sha)
     expect(
-      (await git(deltaTask.rows[0]!.worktree_path, 'rev-parse', 'refs/keel/conflict-inputs/ticket-2')).trim(),
+      (
+        await git(
+          deltaTask.rows[0]!.worktree_path,
+          'rev-parse',
+          'refs/keel/conflict-inputs/ticket-2',
+        )
+      ).trim(),
     ).toBe(p2Sha)
     // 再次物化同一工作流无新节点产生（持锁重入或二次物化均幂等）
     const rematToken = randomUUID()
@@ -6339,7 +6434,9 @@ describe('managed ingress remote mirror baseline', () => {
         attempt: 1,
       },
       JSON.parse(
-        JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready', capabilityMode: 'needs-only' })),
+        JSON.stringify(
+          fixtureRoutePackage({ completionTarget: 'branch_ready', capabilityMode: 'needs-only' }),
+        ),
       ),
     )
     expect(remat).toEqual({ ok: true, value: null })
@@ -6373,7 +6470,11 @@ describe('managed ingress remote mirror baseline', () => {
     repairMode = 'merge_ours'
     await tickManagedTicket(makeConflictWorker(), deltaNode.ticket_task_id!)
     const verifyOursStages = await asRole('keel_control', (c) =>
-      c.query<{ status: string; error: string | null; evidence: { project_verification?: { local?: { id: string; exit_code: number }[] } } | null }>(
+      c.query<{
+        status: string
+        error: string | null
+        evidence: { project_verification?: { local?: { id: string; exit_code: number }[] } } | null
+      }>(
         `SELECT status, error, evidence FROM managed_ticket_stage
          WHERE task_id=$1 AND stage='verify' ORDER BY attempt DESC, started_at DESC LIMIT 1`,
         [deltaNode.ticket_task_id],
@@ -6431,7 +6532,9 @@ describe('managed ingress remote mirror baseline', () => {
     expect(converged.at(-1)?.status).toBe('DONE')
     expect(endProj.value.nodes.find((n) => n.node_key === 'ticket-1')?.status).toBe('ARCHIVED')
     expect(endProj.value.nodes.find((n) => n.node_key === 'ticket-2')?.status).toBe('ARCHIVED')
-    expect(endProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')?.status).toBe('ARCHIVED')
+    expect(endProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')?.status).toBe(
+      'ARCHIVED',
+    )
 
     const passedEventRow = (
       await asRole('keel_control', (c) =>
@@ -6451,23 +6554,27 @@ describe('managed ingress remote mirror baseline', () => {
     }
     expect(report.baseline_commit).toBe(endProj.value.workflow.baseline_commit)
     const reviewStageEv = await asRole('keel_control', (c) =>
-      c.query<{ evidence: { conflict_resolution_provenance?: { synced_base_commit?: string } } | null }>(
+      c.query<{
+        evidence: { conflict_resolution_provenance?: { synced_base_commit?: string } } | null
+      }>(
         `SELECT evidence FROM managed_ticket_stage
          WHERE task_id=$1 AND stage='review' AND status='SUCCEEDED'
          ORDER BY attempt DESC LIMIT 1`,
         [deltaNode.ticket_task_id],
       ),
     )
-    expect(reviewStageEv.rows[0]?.evidence?.conflict_resolution_provenance?.synced_base_commit).toBe(
-      driftedBase!,
-    )
+    expect(
+      reviewStageEv.rows[0]?.evidence?.conflict_resolution_provenance?.synced_base_commit,
+    ).toBe(driftedBase!)
     expect(report.input_commits).toEqual(
       expect.arrayContaining([
         { node_key: 'ticket-1', commit_sha: p1Sha },
         { node_key: 'ticket-2', commit_sha: p2Sha },
       ]),
     )
-    const finalWorktree = endProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')?.worktree_path
+    const finalWorktree = endProj.value.nodes.find(
+      (n) => n.node_key === 'delta-repair-r1',
+    )?.worktree_path
     expect(finalWorktree).toBeTruthy()
     expect(await head(finalWorktree!)).toBe(report.integrated_commit)
   })
@@ -6537,7 +6644,11 @@ describe('managed ingress remote mirror baseline', () => {
       }
       const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
       return success('land', {
-        land: { branch, commit: current, action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: 'x', pr_body: 'x' } },
+        land: {
+          branch,
+          commit: current,
+          action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: 'x', pr_body: 'x' },
+        },
       })
     })
     // 运行到 delta-repair-r1 物化前停下或物化后测试取消 & 越界
@@ -6793,7 +6904,9 @@ describe('managed ingress remote mirror baseline', () => {
     })
 
     // 策略未恢复前禁止显式 retry
-    expect(await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff })).toMatchObject({
+    expect(
+      await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff }),
+    ).toMatchObject({
       ok: false,
       error: { kind: 'CONFLICT' },
     })
@@ -6810,7 +6923,9 @@ describe('managed ingress remote mirror baseline', () => {
     }
     expect(await recordDelegationPolicy(replacementPolicy)).toMatchObject({ ok: true })
     allowAuthRetryPass = true
-    expect(await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff })).toMatchObject({
+    expect(
+      await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff }),
+    ).toMatchObject({
       ok: true,
       value: { workflowId: seededRevoked.workflowId, status: 'READY', retriedNodes: [] },
     })
@@ -6889,9 +7004,7 @@ describe('managed ingress remote mirror baseline', () => {
       externalIssue: 'acme/widget#5475',
     })
     await asOwner((c) =>
-      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
-        seededNoProg.repoId,
-      ]),
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seededNoProg.repoId]),
     )
     const haPolB = await publishHighAutonomyPolicy({
       projectId: seededNoProg.repoId,
@@ -6944,7 +7057,9 @@ describe('managed ingress remote mirror baseline', () => {
       responsibility: 'tianwen_supervisor',
     })
 
-    const decideGuided: NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']> = async () => ({
+    const decideGuided: NonNullable<
+      Parameters<typeof tickTianwenSupervisor>[0]['decide']
+    > = async () => ({
       ok: true,
       value: {
         usage: ZERO_USAGE,
@@ -6952,7 +7067,9 @@ describe('managed ingress remote mirror baseline', () => {
           recommendation: 'approve',
           operator_summary: '改用天问指导策略重新生成 delta repair 修复根本缺陷',
           rationale: '连续两次同一报错无新进展，切换 guided_repair 明确修复目标',
-          basis_refs: [{ kind: 'delegation_policy', id: haPolB.value.id, version: haPolB.value.version }],
+          basis_refs: [
+            { kind: 'delegation_policy', id: haPolB.value.id, version: haPolB.value.version },
+          ],
           assumptions: ['在限定 scope 内执行最小指导修复'],
           alternatives: ['直接失败退出'],
           unresolved_conflicts: [],
@@ -7020,7 +7137,9 @@ describe('managed ingress remote mirror baseline', () => {
     await tickUntil(seededUnrecoverable.workflowId, unrecWorker, (r) => r.status === 'PAUSED', 25, {
       now,
     })
-    const decideReject: NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']> = async () => ({
+    const decideReject: NonNullable<
+      Parameters<typeof tickTianwenSupervisor>[0]['decide']
+    > = async () => ({
       ok: true,
       value: {
         usage: ZERO_USAGE,
@@ -7028,7 +7147,9 @@ describe('managed ingress remote mirror baseline', () => {
           recommendation: 'reject',
           operator_summary: '确认底层依赖契约不可解，干净终止',
           rationale: '无可行修复路径，终止避免空转消耗预算',
-          basis_refs: [{ kind: 'delegation_policy', id: haPolC.value.id, version: haPolC.value.version }],
+          basis_refs: [
+            { kind: 'delegation_policy', id: haPolC.value.id, version: haPolC.value.version },
+          ],
           assumptions: ['外部契约无法由本仓单方面满足'],
           alternatives: ['升级人工确认'],
           unresolved_conflicts: [],
@@ -7166,9 +7287,10 @@ describe('managed ingress remote mirror baseline', () => {
       value: { workflowId: seededPr.workflowId, status: 'PAUSED', action: 'root_verify_backoff' },
     })
     await asOwner((c) =>
-      c.query(`UPDATE managed_workflow SET status='PAUSED', lease_token=NULL, lease_until=NULL, last_error='MANUALLY_PAUSED: operator hold' WHERE id=$1`, [
-        seededPr.workflowId,
-      ]),
+      c.query(
+        `UPDATE managed_workflow SET status='PAUSED', lease_token=NULL, lease_until=NULL, last_error='MANUALLY_PAUSED: operator hold' WHERE id=$1`,
+        [seededPr.workflowId],
+      ),
     )
     // 护栏 1：手动暂停禁止 retry
     expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
@@ -7178,9 +7300,10 @@ describe('managed ingress remote mirror baseline', () => {
 
     // 护栏 2：TEST_WEAKENING_DETECTED 等安全拦截禁止 retry
     await asOwner((c) =>
-      c.query(`UPDATE managed_workflow SET last_error='TEST_WEAKENING_DETECTED: assertions removed' WHERE id=$1`, [
-        seededPr.workflowId,
-      ]),
+      c.query(
+        `UPDATE managed_workflow SET last_error='TEST_WEAKENING_DETECTED: assertions removed' WHERE id=$1`,
+        [seededPr.workflowId],
+      ),
     )
     expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
       ok: false,
@@ -7221,9 +7344,10 @@ describe('managed ingress remote mirror baseline', () => {
     }
     expect(await recordDelegationPolicy(budgetCapPolicy)).toMatchObject({ ok: true })
     await asOwner((c) =>
-      c.query(`UPDATE managed_workflow SET last_error='ROOT_DELTA_REPAIR_LIMIT: capped' WHERE id=$1`, [
-        seededPr.workflowId,
-      ]),
+      c.query(
+        `UPDATE managed_workflow SET last_error='ROOT_DELTA_REPAIR_LIMIT: capped' WHERE id=$1`,
+        [seededPr.workflowId],
+      ),
     )
     expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
       ok: false,

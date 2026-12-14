@@ -395,12 +395,21 @@ async function ensureWorktree(
         }
       }
       if (
-        !existing.value.clean ||
-        existing.value.head !== baseCommit ||
-        existing.value.branch !== branch
-      )
-        return err(makeError('CONFLICT', '既有 ticket worktree 与图基线不一致'))
-      return ok({ path: existing.value.path, branch, baseCommit })
+        allowConflictRepair !== undefined &&
+        node.ticket_task_id === null &&
+        existing.value.branch === branch &&
+        (!existing.value.clean || existing.value.head !== baseCommit)
+      ) {
+        await rm(path, { recursive: true, force: true })
+      } else {
+        if (
+          !existing.value.clean ||
+          existing.value.head !== baseCommit ||
+          existing.value.branch !== branch
+        )
+          return err(makeError('CONFLICT', '既有 ticket worktree 与图基线不一致'))
+        return ok({ path: existing.value.path, branch, baseCommit })
+      }
     }
   } catch {
     // 不存在：继续创建。
@@ -504,12 +513,12 @@ export async function materializeOneNode(
       const isConflictRepairDelta =
         deltaConflictEvent.rows[0]?.failure_code === 'INTEGRATION_MERGE_CONFLICT'
       const repoProtectedPaths = isConflictRepairDelta
-        ? (
+        ? ((
             await c.query<{ protected_paths: readonly string[] | null }>(
               'SELECT protected_paths FROM repo WHERE id=$1',
               [claim.workflow.repo_id],
             )
-          ).rows[0]?.protected_paths ?? null
+          ).rows[0]?.protected_paths ?? null)
         : null
       const worktree = await ensureWorktree(
         base.value.sourcePath,
@@ -1107,7 +1116,9 @@ async function archiveNode(
         archive_gate: gateDigest,
       })
       const ticketHandoffObj =
-        typeof ticket.handoff === 'object' && ticket.handoff !== null && !Array.isArray(ticket.handoff)
+        typeof ticket.handoff === 'object' &&
+        ticket.handoff !== null &&
+        !Array.isArray(ticket.handoff)
           ? (ticket.handoff as Record<string, unknown>)
           : null
       const integrationConflictObj =
@@ -1115,7 +1126,10 @@ async function archiveNode(
         ticketHandoffObj.integration_conflict !== null &&
         !Array.isArray(ticketHandoffObj.integration_conflict)
           ? (ticketHandoffObj.integration_conflict as {
-              readonly inputs?: readonly { readonly node_key?: string; readonly commit_sha?: string }[]
+              readonly inputs?: readonly {
+                readonly node_key?: string
+                readonly commit_sha?: string
+              }[]
             })
           : null
       const archivedConflictInputs = Array.isArray(integrationConflictObj?.inputs)
