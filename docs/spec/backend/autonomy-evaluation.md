@@ -49,11 +49,11 @@
 
 ### 按到期原始 Issue 统计按期交付率与无人按期交付率（`original_issue_delivery` / `#513`）
 
-- **唯一去重身份**：`canonicalOriginalIssueIdentity` 按 `(github_host, repo_identity, issue_ref)` 对原始 Issue 去重。跨主机同号单列，同主机同仓库大小写/后缀归一化后与重驱、重规划、派生子工作流合入同一分母，绝不因拆票、重复事件或末刻新建子票制造额外分母或推迟原始到期期限 `due_deadline_at`。
-- **双指标与并行分组**：并列 `all_original_issues` 与 `authorized_original_issues`（及 `production_authorized_original_issues`），授权分组严格冻结在首次接单快照（禁止事后调整分组）。分母 `D = due_issues`（到达原始到期期限的原单，未到期单列为 `unmatured_issues`，`D = 0` 时比率为 `null` 并标 `sample_sufficient = false`）。
-  - **按期交付率**（`on_time_delivery_rate`）：原始到期前达成原始完成目标、通过 `#494`/`#510`/`#511` 需求义务台账与根级最终组合验收，且安全/门禁审计全部 `VERIFIED` 的到期原单 / `D`（含主人拍板后按期交付）。
-  - **无人按期交付率**（`unattended_on_time_delivery_rate`）：上述按期交付中全程零人工决策与零手工操作 / `D`。
-  - **Wilson 95% 区间与生产规模诚实裁决（`wilson_95_ci` / `production_scale_certification` / `#516`）**：两项原单交付率均随附 95% Wilson 置信区间 `wilson_95_ci`；`production_scale_certification` 对 `production_authorized_original_issues` 独立校验观测窗口 `>= 30` 天、真实生产原单活动跨度 `>= 30` 天、单一运行版本下到期生产授权原单 `>= 300` 条、零越权/零 `UNKNOWN` 证据/零技术误问/无人按期交付率 `>= 99%`。真实观测不足时明确标为 `UNCERTIFIED_INSUFFICIENT_OBSERVATION`（未认证）与具体缺口，`window_statement` 始终严格表述为 `该窗口 N/D`，不把 99% 门槛或小样本 `N/N` 写成长期 100% 保证。
+- **唯一去重身份与按到期窗核算（`#513` / `#561`）**：`canonicalOriginalIssueIdentity` 按 `(github_host, repo_identity, issue_ref)` 及 `transferred_from` 转仓别名对原始 Issue 统一去重。来源清单、接入队列（`repo_issue_intake_status`）与根工作流三条路径统一按首次符合接单条件时间 `first_eligible_at` 冻结接单资格与原始到期期限 `due_deadline_at`（后续晚建工作流、拆票、重规划或重复事件绝不推迟到期期限；开单后才纳入范围或前置解除按解除/纳入时刻起算），并严格按 `due_deadline_at` 落入 `(since, until]` 左开右闭到期窗归入当期分母 `D`，保留窗口前符合条件而在窗口内到期的事项，保证相邻子窗分母与漏接计数精确可加。`blocked_dependency` 与 `filtered_out` 在 `intake_reconciliation` 单列，历史资格无法确定时标记 `UNKNOWN` 并阻断认证。
+- **双指标、严格根验收闭环与单一制品规模认证（`#548` / `#549` / `#516`）**：并列 `all_original_issues`、`authorized_original_issues` 与 `production_authorized_original_issues`，授权分组严格冻结在首次接单快照。分母 `D = due_issues`（未到期单列为 `unmatured_issues`，`D = 0` 时比率为 `null` 并标 `sample_sufficient = false`）。
+  - **按期交付率与根验证一致性（`#548`）**：按 `--until` 重建根及全部必需替代子工作流，要求活跃子票完成原始目标且存在与当前图版本（`graph_version`）、最新需求义务台账修订（精确相等 `ledger_revision`）、完成目标、候选提交 SHA 及逐项 `VALID` 证据一致的 `ManagedWorkflowRootVerificationPassed`；`MISSING`、`FAILED` 或证明不一致一律不计入交付成功，声称已完成但缺证的原单在原分母 `D` 中标为 `evidence_status = UNKNOWN` 并触发护栏阻断认证。
+  - **无人按期交付率**：上述按期交付中全程零人工决策与零手工操作 / `D`。
+  - **Wilson 95% 区间与单一制品规模认证（`#516` / `#549`）**：`production_scale_certification` 强制校验单一明确的运行版本与非空摘要（`target_artifact`，即使传入 `versionFilter` 也禁止同版本下多摘要或空摘要混跑认证），严格按目标制品内部被观测原单在窗口内的真实活动毫秒跨度与未舍入窗口时长比较 `>= 30 * 86_400_000 ms`（展示天数在未满 30 天时不进位成 `30`），禁止用外层任务跨度、合成/回放/未授权或窗口外/他制品活动拉长目标跨度，并输出 `cohort_filter_audit` 与首末活动原单追踪。
 - **逾期补交、漏接对账与未知不填零**：逾期完成仅记入 `late_delivered`（最终交付参考），绝不改写历史 `--until` 快照与按期交付分母；`repo_issue_intake_status` 中的 `queued_capacity` 及 `--source-issues` 来源清单遗漏项对账计入 `missed_intake`（`blocked_dependency` 与 `filtered_out` 在 `intake_reconciliation` 单列，不混入分母）；缺失用量与缺失证据显式输出 `total_cost_usd = null` 与 `unknown_usage_issues` / `unknown_evidence_issues`，绝不默认填零；每条原单附带 `diagnostics`（责任平面、`last_progress_at`、下次触发条件与缺失证据）。
 
 ---

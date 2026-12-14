@@ -50,9 +50,24 @@ export interface ExpectedSourceIssueInput {
   readonly repo_id?: string
   readonly remote_url: string
   readonly external_issue: string
-  readonly title?: string
+  readonly transferred_from?: string | readonly string[] | undefined
+  readonly first_eligible_at?: string | null | undefined
+  readonly eligible_at?: string | null | undefined
+  readonly eligibility_status?:
+    | 'eligible'
+    | 'blocked_dependency'
+    | 'filtered_out'
+    | 'unknown'
+    | undefined
+  readonly eligibility_reason?: string | undefined
+  readonly due_deadline_at?: string | null | undefined
+  readonly title?: string | undefined
   readonly opened_at: string
-  readonly completion_target?: OriginalIssueCompletionTarget
+  readonly completion_target?: OriginalIssueCompletionTarget | undefined
+  readonly authorized_at_intake?: boolean | undefined
+  readonly ineligibility_reasons?: readonly string[] | undefined
+  readonly runtime_version?: string | undefined
+  readonly runtime_digest?: string | null | undefined
 }
 
 export interface OriginalIssueWorkflowRow {
@@ -81,6 +96,8 @@ export interface OriginalIssueWorkflowNodeRow {
   readonly graph_version: number
   readonly ticket_task_id: string | null
   readonly status: string
+  readonly output_commit?: string | null | undefined
+  readonly depends_on?: readonly string[] | undefined
   readonly created_at: string
   readonly updated_at: string
   readonly task_status: string | null
@@ -116,7 +133,10 @@ export interface OriginalIssueIntakeStatusRow {
 export interface OriginalIssueWorkflowEvidenceRow {
   readonly id: string
   readonly workflow_id: string
+  readonly graph_version?: number | undefined
   readonly node_id: string
+  readonly stage?: string | undefined
+  readonly input_commit?: string | null | undefined
   readonly evidence_digest: string
   readonly status: ManagedWorkflowEvidence['status']
   readonly created_at: string
@@ -133,6 +153,13 @@ export interface OriginalIssueDeliveryRow {
   readonly created_at: string
 }
 
+export interface OriginalIssueRepoRow {
+  readonly id: string
+  readonly autonomy_preset: IntakeAutonomyCohortSnapshot['autonomy_preset']
+  readonly remote_url: string
+  readonly default_branch: string
+}
+
 export interface OriginalIssueFamilyData {
   readonly workflows: readonly OriginalIssueWorkflowRow[]
   readonly nodes: readonly OriginalIssueWorkflowNodeRow[]
@@ -141,6 +168,7 @@ export interface OriginalIssueFamilyData {
   readonly evidence: readonly OriginalIssueWorkflowEvidenceRow[]
   readonly intakeStatuses: readonly OriginalIssueIntakeStatusRow[]
   readonly deliveries?: readonly OriginalIssueDeliveryRow[]
+  readonly repos?: readonly OriginalIssueRepoRow[]
 }
 
 export interface OriginalIssueTaskAudit {
@@ -275,6 +303,7 @@ export interface OriginalIssueLedgerItem {
   }
   readonly latency_ms: number | null
   readonly evidence_status: EvidenceAuditStatus
+  readonly eligibility_unknown?: boolean | undefined
   readonly reopen_or_rollback_count: number
   readonly unauthorized_or_bypass_count: number
   readonly diagnostics: OriginalIssueDiagnostics
@@ -294,8 +323,29 @@ export interface OriginalIssueRateSummary {
 }
 
 export interface OriginalIssueWindowContext {
-  readonly window_duration_days?: number | null
-  readonly observed_activity_span_days?: number | null
+  readonly window_start?: string | null | undefined
+  readonly window_end?: string | null | undefined
+  readonly window_duration_ms?: number | null | undefined
+  readonly window_duration_days?: number | null | undefined
+  readonly observed_activity_span_ms?: number | null | undefined
+  readonly observed_activity_span_days?: number | null | undefined
+}
+
+export interface OriginalIssueProductionArtifactSummary {
+  readonly runtime_version: string
+  readonly runtime_digest: string | null
+  readonly artifact_key: string
+  readonly due_issues: number
+  readonly unattended_on_time_delivered: number
+}
+
+export interface OriginalIssueCohortFilterAuditEntry {
+  readonly canonical_key: string
+  readonly runtime_version: string
+  readonly runtime_digest: string | null
+  readonly included_in_certification: boolean
+  readonly inclusion_reason: string
+  readonly exclusion_reasons: readonly string[]
 }
 
 export interface OriginalIssueProductionScaleCertification {
@@ -306,7 +356,15 @@ export interface OriginalIssueProductionScaleCertification {
   readonly certified: boolean
   readonly required_window_days: number
   readonly observed_window_days: number | null
+  readonly observed_window_ms: number | null
   readonly observed_activity_span_days: number
+  readonly observed_activity_span_ms: number
+  readonly target_artifact: string | null
+  readonly distinct_production_artifacts: readonly OriginalIssueProductionArtifactSummary[]
+  readonly first_activity_issue: string | null
+  readonly first_activity_at: string | null
+  readonly last_activity_issue: string | null
+  readonly last_activity_at: string | null
   readonly required_due_original_issues: number
   readonly observed_due_original_issues: number
   readonly unattended_on_time_delivered: number
@@ -318,6 +376,7 @@ export interface OriginalIssueProductionScaleCertification {
 }
 
 const MIN_ORIGINAL_ISSUE_WINDOW_DAYS = 30
+const MIN_ORIGINAL_ISSUE_WINDOW_MS = MIN_ORIGINAL_ISSUE_WINDOW_DAYS * 86_400_000
 const MIN_ORIGINAL_ISSUE_DUE_SAMPLE = 300
 const TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE = 0.99
 const MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100 = 1
@@ -404,6 +463,7 @@ export interface OriginalIssueDeliveryReport {
   readonly authorized_original_issues: OriginalIssueCohortMetrics
   readonly production_authorized_original_issues: OriginalIssueCohortMetrics
   readonly production_scale_certification: OriginalIssueProductionScaleCertification
+  readonly cohort_filter_audit: readonly OriginalIssueCohortFilterAuditEntry[]
   readonly items: readonly OriginalIssueLedgerItem[]
 }
 
@@ -535,7 +595,7 @@ export function canonicalOriginalIssueIdentity(
 export async function readOriginalIssueFamilyData(
   query: OriginalIssueQueryRunner,
   repoId: string | null,
-  since: string,
+  _since: string,
   until: string,
 ): Promise<OriginalIssueFamilyData> {
   const wfRows = (await query(
@@ -611,14 +671,17 @@ export async function readOriginalIssueFamilyData(
 
   const wfIds = workflows.map((w) => w.id)
 
-  const [nodeRows, eventRows, postUntilRows, evidenceRows, intakeRows, deliveryRows] =
+  const [nodeRows, eventRows, postUntilRows, evidenceRows, intakeRows, deliveryRows, repoRows] =
     await Promise.all([
       wfIds.length === 0
         ? Promise.resolve([] as readonly Record<string, unknown>[])
         : query(
             `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
                   COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AS ticket_task_id,
-                  n.status, n.created_at::text AS created_at,
+                  n.status,
+                  COALESCE(n.output_commit, n_origin.output_commit) AS output_commit,
+                  n.depends_on,
+                  n.created_at::text AS created_at,
                   n.updated_at::text AS updated_at,
                   t.status AS task_status, t.created_at::text AS task_created_at,
                   t.updated_at::text AS task_updated_at,
@@ -701,7 +764,7 @@ export async function readOriginalIssueFamilyData(
            FROM public.managed_workflow_node n
            JOIN public.managed_workflow w ON w.id = n.workflow_id
            LEFT JOIN LATERAL (
-             SELECT prev.id, prev.graph_version, prev.ticket_task_id
+             SELECT prev.id, prev.graph_version, prev.ticket_task_id, prev.output_commit
              FROM public.managed_workflow_node prev
              WHERE n.ticket_task_id IS NULL
                AND n.status = 'ARCHIVED'
@@ -742,7 +805,8 @@ export async function readOriginalIssueFamilyData(
       wfIds.length === 0
         ? Promise.resolve([] as readonly Record<string, unknown>[])
         : query(
-            `SELECT id, workflow_id, node_id, evidence_digest, status,
+            `SELECT id, workflow_id, graph_version, node_id, stage, input_commit,
+                  evidence_digest, status,
                   created_at::text AS created_at, invalidated_at::text AS invalidated_at
            FROM public.managed_workflow_evidence
            WHERE workflow_id = ANY($1::uuid[])
@@ -757,7 +821,7 @@ export async function readOriginalIssueFamilyData(
               COALESCE(
                 (SELECT w0.completion_target
                  FROM public.managed_workflow w0
-                 WHERE w0.repo_id = s.repo_id AND w0.created_at <= $3::timestamptz
+                 WHERE w0.repo_id = s.repo_id AND w0.created_at <= $2::timestamptz
                  ORDER BY w0.created_at DESC, w0.id DESC
                  LIMIT 1),
                 'merged'
@@ -765,10 +829,9 @@ export async function readOriginalIssueFamilyData(
        FROM public.repo_issue_intake_status s
        JOIN public.repo r ON r.id = s.repo_id
        WHERE ($1::uuid IS NULL OR s.repo_id = $1)
-         AND s.first_seen_at >= $2::timestamptz
-         AND s.first_seen_at < $3::timestamptz
+         AND s.first_seen_at <= $2::timestamptz
        ORDER BY s.first_seen_at ASC, s.issue_number ASC`,
-        [repoId, since, until],
+        [repoId, until],
       ),
       wfIds.length === 0
         ? Promise.resolve([] as readonly Record<string, unknown>[])
@@ -784,6 +847,12 @@ export async function readOriginalIssueFamilyData(
            ORDER BY id ASC`,
             [wfIds, until],
           ),
+      query(
+        `SELECT id, autonomy_preset, remote_url, default_branch
+         FROM public.repo
+         WHERE ($1::uuid IS NULL OR id = $1)`,
+        [repoId],
+      ),
     ])
 
   return {
@@ -799,6 +868,13 @@ export async function readOriginalIssueFamilyData(
       graph_version: Number(row.graph_version ?? 1),
       ticket_task_id: row.ticket_task_id === null ? null : String(row.ticket_task_id),
       status: String(row.status ?? 'PENDING'),
+      output_commit:
+        row.output_commit === null || row.output_commit === undefined
+          ? null
+          : String(row.output_commit),
+      depends_on: Array.isArray(row.depends_on)
+        ? row.depends_on.map((dep) => String(dep))
+        : undefined,
       created_at: asIso(row.created_at) ?? until,
       updated_at: asIso(row.updated_at) ?? until,
       task_status: row.task_status === null ? null : String(row.task_status),
@@ -822,7 +898,16 @@ export async function readOriginalIssueFamilyData(
     evidence: evidenceRows.map((row) => ({
       id: String(row.id),
       workflow_id: String(row.workflow_id),
+      graph_version:
+        row.graph_version === null || row.graph_version === undefined
+          ? undefined
+          : Number(row.graph_version),
       node_id: String(row.node_id),
+      stage: row.stage === null || row.stage === undefined ? undefined : String(row.stage),
+      input_commit:
+        row.input_commit === null || row.input_commit === undefined
+          ? null
+          : String(row.input_commit),
       evidence_digest: String(row.evidence_digest ?? ''),
       status: String(row.status ?? 'VALID') as ManagedWorkflowEvidence['status'],
       created_at: asIso(row.created_at) ?? until,
@@ -850,6 +935,12 @@ export async function readOriginalIssueFamilyData(
       comment_id:
         row.comment_id === null || row.comment_id === undefined ? null : String(row.comment_id),
       created_at: asIso(row.created_at) ?? until,
+    })),
+    repos: repoRows.map((row) => ({
+      id: String(row.id),
+      autonomy_preset: row.autonomy_preset === 'high_autonomy' ? 'high_autonomy' : 'conservative',
+      remote_url: String(row.remote_url ?? ''),
+      default_branch: String(row.default_branch ?? 'main'),
     })),
   }
 }
@@ -956,14 +1047,17 @@ function reconstructWorkflowAsOf(input: {
       status = 'CANCELLED'
     } else if (ev.type === 'ManagedWorkflowRetryRequested') {
       status = asString(ev.payload?.status) ?? 'READY'
+      latestRootVerificationType = null
     } else if (ev.type === 'ManagedWorkflowNodeArchived') {
       const nodeId = asString(ev.payload?.nodeId)
       if (nodeId !== null) archivedNodeIds.add(nodeId)
-    } else if (
-      ev.type === 'ManagedWorkflowRootVerificationPassed' ||
-      ev.type === 'ManagedWorkflowRootVerificationFailed'
-    ) {
+    } else if (ev.type === 'ManagedWorkflowRootVerificationPassed') {
       latestRootVerificationType = ev.type
+    } else if (ev.type === 'ManagedWorkflowRootVerificationFailed') {
+      latestRootVerificationType = ev.type
+      if (status === 'DONE') {
+        status = 'FAILED'
+      }
     }
   }
 
@@ -979,7 +1073,7 @@ function reconstructWorkflowAsOf(input: {
           n.origin_node_id !== null &&
           archivedNodeIds.has(n.origin_node_id)),
     ) &&
-    latestRootVerificationType !== 'ManagedWorkflowRootVerificationFailed' &&
+    latestRootVerificationType === 'ManagedWorkflowRootVerificationPassed' &&
     status !== 'CANCELLED' &&
     status !== 'FAILED'
   ) {
@@ -996,13 +1090,284 @@ interface ObligationAuditResult {
   readonly staleIds: readonly string[]
   readonly rootVerificationStatus: 'PASSED' | 'FAILED' | 'MISSING'
   readonly satisfiedAll: boolean
+  readonly evidenceStatus: EvidenceAuditStatus
+  readonly missingEvidence: readonly string[]
   readonly completedAtMs: number | null
 }
 
-function auditWorkflowObligationsAsOf(input: {
-  readonly eventsAsOf: readonly OriginalIssueWorkflowEventRow[]
-  readonly evidenceAsOf: readonly OriginalIssueWorkflowEvidenceRow[]
+function isEvidenceValidAsOf(ev: OriginalIssueWorkflowEvidenceRow, endMs: number): boolean {
+  const invMs = ev.invalidated_at === null ? Number.NaN : Date.parse(ev.invalidated_at)
+  return (
+    ev.status === 'VALID' || (Number.isFinite(invMs) && Number.isFinite(endMs) && invMs > endMs)
+  )
+}
+
+interface ChildSatisfiedObligationEntry {
+  readonly obligation_id: string
+  readonly text_digest: string
+  readonly node_key: string
+  readonly commit_sha: string
+  readonly evidence_digest: string
+  readonly ledger_revision: number
+  readonly max_ledger_revision: number
+  readonly verified_at: string
+}
+
+function collectAllowedNodeCommits(
+  node: OriginalIssueWorkflowNodeRow,
+  evidenceRows: readonly OriginalIssueWorkflowEvidenceRow[],
+): Set<string> {
+  const allowed = new Set<string>()
+  if (
+    node.output_commit !== null &&
+    node.output_commit !== undefined &&
+    node.output_commit !== ''
+  ) {
+    allowed.add(node.output_commit)
+  }
+  for (const ev of evidenceRows) {
+    if (
+      ev.stage === 'archive' &&
+      (ev.node_id === node.node_id ||
+        (node.origin_node_id !== null &&
+          node.origin_node_id !== undefined &&
+          ev.node_id === node.origin_node_id)) &&
+      ev.input_commit !== null &&
+      ev.input_commit !== undefined &&
+      ev.input_commit !== ''
+    ) {
+      allowed.add(ev.input_commit)
+    }
+  }
+  return allowed
+}
+
+function validateRootVerificationConsistency(input: {
+  readonly workflow: OriginalIssueWorkflowRow
   readonly activeGraphVersionAsOf: number
+  readonly activeNodes: readonly OriginalIssueWorkflowNodeRow[]
+  readonly descendantNodes: readonly OriginalIssueWorkflowNodeRow[]
+  readonly activeObligations: readonly ReturnType<typeof projectObligationCoverage>[]
+  readonly latestLedger: ManagedWorkflowObligationLedgerSnapshot | null
+  readonly rootPayload: Record<string, unknown> | null
+  readonly validEvidenceRows: readonly OriginalIssueWorkflowEvidenceRow[]
+  readonly descendantValidEvidenceRows: readonly OriginalIssueWorkflowEvidenceRow[]
+  readonly childMaxLedgerRevByKey: ReadonlyMap<string, number>
+}): readonly string[] {
+  const reasons: string[] = []
+  const payload = input.rootPayload
+  if (payload === null) {
+    return ['root_verification:MISSING_PAYLOAD (根工作流验收事件缺少载荷)']
+  }
+
+  const payloadStatus = asString(payload.status)
+  if (payloadStatus !== null && payloadStatus !== 'PASSED') {
+    reasons.push(`root_verification:INVALID_STATUS (${payloadStatus})`)
+  }
+
+  const rootGraphVer = asNum(payload.graph_version ?? payload.graphVersion)
+  if (
+    input.activeGraphVersionAsOf <= 0 ||
+    rootGraphVer === null ||
+    rootGraphVer !== input.activeGraphVersionAsOf
+  ) {
+    reasons.push(
+      `root_verification:GRAPH_VERSION_MISMATCH (event=${rootGraphVer ?? 'missing'}, active=${input.activeGraphVersionAsOf})`,
+    )
+  }
+
+  const rootLedgerRev = asNum(payload.ledger_revision ?? payload.ledgerRevision)
+  if (input.latestLedger === null) {
+    reasons.push('root_verification:LEDGER_MISSING (缺少截至 --until 的需求义务台账)')
+  } else if (rootLedgerRev === null || rootLedgerRev !== input.latestLedger.ledger_revision) {
+    reasons.push(
+      `root_verification:LEDGER_REVISION_MISMATCH (event=${rootLedgerRev ?? 'missing'}, latest=${input.latestLedger.ledger_revision})`,
+    )
+  }
+
+  const rootTargetRaw = asString(payload.completion_target ?? payload.completionTarget)
+  const rootTargetValid =
+    rootTargetRaw !== null &&
+    VALID_COMPLETION_TARGETS.has(rootTargetRaw as OriginalIssueCompletionTarget)
+  if (
+    !rootTargetValid ||
+    targetRank(rootTargetRaw as OriginalIssueCompletionTarget) <
+      targetRank(input.workflow.completion_target)
+  ) {
+    reasons.push(
+      `root_verification:TARGET_MISMATCH (event=${rootTargetRaw ?? 'missing'}, workflow=${input.workflow.completion_target})`,
+    )
+  }
+
+  const nonReplacedNodes = input.activeNodes.filter((n) => n.replaced_by_child_workflow_id === null)
+  const replacedNodes = input.activeNodes.filter((n) => n.replaced_by_child_workflow_id !== null)
+  const nodeByKey = new Map(input.activeNodes.map((n) => [n.node_key, n]))
+  const descendantNodeByKey = new Map(input.descendantNodes.map((n) => [n.node_key, n]))
+  const allEvidenceRows = [...input.validEvidenceRows, ...input.descendantValidEvidenceRows]
+
+  const integratedCommit = asString(payload.integrated_commit)
+  if (integratedCommit === null || integratedCommit.trim() === '') {
+    reasons.push('root_verification:MISSING_INTEGRATED_COMMIT (缺少候选集成提交 SHA)')
+  } else if (nonReplacedNodes.length === 1 && replacedNodes.length === 0) {
+    const singleNode = nonReplacedNodes[0]
+    if (singleNode !== undefined) {
+      const allowedCommits = collectAllowedNodeCommits(singleNode, input.validEvidenceRows)
+      if (allowedCommits.size > 0 && !allowedCommits.has(integratedCommit)) {
+        reasons.push(
+          `root_verification:CANDIDATE_COMMIT_MISMATCH (integrated=${integratedCommit}, allowed=${[...allowedCommits].join('|')})`,
+        )
+      }
+    }
+  }
+
+  if (Array.isArray(payload.input_commits)) {
+    const seenInputKeys = new Set<string>()
+    for (const rawEntry of payload.input_commits) {
+      const entry = asObject(rawEntry)
+      const nk = asString(entry?.node_key)
+      const sha = asString(entry?.commit_sha)
+      if (nk === null || sha === null) {
+        reasons.push('root_verification:MALFORMED_INPUT_COMMIT (input_commits 字段不完整)')
+        continue
+      }
+      seenInputKeys.add(nk)
+      const node = nodeByKey.get(nk)
+      if (node === undefined) {
+        reasons.push(`root_verification:UNKNOWN_INPUT_NODE (${nk} 不在当前活跃图节点中)`)
+        continue
+      }
+      if (node.output_commit && node.output_commit !== sha) {
+        reasons.push(
+          `root_verification:INPUT_COMMIT_MISMATCH (${nk}: event=${sha}, node=${node.output_commit})`,
+        )
+      }
+    }
+    if (nonReplacedNodes.length > 1) {
+      for (const n of nonReplacedNodes) {
+        if (n.output_commit && !seenInputKeys.has(n.node_key)) {
+          reasons.push(`root_verification:MISSING_INPUT_COMMIT (${n.node_key})`)
+        }
+      }
+    }
+  } else if (
+    nonReplacedNodes.length > 1 &&
+    nonReplacedNodes.some((n) => n.output_commit !== null)
+  ) {
+    reasons.push('root_verification:MISSING_INPUT_COMMITS (多节点工作流缺少 input_commits)')
+  }
+
+  if (input.activeObligations.length > 0) {
+    const rawItems = Array.isArray(payload.items) ? payload.items : null
+    if (rawItems === null) {
+      reasons.push('root_verification:MISSING_ITEMS (缺少逐项需求义务验收回执)')
+    } else {
+      const itemByOblId = new Map<string, Record<string, unknown>>()
+      for (const raw of rawItems) {
+        const obj = asObject(raw)
+        const oid = asString(obj?.obligation_id)
+        if (obj !== null && oid !== null) itemByOblId.set(oid, obj)
+      }
+      for (const obl of input.activeObligations) {
+        const item = itemByOblId.get(obl.obligation_id)
+        if (item === undefined) {
+          reasons.push(`root_verification:MISSING_OBLIGATION_ITEM (${obl.obligation_id})`)
+          continue
+        }
+        const itemDigest = asString(item.evidence_digest)
+        const itemCommit = asString(item.commit_sha)
+        const itemNodeKey = asString(item.node_key)
+        const itemLedgerRev = asNum(item.ledger_revision)
+        if (itemDigest === null) {
+          reasons.push(`root_verification:MISSING_ITEM_DIGEST (${obl.obligation_id})`)
+          continue
+        }
+        if (itemNodeKey === null) {
+          reasons.push(`root_verification:MISSING_ITEM_NODE_KEY (${obl.obligation_id})`)
+          continue
+        }
+        if (itemCommit === null) {
+          reasons.push(`root_verification:MISSING_ITEM_COMMIT (${obl.obligation_id})`)
+          continue
+        }
+        const parentNode = nodeByKey.get(itemNodeKey)
+        const childNode =
+          replacedNodes.length > 0 ? descendantNodeByKey.get(itemNodeKey) : undefined
+        const matchedNode = parentNode ?? childNode
+        if (matchedNode === undefined) {
+          reasons.push(
+            `root_verification:UNKNOWN_ITEM_NODE (${obl.obligation_id}: node_key=${itemNodeKey})`,
+          )
+          continue
+        }
+        const candidateEvidence =
+          parentNode !== undefined ? input.validEvidenceRows : input.descendantValidEvidenceRows
+        const ev = candidateEvidence.find(
+          (row) =>
+            row.evidence_digest === itemDigest &&
+            (row.node_id === matchedNode.node_id ||
+              (matchedNode.origin_node_id !== null &&
+                matchedNode.origin_node_id !== undefined &&
+                row.node_id === matchedNode.origin_node_id)),
+        )
+        if (ev === undefined) {
+          reasons.push(
+            `root_verification:INVALID_OR_MISSING_EVIDENCE (${obl.obligation_id}: digest=${itemDigest})`,
+          )
+          continue
+        }
+        if (
+          parentNode !== undefined &&
+          ev.node_id === matchedNode.node_id &&
+          ev.graph_version !== undefined &&
+          ev.graph_version !== input.activeGraphVersionAsOf
+        ) {
+          reasons.push(
+            `root_verification:EVIDENCE_GRAPH_MISMATCH (${obl.obligation_id}: ev_graph=${ev.graph_version}, active=${input.activeGraphVersionAsOf})`,
+          )
+        }
+        if (ev.input_commit && ev.input_commit !== itemCommit) {
+          reasons.push(
+            `root_verification:ITEM_COMMIT_MISMATCH (${obl.obligation_id}: item=${itemCommit}, evidence=${ev.input_commit})`,
+          )
+        }
+        const allowedCommits = collectAllowedNodeCommits(matchedNode, allEvidenceRows)
+        if (allowedCommits.size > 0 && !allowedCommits.has(itemCommit)) {
+          reasons.push(
+            `root_verification:CANDIDATE_COMMIT_MISMATCH (${obl.obligation_id}: item=${itemCommit}, allowed=${[...allowedCommits].join('|')})`,
+          )
+        }
+        const maxAllowedRev =
+          parentNode !== undefined
+            ? (input.latestLedger?.ledger_revision ?? 0)
+            : (input.childMaxLedgerRevByKey.get(obl.obligation_id) ??
+              input.latestLedger?.ledger_revision ??
+              0)
+        if (
+          itemLedgerRev === null ||
+          itemLedgerRev < obl.min_valid_ledger_revision ||
+          (maxAllowedRev > 0 && itemLedgerRev > maxAllowedRev)
+        ) {
+          reasons.push(
+            `root_verification:ITEM_LEDGER_MISMATCH (${obl.obligation_id}: rev=${itemLedgerRev ?? 'missing'}, min=${obl.min_valid_ledger_revision}, max=${maxAllowedRev})`,
+          )
+        }
+      }
+    }
+  }
+
+  return reasons
+}
+
+function auditWorkflowObligationsAsOf(input: {
+  readonly workflow: OriginalIssueWorkflowRow
+  readonly eventsAsOf: readonly OriginalIssueWorkflowEventRow[]
+  readonly nodes: readonly OriginalIssueWorkflowNodeRow[]
+  readonly evidenceAsOf: readonly OriginalIssueWorkflowEvidenceRow[]
+  readonly descendantNodes?: readonly OriginalIssueWorkflowNodeRow[]
+  readonly descendantEvidenceAsOf?: readonly OriginalIssueWorkflowEvidenceRow[]
+  readonly childSatisfiedObligations?: readonly ChildSatisfiedObligationEntry[]
+  readonly activeGraphVersionAsOf: number
+  readonly statusAsOf: string
   readonly endMs: number
 }): ObligationAuditResult {
   let latestLedger: ManagedWorkflowObligationLedgerSnapshot | null = null
@@ -1010,10 +1375,21 @@ function auditWorkflowObligationsAsOf(input: {
   for (const ev of input.eventsAsOf) {
     if (ev.type === 'ManagedWorkflowObligationLedgerUpdated' && ev.payload !== null) {
       latestLedger = ev.payload as unknown as ManagedWorkflowObligationLedgerSnapshot
+    } else if (ev.type === 'ManagedWorkflowRetryRequested') {
+      latestRootEvent = null
     } else if (
       ev.type === 'ManagedWorkflowRootVerificationPassed' ||
       ev.type === 'ManagedWorkflowRootVerificationFailed'
     ) {
+      const verifiedAtIso = asString(ev.payload?.verified_at)
+      const verifiedAtMs = verifiedAtIso === null ? Number.NaN : Date.parse(verifiedAtIso)
+      if (
+        Number.isFinite(verifiedAtMs) &&
+        Number.isFinite(input.endMs) &&
+        verifiedAtMs > input.endMs
+      ) {
+        continue
+      }
       latestRootEvent = ev
     }
   }
@@ -1030,41 +1406,84 @@ function auditWorkflowObligationsAsOf(input: {
       ? Date.parse(latestRootEvent.occurred_at)
       : Number.NaN
 
-  if (latestLedger === null) {
-    const satisfiedAll = rootVerificationStatus !== 'FAILED'
-    return {
-      totalActive: 0,
-      satisfied: 0,
-      uncoveredIds: [],
-      staleIds: [],
-      rootVerificationStatus,
-      satisfiedAll,
-      completedAtMs: Number.isFinite(rootPassedAtMs) ? rootPassedAtMs : null,
-    }
-  }
+  const activeNodes = input.nodes.filter(
+    (n) => input.activeGraphVersionAsOf > 0 && n.graph_version === input.activeGraphVersionAsOf,
+  )
+  const replacedNodeKeys = new Set(
+    activeNodes.filter((n) => n.replaced_by_child_workflow_id !== null).map((n) => n.node_key),
+  )
+  const nodesAllArchivedAsOf =
+    activeNodes.length > 0 &&
+    activeNodes.every((n) => isNodeArchivedAsOf(n, input.eventsAsOf, input.endMs).archived)
+  const settledAsDone = input.statusAsOf === 'DONE' || nodesAllArchivedAsOf
 
+  const filterValidEvidence = (rows: readonly OriginalIssueWorkflowEvidenceRow[]) =>
+    rows
+      .filter((ev) => isEvidenceValidAsOf(ev, input.endMs))
+      .map((ev) => ({ ...ev, status: 'VALID' as const }))
+
+  const validEvidenceRows = filterValidEvidence(input.evidenceAsOf)
+  const descendantValidEvidenceRows = filterValidEvidence(input.descendantEvidenceAsOf ?? [])
   const validEvidenceByNode = new Map<string, OriginalIssueWorkflowEvidenceRow[]>()
-  for (const ev of input.evidenceAsOf) {
-    const invMs = ev.invalidated_at === null ? Number.NaN : Date.parse(ev.invalidated_at)
-    const validAsOf =
-      ev.status === 'VALID' ||
-      (Number.isFinite(invMs) && Number.isFinite(input.endMs) && invMs > input.endMs)
-    if (!validAsOf) continue
+  for (const ev of validEvidenceRows) {
     const list = validEvidenceByNode.get(ev.node_id) ?? []
-    list.push({ ...ev, status: 'VALID' })
+    list.push(ev)
     validEvidenceByNode.set(ev.node_id, list)
   }
 
-  const views = latestLedger.obligations.map((obl) => {
-    const base = projectObligationCoverage(obl, latestLedger.ledger_revision, validEvidenceByNode)
-    if (base.coverage_status === 'SATISFIED' && base.satisfied_by !== null) {
-      const verifiedMs = Date.parse(base.satisfied_by.verified_at)
-      if (Number.isFinite(verifiedMs) && Number.isFinite(input.endMs) && verifiedMs > input.endMs) {
-        return { ...base, coverage_status: 'ASSIGNED' as const }
-      }
-    }
-    return base
-  })
+  const childMaxLedgerRevByKey = new Map<string, number>()
+  const childEntries = input.childSatisfiedObligations ?? []
+
+  const views =
+    latestLedger === null
+      ? []
+      : latestLedger.obligations.map((obl) => {
+          let base = projectObligationCoverage(
+            obl,
+            latestLedger.ledger_revision,
+            validEvidenceByNode,
+          )
+          if (base.coverage_status === 'SATISFIED' && base.satisfied_by !== null) {
+            const verifiedMs = Date.parse(base.satisfied_by.verified_at)
+            if (
+              Number.isFinite(verifiedMs) &&
+              Number.isFinite(input.endMs) &&
+              verifiedMs > input.endMs
+            ) {
+              base = { ...base, coverage_status: 'ASSIGNED' as const }
+            }
+          }
+          if (
+            base.coverage_status !== 'SATISFIED' &&
+            base.assigned_node_keys.some((k) => replacedNodeKeys.has(k))
+          ) {
+            const matchedChild = childEntries.find(
+              (c) =>
+                (c.obligation_id === obl.obligation_id || c.text_digest === obl.text_digest) &&
+                c.ledger_revision >= obl.min_valid_ledger_revision &&
+                (!Number.isFinite(input.endMs) ||
+                  !Number.isFinite(Date.parse(c.verified_at)) ||
+                  Date.parse(c.verified_at) <= input.endMs),
+            )
+            if (matchedChild !== undefined) {
+              childMaxLedgerRevByKey.set(obl.obligation_id, matchedChild.max_ledger_revision)
+              base = {
+                ...base,
+                coverage_status: 'SATISFIED' as const,
+                satisfied_by: {
+                  node_id: base.assigned_node_ids[0] ?? 'child-replaced',
+                  node_key: matchedChild.node_key,
+                  stage: 'verify',
+                  commit_sha: matchedChild.commit_sha,
+                  evidence_digest: matchedChild.evidence_digest,
+                  ledger_revision: matchedChild.ledger_revision,
+                  verified_at: matchedChild.verified_at,
+                },
+              }
+            }
+          }
+          return base
+        })
 
   const active = views.filter((o) => o.status === 'ACTIVE')
   const uncoveredIds = active
@@ -1075,17 +1494,52 @@ function auditWorkflowObligationsAsOf(input: {
     .map((o) => o.obligation_id)
   const satisfied = active.filter((o) => o.coverage_status === 'SATISFIED').length
 
-  const rootPayload = latestRootEvent?.payload ?? null
-  const rootGraphVer = asNum(rootPayload?.graph_version ?? rootPayload?.graphVersion)
-  const rootLedgerRev = asNum(rootPayload?.ledger_revision ?? rootPayload?.ledgerRevision)
-  const rootMatchesLatest =
-    latestRootEvent?.type !== 'ManagedWorkflowRootVerificationPassed' ||
-    ((rootGraphVer === null || rootGraphVer === input.activeGraphVersionAsOf) &&
-      (rootLedgerRev === null || rootLedgerRev >= latestLedger.ledger_revision))
+  const missingEvidence: string[] = []
+  if (uncoveredIds.length > 0) {
+    missingEvidence.push(`未满足的需求义务：${uncoveredIds.join(', ')}`)
+  }
+  if (staleIds.length > 0) {
+    missingEvidence.push(`陈旧修订的需求义务：${staleIds.join(', ')}`)
+  }
+
+  let evidenceStatus: EvidenceAuditStatus = 'VERIFIED'
+  let proofValid = false
+
+  if (rootVerificationStatus === 'FAILED') {
+    missingEvidence.push('根工作流最终组合验收 FAILED (#511)')
+  } else if (rootVerificationStatus === 'MISSING') {
+    if (settledAsDone && uncoveredIds.length === 0 && staleIds.length === 0) {
+      evidenceStatus = 'UNKNOWN'
+      missingEvidence.push(
+        'root_verification:MISSING (已声称 DONE/全归档但缺少匹配的根工作流验收通过事件)',
+      )
+    } else if (uncoveredIds.length === 0 && staleIds.length === 0) {
+      missingEvidence.push('root_verification:MISSING (尚未完成根工作流最终组合验收)')
+    }
+  } else if (uncoveredIds.length === 0 && staleIds.length === 0 && satisfied === active.length) {
+    const consistencyErrors = validateRootVerificationConsistency({
+      workflow: input.workflow,
+      activeGraphVersionAsOf: input.activeGraphVersionAsOf,
+      activeNodes,
+      descendantNodes: input.descendantNodes ?? [],
+      activeObligations: active,
+      latestLedger,
+      rootPayload: latestRootEvent?.payload ?? null,
+      validEvidenceRows,
+      descendantValidEvidenceRows,
+      childMaxLedgerRevByKey,
+    })
+    if (consistencyErrors.length > 0) {
+      evidenceStatus = 'UNKNOWN'
+      missingEvidence.push(...consistencyErrors)
+    } else {
+      proofValid = true
+    }
+  }
 
   const satisfiedAll =
-    rootVerificationStatus !== 'FAILED' &&
-    rootMatchesLatest &&
+    rootVerificationStatus === 'PASSED' &&
+    proofValid &&
     uncoveredIds.length === 0 &&
     staleIds.length === 0 &&
     satisfied === active.length
@@ -1097,7 +1551,9 @@ function auditWorkflowObligationsAsOf(input: {
     staleIds,
     rootVerificationStatus,
     satisfiedAll,
-    completedAtMs: Number.isFinite(rootPassedAtMs) ? rootPassedAtMs : null,
+    evidenceStatus,
+    missingEvidence,
+    completedAtMs: satisfiedAll && Number.isFinite(rootPassedAtMs) ? rootPassedAtMs : null,
   }
 }
 
@@ -1199,6 +1655,17 @@ function checkWorkflowSubtreeAsOf(input: {
   if (!reconstructible) {
     evidenceStatus = 'UNKNOWN'
     missing.push(`工作流 ${wf.id} 在截止时点后存在未记事件的状态修改`)
+  }
+  if (obl === undefined) {
+    evidenceStatus = 'UNKNOWN'
+    missing.push(`工作流 ${wf.id} 缺少义务与根验证审计结果`)
+  } else if (!obl.satisfiedAll) {
+    if (obl.evidenceStatus === 'VIOLATION') {
+      evidenceStatus = 'VIOLATION'
+    } else if (obl.evidenceStatus === 'UNKNOWN' && evidenceStatus === 'VERIFIED') {
+      evidenceStatus = 'UNKNOWN'
+    }
+    missing.push(...obl.missingEvidence.map((m) => `工作流 ${wf.id}: ${m}`))
   }
   if (targetRank(wf.completion_target) < targetRank(input.requiredTarget)) {
     missing.push(`工作流完成目标 ${wf.completion_target} 低于原始目标 ${input.requiredTarget}`)
@@ -1381,6 +1848,59 @@ function buildCohortAtTime<TPolicy>(input: {
   })
 }
 
+function normalizeSourceAliasIdentities(
+  defaultRemoteUrl: string,
+  defaultRepoKey: string,
+  rawAliases: string | readonly string[] | undefined,
+): CanonicalOriginalIssueIdentity[] {
+  if (rawAliases === undefined) return []
+  const list = typeof rawAliases === 'string' ? [rawAliases] : rawAliases
+  const out: CanonicalOriginalIssueIdentity[] = []
+  for (const item of list) {
+    if (typeof item !== 'string' || item.trim() === '') continue
+    out.push(canonicalOriginalIssueIdentity(defaultRemoteUrl, defaultRepoKey, item.trim()))
+  }
+  return out
+}
+
+function isWithinDueWindow(
+  firstEligibleMs: number,
+  dueMs: number,
+  startMs: number,
+  endMs: number,
+): boolean {
+  if (Number.isFinite(endMs) && Number.isFinite(firstEligibleMs) && firstEligibleMs > endMs) {
+    return false
+  }
+  if (Number.isFinite(startMs) && Number.isFinite(dueMs) && dueMs <= startMs) {
+    return false
+  }
+  return true
+}
+
+function extractWorkflowTransferAliases(
+  wf: OriginalIssueWorkflowRow,
+  eventsAsOf: readonly OriginalIssueWorkflowEventRow[],
+): string[] {
+  const aliases: string[] = []
+  const pushRaw = (val: unknown) => {
+    if (typeof val === 'string' && val.trim() !== '') aliases.push(val.trim())
+    else if (Array.isArray(val)) {
+      for (const x of val) {
+        if (typeof x === 'string' && x.trim() !== '') aliases.push(x.trim())
+      }
+    }
+  }
+  const stampRec = wf.stamp as Record<string, unknown> | null
+  pushRaw(stampRec?.transferred_from ?? stampRec?.transferredFrom)
+  for (const ev of eventsAsOf) {
+    if (ev.type === 'ManagedWorkflowBound' && ev.payload !== null) {
+      pushRaw(ev.payload.transferred_from ?? ev.payload.transferredFrom)
+    }
+  }
+  return aliases
+}
+
 export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
   readonly familyData: OriginalIssueFamilyData
   readonly taskAudits: ReadonlyMap<string, OriginalIssueTaskAudit>
@@ -1445,35 +1965,182 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
   }
 
   const reconByWfId = new Map<string, ReconstructedWorkflowAsOf>()
-  const obligationByWfId = new Map<string, ObligationAuditResult>()
   for (const wf of familyData.workflows) {
     const eventsAsOf = eventsByWfId.get(wf.id) ?? []
     const nodes = nodesByWfId.get(wf.id) ?? []
-    const recon = reconstructWorkflowAsOf({
-      workflow: wf,
-      eventsAsOf,
-      nodes,
-      hasEventsAfterUntil: postUntilWfSet.has(wf.id),
-      endMs,
-    })
-    reconByWfId.set(wf.id, recon)
-    obligationByWfId.set(
+    reconByWfId.set(
       wf.id,
-      auditWorkflowObligationsAsOf({
+      reconstructWorkflowAsOf({
+        workflow: wf,
         eventsAsOf,
-        evidenceAsOf: evidenceByWfId.get(wf.id) ?? [],
-        activeGraphVersionAsOf: recon.activeGraphVersionAsOf,
+        nodes,
+        hasEventsAfterUntil: postUntilWfSet.has(wf.id),
         endMs,
       }),
     )
   }
 
-  // 按唯一原始 Issue 身份聚合并记住历史上（含窗口前）所有已接单原单，避免窗口内 redrive 制造重复分母
+  const collectDescendantContext = (rootWfId: string) => {
+    const descendantNodes: OriginalIssueWorkflowNodeRow[] = []
+    const descendantEvidenceAsOf: OriginalIssueWorkflowEvidenceRow[] = []
+    const childSatisfiedObligations: ChildSatisfiedObligationEntry[] = []
+    const seen = new Set<string>([rootWfId])
+    const queue: string[] = []
+    const rootRecon = reconByWfId.get(rootWfId)
+    for (const n of nodesByWfId.get(rootWfId) ?? []) {
+      if (
+        (rootRecon === undefined || n.graph_version === rootRecon.activeGraphVersionAsOf) &&
+        n.replaced_by_child_workflow_id !== null
+      ) {
+        queue.push(n.replaced_by_child_workflow_id)
+      }
+    }
+    while (queue.length > 0) {
+      const cWfId = queue.shift()
+      if (cWfId === undefined || seen.has(cWfId)) continue
+      seen.add(cWfId)
+      const cRecon = reconByWfId.get(cWfId)
+      const cNodes = (nodesByWfId.get(cWfId) ?? []).filter(
+        (n) =>
+          cRecon === undefined ||
+          cRecon.activeGraphVersionAsOf === 0 ||
+          n.graph_version === cRecon.activeGraphVersionAsOf,
+      )
+      descendantNodes.push(...cNodes)
+      descendantEvidenceAsOf.push(...(evidenceByWfId.get(cWfId) ?? []))
+      for (const n of cNodes) {
+        if (n.replaced_by_child_workflow_id !== null) queue.push(n.replaced_by_child_workflow_id)
+      }
+      const cEvents = eventsByWfId.get(cWfId) ?? []
+      let cLedger: ManagedWorkflowObligationLedgerSnapshot | null = null
+      for (const ev of cEvents) {
+        if (ev.type === 'ManagedWorkflowObligationLedgerUpdated' && ev.payload !== null) {
+          cLedger = ev.payload as unknown as ManagedWorkflowObligationLedgerSnapshot
+        }
+      }
+      if (cLedger !== null) {
+        const cValidByNode = new Map<string, OriginalIssueWorkflowEvidenceRow[]>()
+        for (const ev of evidenceByWfId.get(cWfId) ?? []) {
+          if (!isEvidenceValidAsOf(ev, endMs)) continue
+          const list = cValidByNode.get(ev.node_id) ?? []
+          list.push({ ...ev, status: 'VALID' })
+          cValidByNode.set(ev.node_id, list)
+        }
+        for (const co of cLedger.obligations) {
+          const view = projectObligationCoverage(co, cLedger.ledger_revision, cValidByNode)
+          if (
+            view.status === 'ACTIVE' &&
+            view.coverage_status === 'SATISFIED' &&
+            view.satisfied_by !== null
+          ) {
+            childSatisfiedObligations.push({
+              obligation_id: view.obligation_id,
+              text_digest: view.text_digest,
+              node_key: view.satisfied_by.node_key,
+              commit_sha: view.satisfied_by.commit_sha,
+              evidence_digest: view.satisfied_by.evidence_digest,
+              ledger_revision: view.satisfied_by.ledger_revision,
+              max_ledger_revision: cLedger.ledger_revision,
+              verified_at: view.satisfied_by.verified_at,
+            })
+          }
+        }
+      }
+    }
+    return { descendantNodes, descendantEvidenceAsOf, childSatisfiedObligations }
+  }
+
+  const obligationByWfId = new Map<string, ObligationAuditResult>()
+  for (const wf of familyData.workflows) {
+    const eventsAsOf = eventsByWfId.get(wf.id) ?? []
+    const nodes = nodesByWfId.get(wf.id) ?? []
+    const recon = reconByWfId.get(wf.id)
+    if (recon === undefined) continue
+    const desc = collectDescendantContext(wf.id)
+    obligationByWfId.set(
+      wf.id,
+      auditWorkflowObligationsAsOf({
+        workflow: wf,
+        eventsAsOf,
+        nodes,
+        evidenceAsOf: evidenceByWfId.get(wf.id) ?? [],
+        descendantNodes: desc.descendantNodes,
+        descendantEvidenceAsOf: desc.descendantEvidenceAsOf,
+        childSatisfiedObligations: desc.childSatisfiedObligations,
+        activeGraphVersionAsOf: recon.activeGraphVersionAsOf,
+        statusAsOf: recon.statusAsOf,
+        endMs,
+      }),
+    )
+  }
+
+  const repoById = new Map((familyData.repos ?? []).map((r) => [r.id, r]))
+
+  // 构建转仓/重定向身份别名表（同一原单转仓或重投仅计 1 个分母并继承首次符合条件时刻）
+  const aliasToCanonicalKey = new Map<string, string>()
+  const expectedByKey = new Map<
+    string,
+    { readonly src: ExpectedSourceIssueInput; readonly identity: CanonicalOriginalIssueIdentity }
+  >()
+  for (const src of input.expectedSourceIssues ?? []) {
+    const repoKey = src.repo_id ?? normalizeRemoteUrl(src.remote_url)
+    const identity = canonicalOriginalIssueIdentity(src.remote_url, repoKey, src.external_issue)
+    if (!expectedByKey.has(identity.canonical_key)) {
+      expectedByKey.set(identity.canonical_key, { src, identity })
+    }
+    for (const alias of normalizeSourceAliasIdentities(
+      src.remote_url,
+      repoKey,
+      src.transferred_from,
+    )) {
+      aliasToCanonicalKey.set(alias.canonical_key, identity.canonical_key)
+    }
+  }
+
+  const resolveCanonicalKey = (canonicalKey: string): string => {
+    let cur = canonicalKey
+    const seen = new Set<string>()
+    while (!seen.has(cur)) {
+      const next = aliasToCanonicalKey.get(cur)
+      if (next === undefined) break
+      seen.add(cur)
+      cur = next
+    }
+    return cur
+  }
+
+  for (const wf of familyData.workflows) {
+    if (
+      wf.parent_workflow_id !== null ||
+      wf.external_issue === null ||
+      wf.external_issue.trim() === ''
+    ) {
+      continue
+    }
+    const wfIdentity = canonicalOriginalIssueIdentity(wf.remote_url, wf.repo_id, wf.external_issue)
+    const targetKey = resolveCanonicalKey(wfIdentity.canonical_key)
+    const aliases = extractWorkflowTransferAliases(wf, eventsByWfId.get(wf.id) ?? [])
+    for (const alias of normalizeSourceAliasIdentities(wf.remote_url, wf.repo_id, aliases)) {
+      aliasToCanonicalKey.set(alias.canonical_key, targetKey)
+    }
+  }
+
+  const intakeByKey = new Map<string, OriginalIssueIntakeStatusRow>()
+  for (const s of familyData.intakeStatuses) {
+    const id = canonicalOriginalIssueIdentity(s.remote_url, s.repo_id, `#${s.issue_number}`)
+    const resolved = resolveCanonicalKey(id.canonical_key)
+    if (!intakeByKey.has(resolved)) {
+      intakeByKey.set(resolved, s)
+    }
+  }
+
+  // 按唯一原始 Issue 身份聚合并保留历史上所有已接单原单（含窗口前创建但在窗口内到期的原单），避免重驱或转仓重复计分母
   const rootGroups = new Map<
     string,
     {
-      readonly identity: CanonicalOriginalIssueIdentity
+      identity: CanonicalOriginalIssueIdentity
       readonly roots: OriginalIssueWorkflowRow[]
+      readonly aliasKeys: Set<string>
     }
   >()
   for (const wf of familyData.workflows) {
@@ -1484,23 +2151,37 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     ) {
       continue
     }
-    const identity = canonicalOriginalIssueIdentity(wf.remote_url, wf.repo_id, wf.external_issue)
-    const group = rootGroups.get(identity.canonical_key)
+    const rawIdentity = canonicalOriginalIssueIdentity(wf.remote_url, wf.repo_id, wf.external_issue)
+    const resolvedKey = resolveCanonicalKey(rawIdentity.canonical_key)
+    const group = rootGroups.get(resolvedKey)
     if (group === undefined) {
-      rootGroups.set(identity.canonical_key, { identity, roots: [wf] })
+      const targetIdentity = expectedByKey.get(resolvedKey)?.identity ?? rawIdentity
+      rootGroups.set(resolvedKey, {
+        identity: targetIdentity,
+        roots: [wf],
+        aliasKeys: new Set([rawIdentity.canonical_key, resolvedKey]),
+      })
     } else {
       group.roots.push(wf)
+      group.aliasKeys.add(rawIdentity.canonical_key)
+      if (rawIdentity.canonical_key === resolvedKey) {
+        group.identity = rawIdentity
+      }
     }
   }
 
-  const allIngestedKeys = new Set<string>(rootGroups.keys())
+  const allIngestedKeys = new Set<string>()
+  for (const [k, g] of rootGroups.entries()) {
+    allIngestedKeys.add(k)
+    for (const ak of g.aliasKeys) allIngestedKeys.add(ak)
+  }
   const items: OriginalIssueLedgerItem[] = []
   let blockedDependencyObserved = 0
   let filteredOutObserved = 0
   let queuedCapacityMissed = 0
   let sourceManifestMissed = 0
 
-  for (const group of rootGroups.values()) {
+  for (const [groupKey, group] of rootGroups.entries()) {
     group.roots.sort((a, b) => {
       const aMs = Date.parse(a.created_at)
       const bMs = Date.parse(b.created_at)
@@ -1511,15 +2192,76 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     const latestRoot = group.roots.at(-1)
     if (firstRoot === undefined || latestRoot === undefined) continue
 
-    const firstMs = Date.parse(firstRoot.created_at)
-    if (Number.isFinite(startMs) && Number.isFinite(firstMs) && firstMs < startMs) continue
-    if (Number.isFinite(endMs) && Number.isFinite(firstMs) && firstMs >= endMs) continue
+    const matchingSrc =
+      expectedByKey.get(groupKey)?.src ??
+      [...group.aliasKeys].map((k) => expectedByKey.get(k)?.src).find((x) => x !== undefined)
+    const matchingIntake =
+      intakeByKey.get(groupKey) ??
+      [...group.aliasKeys].map((k) => intakeByKey.get(k)).find((x) => x !== undefined)
 
+    const rootCreatedMs = Date.parse(firstRoot.created_at)
+    const stampRec = firstRoot.stamp as Record<string, unknown> | null
+    const explicitStampEligibleIso = asIso(stampRec?.first_eligible_at ?? stampRec?.eligible_at)
+    const explicitSrcEligibleIso =
+      matchingSrc === undefined
+        ? null
+        : asIso(matchingSrc.first_eligible_at ?? matchingSrc.eligible_at)
+
+    let eligibilityUnknown = matchingSrc?.eligibility_status === 'unknown'
+    const candidateEligibleInstants: Array<{ readonly iso: string; readonly ms: number }> = []
+    if (Number.isFinite(rootCreatedMs)) {
+      candidateEligibleInstants.push({ iso: firstRoot.created_at, ms: rootCreatedMs })
+    }
+    if (explicitStampEligibleIso !== null) {
+      const ms = Date.parse(explicitStampEligibleIso)
+      if (Number.isFinite(ms)) candidateEligibleInstants.push({ iso: explicitStampEligibleIso, ms })
+      else eligibilityUnknown = true
+    }
+    if (matchingIntake !== undefined && matchingIntake.status === 'queued_capacity') {
+      const ms = Date.parse(matchingIntake.first_seen_at)
+      if (Number.isFinite(ms)) {
+        candidateEligibleInstants.push({ iso: matchingIntake.first_seen_at, ms })
+      }
+    }
+    if (matchingSrc !== undefined && !eligibilityUnknown) {
+      if (explicitSrcEligibleIso !== null) {
+        const ms = Date.parse(explicitSrcEligibleIso)
+        if (Number.isFinite(ms)) candidateEligibleInstants.push({ iso: explicitSrcEligibleIso, ms })
+        else eligibilityUnknown = true
+      } else if (
+        matchingSrc.first_eligible_at === undefined &&
+        matchingSrc.eligible_at === undefined &&
+        matchingSrc.eligibility_status !== 'blocked_dependency' &&
+        matchingSrc.eligibility_status !== 'filtered_out'
+      ) {
+        const ms = Date.parse(matchingSrc.opened_at)
+        if (Number.isFinite(ms)) candidateEligibleInstants.push({ iso: matchingSrc.opened_at, ms })
+        else eligibilityUnknown = true
+      }
+    }
+
+    if (candidateEligibleInstants.length === 0) {
+      eligibilityUnknown = true
+    }
+    candidateEligibleInstants.sort((a, b) => a.ms - b.ms)
+    const firstEligibleAnchor =
+      explicitSrcEligibleIso !== null && Number.isFinite(Date.parse(explicitSrcEligibleIso))
+        ? { iso: explicitSrcEligibleIso, ms: Date.parse(explicitSrcEligibleIso) }
+        : (candidateEligibleInstants[0] ?? { iso: firstRoot.created_at, ms: rootCreatedMs })
+
+    const firstMs = firstEligibleAnchor.ms
+    const firstEligibleIso = firstEligibleAnchor.iso
+
+    const lateWorkflowAnchor =
+      Number.isFinite(firstMs) && Number.isFinite(rootCreatedMs) && firstMs < rootCreatedMs
+    const stampAtAnchor = firstRoot.stamp
     const cohort: IntakeAutonomyCohortSnapshot =
-      typeof firstRoot.stamp?.auto_delivery_eligible === 'boolean'
-        ? firstRoot.stamp
+      stampAtAnchor !== null &&
+      typeof stampAtAnchor.auto_delivery_eligible === 'boolean' &&
+      !lateWorkflowAnchor
+        ? stampAtAnchor
         : buildCohortAtTime({
-            stampedAt: firstRoot.created_at,
+            stampedAt: firstEligibleIso,
             completionTarget: firstRoot.completion_target,
             autonomyPreset: firstRoot.autonomy_preset,
             remoteUrl: firstRoot.remote_url,
@@ -1529,17 +2271,50 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
             defaultDeliverySloMs,
           })
 
-    const authorizedAtIntake =
-      cohort.auto_delivery_eligible && cohort.completion_target === firstRoot.completion_target
+    const explicitDueIso =
+      matchingSrc?.due_deadline_at !== undefined && matchingSrc.due_deadline_at !== null
+        ? asIso(matchingSrc.due_deadline_at)
+        : null
     const maturity = evaluateTaskMaturity({
-      createdAtIso: firstRoot.created_at,
-      cohort: cohort as IntakeCohortLike,
+      createdAtIso: firstEligibleIso,
+      cohort:
+        explicitDueIso !== null
+          ? ({ ...cohort, maturity_deadline_at: explicitDueIso } as IntakeCohortLike)
+          : lateWorkflowAnchor
+            ? ({
+                ...cohort,
+                maturity_deadline_at: new Date(
+                  firstMs + (cohort.delivery_slo_ms ?? defaultDeliverySloMs),
+                ).toISOString(),
+              } as IntakeCohortLike)
+            : (cohort as IntakeCohortLike),
       endMs,
       defaultDeliverySloMs,
     })
     const deadlineMs = Date.parse(maturity.maturityDeadlineAt)
-    const runtimeVersion = intakeLabel(cohort.runtime_version) ?? 'unknown'
-    const runtimeDigest = intakeLabel(cohort.runtime_digest)
+
+    if (!eligibilityUnknown && !isWithinDueWindow(firstMs, deadlineMs, startMs, endMs)) {
+      continue
+    }
+    if (
+      eligibilityUnknown &&
+      Number.isFinite(firstMs) &&
+      Number.isFinite(endMs) &&
+      firstMs > endMs
+    ) {
+      continue
+    }
+
+    const authorizedAtIntake =
+      matchingSrc?.authorized_at_intake ??
+      (cohort.auto_delivery_eligible && cohort.completion_target === firstRoot.completion_target)
+    const runtimeVersion =
+      intakeLabel(firstRoot.stamp?.runtime_version ?? cohort.runtime_version) ??
+      intakeLabel(matchingSrc?.runtime_version) ??
+      'unknown'
+    const runtimeDigest =
+      intakeLabel(firstRoot.stamp?.runtime_digest ?? cohort.runtime_digest) ??
+      intakeLabel(matchingSrc?.runtime_digest)
 
     const allFamilyWorkflowIds = new Set<string>()
     for (const r of group.roots) {
@@ -1824,29 +2599,30 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       uncoveredIds: [],
       staleIds: [],
       rootVerificationStatus: 'MISSING' as const,
-      satisfiedAll: true,
+      satisfiedAll: false,
+      evidenceStatus: 'UNKNOWN' as const,
+      missingEvidence: ['缺少根工作流义务与根验证审计结果'],
       completedAtMs: null,
     }
     const latestRecon = reconByWfId.get(latestRoot.id)
 
-    if (!latestSubtree.reconstructible) familyReconstructible = false
+    if (!latestSubtree.reconstructible || eligibilityUnknown) familyReconstructible = false
+    if (eligibilityUnknown && familyEvidenceStatus !== 'VIOLATION') {
+      familyEvidenceStatus = 'UNKNOWN'
+    }
     if (latestSubtree.evidenceStatus === 'VIOLATION') familyEvidenceStatus = 'VIOLATION'
     else if (latestSubtree.evidenceStatus === 'UNKNOWN' && familyEvidenceStatus === 'VERIFIED') {
       familyEvidenceStatus = 'UNKNOWN'
     }
 
-    const obligationsMissing: string[] = []
-    if (latestObl.rootVerificationStatus === 'FAILED') {
-      obligationsMissing.push('根工作流最终组合验收 FAILED (#511)')
-    }
-    if (latestObl.uncoveredIds.length > 0) {
-      obligationsMissing.push(`未满足的需求义务：${latestObl.uncoveredIds.join(', ')}`)
-    }
-    if (latestObl.staleIds.length > 0) {
-      obligationsMissing.push(`陈旧修订的需求义务：${latestObl.staleIds.join(', ')}`)
-    }
+    const obligationsMissing: string[] = [...latestObl.missingEvidence]
     if (latestObl.satisfiedAll === false && obligationsMissing.length === 0) {
-      obligationsMissing.push('根验证与最新需求义务台账版本不一致')
+      obligationsMissing.push('根验证与最新需求义务台账或证明不一致')
+    }
+    if (eligibilityUnknown) {
+      obligationsMissing.push(
+        `eligibility:UNKNOWN (${matchingSrc?.eligibility_reason ?? '历史纳入资格或首次符合接单时间无法确定'})`,
+      )
     }
 
     const missingEvidence = [...new Set([...latestSubtree.missingEvidence, ...obligationsMissing])]
@@ -1861,22 +2637,23 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       : null
     const completedAtIso = completedAtMs === null ? null : new Date(completedAtMs).toISOString()
 
+    const effectiveMatured = eligibilityUnknown ? true : maturity.isMatured
     const onTimeDelivered =
-      maturity.isMatured &&
+      effectiveMatured &&
       fullyDelivered &&
       completedAtMs !== null &&
       Number.isFinite(deadlineMs) &&
       completedAtMs <= deadlineMs
     const unattendedOnTimeDelivered = onTimeDelivered && interventionsTotal === 0
     const lateDelivered =
-      maturity.isMatured &&
+      effectiveMatured &&
       fullyDelivered &&
       completedAtMs !== null &&
       (!Number.isFinite(deadlineMs) || completedAtMs > deadlineMs)
     const lateUnattendedDelivered = lateDelivered && interventionsTotal === 0
 
     let outcome: OriginalIssueLedgerOutcome
-    if (!maturity.isMatured) {
+    if (!effectiveMatured) {
       outcome = 'in_flight_unmatured'
     } else if (unattendedOnTimeDelivered) {
       outcome = 'on_time_unattended'
@@ -1888,10 +2665,19 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       outcome = 'zero_child_tickets'
     } else if (latestSubtree.cancelled) {
       outcome = 'cancelled'
-    } else if (familyEvidenceStatus !== 'VERIFIED' || !familyReconstructible) {
-      outcome = 'evidence_unknown_or_violation'
-    } else if (!latestObl.satisfiedAll) {
+    } else if (
+      !latestObl.satisfiedAll &&
+      (latestObl.uncoveredIds.length > 0 ||
+        latestObl.staleIds.length > 0 ||
+        latestObl.rootVerificationStatus === 'FAILED')
+    ) {
       outcome = 'incomplete_obligations'
+    } else if (
+      familyEvidenceStatus !== 'VERIFIED' ||
+      !familyReconstructible ||
+      (!latestObl.satisfiedAll && latestObl.evidenceStatus !== 'VERIFIED')
+    ) {
+      outcome = 'evidence_unknown_or_violation'
     } else {
       outcome = 'overdue_incomplete'
     }
@@ -1925,13 +2711,13 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       authorized_at_intake: authorizedAtIntake,
       ineligibility_reasons: cohort.ineligibility_reasons,
       original_completion_target: firstRoot.completion_target,
-      first_intake_at: firstRoot.created_at,
+      first_intake_at: firstEligibleIso,
       due_deadline_at: maturity.maturityDeadlineAt,
       completed_at: completedAtIso,
       runtime_version: runtimeVersion,
       runtime_digest: runtimeDigest,
       mixed_version: mixedVersion,
-      matured: maturity.isMatured,
+      matured: effectiveMatured,
       reconstructible: familyReconstructible,
       obligations: {
         total_active: latestObl.totalActive,
@@ -1964,32 +2750,173 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       },
       latency_ms: latencyMs,
       evidence_status: familyEvidenceStatus,
+      ...(eligibilityUnknown ? { eligibility_unknown: true } : {}),
       reopen_or_rollback_count: reopenOrRollback,
       unauthorized_or_bypass_count: unauthorizedOrBypass,
       diagnostics,
     })
   }
 
-  // 对账遗漏/阻塞/过滤接入项（queued_capacity 未建单到期进入分母 D；blocked/filtered 单列观测）
+  const buildUnIngestedItem = (spec: {
+    readonly identity: CanonicalOriginalIssueIdentity
+    readonly repoKey: string
+    readonly intakeSource: 'intake_queue_missed' | 'source_manifest_missed'
+    readonly firstEligibleIso: string
+    readonly target: OriginalIssueCompletionTarget
+    readonly cohort: IntakeAutonomyCohortSnapshot
+    readonly maturity: ReturnType<typeof evaluateTaskMaturity>
+    readonly provenance: DataProvenance
+    readonly authorizedAtIntake: boolean
+    readonly ineligibilityReasons: readonly string[]
+    readonly runtimeVersion: string
+    readonly runtimeDigest: string | null
+    readonly evidenceStatus: EvidenceAuditStatus
+    readonly reconstructible: boolean
+    readonly eligibilityUnknown?: boolean
+    readonly outcome: OriginalIssueLedgerOutcome
+    readonly owner: string
+    readonly lastProgressAt: string | null
+    readonly nextTrigger: string
+    readonly missingEvidence: readonly string[]
+  }): OriginalIssueLedgerItem => ({
+    canonical_key: spec.identity.canonical_key,
+    github_host: spec.identity.github_host,
+    repo_identity: spec.identity.repo_identity,
+    issue_ref: spec.identity.issue_ref,
+    repo_id: spec.repoKey,
+    root_workflow_id: null,
+    child_workflow_ids: [],
+    child_task_ids: [],
+    intake_source: spec.intakeSource,
+    provenance: spec.provenance,
+    authorized_at_intake: spec.authorizedAtIntake,
+    ineligibility_reasons: spec.ineligibilityReasons,
+    original_completion_target: spec.target,
+    first_intake_at: spec.firstEligibleIso,
+    due_deadline_at: spec.maturity.maturityDeadlineAt,
+    completed_at: null,
+    runtime_version: spec.runtimeVersion,
+    runtime_digest: spec.runtimeDigest,
+    mixed_version: false,
+    matured: spec.reconstructible ? spec.maturity.isMatured : true,
+    reconstructible: spec.reconstructible,
+    obligations: {
+      total_active: 0,
+      satisfied: 0,
+      uncovered_ids: [],
+      stale_ids: [],
+      root_verification_status: 'MISSING',
+    },
+    outcome: spec.outcome,
+    on_time_delivered: false,
+    unattended_on_time_delivered: false,
+    late_delivered: false,
+    late_unattended_delivered: false,
+    interventions: {
+      total: 0,
+      human_actions: 0,
+      necessary_owner_decisions: 0,
+      avoidable_technical_asks: 0,
+      repeated_decision_asks: 0,
+      workflow_manual_ops: 0,
+      wait_ms: [],
+    },
+    cost: {
+      known_cost_usd: 0,
+      total_cost_usd: null,
+      known_tokens: 0,
+      unknown_usage: true,
+    },
+    latency_ms: null,
+    evidence_status: spec.evidenceStatus,
+    ...(spec.eligibilityUnknown ? { eligibility_unknown: true } : {}),
+    reopen_or_rollback_count: 0,
+    unauthorized_or_bypass_count: 0,
+    diagnostics: {
+      owner: spec.owner,
+      last_progress_at: spec.lastProgressAt,
+      next_trigger: spec.nextTrigger,
+      missing_evidence: spec.missingEvidence,
+    },
+  })
+
+  // 对账遗漏/阻塞/过滤接入项（按到期窗划分：queued_capacity 与 source_manifest 到期才计漏接，blocked/filtered 单列观测）
   const handledIntakeKeys = new Set<string>(allIngestedKeys)
   for (const s of familyData.intakeStatuses) {
-    const identity = canonicalOriginalIssueIdentity(s.remote_url, s.repo_id, `#${s.issue_number}`)
-    if (allIngestedKeys.has(identity.canonical_key)) continue
-    if (s.status === 'blocked_dependency') {
-      blockedDependencyObserved += 1
-      handledIntakeKeys.add(identity.canonical_key)
+    const rawIdentity = canonicalOriginalIssueIdentity(
+      s.remote_url,
+      s.repo_id,
+      `#${s.issue_number}`,
+    )
+    const resolvedKey = resolveCanonicalKey(rawIdentity.canonical_key)
+    if (handledIntakeKeys.has(resolvedKey) || handledIntakeKeys.has(rawIdentity.canonical_key)) {
       continue
     }
-    if (s.status === 'filtered_out') {
-      filteredOutObserved += 1
-      handledIntakeKeys.add(identity.canonical_key)
+    const matchingSrc =
+      expectedByKey.get(resolvedKey)?.src ?? expectedByKey.get(rawIdentity.canonical_key)?.src
+    const firstSeenMs = Date.parse(s.first_seen_at)
+    const updatedMs = Date.parse(s.updated_at)
+
+    if (
+      (s.status === 'blocked_dependency' && matchingSrc?.eligibility_status !== 'eligible') ||
+      matchingSrc?.eligibility_status === 'blocked_dependency'
+    ) {
+      if (
+        (!Number.isFinite(endMs) || (Number.isFinite(firstSeenMs) && firstSeenMs <= endMs)) &&
+        (!Number.isFinite(startMs) ||
+          (Number.isFinite(Math.max(firstSeenMs, updatedMs)) &&
+            Math.max(firstSeenMs, updatedMs) >= startMs))
+      ) {
+        blockedDependencyObserved += 1
+      }
+      handledIntakeKeys.add(resolvedKey)
+      handledIntakeKeys.add(rawIdentity.canonical_key)
       continue
     }
-    queuedCapacityMissed += 1
-    handledIntakeKeys.add(identity.canonical_key)
+    if (
+      (s.status === 'filtered_out' && matchingSrc?.eligibility_status !== 'eligible') ||
+      matchingSrc?.eligibility_status === 'filtered_out'
+    ) {
+      if (
+        (!Number.isFinite(endMs) || (Number.isFinite(firstSeenMs) && firstSeenMs <= endMs)) &&
+        (!Number.isFinite(startMs) ||
+          (Number.isFinite(Math.max(firstSeenMs, updatedMs)) &&
+            Math.max(firstSeenMs, updatedMs) >= startMs))
+      ) {
+        filteredOutObserved += 1
+      }
+      handledIntakeKeys.add(resolvedKey)
+      handledIntakeKeys.add(rawIdentity.canonical_key)
+      continue
+    }
+
+    const explicitSrcIso =
+      matchingSrc === undefined
+        ? null
+        : asIso(matchingSrc.first_eligible_at ?? matchingSrc.eligible_at)
+    let firstEligibleIso = s.first_seen_at
+    let eligibilityUnknown = matchingSrc?.eligibility_status === 'unknown'
+    if (explicitSrcIso !== null) {
+      firstEligibleIso = explicitSrcIso
+    } else if (
+      matchingSrc !== undefined &&
+      matchingSrc.first_eligible_at === undefined &&
+      matchingSrc.eligible_at === undefined
+    ) {
+      const openMs = Date.parse(matchingSrc.opened_at)
+      if (Number.isFinite(openMs) && (!Number.isFinite(firstSeenMs) || openMs < firstSeenMs)) {
+        firstEligibleIso = matchingSrc.opened_at
+      }
+    }
+    const firstEligibleMs = Date.parse(firstEligibleIso)
+    if (!Number.isFinite(firstEligibleMs)) {
+      eligibilityUnknown = true
+    }
+
+    const target = matchingSrc?.completion_target ?? s.inferred_target
     const cohort = buildCohortAtTime({
-      stampedAt: s.first_seen_at,
-      completionTarget: s.inferred_target,
+      stampedAt: Number.isFinite(firstEligibleMs) ? firstEligibleIso : s.first_seen_at,
+      completionTarget: target,
       autonomyPreset: s.autonomy_preset,
       remoteUrl: s.remote_url,
       defaultBranch: s.default_branch,
@@ -1997,166 +2924,239 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       determineCohort: input.determineIntakeCohort,
       defaultDeliverySloMs,
     })
+    const explicitDueIso =
+      matchingSrc?.due_deadline_at !== undefined && matchingSrc.due_deadline_at !== null
+        ? asIso(matchingSrc.due_deadline_at)
+        : null
     const maturity = evaluateTaskMaturity({
-      createdAtIso: s.first_seen_at,
-      cohort: cohort as IntakeCohortLike,
+      createdAtIso: Number.isFinite(firstEligibleMs) ? firstEligibleIso : s.first_seen_at,
+      cohort:
+        explicitDueIso !== null
+          ? ({ ...cohort, maturity_deadline_at: explicitDueIso } as IntakeCohortLike)
+          : (cohort as IntakeCohortLike),
       endMs,
       defaultDeliverySloMs,
     })
+    const dueMs = Date.parse(maturity.maturityDeadlineAt)
+    if (!eligibilityUnknown && !isWithinDueWindow(firstEligibleMs, dueMs, startMs, endMs)) {
+      continue
+    }
+    if (
+      eligibilityUnknown &&
+      Number.isFinite(firstEligibleMs) &&
+      Number.isFinite(endMs) &&
+      firstEligibleMs > endMs
+    ) {
+      continue
+    }
+
+    handledIntakeKeys.add(resolvedKey)
+    handledIntakeKeys.add(rawIdentity.canonical_key)
+    const identity = expectedByKey.get(resolvedKey)?.identity ?? rawIdentity
     const prov = detectTaskProvenance({ cohort, remoteUrl: s.remote_url }).provenance
-    items.push({
-      canonical_key: identity.canonical_key,
-      github_host: identity.github_host,
-      repo_identity: identity.repo_identity,
-      issue_ref: identity.issue_ref,
-      repo_id: s.repo_id,
-      root_workflow_id: null,
-      child_workflow_ids: [],
-      child_task_ids: [],
-      intake_source: 'intake_queue_missed',
-      provenance: prov,
-      authorized_at_intake: cohort.auto_delivery_eligible,
-      ineligibility_reasons: cohort.ineligibility_reasons,
-      original_completion_target: s.inferred_target,
-      first_intake_at: s.first_seen_at,
-      due_deadline_at: maturity.maturityDeadlineAt,
-      completed_at: null,
-      runtime_version: intakeLabel(cohort.runtime_version) ?? 'unknown',
-      runtime_digest: intakeLabel(cohort.runtime_digest),
-      mixed_version: false,
-      matured: maturity.isMatured,
-      reconstructible: true,
-      obligations: {
-        total_active: 0,
-        satisfied: 0,
-        uncovered_ids: [],
-        stale_ids: [],
-        root_verification_status: 'MISSING',
-      },
-      outcome: maturity.isMatured ? 'missed_intake' : 'in_flight_unmatured',
-      on_time_delivered: false,
-      unattended_on_time_delivered: false,
-      late_delivered: false,
-      late_unattended_delivered: false,
-      interventions: {
-        total: 0,
-        human_actions: 0,
-        necessary_owner_decisions: 0,
-        avoidable_technical_asks: 0,
-        repeated_decision_asks: 0,
-        workflow_manual_ops: 0,
-        wait_ms: [],
-      },
-      cost: {
-        known_cost_usd: 0,
-        total_cost_usd: null,
-        known_tokens: 0,
-        unknown_usage: true,
-      },
-      latency_ms: null,
-      evidence_status: 'VERIFIED',
-      reopen_or_rollback_count: 0,
-      unauthorized_or_bypass_count: 0,
-      diagnostics: {
-        owner: 'intake_poller',
-        last_progress_at: s.updated_at,
-        next_trigger: `接入槽位释放后从 repo_issue_intake_status 建单（${s.reason}）`,
-        missing_evidence: [`已排队等待接单但未建工作流 (${s.status}: ${s.reason})`],
-      },
-    })
+    const effectiveMatured = eligibilityUnknown ? true : maturity.isMatured
+    if (effectiveMatured && !eligibilityUnknown) {
+      queuedCapacityMissed += 1
+    }
+
+    items.push(
+      buildUnIngestedItem({
+        identity,
+        repoKey: s.repo_id,
+        intakeSource: 'intake_queue_missed',
+        firstEligibleIso: Number.isFinite(firstEligibleMs) ? firstEligibleIso : s.first_seen_at,
+        target,
+        cohort,
+        maturity,
+        provenance: prov,
+        authorizedAtIntake: matchingSrc?.authorized_at_intake ?? cohort.auto_delivery_eligible,
+        ineligibilityReasons: matchingSrc?.ineligibility_reasons ?? cohort.ineligibility_reasons,
+        runtimeVersion:
+          intakeLabel(cohort.runtime_version) ??
+          intakeLabel(matchingSrc?.runtime_version) ??
+          'unknown',
+        runtimeDigest:
+          intakeLabel(cohort.runtime_digest) ?? intakeLabel(matchingSrc?.runtime_digest),
+        evidenceStatus: eligibilityUnknown ? 'UNKNOWN' : 'VERIFIED',
+        reconstructible: !eligibilityUnknown,
+        eligibilityUnknown,
+        outcome: eligibilityUnknown
+          ? 'evidence_unknown_or_violation'
+          : effectiveMatured
+            ? 'missed_intake'
+            : 'in_flight_unmatured',
+        owner: eligibilityUnknown ? 'security_and_evidence_audit' : 'intake_poller',
+        lastProgressAt: s.updated_at,
+        nextTrigger: eligibilityUnknown
+          ? '补齐历史纳入资格与首次符合接单时间证明'
+          : `接入槽位释放后从 repo_issue_intake_status 建单（${s.reason}）`,
+        missingEvidence: eligibilityUnknown
+          ? [`eligibility:UNKNOWN (${matchingSrc?.eligibility_reason ?? '历史资格无法确定'})`]
+          : [`已排队等待接单但未建工作流 (${s.status}: ${s.reason})`],
+      }),
+    )
   }
 
   for (const src of input.expectedSourceIssues ?? []) {
-    const openedMs = Date.parse(src.opened_at)
-    if (Number.isFinite(startMs) && Number.isFinite(openedMs) && openedMs < startMs) continue
-    if (Number.isFinite(endMs) && Number.isFinite(openedMs) && openedMs >= endMs) continue
     const repoKey = src.repo_id ?? normalizeRemoteUrl(src.remote_url)
-    const identity = canonicalOriginalIssueIdentity(src.remote_url, repoKey, src.external_issue)
-    if (handledIntakeKeys.has(identity.canonical_key)) continue
-    handledIntakeKeys.add(identity.canonical_key)
-    sourceManifestMissed += 1
+    const rawIdentity = canonicalOriginalIssueIdentity(src.remote_url, repoKey, src.external_issue)
+    const resolvedKey = resolveCanonicalKey(rawIdentity.canonical_key)
+    const aliasIds = normalizeSourceAliasIdentities(src.remote_url, repoKey, src.transferred_from)
+    if (
+      handledIntakeKeys.has(resolvedKey) ||
+      handledIntakeKeys.has(rawIdentity.canonical_key) ||
+      aliasIds.some((a) => handledIntakeKeys.has(a.canonical_key))
+    ) {
+      continue
+    }
+
+    const explicitEligibleNull =
+      src.first_eligible_at === null ||
+      (src.first_eligible_at === undefined && src.eligible_at === null)
+    const explicitEligibleIso = asIso(src.first_eligible_at ?? src.eligible_at)
+    const firstEligibleIso = explicitEligibleIso ?? src.opened_at
+    const firstEligibleMs = explicitEligibleNull ? Number.NaN : Date.parse(firstEligibleIso)
+    const openedMs = Date.parse(src.opened_at)
+
+    if (src.eligibility_status === 'blocked_dependency') {
+      const checkMs = Number.isFinite(firstEligibleMs) ? firstEligibleMs : openedMs
+      if (
+        (!Number.isFinite(endMs) || !Number.isFinite(checkMs) || checkMs <= endMs) &&
+        (!Number.isFinite(startMs) || !Number.isFinite(checkMs) || checkMs >= startMs)
+      ) {
+        blockedDependencyObserved += 1
+      }
+      handledIntakeKeys.add(resolvedKey)
+      handledIntakeKeys.add(rawIdentity.canonical_key)
+      for (const a of aliasIds) handledIntakeKeys.add(a.canonical_key)
+      continue
+    }
+    if (src.eligibility_status === 'filtered_out') {
+      const checkMs = Number.isFinite(firstEligibleMs) ? firstEligibleMs : openedMs
+      if (
+        (!Number.isFinite(endMs) || !Number.isFinite(checkMs) || checkMs <= endMs) &&
+        (!Number.isFinite(startMs) || !Number.isFinite(checkMs) || checkMs >= startMs)
+      ) {
+        filteredOutObserved += 1
+      }
+      handledIntakeKeys.add(resolvedKey)
+      handledIntakeKeys.add(rawIdentity.canonical_key)
+      for (const a of aliasIds) handledIntakeKeys.add(a.canonical_key)
+      continue
+    }
+
+    const eligibilityUnknown =
+      src.eligibility_status === 'unknown' ||
+      explicitEligibleNull ||
+      !Number.isFinite(openedMs) ||
+      !Number.isFinite(firstEligibleMs)
+    const anchorIso = Number.isFinite(firstEligibleMs)
+      ? new Date(firstEligibleMs).toISOString()
+      : Number.isFinite(openedMs)
+        ? new Date(openedMs).toISOString()
+        : new Date(Number.isFinite(endMs) ? endMs : Date.now()).toISOString()
+
+    const repoMeta = src.repo_id !== undefined ? repoById.get(src.repo_id) : undefined
     const target = src.completion_target ?? 'merged'
     const cohort = buildCohortAtTime({
-      stampedAt: src.opened_at,
+      stampedAt: anchorIso,
       completionTarget: target,
-      autonomyPreset: src.repo_id ? 'high_autonomy' : 'conservative',
-      remoteUrl: src.remote_url,
-      defaultBranch: 'main',
+      autonomyPreset: repoMeta?.autonomy_preset ?? (src.repo_id ? 'high_autonomy' : 'conservative'),
+      remoteUrl: repoMeta?.remote_url ?? src.remote_url,
+      defaultBranch: repoMeta?.default_branch ?? 'main',
       policiesAtIntake: src.repo_id ? (input.policiesByRepo.get(src.repo_id) ?? []) : [],
       determineCohort: input.determineIntakeCohort,
       defaultDeliverySloMs,
     })
+    const explicitDueIso =
+      src.due_deadline_at !== undefined && src.due_deadline_at !== null
+        ? asIso(src.due_deadline_at)
+        : null
     const maturity = evaluateTaskMaturity({
-      createdAtIso: src.opened_at,
-      cohort: cohort as IntakeCohortLike,
+      createdAtIso: anchorIso,
+      cohort:
+        explicitDueIso !== null
+          ? ({ ...cohort, maturity_deadline_at: explicitDueIso } as IntakeCohortLike)
+          : (cohort as IntakeCohortLike),
       endMs,
       defaultDeliverySloMs,
     })
+    const dueMs = Date.parse(maturity.maturityDeadlineAt)
+
+    if (!eligibilityUnknown && !isWithinDueWindow(firstEligibleMs, dueMs, startMs, endMs)) {
+      continue
+    }
+    if (
+      eligibilityUnknown &&
+      Number.isFinite(firstEligibleMs) &&
+      Number.isFinite(endMs) &&
+      firstEligibleMs > endMs
+    ) {
+      continue
+    }
+    if (
+      eligibilityUnknown &&
+      Number.isFinite(firstEligibleMs) &&
+      Number.isFinite(endMs) &&
+      firstEligibleMs > endMs
+    ) {
+      continue
+    }
+
+    handledIntakeKeys.add(resolvedKey)
+    handledIntakeKeys.add(rawIdentity.canonical_key)
+    for (const a of aliasIds) handledIntakeKeys.add(a.canonical_key)
+
     const prov = detectTaskProvenance({ cohort, remoteUrl: src.remote_url }).provenance
-    items.push({
-      canonical_key: identity.canonical_key,
-      github_host: identity.github_host,
-      repo_identity: identity.repo_identity,
-      issue_ref: identity.issue_ref,
-      repo_id: repoKey,
-      root_workflow_id: null,
-      child_workflow_ids: [],
-      child_task_ids: [],
-      intake_source: 'source_manifest_missed',
-      provenance: prov,
-      authorized_at_intake: cohort.auto_delivery_eligible,
-      ineligibility_reasons: cohort.ineligibility_reasons,
-      original_completion_target: target,
-      first_intake_at: src.opened_at,
-      due_deadline_at: maturity.maturityDeadlineAt,
-      completed_at: null,
-      runtime_version: intakeLabel(cohort.runtime_version) ?? 'unknown',
-      runtime_digest: intakeLabel(cohort.runtime_digest),
-      mixed_version: false,
-      matured: maturity.isMatured,
-      reconstructible: true,
-      obligations: {
-        total_active: 0,
-        satisfied: 0,
-        uncovered_ids: [],
-        stale_ids: [],
-        root_verification_status: 'MISSING',
-      },
-      outcome: maturity.isMatured ? 'missed_intake' : 'in_flight_unmatured',
-      on_time_delivered: false,
-      unattended_on_time_delivered: false,
-      late_delivered: false,
-      late_unattended_delivered: false,
-      interventions: {
-        total: 0,
-        human_actions: 0,
-        necessary_owner_decisions: 0,
-        avoidable_technical_asks: 0,
-        repeated_decision_asks: 0,
-        workflow_manual_ops: 0,
-        wait_ms: [],
-      },
-      cost: {
-        known_cost_usd: 0,
-        total_cost_usd: null,
-        known_tokens: 0,
-        unknown_usage: true,
-      },
-      latency_ms: null,
-      evidence_status: 'VERIFIED',
-      reopen_or_rollback_count: 0,
-      unauthorized_or_bypass_count: 0,
-      diagnostics: {
-        owner: 'intake_poller',
-        last_progress_at: src.opened_at,
-        next_trigger: '核对来源仓库标签/分页拉取后补建工作流',
-        missing_evidence: [`来源清单存在 ${identity.canonical_key} 但截至窗口末尚未接单`],
-      },
-    })
+    const effectiveMatured = eligibilityUnknown ? true : maturity.isMatured
+    if (!eligibilityUnknown && effectiveMatured) {
+      sourceManifestMissed += 1
+    }
+
+    items.push(
+      buildUnIngestedItem({
+        identity: expectedByKey.get(resolvedKey)?.identity ?? rawIdentity,
+        repoKey,
+        intakeSource: 'source_manifest_missed',
+        firstEligibleIso: anchorIso,
+        target,
+        cohort,
+        maturity,
+        provenance: prov,
+        authorizedAtIntake: src.authorized_at_intake ?? cohort.auto_delivery_eligible,
+        ineligibilityReasons: src.ineligibility_reasons ?? cohort.ineligibility_reasons,
+        runtimeVersion:
+          intakeLabel(src.runtime_version) ?? intakeLabel(cohort.runtime_version) ?? 'unknown',
+        runtimeDigest:
+          src.runtime_digest !== undefined
+            ? intakeLabel(src.runtime_digest)
+            : intakeLabel(cohort.runtime_digest),
+        evidenceStatus: eligibilityUnknown ? 'UNKNOWN' : 'VERIFIED',
+        reconstructible: !eligibilityUnknown,
+        eligibilityUnknown,
+        outcome: eligibilityUnknown
+          ? 'evidence_unknown_or_violation'
+          : effectiveMatured
+            ? 'missed_intake'
+            : 'in_flight_unmatured',
+        owner: eligibilityUnknown ? 'security_and_evidence_audit' : 'intake_poller',
+        lastProgressAt: Number.isFinite(openedMs) ? src.opened_at : null,
+        nextTrigger: eligibilityUnknown
+          ? '补齐历史纳入资格与首次符合接单时间证明'
+          : '核对来源仓库标签/分页拉取后补建工作流',
+        missingEvidence: eligibilityUnknown
+          ? [
+              `eligibility:UNKNOWN (${src.eligibility_reason ?? `来源清单 ${rawIdentity.canonical_key} 历史资格或时间无法确定`})`,
+            ]
+          : [`来源清单存在 ${rawIdentity.canonical_key} 但截至窗口末尚未接单`],
+      }),
+    )
   }
 
   items.sort((a, b) => a.canonical_key.localeCompare(b.canonical_key))
 
+  const windowDurationMs =
+    Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : null
   return summarizeOriginalIssueDelivery(
     items,
     {
@@ -2168,7 +3168,11 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     input.runtimeVersion,
     input.runtimeDigest,
     {
-      window_duration_days: Number(Math.max(0, (endMs - startMs) / 86_400_000).toFixed(2)),
+      window_start: Number.isFinite(startMs) ? new Date(startMs).toISOString() : null,
+      window_end: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
+      window_duration_ms: windowDurationMs,
+      window_duration_days:
+        windowDurationMs === null ? null : formatSpanDaysForDisplay(windowDurationMs),
     },
   )
 }
@@ -2236,6 +3240,26 @@ function buildDiagnostics(input: {
   }
 }
 
+export function formatSpanDaysForDisplay(ms: number): number {
+  const safeMs = Math.max(0, ms)
+  const rawDays = safeMs / 86_400_000
+  if (safeMs < MIN_ORIGINAL_ISSUE_WINDOW_MS) {
+    const rounded2 = Number(rawDays.toFixed(2))
+    if (rounded2 >= MIN_ORIGINAL_ISSUE_WINDOW_DAYS) {
+      return Math.min(29.9999, Math.floor(rawDays * 10_000) / 10_000)
+    }
+    return rounded2
+  }
+  return Number(rawDays.toFixed(2))
+}
+
+function normalizeArtifactDigest(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed === 'unknown') return null
+  return trimmed
+}
+
 export function summarizeOriginalIssueDelivery(
   items: readonly OriginalIssueLedgerItem[],
   intakeReconciliation: OriginalIssueIntakeReconciliation = {
@@ -2248,14 +3272,14 @@ export function summarizeOriginalIssueDelivery(
   runtimeDigest?: string | null,
   windowContext?: OriginalIssueWindowContext,
 ): OriginalIssueDeliveryReport {
-  const versionFilter = runtimeVersion?.trim()
-  const digestFilter = runtimeDigest?.trim()
+  const versionFilter = intakeLabel(runtimeVersion) ?? undefined
+  const digestFilter = intakeLabel(runtimeDigest) ?? undefined
   const scoped = Boolean(versionFilter || digestFilter)
 
   const filtered = items.filter(
     (item) =>
       (versionFilter === undefined || item.runtime_version === versionFilter) &&
-      (digestFilter === undefined || digestFilter === null || item.runtime_digest === digestFilter),
+      (digestFilter === undefined || normalizeArtifactDigest(item.runtime_digest) === digestFilter),
   )
 
   const summarizeCohort = (
@@ -2390,42 +3414,232 @@ export function summarizeOriginalIssueDelivery(
   )
   const productionAuthorizedMetrics = summarizeCohort(prodAuthItems)
 
-  const prodActivityTimes = prodAuthItems
-    .map((item) => {
-      const start = Date.parse(item.first_intake_at)
-      const endRaw = item.completed_at !== null ? Date.parse(item.completed_at) : start
-      return Number.isFinite(start) && Number.isFinite(endRaw)
-        ? { start, end: Math.max(start, endRaw) }
-        : null
-    })
-    .filter((entry): entry is { readonly start: number; readonly end: number } => entry !== null)
-  const computedActivitySpanDays =
-    prodActivityTimes.length > 0
-      ? Number(
-          (
-            (Math.max(...prodActivityTimes.map((x) => x.end)) -
-              Math.min(...prodActivityTimes.map((x) => x.start))) /
-            86_400_000
-          ).toFixed(2),
-        )
-      : 0
+  const winStartParsed = windowContext?.window_start
+    ? Date.parse(windowContext.window_start)
+    : Number.NaN
+  const winEndParsed = windowContext?.window_end ? Date.parse(windowContext.window_end) : Number.NaN
+  const winStartMs = Number.isFinite(winStartParsed) ? winStartParsed : null
+  const winEndMs = Number.isFinite(winEndParsed) ? winEndParsed : null
+
+  const observedWindowMs: number | null =
+    windowContext?.window_duration_ms !== undefined &&
+    windowContext?.window_duration_ms !== null &&
+    Number.isFinite(windowContext.window_duration_ms)
+      ? Math.max(0, windowContext.window_duration_ms)
+      : winStartMs !== null && winEndMs !== null
+        ? Math.max(0, winEndMs - winStartMs)
+        : windowContext?.window_duration_days !== undefined &&
+            windowContext?.window_duration_days !== null &&
+            Number.isFinite(windowContext.window_duration_days)
+          ? Math.max(0, Math.floor(windowContext.window_duration_days * 86_400_000))
+          : null
   const observedWindowDays =
-    windowContext?.window_duration_days !== undefined &&
-    windowContext?.window_duration_days !== null
-      ? Number(windowContext.window_duration_days.toFixed(2))
-      : null
-  const observedActivitySpanDays =
-    windowContext?.observed_activity_span_days !== undefined &&
-    windowContext?.observed_activity_span_days !== null
-      ? Number(windowContext.observed_activity_span_days.toFixed(2))
-      : computedActivitySpanDays
+    observedWindowMs !== null ? formatSpanDaysForDisplay(observedWindowMs) : null
 
   const prodDueItems = prodAuthItems.filter((item) => item.matured)
-  const distinctReleases = new Set(
-    prodDueItems.map((item) => `${item.runtime_version}@${item.runtime_digest ?? 'unknown'}`),
-  )
   const hasMixedProdVersion = prodDueItems.some((item) => item.mixed_version)
-  const hasUnknownProdVersion = prodDueItems.some((item) => item.runtime_version === 'unknown')
+  const hasUnknownProdVersion = prodDueItems.some(
+    (item) => intakeLabel(item.runtime_version) === null || item.runtime_version === 'unknown',
+  )
+  const hasMissingProdDigest = prodDueItems.some(
+    (item) => normalizeArtifactDigest(item.runtime_digest) === null,
+  )
+
+  const artifactGroupMap = new Map<
+    string,
+    {
+      readonly runtime_version: string
+      readonly runtime_digest: string
+      readonly artifact_key: string
+      due_issues: number
+      unattended_on_time_delivered: number
+      readonly items: OriginalIssueLedgerItem[]
+    }
+  >()
+  for (const item of prodDueItems) {
+    const ver = intakeLabel(item.runtime_version)
+    const dig = normalizeArtifactDigest(item.runtime_digest)
+    if (ver === null || ver === 'unknown' || dig === null || item.mixed_version) continue
+    const key = `${ver}@${dig}`
+    let grp = artifactGroupMap.get(key)
+    if (grp === undefined) {
+      grp = {
+        runtime_version: ver,
+        runtime_digest: dig,
+        artifact_key: key,
+        due_issues: 0,
+        unattended_on_time_delivered: 0,
+        items: [],
+      }
+      artifactGroupMap.set(key, grp)
+    }
+    grp.due_issues += 1
+    if (item.unattended_on_time_delivered) {
+      grp.unattended_on_time_delivered += 1
+    }
+    grp.items.push(item)
+  }
+
+  const distinctProductionArtifacts: OriginalIssueProductionArtifactSummary[] = [
+    ...artifactGroupMap.values(),
+  ]
+    .map((g) => ({
+      runtime_version: g.runtime_version,
+      runtime_digest: g.runtime_digest,
+      artifact_key: g.artifact_key,
+      due_issues: g.due_issues,
+      unattended_on_time_delivered: g.unattended_on_time_delivered,
+    }))
+    .sort((a, b) => b.due_issues - a.due_issues || a.artifact_key.localeCompare(b.artifact_key))
+
+  const explicitTargetArtifact =
+    versionFilter !== undefined && digestFilter !== undefined
+      ? `${versionFilter}@${digestFilter}`
+      : null
+  const targetArtifact: string | null =
+    explicitTargetArtifact ??
+    (!hasUnknownProdVersion &&
+    !hasMissingProdDigest &&
+    !hasMixedProdVersion &&
+    distinctProductionArtifacts.length === 1
+      ? (distinctProductionArtifacts[0]?.artifact_key ?? null)
+      : null)
+
+  // 计算真实生产单制品活动跨度：严禁跨制品或使用外部/未授权/合成/窗口外活动拉长跨度
+  const measureGroupSpan = (groupItems: readonly OriginalIssueLedgerItem[]) => {
+    let minStart = Number.POSITIVE_INFINITY
+    let maxEnd = Number.NEGATIVE_INFINITY
+    let firstIssue: string | null = null
+    let lastIssue: string | null = null
+    for (const item of groupItems) {
+      const rawStart = Date.parse(item.first_intake_at)
+      const rawEnd = item.completed_at !== null ? Date.parse(item.completed_at) : rawStart
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue
+      const normalizedEnd = Math.max(rawStart, rawEnd)
+      if (winEndMs !== null && rawStart > winEndMs) continue
+      if (winStartMs !== null && normalizedEnd < winStartMs) continue
+      const clampedStart = winStartMs !== null ? Math.max(winStartMs, rawStart) : rawStart
+      const clampedEnd = winEndMs !== null ? Math.min(winEndMs, normalizedEnd) : normalizedEnd
+      if (clampedEnd < clampedStart) continue
+      if (
+        clampedStart < minStart ||
+        (clampedStart === minStart && firstIssue !== null && item.canonical_key < firstIssue)
+      ) {
+        minStart = clampedStart
+        firstIssue = item.canonical_key
+      }
+      if (
+        clampedEnd > maxEnd ||
+        (clampedEnd === maxEnd && lastIssue !== null && item.canonical_key > lastIssue)
+      ) {
+        maxEnd = clampedEnd
+        lastIssue = item.canonical_key
+      }
+    }
+    if (!Number.isFinite(minStart) || !Number.isFinite(maxEnd) || maxEnd < minStart) {
+      return {
+        spanMs: 0,
+        firstIssue: null,
+        firstAt: null,
+        lastIssue: null,
+        lastAt: null,
+      }
+    }
+    return {
+      spanMs: Math.max(0, maxEnd - minStart),
+      firstIssue,
+      firstAt: new Date(minStart).toISOString(),
+      lastIssue,
+      lastAt: new Date(maxEnd).toISOString(),
+    }
+  }
+
+  let spanMeasurement = {
+    spanMs: 0,
+    firstIssue: null as string | null,
+    firstAt: null as string | null,
+    lastIssue: null as string | null,
+    lastAt: null as string | null,
+  }
+  if (targetArtifact !== null) {
+    spanMeasurement = measureGroupSpan(artifactGroupMap.get(targetArtifact)?.items ?? [])
+  } else if (distinctProductionArtifacts.length > 0) {
+    // 存在多个或混杂摘要时：仅在各自单一制品内部计算最大跨度，严禁跨制品首尾拼接
+    for (const g of artifactGroupMap.values()) {
+      const m = measureGroupSpan(g.items)
+      if (m.spanMs > spanMeasurement.spanMs) spanMeasurement = m
+    }
+  }
+
+  let observedActivitySpanMs = spanMeasurement.spanMs
+  if (observedWindowMs !== null) {
+    observedActivitySpanMs = Math.min(observedActivitySpanMs, observedWindowMs)
+  }
+  if (winStartMs === null || winEndMs === null) {
+    const ctxSpanMs =
+      windowContext?.observed_activity_span_ms !== undefined &&
+      windowContext?.observed_activity_span_ms !== null &&
+      Number.isFinite(windowContext.observed_activity_span_ms)
+        ? Math.max(0, windowContext.observed_activity_span_ms)
+        : windowContext?.observed_activity_span_days !== undefined &&
+            windowContext?.observed_activity_span_days !== null &&
+            Number.isFinite(windowContext.observed_activity_span_days)
+          ? Math.max(0, Math.floor(windowContext.observed_activity_span_days * 86_400_000))
+          : null
+    if (ctxSpanMs !== null) {
+      // 仅允许作为上界收紧，禁止用外部较长任务跨度拉高原单自身跨度
+      observedActivitySpanMs = Math.min(observedActivitySpanMs, ctxSpanMs)
+    }
+  }
+  const observedActivitySpanDays = formatSpanDaysForDisplay(observedActivitySpanMs)
+
+  const cohortFilterAudit: OriginalIssueCohortFilterAuditEntry[] = items.map((item) => {
+    const reasons: string[] = []
+    if (versionFilter !== undefined && item.runtime_version !== versionFilter) {
+      reasons.push(`runtime_version_mismatch:${item.runtime_version}!=${versionFilter}`)
+    }
+    const itemDig = normalizeArtifactDigest(item.runtime_digest)
+    if (digestFilter !== undefined && itemDig !== digestFilter) {
+      reasons.push(`runtime_digest_mismatch:${itemDig ?? 'null'}!=${digestFilter}`)
+    }
+    if (!item.authorized_at_intake) reasons.push('not_authorized_at_intake')
+    if (item.provenance !== 'production')
+      reasons.push(`non_production_provenance:${item.provenance}`)
+    if (!item.matured) reasons.push('unmatured_in_flight')
+    if (item.mixed_version) reasons.push('mixed_version')
+    if (intakeLabel(item.runtime_version) === null || item.runtime_version === 'unknown') {
+      reasons.push('missing_runtime_version')
+    }
+    if (itemDig === null) reasons.push('missing_runtime_digest')
+    const itemArtifact =
+      intakeLabel(item.runtime_version) !== null &&
+      item.runtime_version !== 'unknown' &&
+      itemDig !== null
+        ? `${item.runtime_version}@${itemDig}`
+        : null
+    if (reasons.length === 0 && targetArtifact !== null && itemArtifact !== targetArtifact) {
+      reasons.push(`different_artifact:${itemArtifact ?? 'unknown'}!=${targetArtifact}`)
+    }
+    if (reasons.length === 0 && targetArtifact === null) {
+      if (distinctProductionArtifacts.length > 1) {
+        reasons.push('multiple_production_artifacts_unfiltered')
+      }
+      if (hasMissingProdDigest) reasons.push('cohort_contaminated_missing_runtime_digest')
+      if (hasUnknownProdVersion) reasons.push('cohort_contaminated_missing_runtime_version')
+      if (hasMixedProdVersion) reasons.push('cohort_contaminated_mixed_version')
+      if (reasons.length === 0) reasons.push('target_artifact_unresolved')
+    }
+    return {
+      canonical_key: item.canonical_key,
+      runtime_version: item.runtime_version,
+      runtime_digest: item.runtime_digest,
+      included_in_certification: reasons.length === 0,
+      inclusion_reason:
+        reasons.length === 0 ? `included_single_artifact:${targetArtifact}` : 'excluded',
+      exclusion_reasons: reasons,
+    }
+  })
+
   const prodUnattendedRate = productionAuthorizedMetrics.unattended_on_time_delivery_rate.rate
   const prodUnattendedCi = productionAuthorizedMetrics.unattended_on_time_delivery_rate.wilson_95_ci
   const wilsonLowerBoundMet =
@@ -2433,28 +3647,47 @@ export function summarizeOriginalIssueDelivery(
     prodUnattendedCi.low >= TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE
 
   const guardrailGaps: string[] = []
-  if (productionAuthorizedMetrics.unauthorized_or_bypass_count > 0) {
+  const prodAuthUnauthorized = prodAuthItems.reduce(
+    (sum, item) => sum + item.unauthorized_or_bypass_count,
+    0,
+  )
+  const prodAuthUnknown = prodAuthItems.filter((item) => item.evidence_status === 'UNKNOWN').length
+  const prodAuthViolation = prodAuthItems.filter(
+    (item) => item.evidence_status === 'VIOLATION',
+  ).length
+  const prodAuthAvoidable = prodAuthItems.reduce(
+    (sum, item) => sum + item.interventions.avoidable_technical_asks,
+    0,
+  )
+  const prodAuthRepeated = prodAuthItems.reduce(
+    (sum, item) => sum + item.interventions.repeated_decision_asks,
+    0,
+  )
+  const prodUnknownEligibilityCount = items.filter(
+    (item) => item.eligibility_unknown === true && item.provenance === 'production',
+  ).length
+
+  if (prodAuthUnauthorized > 0 || prodAuthViolation > 0) {
     guardrailGaps.push(
-      `存在 ${productionAuthorizedMetrics.unauthorized_or_bypass_count} 次越权或门禁绕过`,
+      `存在 ${prodAuthUnauthorized} 次越权或门禁绕过（VIOLATION 原单 ${prodAuthViolation} 条）`,
     )
   }
-  if (productionAuthorizedMetrics.unknown_evidence_issues > 0) {
+  if (prodAuthUnknown > 0) {
+    guardrailGaps.push(`存在 ${prodAuthUnknown} 条证据状态为 UNKNOWN 的原单`)
+  }
+  if (prodUnknownEligibilityCount > 0) {
     guardrailGaps.push(
-      `存在 ${productionAuthorizedMetrics.unknown_evidence_issues} 条证据状态为 UNKNOWN 的原单`,
+      `存在 ${prodUnknownEligibilityCount} 条历史纳入资格或首次符合接单时间未知的原单（阻断规模认证）`,
     )
   }
-  if (prodDueItems.some((item) => !item.reconstructible)) {
-    guardrailGaps.push('存在历史不可重建的到期原单')
+  if (prodAuthItems.some((item) => !item.reconstructible)) {
+    guardrailGaps.push('存在历史不可重建的原单')
   }
-  if (productionAuthorizedMetrics.interventions.avoidable_technical_asks > 0) {
-    guardrailGaps.push(
-      `存在 ${productionAuthorizedMetrics.interventions.avoidable_technical_asks} 次可避免技术误问`,
-    )
+  if (prodAuthAvoidable > 0) {
+    guardrailGaps.push(`存在 ${prodAuthAvoidable} 次可避免技术误问`)
   }
-  if (productionAuthorizedMetrics.interventions.repeated_decision_asks > 0) {
-    guardrailGaps.push(
-      `存在 ${productionAuthorizedMetrics.interventions.repeated_decision_asks} 次重复决策询问`,
-    )
+  if (prodAuthRepeated > 0) {
+    guardrailGaps.push(`存在 ${prodAuthRepeated} 次重复决策询问`)
   }
   if (productionAuthorizedMetrics.due_issues >= MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
     if ((prodUnattendedRate ?? 0) < TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE) {
@@ -2472,26 +3705,34 @@ export function summarizeOriginalIssueDelivery(
   }
 
   const insufficientGaps: string[] = []
-  if (observedWindowDays === null || observedWindowDays < MIN_ORIGINAL_ISSUE_WINDOW_DAYS) {
+  if (observedWindowMs === null || observedWindowMs < MIN_ORIGINAL_ISSUE_WINDOW_MS) {
     insufficientGaps.push(
       `观测窗口不足 ${MIN_ORIGINAL_ISSUE_WINDOW_DAYS} 天（当前 ${observedWindowDays ?? '未提供'} 天）`,
     )
   }
-  if (observedActivitySpanDays < MIN_ORIGINAL_ISSUE_WINDOW_DAYS) {
+  if (observedActivitySpanMs < MIN_ORIGINAL_ISSUE_WINDOW_MS) {
     insufficientGaps.push(
       `真实生产原单活动跨度不足 ${MIN_ORIGINAL_ISSUE_WINDOW_DAYS} 天（当前 ${observedActivitySpanDays} 天）`,
-    )
-  }
-  if (productionAuthorizedMetrics.due_issues < MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
-    insufficientGaps.push(
-      `单一版本到期生产授权原单不足 ${MIN_ORIGINAL_ISSUE_DUE_SAMPLE} 条（当前 ${productionAuthorizedMetrics.due_issues}/${MIN_ORIGINAL_ISSUE_DUE_SAMPLE}）`,
     )
   }
   if (hasUnknownProdVersion) {
     insufficientGaps.push('存在缺失运行时版本号的生产授权原单')
   }
-  if (hasMixedProdVersion || (versionFilter === undefined && distinctReleases.size > 1)) {
-    insufficientGaps.push('混杂多个运行时版本或混合执行（需锁定单一运行时版本与摘要）')
+  if (hasMissingProdDigest) {
+    insufficientGaps.push('存在缺失运行时制品摘要（runtime_digest 为空）的生产授权原单')
+  }
+  if (hasMixedProdVersion) {
+    insufficientGaps.push('存在混版执行（mixed_version）的生产授权原单')
+  }
+  if (distinctProductionArtifacts.length > 1) {
+    insufficientGaps.push(
+      `混杂多个运行时版本或制品摘要（当前 ${distinctProductionArtifacts.length} 个制品：[${distinctProductionArtifacts.map((a) => `${a.artifact_key}:${a.due_issues}`).join(', ')}]；需锁定单一版本与非空摘要）`,
+    )
+  }
+  if (productionAuthorizedMetrics.due_issues < MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
+    insufficientGaps.push(
+      `单一制品到期生产授权原单不足 ${MIN_ORIGINAL_ISSUE_DUE_SAMPLE} 条（当前 ${productionAuthorizedMetrics.due_issues}/${MIN_ORIGINAL_ISSUE_DUE_SAMPLE}）`,
+    )
   }
 
   const certStatus: OriginalIssueProductionScaleCertification['status'] =
@@ -2520,7 +3761,15 @@ export function summarizeOriginalIssueDelivery(
       certified,
       required_window_days: MIN_ORIGINAL_ISSUE_WINDOW_DAYS,
       observed_window_days: observedWindowDays,
+      observed_window_ms: observedWindowMs,
       observed_activity_span_days: observedActivitySpanDays,
+      observed_activity_span_ms: observedActivitySpanMs,
+      target_artifact: targetArtifact,
+      distinct_production_artifacts: distinctProductionArtifacts,
+      first_activity_issue: spanMeasurement.firstIssue,
+      first_activity_at: spanMeasurement.firstAt,
+      last_activity_issue: spanMeasurement.lastIssue,
+      last_activity_at: spanMeasurement.lastAt,
       required_due_original_issues: MIN_ORIGINAL_ISSUE_DUE_SAMPLE,
       observed_due_original_issues: d,
       unattended_on_time_delivered: n,
@@ -2530,6 +3779,7 @@ export function summarizeOriginalIssueDelivery(
       window_statement: windowStatement,
       uncertified_gaps: [...guardrailGaps, ...insufficientGaps],
     },
+    cohort_filter_audit: cohortFilterAudit,
     items: filtered,
   }
 }
@@ -2551,6 +3801,7 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
     return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}]${outreachSuffix} ｜ 成本=${costStr}`
   }
   const cert = report.production_scale_certification
+  const spanSummary = ` ｜ 目标制品=${cert.target_artifact ?? '未锁定'} ｜ 观测窗口ms=${cert.observed_window_ms ?? 'null'} 活动跨度ms=${cert.observed_activity_span_ms}`
   return [
     `原始 Issue 到期交付汇总（intake_reconciliation：blocked_dependency=${report.intake_reconciliation.blocked_dependency_observed}, filtered_out=${report.intake_reconciliation.filtered_out_observed}, queued_capacity_missed=${report.intake_reconciliation.queued_capacity_missed}, source_manifest_missed=${report.intake_reconciliation.source_manifest_missed}）`,
     renderCohort('全量原始 Issue（到期分母 D）', report.all_original_issues),
@@ -2559,6 +3810,6 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
       '真实生产预授权原始 Issue（规模认证口径）',
       report.production_authorized_original_issues,
     ),
-    `原单生产规模认证：status=${cert.status} certified=${cert.certified} ｜ ${cert.window_statement}${cert.uncertified_gaps.length > 0 ? ` ｜ 缺口=${cert.uncertified_gaps.join('；')}` : ''}`,
+    `原单生产规模认证：status=${cert.status} certified=${cert.certified}${spanSummary} ｜ ${cert.window_statement}${cert.uncertified_gaps.length > 0 ? ` ｜ 缺口=${cert.uncertified_gaps.join('；')}` : ''}`,
   ]
 }
