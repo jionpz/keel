@@ -196,7 +196,17 @@ async function checkoutDetachedCommit(cwd: string, commit: string): Promise<bool
   try {
     await runExecFile(
       'git',
-      ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', cwd, 'checkout', '--detach', commit],
+      [
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        cwd,
+        'checkout',
+        '--detach',
+        commit,
+      ],
       {
         encoding: 'utf8',
         timeout: 15_000,
@@ -379,13 +389,13 @@ async function verifyNodeEvidenceAndTarget(
       firstChildLeaf.output_commit
     const childVerify =
       childArchive !== undefined && childArchiveHead !== null
-        ? resolveStageEvidenceForArchive(childArchive, 'verify', childArchiveHead, childValidEv) ??
-          childValidEv.filter((e) => e.stage === 'verify').at(-1)
+        ? (resolveStageEvidenceForArchive(childArchive, 'verify', childArchiveHead, childValidEv) ??
+          childValidEv.filter((e) => e.stage === 'verify').at(-1))
         : childValidEv.filter((e) => e.stage === 'verify').at(-1)
     const childReview =
       childArchive !== undefined && childArchiveHead !== null
-        ? resolveStageEvidenceForArchive(childArchive, 'review', childArchiveHead, childValidEv) ??
-          childValidEv.filter((e) => e.stage === 'review').at(-1)
+        ? (resolveStageEvidenceForArchive(childArchive, 'review', childArchiveHead, childValidEv) ??
+          childValidEv.filter((e) => e.stage === 'review').at(-1))
         : childValidEv.filter((e) => e.stage === 'review').at(-1)
     if (
       childArchive === undefined ||
@@ -637,7 +647,10 @@ async function canReuseSingleLeafContractEvidence(input: {
   readonly candidateCommit: string
   readonly leafEvidence: VerifiedNodeEvidenceRecord
   readonly contract: NonNullable<ProjectVerificationBinding['contract']>
-}): Promise<{ readonly matched: true; readonly checks: readonly ProjectCheckResult[] } | { readonly matched: false }> {
+}): Promise<
+  | { readonly matched: true; readonly checks: readonly ProjectCheckResult[] }
+  | { readonly matched: false }
+> {
   const binding = input.leafEvidence.taskProjectVerification
   if (binding === null || binding.contract === null) return { matched: false }
   if (canonicalJson(binding.contract) !== canonicalJson(input.contract)) return { matched: false }
@@ -645,7 +658,11 @@ async function canReuseSingleLeafContractEvidence(input: {
   if (pv?.status !== 'executed' || pv.contract_digest !== projectVerificationDigest(binding)) {
     return { matched: false }
   }
-  const filesRes = await changedFiles(input.gitDir, input.workflow.baseline_commit, input.candidateCommit)
+  const filesRes = await changedFiles(
+    input.gitDir,
+    input.workflow.baseline_commit,
+    input.candidateCommit,
+  )
   const localChecks = input.contract.checks.filter((ch) => ch.kind === 'local')
   if (localChecks.length === 0) {
     return { matched: true, checks: [] }
@@ -1225,7 +1242,11 @@ export async function verifyRootSettlementSnapshotInTx(
   ).rows
   for (const node of latestNodes) {
     const snap = snapshot.nodeSnapshots[node.node_key]
-    if (snap === undefined || node.status !== 'ARCHIVED' || node.output_commit !== snap.outputCommit) {
+    if (
+      snap === undefined ||
+      node.status !== 'ARCHIVED' ||
+      node.output_commit !== snap.outputCommit
+    ) {
       return err(
         makeError('CONFLICT', `节点 ${node.node_key} 状态或交付提交已漂移，拒绝结算过期根验收`),
       )
@@ -1468,9 +1489,7 @@ async function spawnRootDeltaRepairInTx(
       ? { integrated_commit: metadata.integratedCommit }
       : {}),
     ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
-    ...(metadata?.contractDigest !== undefined
-      ? { contract_digest: metadata.contractDigest }
-      : {}),
+    ...(metadata?.contractDigest !== undefined ? { contract_digest: metadata.contractDigest } : {}),
     ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
   })
   await workflowEvent(c, workflow.id, 'ManagedWorkflowDeltaRepairSpawned', {
@@ -1893,7 +1912,8 @@ export async function reconcileWorkflowRootDelivery(
           'MISSING_DELIVERABLE_FILES',
           failureDetail,
           missingFilesByObl.map(
-            ({ obl, missing }) => `[${obl.obligation_id}] 交付缺失文件 (${missing.join(', ')})：${obl.text}`,
+            ({ obl, missing }) =>
+              `[${obl.obligation_id}] 交付缺失文件 (${missing.join(', ')})：${obl.text}`,
           ),
           now,
           unlockDeltaToReady,
@@ -1926,11 +1946,13 @@ export async function reconcileWorkflowRootDelivery(
   const firstEvidenceFallback = [...nodeEvidenceMap.values()][0]
   const verifiedItems: RootVerifiedObligationItem[] = activeObligations.map((obl) => {
     const binding = obl.satisfied_by ?? supersededVerifiedBinding.get(obl.obligation_id) ?? null
-    const key = binding?.node_key ?? obl.assigned_node_keys[0] ?? firstNodeFallback?.node_key ?? 'main'
+    const key =
+      binding?.node_key ?? obl.assigned_node_keys[0] ?? firstNodeFallback?.node_key ?? 'main'
     const bound = nodeEvidenceMap.get(key) ?? firstEvidenceFallback
-    const fallbackDigest = bound?.verifyEv.evidence_digest ?? firstEvidenceFallback?.verifyEv.evidence_digest
+    const fallbackDigest =
+      bound?.verifyEv.evidence_digest ?? firstEvidenceFallback?.verifyEv.evidence_digest
     if (binding === null && fallbackDigest === undefined) {
-      throw makeError('FAKE_OR_MISSING_EVIDENCE', `需求 ${obl.obligation_id} 缺少阶段验证证据摘要`)
+      throw makeError('STALE_EVIDENCE', `需求 ${obl.obligation_id} 缺少阶段验证证据摘要`)
     }
     return {
       obligation_id: obl.obligation_id,

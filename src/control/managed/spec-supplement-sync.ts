@@ -1158,9 +1158,7 @@ async function applySingleSpecSupplement(input: {
       }
       const isAffectedNode = !selectiveRewind || affectedSet.has(nodeId)
       const shouldInvalidateAndRewind =
-        locked.status === 'READY' &&
-        locked.current_stage !== 'execute' &&
-        isAffectedNode
+        locked.status === 'READY' && locked.current_stage !== 'execute' && isAffectedNode
       if (shouldInvalidateAndRewind) {
         const nextGen = Number(locked.control_generation) + 1
         await invalidateNodeEvidence(client, input.workflowId, nodeId, sourceReason, [

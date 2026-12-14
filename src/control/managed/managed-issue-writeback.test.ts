@@ -104,7 +104,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
     writeback: 'off' | 'comment' | 'comment_and_close',
     options: {
       readonly externalIssue?: string | null
-      readonly completionTarget?: 'branch_ready' | 'pr_ready'
+      readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
       readonly commitPlan?: boolean
     } = {},
   ) {
@@ -679,5 +679,87 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
         ),
       ),
     ).rejects.toMatchObject({ code: '23502' })
+  })
+
+  it('#545 多节点与子单 PR 正文保留独立 Closes，merged 回写仅在 DONE 且账本最新时才允许关闭原单', async () => {
+    const seeded = await seedWorkflow('comment_and_close', { completionTarget: 'merged' })
+    // 插入一张先合并的积压 merged 队列项，但在工作流仍 ROUTING / 后续账本修订尚未重验时投递前必须被抑制
+    await asRole('keel_control', (c) =>
+      enqueueManagedWorkflowWriteback(c, {
+        workflowId: seeded.workflowId,
+        event: 'merged',
+        state: 'DONE',
+        now: NOW,
+        pullRequest: { number: 801, url: 'https://github.com/acme/widget/pull/801' },
+        mergeSha: 'a'.repeat(40),
+      }),
+    )
+    const gw = makeGateway()
+    expect(await drainIssueWriteback(gw.api, NOW, { workflowId: seeded.workflowId })).toBe(1) // accepted 投递 1 条 + 积压 merged 被抑制
+    expect(gw.close).not.toHaveBeenCalled()
+    expect(gw.create).toHaveBeenCalledTimes(1)
+
+    // 假设历史 PASSED 是 ledger_revision=1，但收到受信补充后账本升到 ledger_revision=2 且尚未重验：旧 merged 仍须被抑制
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow SET status='DONE', current_graph_version=1 WHERE id=$1`,
+        [seeded.workflowId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload)
+         VALUES ($1,'ManagedWorkflowRootVerificationPassed',$2::jsonb),
+                ($1,'ManagedWorkflowObligationLedgerUpdated',$3::jsonb)`,
+        [
+          seeded.workflowId,
+          JSON.stringify({ status: 'PASSED', graph_version: 1, ledger_revision: 1 }),
+          JSON.stringify({ ledger_revision: 2 }),
+        ],
+      )
+    })
+    await asRole('keel_control', (c) =>
+      enqueueManagedWorkflowWriteback(c, {
+        workflowId: seeded.workflowId,
+        event: 'merged',
+        state: 'DONE',
+        now: NOW,
+        pullRequest: { number: 802, url: 'https://github.com/acme/widget/pull/802' },
+        mergeSha: 'b'.repeat(40),
+      }),
+    )
+    expect(await drainIssueWriteback(gw.api, NOW, { workflowId: seeded.workflowId })).toBe(0)
+    expect(gw.close).not.toHaveBeenCalled()
+    expect(gw.create).toHaveBeenCalledTimes(1)
+
+    // pr_ready 即使工作流 DONE 且手动误入队 merged，投递阶段也不允许触发 completed 关单
+    const seededPr = await seedWorkflow('comment_and_close', {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#43',
+    })
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow SET status='DONE', current_graph_version=1 WHERE id=$1`,
+        [seededPr.workflowId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload)
+         VALUES ($1,'ManagedWorkflowRootVerificationPassed',$2::jsonb)`,
+        [
+          seededPr.workflowId,
+          JSON.stringify({ status: 'PASSED', graph_version: 1, ledger_revision: 1 }),
+        ],
+      )
+    })
+    await asRole('keel_control', (c) =>
+      enqueueManagedWorkflowWriteback(c, {
+        workflowId: seededPr.workflowId,
+        event: 'merged',
+        state: 'DONE',
+        now: NOW,
+        pullRequest: { number: 803, url: 'https://github.com/acme/widget/pull/803' },
+        mergeSha: 'c'.repeat(40),
+      }),
+    )
+    expect(await drainIssueWriteback(gw.api, NOW, { workflowId: seededPr.workflowId })).toBe(1) // accepted 发送，merged 被抑制
+    expect(gw.close).not.toHaveBeenCalled()
   })
 })

@@ -190,8 +190,57 @@ describe('managed Issue 回写投递', () => {
     expect(comments).toHaveLength(2)
   })
 
-  it('comment 不关闭；comment_and_close 仅在 merged 时关闭且关闭失败不重发评论', async () => {
+  it('comment 不关闭；comment_and_close 仅在权威 DONE 结算后关闭，未结算抑制外写，关闭失败或失收重启不重发/重复关单', async () => {
     const { api, create, close } = gateway()
+    const issueClosed = false
+    const getIssueMock = vi.fn(async () =>
+      ok({
+        number: 7,
+        title: 'fixture',
+        body: 'fixture',
+        state: issueClosed ? ('closed' as const) : ('open' as const),
+        labels: [],
+      }),
+    )
+    const apiWithGetIssue: IssueGateway = { ...api, getIssue: getIssueMock }
+
+    await enable('comment_and_close')
+    await asRole('keel_control', (c) =>
+      enqueueManagedWorkflowWriteback(c, {
+        workflowId,
+        event: 'merged',
+        pullRequest: { number: 11, url: 'https://github.example.com/acme/widget/pull/11' },
+        mergeSha: 'c'.repeat(40),
+        now,
+      }),
+    )
+    // 工作流尚未结算为 DONE 时，投递前复核必须抑制 merged 回写与关单（0 外发投递，队列行已完结抑制）
+    expect(await drainIssueWriteback(apiWithGetIssue, now)).toBe(0)
+    expect(create).not.toHaveBeenCalled()
+    expect(close).not.toHaveBeenCalled()
+    expect(await drainIssueWriteback(apiWithGetIssue, now)).toBe(0)
+
+    // 权威结算 DONE + ManagedWorkflowRootVerificationPassed 后，comment_and_close 才会真实外写并在失收重试时不重复关单
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow SET status='DONE', current_graph_version=1 WHERE id=$1`,
+        [workflowId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload)
+         VALUES ($1,'ManagedWorkflowRootVerificationPassed',$2::jsonb)`,
+        [
+          workflowId,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 1,
+            completion_target: 'merged',
+          }),
+        ],
+      )
+    })
+
     await enable('comment')
     await asRole('keel_control', (c) =>
       enqueueManagedWorkflowWriteback(c, {
@@ -202,7 +251,7 @@ describe('managed Issue 回写投递', () => {
         now,
       }),
     )
-    await drainIssueWriteback(api, now)
+    await drainIssueWriteback(apiWithGetIssue, now)
     expect(close).not.toHaveBeenCalled()
 
     await enable('comment_and_close')
@@ -216,14 +265,38 @@ describe('managed Issue 回写投递', () => {
       }),
     )
     close.mockResolvedValueOnce(err(makeError('HARNESS_UNAVAILABLE', 'HTTP 503')))
-    expect(await drainIssueWriteback(api, now)).toBe(0)
-    expect(await drainIssueWriteback(api, now)).toBe(1)
+    expect(await drainIssueWriteback(apiWithGetIssue, now)).toBe(0)
+    expect(await drainIssueWriteback(apiWithGetIssue, now)).toBe(1)
     expect(create).toHaveBeenCalledTimes(2)
     expect(close).toHaveBeenLastCalledWith(
       'https://github.example.com/acme/widget.git',
       7,
       'completed',
     )
+
+    // 模拟上次 closeIssue 远端已成功但响应丢失后重启：先查 getIssue 见 closed，不再重复 closeIssue 或发第二条评论
+    const closeCountBeforeRestart = close.mock.calls.length
+    const issueClosedApi: IssueGateway = {
+      ...api,
+      getIssue: vi.fn(async () =>
+        ok({
+          number: 7,
+          title: 'fixture',
+          body: 'fixture',
+          state: 'closed' as const,
+          labels: [],
+        }),
+      ),
+    }
+    await asOwner((c) =>
+      c.query(
+        `UPDATE issue_delivery SET delivered_at=NULL WHERE managed_workflow_id=$1 AND event_name='merged' AND close_reason='completed' AND comment_id IS NOT NULL`,
+        [workflowId],
+      ),
+    )
+    expect(await drainIssueWriteback(issueClosedApi, now)).toBe(1)
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(close).toHaveBeenCalledTimes(closeCountBeforeRestart)
   })
 
   it('耗尽重试或评论分页截断均停止外写；loadKeelPrCommentIds 只读已记录 PR 评论 ID', async () => {

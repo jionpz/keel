@@ -27,6 +27,7 @@ import { answerCheckReobservation, requestCheckReobservation } from './check-rec
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { computeStagePolicyDigest } from './execution-identity.js'
+import { inspectWork } from './inspect-work.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
 import {
   applySourceRevisionToObligationLedgerInTx,
@@ -39,7 +40,6 @@ import {
   recordObligationEvidenceInTx,
   validateStageObligationVerifications,
 } from './requirement-obligations.js'
-import { inspectWork } from './inspect-work.js'
 import { syncManagedSpecSupplements } from './spec-supplement-sync.js'
 import { elevatedReviewSnapshotFromHandoff } from './ticket-context.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
@@ -4566,9 +4566,9 @@ describe('managed ingress remote mirror baseline', () => {
     if (!projAfterLateA.ok) throw new Error(projAfterLateA.error.detail)
     expect(projAfterLateA.value.workflow.status).toBe('READY')
     expect(projAfterLateA.value.workflow.current_graph_version).toBe(2)
-    expect(projAfterLateA.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-r'))).toHaveLength(
-      1,
-    )
+    expect(
+      projAfterLateA.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-r')),
+    ).toHaveLength(1)
 
     // 场景 3：全部节点 ARCHIVED 时直接用过期租约触发 blocked 根检查失败，以及持活租约期间需求账本漂移（需立即释放锁回 READY）
     const seeded3 = await seedWorkflow(fixtureRoutePlan('S', 1), {
@@ -4690,10 +4690,9 @@ describe('managed ingress remote mirror baseline', () => {
     expect(staleFailedCall.ok && staleFailedCall.value.kind).toBe('blocked')
   })
 
-  it(
-    '#542 在隔离精确提交上运行根组合检查：工作树与 TMPDIR 零污染、覆盖串行单叶/单父多子叶/已合并差异/候选缺失/单叶复用',
-    { timeout: 60_000 },
-    async () => {
+  it('#542 在隔离精确提交上运行根组合检查：工作树与 TMPDIR 零污染、覆盖串行单叶/单父多子叶/已合并差异/候选缺失/单叶复用', {
+    timeout: 60_000,
+  }, async () => {
     const baseWorker = happyWorker()
 
     // 1. 串行双节点 (n1 -> n2，单叶) + 合同检查向 cwd 写 check-output.txt、向 $TMPDIR 写同名临时文件、且核对 HEAD
@@ -4748,7 +4747,12 @@ describe('managed ingress remote mirror baseline', () => {
     const wfSerialRes = await createManagedWorkflow(
       seededSerial.repoId,
       advPkgPath,
-      ['GitHub issue acme/widget#5421：串行单叶隔离根验证', '', '## 验收标准', '- [ ] 完成串行交付'].join('\n'),
+      [
+        'GitHub issue acme/widget#5421：串行单叶隔离根验证',
+        '',
+        '## 验收标准',
+        '- [ ] 完成串行交付',
+      ].join('\n'),
       {
         scopePaths: ['src'],
         worktreeRoot: join(seededSerial.worktreeRoot, 'serial'),
@@ -4807,22 +4811,26 @@ describe('managed ingress remote mirror baseline', () => {
     const cleanAfterPass = await git(leafN2!.worktree_path!, 'status', '--porcelain')
     expect(cleanAfterPass.trim()).toBe('')
 
-    const passedEv542 = projSerial.value.evidence.find(
-      (e) => e.stage === 'archive',
-    )
+    const passedEv542 = projSerial.value.evidence.find((e) => e.stage === 'archive')
     expect(passedEv542).toBeDefined()
-    const rootPassedRows = await asRole('keel_control', async (c) =>
-      (
-        await c.query<{ payload: Record<string, unknown> }>(
-          `SELECT payload FROM managed_workflow_event
+    const rootPassedRows = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ payload: Record<string, unknown> }>(
+            `SELECT payload FROM managed_workflow_event
            WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
            ORDER BY seq DESC LIMIT 1`,
-          [wfSerialId],
-        )
-      ).rows,
+            [wfSerialId],
+          )
+        ).rows,
     )
     const rootPayload = rootPassedRows[0]?.payload
-    const realTreeSha = await git(leafN2!.worktree_path!, 'rev-parse', `${leafN2!.output_commit}^{tree}`)
+    const realTreeSha = await git(
+      leafN2!.worktree_path!,
+      'rev-parse',
+      `${leafN2!.output_commit}^{tree}`,
+    )
     expect(rootPayload).toMatchObject({
       status: 'PASSED',
       integrated_commit: leafN2!.output_commit,
@@ -4830,7 +4838,11 @@ describe('managed ingress remote mirror baseline', () => {
       reused_single_node: false,
     })
     expect(typeof rootPayload?.contract_digest).toBe('string')
-    const passedChecks = rootPayload?.checks as Array<{ id: string; exit_code: number; output_excerpt: string }>
+    const passedChecks = rootPayload?.checks as Array<{
+      id: string
+      exit_code: number
+      output_excerpt: string
+    }>
     expect(passedChecks).toHaveLength(2)
     expect(passedChecks[0]?.output_excerpt).toContain(`HEAD=${leafN2!.output_commit}`)
 
@@ -4894,7 +4906,9 @@ describe('managed ingress remote mirror baseline', () => {
 
     let observedHookHead: string | null = null
     let hookWorktreePath: string | null = null
-    const advPkgParsed = JSON.parse(await (await import('node:fs/promises')).readFile(advPkgPath, 'utf8'))
+    const advPkgParsed = JSON.parse(
+      await (await import('node:fs/promises')).readFile(advPkgPath, 'utf8'),
+    )
     const movedTick = await tickManagedWorkflow(
       {
         ...baseWorker,
@@ -4903,7 +4917,12 @@ describe('managed ingress remote mirror baseline', () => {
           // 在已进入根集成校验时移动原交付工作树分支与新增提交，并污染当前临时验证目录
           await writeFile(join(movedNode.worktree_path!, 'src', 'moved-branch.txt'), 'moved\n')
           await git(movedNode.worktree_path!, 'add', 'src/moved-branch.txt')
-          await git(movedNode.worktree_path!, 'commit', '-m', 'move worktree branch during root check')
+          await git(
+            movedNode.worktree_path!,
+            'commit',
+            '-m',
+            'move worktree branch during root check',
+          )
           observedHookHead = await git(workspacePath, 'rev-parse', 'HEAD')
           await writeFile(join(workspacePath, 'check-output.txt'), 'from-hook\n')
           expect(integratedCommit).toBe(movedBaseline)
@@ -4955,7 +4974,11 @@ describe('managed ingress remote mirror baseline', () => {
     const projTimeout = await getManagedWorkflowProjection(timeoutPark.workflowId)
     if (!projTimeout.ok) throw new Error(projTimeout.error.detail)
     const timeoutRes = await reconcileWorkflowRootDelivery(
-      { workflow: { ...projTimeout.value.workflow, status: 'RUNNING' }, token: timeoutToken, attempt: 1 },
+      {
+        workflow: { ...projTimeout.value.workflow, status: 'RUNNING' },
+        token: timeoutToken,
+        attempt: 1,
+      },
       advPkgParsed,
       {
         deferPassedSettlement: true,
@@ -4982,7 +5005,13 @@ describe('managed ingress remote mirror baseline', () => {
     const parentWfRes = await createManagedWorkflow(
       parentSeed.repoId,
       parentPkgPath,
-      ['GitHub issue acme/widget#5423：单父多子叶根合流', '', '## 验收标准', '- [ ] 完成子叶 1', '- [ ] 完成子叶 2'].join('\n'),
+      [
+        'GitHub issue acme/widget#5423：单父多子叶根合流',
+        '',
+        '## 验收标准',
+        '- [ ] 完成子叶 1',
+        '- [ ] 完成子叶 2',
+      ].join('\n'),
       { scopePaths: ['src'], worktreeRoot: join(parentSeed.worktreeRoot, 'parent') },
     )
     if (!parentWfRes.ok) throw new Error(parentWfRes.error.detail)
@@ -4990,7 +5019,13 @@ describe('managed ingress remote mirror baseline', () => {
     const childWfRes = await createManagedWorkflow(
       parentSeed.repoId,
       parentPkgPath,
-      ['GitHub issue acme/widget#54230：双叶并行子工作流', '', '## 验收标准', '- [ ] 完成子叶 1', '- [ ] 完成子叶 2'].join('\n'),
+      [
+        'GitHub issue acme/widget#54230：双叶并行子工作流',
+        '',
+        '## 验收标准',
+        '- [ ] 完成子叶 1',
+        '- [ ] 完成子叶 2',
+      ].join('\n'),
       { scopePaths: ['src'], worktreeRoot: join(parentSeed.worktreeRoot, 'child') },
     )
     if (!childWfRes.ok) throw new Error(childWfRes.error.detail)
@@ -5066,7 +5101,11 @@ describe('managed ingress remote mirror baseline', () => {
       ),
     )
     const parentReconcile = await reconcileWorkflowRootDelivery(
-      { workflow: { ...projParent.value.workflow, status: 'RUNNING' }, token: parentToken, attempt: 1 },
+      {
+        workflow: { ...projParent.value.workflow, status: 'RUNNING' },
+        token: parentToken,
+        attempt: 1,
+      },
       advPkgParsed,
     )
     expect(parentReconcile.ok).toBe(true)
@@ -5096,7 +5135,11 @@ describe('managed ingress remote mirror baseline', () => {
       ),
     )
     const missingRes = await reconcileWorkflowRootDelivery(
-      { workflow: { ...projMissing2.value.workflow, status: 'RUNNING' }, token: missingToken, attempt: 1 },
+      {
+        workflow: { ...projMissing2.value.workflow, status: 'RUNNING' },
+        token: missingToken,
+        attempt: 1,
+      },
       fixtureRoutePackage(),
     )
     expect(missingRes.ok).toBe(true)
@@ -5119,15 +5162,17 @@ describe('managed ingress remote mirror baseline', () => {
       15,
     )
     expect(reuseTicks.at(-1)?.status).toBe('DONE')
-    const reuseEvents = await asRole('keel_control', async (c) =>
-      (
-        await c.query<{ payload: Record<string, unknown> }>(
-          `SELECT payload FROM managed_workflow_event
+    const reuseEvents = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ payload: Record<string, unknown> }>(
+            `SELECT payload FROM managed_workflow_event
            WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
            ORDER BY seq DESC LIMIT 1`,
-          [reuseSeed.workflowId],
-        )
-      ).rows,
+            [reuseSeed.workflowId],
+          )
+        ).rows,
     )
     expect(reuseEvents[0]?.payload).toMatchObject({
       status: 'PASSED',
@@ -5319,15 +5364,17 @@ describe('managed ingress remote mirror baseline', () => {
     if (squashReconcile.ok) {
       expect(squashReconcile.value).toMatchObject({ status: 'DONE' })
     }
-    const squashEvents = await asRole('keel_control', async (c) =>
-      (
-        await c.query<{ payload: Record<string, unknown> }>(
-          `SELECT payload FROM managed_workflow_event
+    const squashEvents = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ payload: Record<string, unknown> }>(
+            `SELECT payload FROM managed_workflow_event
            WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
            ORDER BY seq DESC LIMIT 1`,
-          [squashSeed.workflowId],
-        )
-      ).rows,
+            [squashSeed.workflowId],
+          )
+        ).rows,
     )
     expect(squashEvents[0]?.payload).toMatchObject({
       status: 'PASSED',
@@ -5383,9 +5430,10 @@ describe('managed ingress remote mirror baseline', () => {
       importPlan: false,
     })
     await asOwner((c) =>
-      c.query(`UPDATE repo SET provider='github', trusted_spec_authors='["maintainer"]'::jsonb WHERE id=$1`, [
-        seed.repoId,
-      ]),
+      c.query(
+        `UPDATE repo SET provider='github', trusted_spec_authors='["maintainer"]'::jsonb WHERE id=$1`,
+        [seed.repoId],
+      ),
     )
     const advPkg = fixtureRoutePackage({
       protocolVersion: '2.0',
@@ -5400,7 +5448,13 @@ describe('managed ingress remote mirror baseline', () => {
     const wfReproRes = await createManagedWorkflow(
       seed.repoId,
       advPath,
-      ['GitHub issue acme/widget#5411：红蓝交付校验', '', '## 验收标准', '- [ ] 创建 src/red.txt', '- [ ] 创建 src/blue.txt'].join('\n'),
+      [
+        'GitHub issue acme/widget#5411：红蓝交付校验',
+        '',
+        '## 验收标准',
+        '- [ ] 创建 src/red.txt',
+        '- [ ] 创建 src/blue.txt',
+      ].join('\n'),
       {
         scopePaths: ['src'],
         worktreeRoot: join(seed.worktreeRoot, 'repro'),
@@ -5440,7 +5494,13 @@ describe('managed ingress remote mirror baseline', () => {
     const wfPartialRes = await createManagedWorkflow(
       seed.repoId,
       advPath,
-      ['GitHub issue acme/widget#5412：部分交付收敛', '', '## 验收标准', '- [ ] 创建 src/red.txt', '- [ ] 创建 src/blue.txt'].join('\n'),
+      [
+        'GitHub issue acme/widget#5412：部分交付收敛',
+        '',
+        '## 验收标准',
+        '- [ ] 创建 src/red.txt',
+        '- [ ] 创建 src/blue.txt',
+      ].join('\n'),
       {
         scopePaths: ['src'],
         worktreeRoot: join(seed.worktreeRoot, 'partial'),
@@ -5524,7 +5584,12 @@ describe('managed ingress remote mirror baseline', () => {
     // inspectWork 对每条义务均可回查到准确 commit_sha、node_key、evidence_digest 与 basis
     const inspected = await inspectWork(`workflow:${wfPartialRes.value}`)
     expect(inspected.ok).toBe(true)
-    if (inspected.ok && inspected.value.kind === 'workflow') {
+    if (
+      inspected.ok &&
+      'kind' in inspected.value &&
+      inspected.value.kind === 'workflow' &&
+      'obligations' in inspected.value.managed.evidence
+    ) {
       const items = inspected.value.managed.evidence.obligations?.items ?? []
       expect(items).toHaveLength(2)
       const itemRed = items.find((i) => i.node_key === 'main')
@@ -5646,7 +5711,11 @@ describe('managed ingress remote mirror baseline', () => {
           },
         ],
         obligation_verifications: [
-          { obligation_id: twoObls[1]!.obligation_id, status: 'satisfied', basis: 'falsely claimed' },
+          {
+            obligation_id: twoObls[1]!.obligation_id,
+            status: 'satisfied',
+            basis: 'falsely claimed',
+          },
         ],
       },
       afterHead: mainNode.output_commit!,
@@ -5657,17 +5726,27 @@ describe('managed ingress remote mirror baseline', () => {
     expect(missingFileClaimRes.ok).toBe(false)
 
     // 4. 在 verify 完成后通过受信补充变更第 2 项（未受信评论无效），注入旧修订晚到回执被拦，且不受影响第 1 项保留有效
-    await asOwner((c) => c.query(`UPDATE repo SET provider = 'github' WHERE id = $1`, [seed.repoId]))
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET provider = 'github' WHERE id = $1`, [seed.repoId]),
+    )
     const suppPkgPath = join(dirname(seed.repo), 'pkg-541-supp.json')
     await writeFile(
       suppPkgPath,
-      JSON.stringify(fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' })),
+      JSON.stringify(
+        fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' }),
+      ),
       'utf8',
     )
     const wfSuppRes = await createManagedWorkflow(
       seed.repoId,
       suppPkgPath,
-      ['GitHub issue acme/widget#5414：受信补充定向重验', '', '## 验收标准', '- [ ] 创建 src/item1.txt', '- [ ] 创建 src/item2.txt'].join('\n'),
+      [
+        'GitHub issue acme/widget#5414：受信补充定向重验',
+        '',
+        '## 验收标准',
+        '- [ ] 创建 src/item1.txt',
+        '- [ ] 创建 src/item2.txt',
+      ].join('\n'),
       {
         scopePaths: ['src'],
         worktreeRoot: join(seed.worktreeRoot, 'supp'),
@@ -5749,16 +5828,24 @@ describe('managed ingress remote mirror baseline', () => {
     for (let i = 0; i < 12; i += 1) {
       await tickManagedWorkflow(suppWorkerV1, wfSuppId)
       const checkLedger = await queryWorkflowObligationLedger(wfSuppId)
-      if (checkLedger.ok && checkLedger.value.obligations.every((o) => o.coverage_status === 'SATISFIED')) {
+      if (
+        checkLedger.ok &&
+        checkLedger.value.obligations.every((o) => o.coverage_status === 'SATISFIED')
+      ) {
         break
       }
     }
     const ledgerBeforeSupp = await queryWorkflowObligationLedger(wfSuppId)
     if (!ledgerBeforeSupp.ok) throw new Error(ledgerBeforeSupp.error.detail)
-    const obl1Id = ledgerBeforeSupp.value.obligations.find((o) => o.text.includes('src/item1.txt'))!
-      .obligation_id
-    const obl2Before = ledgerBeforeSupp.value.obligations.find((o) => o.text.includes('src/item2.txt'))!
-    expect(ledgerBeforeSupp.value.obligations.every((o) => o.coverage_status === 'SATISFIED')).toBe(true)
+    const obl1Id = ledgerBeforeSupp.value.obligations.find((o) =>
+      o.text.includes('src/item1.txt'),
+    )!.obligation_id
+    const obl2Before = ledgerBeforeSupp.value.obligations.find((o) =>
+      o.text.includes('src/item2.txt'),
+    )!
+    expect(ledgerBeforeSupp.value.obligations.every((o) => o.coverage_status === 'SATISFIED')).toBe(
+      true,
+    )
 
     // 先同步一条未受信用户评论与一条受信补充（点名替换第 2 项为 src/item2b.txt）
     const suppSync = await syncManagedSpecSupplements(
@@ -5767,7 +5854,13 @@ describe('managed ingress remote mirror baseline', () => {
           return ok({
             number: 5414,
             title: '受信补充定向重验',
-            body: ['GitHub issue acme/widget#5414：受信补充定向重验', '', '## 验收标准', '- [ ] 创建 src/item1.txt', '- [ ] 创建 src/item2.txt'].join('\n'),
+            body: [
+              'GitHub issue acme/widget#5414：受信补充定向重验',
+              '',
+              '## 验收标准',
+              '- [ ] 创建 src/item1.txt',
+              '- [ ] 创建 src/item2.txt',
+            ].join('\n'),
             state: 'open',
             author: 'maintainer',
             labels: ['managed'],
@@ -5807,7 +5900,9 @@ describe('managed ingress remote mirror baseline', () => {
     if (!ledgerAfterSupp.ok) throw new Error(ledgerAfterSupp.error.detail)
     // 第 1 项保留原 SATISFIED；未受信项未入账；新 item2b 要求更高 revision
     const item1After = ledgerAfterSupp.value.obligations.find((o) => o.obligation_id === obl1Id)
-    const item2bAfter = ledgerAfterSupp.value.obligations.find((o) => o.text.includes('src/item2b.txt'))
+    const item2bAfter = ledgerAfterSupp.value.obligations.find((o) =>
+      o.text.includes('src/item2b.txt'),
+    )
     const untrustedAfter = ledgerAfterSupp.value.obligations.find((o) =>
       o.text.includes('untrusted.txt'),
     )
@@ -5850,13 +5945,22 @@ describe('managed ingress remote mirror baseline', () => {
       externalIssue: 'acme/widget#5415',
       importPlan: false,
     })
-    const legacyPkg = fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' })
+    const legacyPkg = fixtureRoutePackage({
+      protocolVersion: '1.0',
+      completionTarget: 'branch_ready',
+    })
     const legacyPkgPath = join(dirname(legacySeed.repo), 'pkg-541-legacy.json')
     await writeFile(legacyPkgPath, JSON.stringify(legacyPkg), 'utf8')
     const wfLegacyRes = await createManagedWorkflow(
       legacySeed.repoId,
       legacyPkgPath,
-      ['GitHub issue acme/widget#5415：旧包补验路径', '', '## 验收标准', '- [ ] 导出模块 alpha', '- [ ] 导出模块 beta'].join('\n'),
+      [
+        'GitHub issue acme/widget#5415：旧包补验路径',
+        '',
+        '## 验收标准',
+        '- [ ] 导出模块 alpha',
+        '- [ ] 导出模块 beta',
+      ].join('\n'),
       { scopePaths: ['src'], worktreeRoot: join(legacySeed.worktreeRoot, 'legacy') },
     )
     if (!wfLegacyRes.ok) throw new Error(wfLegacyRes.error.detail)
@@ -5880,7 +5984,10 @@ describe('managed ingress remote mirror baseline', () => {
     const legacyReverifyWorker = workerWith(async (input) => {
       if (input.stage === 'execute' && input.package.ticket.id.includes('DELTA')) {
         // 代码已在前序实现：补验首轮允许直接确认 inputCommit（无需新文件改动）
-        return success('execute', { commit: input.baseline_commit, worktree_head: input.baseline_commit })
+        return success('execute', {
+          commit: input.baseline_commit,
+          worktree_head: input.baseline_commit,
+        })
       }
       if (input.stage === 'verify' && input.package.ticket.id.includes('DELTA')) {
         const snap = extractStageObligationSnapshot(input.context)
@@ -5908,12 +6015,19 @@ describe('managed ingress remote mirror baseline', () => {
       if (!res.ok) throw new Error(res.error.detail)
       return res.value.output as unknown as Record<string, unknown>
     })
-    const legacyDone = await tickUntil(wfLegacyRes.value, legacyReverifyWorker, (r) => r.status === 'DONE', 30)
+    const legacyDone = await tickUntil(
+      wfLegacyRes.value,
+      legacyReverifyWorker,
+      (r) => r.status === 'DONE',
+      30,
+    )
     expect(legacyDone.at(-1)?.status).toBe('DONE')
     const legacyProj = await getManagedWorkflowProjection(wfLegacyRes.value)
     if (!legacyProj.ok) throw new Error(legacyProj.error.detail)
-    expect(legacyProj.value.nodes.some((n) => n.node_key === 'delta-repair-r1' && n.status === 'ARCHIVED')).toBe(
-      true,
-    )
+    expect(
+      legacyProj.value.nodes.some(
+        (n) => n.node_key === 'delta-repair-r1' && n.status === 'ARCHIVED',
+      ),
+    ).toBe(true)
   })
 })

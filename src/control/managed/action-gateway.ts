@@ -252,10 +252,25 @@ async function resolveMergeCommitForIntent(
         workflow_id: string
         node_external_issue: string | null
         workflow_external_issue: string | null
+        completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+        parent_workflow_id: string | null
+        graph_node_count: number
       }>(
         `SELECT n.id, n.workflow_id,
                 n.external_issue AS node_external_issue,
-                w.external_issue AS workflow_external_issue
+                w.external_issue AS workflow_external_issue,
+                w.completion_target,
+                (
+                  SELECT NULLIF(b.payload->>'parentWorkflowId', '')
+                  FROM managed_workflow_event b
+                  WHERE b.workflow_id = w.id AND b.type = 'ManagedWorkflowBound'
+                  ORDER BY b.seq ASC LIMIT 1
+                ) AS parent_workflow_id,
+                (
+                  SELECT count(*)::int
+                  FROM managed_workflow_node n2
+                  WHERE n2.workflow_id = n.workflow_id AND n2.graph_version = n.graph_version
+                ) AS graph_node_count
          FROM managed_workflow_node n
          JOIN managed_workflow w ON w.id = n.workflow_id
          WHERE n.ticket_task_id=$1
@@ -285,12 +300,22 @@ async function resolveMergeCommitForIntent(
         [task.id, claim.intent.head_sha],
       )
     ).rows[0]
+    const nodeIssueNumber = parseIssueNumberFromRef(nodeRow?.node_external_issue)
+    const workflowIssueNumber = parseIssueNumberFromRef(nodeRow?.workflow_external_issue)
+    const claimedIssueNumber = parseIssueNumberFromRef(claimRow?.issue_ref)
+    const issueNumber = nodeIssueNumber ?? claimedIssueNumber ?? workflowIssueNumber ?? null
+    const hasDistinctNodeIssue =
+      nodeIssueNumber !== null && nodeRow?.node_external_issue !== nodeRow?.workflow_external_issue
+    const suppressRootAutoClose =
+      issueNumber !== null &&
+      !hasDistinctNodeIssue &&
+      workflowIssueNumber === issueNumber &&
+      (nodeRow?.completion_target === 'merged' ||
+        (nodeRow?.graph_node_count ?? 1) > 1 ||
+        nodeRow?.parent_workflow_id !== null)
     return {
-      issueNumber:
-        parseIssueNumberFromRef(claimRow?.issue_ref) ??
-        parseIssueNumberFromRef(nodeRow?.node_external_issue) ??
-        parseIssueNumberFromRef(nodeRow?.workflow_external_issue) ??
-        null,
+      issueNumber,
+      suppressRootAutoClose,
       prTitle: pushPrRow?.pr_title ?? claim.intent.pr_title,
     }
   })
@@ -300,7 +325,7 @@ async function resolveMergeCommitForIntent(
     task,
   )
   const latestCommitSubject = fullCommitMsg?.split('\n')[0]
-  return renderMergeCommitMessage(repo.commit_policy, {
+  const rendered = renderMergeCommitMessage(repo.commit_policy, {
     issueNumber: dbFacts.issueNumber,
     issueTitle: task.ticket_title,
     prNumber: claim.intent.pr_number ?? 0,
@@ -309,6 +334,25 @@ async function resolveMergeCommitForIntent(
     defaultScope: repo.default_scope_paths?.[0] ?? null,
     taskId: task.id,
     headSha: claim.intent.head_sha,
+  })
+  if (
+    !rendered.ok ||
+    !dbFacts.suppressRootAutoClose ||
+    dbFacts.issueNumber === null ||
+    rendered.value.commitMessage === undefined
+  ) {
+    return rendered
+  }
+  const autoClosePattern = new RegExp(
+    `(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${dbFacts.issueNumber}\\b`,
+    'gi',
+  )
+  return ok({
+    ...rendered.value,
+    commitMessage: rendered.value.commitMessage.replace(
+      autoClosePattern,
+      `Refs #${dbFacts.issueNumber}`,
+    ),
   })
 }
 

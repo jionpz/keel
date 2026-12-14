@@ -222,4 +222,26 @@ describe('PR 正文来源 issue 引用', () => {
       'Refs https://github.com/acme/keel/issues/42',
     ])
   })
+
+  it('#545 closingMode=refs 时同仓根单写 Refs 不写 Closes，且支持独立子单 Closes 与根单 Refs 并存', () => {
+    expect(issueReferenceLines(['acme/keel#545', '#545'], REMOTE, 'refs')).toEqual(['Refs #545'])
+    expect(
+      issueReferenceLines(
+        [
+          { ref: 'acme/keel#546', closingMode: 'closes' },
+          { ref: 'acme/keel#545', closingMode: 'refs' },
+        ],
+        REMOTE,
+      ),
+    ).toEqual(['Closes #546', 'Refs #545'])
+    expect(
+      prBodyWithIssueReferences({
+        body: BASE,
+        taskId: 'task-545',
+        remoteUrl: REMOTE,
+        externalRefs: ['acme/keel#545'],
+        closingMode: 'refs',
+      }),
+    ).toBe(`${BASE}\n\nRefs #545\n<!-- keel:v1 task=task-545 -->`)
+  })
 })

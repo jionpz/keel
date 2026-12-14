@@ -41,10 +41,6 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
-  recordObligationEvidenceInTx,
-  type ValidatedObligationVerificationItem,
-} from './requirement-obligations.js'
-import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   resolveRootWorkflowIdInTx,
@@ -62,6 +58,10 @@ import {
   isPermanentHarnessConfigError,
   isUpstreamTransientAdmissionSignal,
 } from './infra-backoff.js'
+import {
+  recordObligationEvidenceInTx,
+  type ValidatedObligationVerificationItem,
+} from './requirement-obligations.js'
 import {
   stageGateDigest,
   ticketPackageDigest,

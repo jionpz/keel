@@ -890,6 +890,105 @@ async function commitPlanWithClaim(
   }
 }
 
+async function resolveMergedWritebackMetadataInTx(
+  c: PoolClient,
+  workflowId: string,
+  graphVersion: number,
+  visited = new Set<string>(),
+): Promise<{
+  readonly pullRequest: { readonly number: number; readonly url: string }
+  readonly mergeSha: string
+  readonly branchDeleted?: boolean
+} | null> {
+  if (visited.has(workflowId)) return null
+  visited.add(workflowId)
+  const leafRes = await c.query<{
+    handoff: Record<string, unknown> | null
+    pr_number: number | null
+    pr_url: string | null
+    archived_merge_sha: string | null
+  }>(
+    `SELECT t.handoff,
+            ct.pr_number,
+            ct.pr_url,
+            ae.payload->>'mergeSha' AS archived_merge_sha
+     FROM managed_workflow_node n
+     JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+     LEFT JOIN LATERAL (
+       SELECT pr_number, pr_url
+       FROM managed_check_target
+       WHERE task_id = t.id AND status = 'READY'
+       ORDER BY created_at DESC
+       LIMIT 1
+     ) ct ON true
+     LEFT JOIN LATERAL (
+       SELECT payload
+       FROM managed_workflow_event
+       WHERE workflow_id = n.workflow_id
+         AND type = 'ManagedWorkflowNodeArchived'
+         AND payload->>'nodeId' = n.id::text
+       ORDER BY seq DESC
+       LIMIT 1
+     ) ae ON true
+     WHERE n.workflow_id = $1
+       AND n.graph_version = $2
+       AND n.status = 'ARCHIVED'
+     ORDER BY
+       (t.handoff->'merge_gate'->>'merge_sha' IS NOT NULL OR ae.payload->>'mergeSha' IS NOT NULL) DESC,
+       t.updated_at DESC,
+       n.node_key DESC
+     LIMIT 1`,
+    [workflowId, graphVersion],
+  )
+  const row = leafRes.rows[0]
+  if (row !== undefined) {
+    const mergeGate =
+      row.handoff !== null &&
+      typeof row.handoff.merge_gate === 'object' &&
+      row.handoff.merge_gate !== null
+        ? (row.handoff.merge_gate as Record<string, unknown>)
+        : null
+    const mergeSha =
+      typeof mergeGate?.merge_sha === 'string'
+        ? mergeGate.merge_sha
+        : typeof row.archived_merge_sha === 'string'
+          ? row.archived_merge_sha
+          : null
+    const prNumber = typeof mergeGate?.pr_number === 'number' ? mergeGate.pr_number : row.pr_number
+    const prUrl = typeof mergeGate?.pr_url === 'string' ? mergeGate.pr_url : row.pr_url
+    const branchDeleted =
+      typeof mergeGate?.branch_deleted === 'boolean' ? mergeGate.branch_deleted : undefined
+    if (mergeSha !== null && prNumber !== null && prUrl !== null) {
+      return {
+        pullRequest: { number: prNumber, url: prUrl },
+        mergeSha,
+        ...(branchDeleted === undefined ? {} : { branchDeleted }),
+      }
+    }
+  }
+  const childRows = await c.query<{ last_error: string | null }>(
+    `SELECT last_error FROM managed_workflow_node
+     WHERE workflow_id = $1 AND graph_version = $2 AND status = 'ARCHIVED'
+       AND last_error LIKE 'REPLAN_SUPERSEDED_DELIVERED:%'
+     ORDER BY node_key DESC`,
+    [workflowId, graphVersion],
+  )
+  for (const child of childRows.rows) {
+    const childId = child.last_error?.slice('REPLAN_SUPERSEDED_DELIVERED:'.length).trim() ?? ''
+    if (childId === '') continue
+    const childWf = await c.query<{ current_graph_version: number }>(
+      'SELECT current_graph_version FROM managed_workflow WHERE id = $1',
+      [childId],
+    )
+    const childVer = childWf.rows[0]?.current_graph_version
+    if (childVer !== undefined && childVer > 0) {
+      const nested = await resolveMergedWritebackMetadataInTx(c, childId, childVer, visited)
+      if (nested !== null) return nested
+    }
+  }
+  return null
+}
+
 export async function tickManagedWorkflow(
   worker: ManagedWorkflowWorker,
   workflowId?: string,
@@ -988,7 +1087,31 @@ export async function tickManagedWorkflow(
         ...(options.eventPayload ?? {}),
       })
       const finishNow = new Date().toISOString()
-      if (status === 'PAUSED') {
+      if (
+        status === 'DONE' &&
+        claim.workflow.completion_target === 'merged' &&
+        options.rootVerificationPassed !== undefined &&
+        options.rootVerificationPassed.alreadySettled !== true
+      ) {
+        const mergeTarget = await resolveMergedWritebackMetadataInTx(
+          c,
+          claim.workflow.id,
+          claim.workflow.current_graph_version,
+        )
+        if (mergeTarget !== null) {
+          await enqueueManagedWorkflowWriteback(c, {
+            workflowId: claim.workflow.id,
+            event: 'merged',
+            state: 'DONE',
+            now: finishNow,
+            pullRequest: mergeTarget.pullRequest,
+            mergeSha: mergeTarget.mergeSha,
+            ...(mergeTarget.branchDeleted === undefined
+              ? {}
+              : { branchDeleted: mergeTarget.branchDeleted }),
+          })
+        }
+      } else if (status === 'PAUSED') {
         await enqueueManagedWorkflowWriteback(c, {
           workflowId: claim.workflow.id,
           event: 'paused',

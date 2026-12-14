@@ -120,7 +120,7 @@ archive 要求 ticket 达到其固定目标：`branch_ready` 必须为 `DONE`，
 
 失败时节点记为 `FAILED` 并保留具体原因；没有其他可推进节点时 workflow 为
 `PAUSED`。后续轮次不反复尝试失败的 archive；修复后通过 `workflow-retry` 显式重试。
-`merged` 归档成功后将 ticket 推进至 `DONE` 并入队 `merged` issue 回写（当仓库配置 `comment_and_close` 时附带 `close_reason='completed'`）；`pr_ready` 则继续由 PR `Closes #n` 关单。
+`merged` 节点归档只记录该节点已合并与交付证据，**不再**提前入队根 Issue 的 `merged` 回写或关闭；仅当根工作流全部叶子聚合与根验收入账 `ManagedWorkflowRootVerificationPassed` 并在同一事务中权威结算为 `DONE` 后，才唯一入队根 `merged` Issue 回写（当仓库配置 `comment_and_close` 时附带 `close_reason='completed'`），且 `drainIssueWriteback` 投递前再次核对 `DONE`、当前 `graph_version` 与账本 `ledger_revision` 并通过远端状态避免失收重试重复关单；对 `merged`、多节点及子工作流的根单引用统一生成 `Refs #n` 而非 `Closes #n`（仅顶层单节点 `pr_ready` 保留由 PR `Closes #n` 关单）。
 已合并的绑定 PR 缺本地证据时，归档报告 `PR_MERGED_EVIDENCE_MISSING` 并保留未完成节点。
 
 ## 决策与记忆
