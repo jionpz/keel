@@ -69,7 +69,15 @@ export async function ticketEvent(
   taskId: string,
   type: string,
   payload: unknown,
+  occurredAt?: string,
 ): Promise<void> {
+  if (occurredAt !== undefined) {
+    await c.query(
+      'INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at) VALUES($1,$2,$3::jsonb,$4::timestamptz)',
+      [taskId, type, JSON.stringify(payload), occurredAt],
+    )
+    return
+  }
   await c.query('INSERT INTO managed_ticket_event(task_id,type,payload) VALUES($1,$2,$3::jsonb)', [
     taskId,
     type,

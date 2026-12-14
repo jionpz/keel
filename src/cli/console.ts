@@ -439,6 +439,7 @@ const WORKFLOWS_WATERMARK_SQL = `
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_decision_request),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_action_outbox),
+    (SELECT count(*)::text || ':' || COALESCE(max(created_at)::text, '') FROM public.managed_tianwen_proposal),
     (SELECT count(*)::text FROM public.repo)
   ) AS watermark`
 
@@ -2308,7 +2309,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     ),
     query(
       `SELECT id, revision, decision_key, kind, question, options, suggested_option_id,
-              constraints, missing_information, impact, action_category, status,
+              constraints, missing_information, impact, action_category, input_digest, status,
               expires_at, created_at, updated_at
        FROM managed_decision_request
        WHERE managed_ticket_task_id = $1
@@ -2316,7 +2317,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
       [id],
     ),
     query(
-      `SELECT p.id, p.request_id, p.request_revision, p.payload, p.created_at
+      `SELECT p.id, p.request_id, p.request_revision, p.input_digest, p.payload, p.created_at
        FROM managed_tianwen_proposal p
        JOIN managed_decision_request d ON d.id = p.request_id AND d.revision = p.request_revision
        WHERE d.managed_ticket_task_id = $1

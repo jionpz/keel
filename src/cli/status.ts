@@ -162,11 +162,25 @@ function printSystemicAndUpgrades(
       if (card.root_cause?.matched_rules?.length) {
         console.log(`    rules=${card.root_cause.matched_rules.join(', ')}`)
       }
+      console.log(
+        `    recommendation=${card.recommendation.status}${card.recommendation.option_id ? `:${card.recommendation.option_id}` : ''} ${card.recommendation.summary}`,
+      )
+      if (card.recommendation.status === 'divergent' || card.recommendation.status === 'partial') {
+        for (const opinion of card.recommendation.opinions) {
+          console.log(
+            `    opinion=${opinion.option_id} tasks=${opinion.task_ids.join(',')} ${opinion.summary}`,
+          )
+        }
+      }
       for (const member of card.affected_tasks) {
         const pr = member.pr_number === null ? '' : ` PR #${member.pr_number}`
         const head = member.head_sha === null ? '' : ` head_sha=${member.head_sha}`
+        const rec =
+          member.recommended_option_id === null
+            ? ' rec=none'
+            : ` rec=${member.recommended_option_id}${member.recommendation_source ? `(${member.recommendation_source})` : ''}`
         console.log(
-          `    ${member.ticket_title}${pr} task=${member.task_id} req=${member.request_id} revision=${member.request_revision}${head}`,
+          `    ${member.ticket_title}${pr} task=${member.task_id} req=${member.request_id} revision=${member.request_revision}${head}${rec}`,
         )
       }
     }

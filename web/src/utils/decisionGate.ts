@@ -114,10 +114,10 @@ export function getGateReasonError(
 
 export function resolveDefaultGateOption(currentGate: ActiveDecisionGate | null): string {
   if (!currentGate || currentGate.options.length === 0) return ''
-  if (currentGate.kind === 'managed_pr_decision' && !currentGate.suggestedOptionId) {
-    return ''
-  }
-  return currentGate.suggestedOptionId ?? currentGate.options[0]?.id ?? ''
+  if (!currentGate.suggestedOptionId) return ''
+  return currentGate.options.some((opt) => opt.id === currentGate.suggestedOptionId)
+    ? currentGate.suggestedOptionId
+    : ''
 }
 
 export async function submitDecisionGate(

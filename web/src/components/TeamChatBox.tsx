@@ -116,7 +116,7 @@ export function TeamChatBox({
 
   useEffect(() => {
     if (!gate || gate.options.length === 0) return
-    if (gate.kind === 'managed_pr_decision' && !gate.suggestedOptionId) {
+    if (!gate.suggestedOptionId) {
       if (selectedOption && !gate.options.some((opt) => opt.id === selectedOption)) {
         setSelectedOption('')
       }

@@ -836,14 +836,20 @@ export async function runTicketTianwen(
             settleNow,
           )
           await clearClaimedTianwenLease(c, task.id, attemptId, settleNow)
-          await ticketEvent(c, task.id, 'ManagedTicketDecisionEscalated', {
-            requestId: currentRequest.id,
-            requestRevision: currentRequest.revision,
-            proposal,
-            resolution: escalated.ok ? escalated.value : resolution,
-            reason: spawned.error.detail,
-            usage: roundUsage,
-          })
+          await ticketEvent(
+            c,
+            task.id,
+            'ManagedTicketDecisionEscalated',
+            {
+              requestId: currentRequest.id,
+              requestRevision: currentRequest.revision,
+              proposal,
+              resolution: escalated.ok ? escalated.value : resolution,
+              reason: spawned.error.detail,
+              usage: roundUsage,
+            },
+            settleNow,
+          )
           return ok({
             taskId: task.id,
             requestId: currentRequest.id,
@@ -889,17 +895,23 @@ export async function runTicketTianwen(
             }),
           ],
         )
-        await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
-          requestId: currentRequest.id,
-          requestRevision: currentRequest.revision,
-          proposal,
-          resolution,
-          taskStatus: 'PAUSED',
-          childWorkflowId: spawned.value.childWorkflowId,
-          scopeExpansionPaths: spawned.value.requestedPaths,
-          usage: roundUsage,
-          ...(switchedFromSet.length > 0 ? { failover: failoverMeta } : {}),
-        })
+        await ticketEvent(
+          c,
+          task.id,
+          'ManagedTicketDecisionDelegated',
+          {
+            requestId: currentRequest.id,
+            requestRevision: currentRequest.revision,
+            proposal,
+            resolution,
+            taskStatus: 'PAUSED',
+            childWorkflowId: spawned.value.childWorkflowId,
+            scopeExpansionPaths: spawned.value.requestedPaths,
+            usage: roundUsage,
+            ...(switchedFromSet.length > 0 ? { failover: failoverMeta } : {}),
+          },
+          settleNow,
+        )
         return ok({
           taskId: task.id,
           requestId: currentRequest.id,
@@ -953,16 +965,22 @@ export async function runTicketTianwen(
           }),
         ],
       )
-      await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
-        requestId: currentRequest.id,
-        requestRevision: currentRequest.revision,
-        proposal,
-        resolution,
-        taskStatus,
-        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-        usage: roundUsage,
-        ...(switchedFromSet.length > 0 ? { failover: failoverMeta } : {}),
-      })
+      await ticketEvent(
+        c,
+        task.id,
+        'ManagedTicketDecisionDelegated',
+        {
+          requestId: currentRequest.id,
+          requestRevision: currentRequest.revision,
+          proposal,
+          resolution,
+          taskStatus,
+          ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+          usage: roundUsage,
+          ...(switchedFromSet.length > 0 ? { failover: failoverMeta } : {}),
+        },
+        settleNow,
+      )
       return ok({
         taskId: task.id,
         requestId: currentRequest.id,
@@ -980,13 +998,19 @@ export async function runTicketTianwen(
       [task.id],
     )
     await clearClaimedTianwenLease(c, task.id, attemptId, settleNow)
-    await ticketEvent(c, task.id, 'ManagedTicketDecisionEscalated', {
-      requestId: currentRequest.id,
-      requestRevision: currentRequest.revision,
-      proposal,
-      resolution,
-      usage: roundUsage,
-    })
+    await ticketEvent(
+      c,
+      task.id,
+      'ManagedTicketDecisionEscalated',
+      {
+        requestId: currentRequest.id,
+        requestRevision: currentRequest.revision,
+        proposal,
+        resolution,
+        usage: roundUsage,
+      },
+      settleNow,
+    )
     return ok({
       taskId: task.id,
       requestId: currentRequest.id,

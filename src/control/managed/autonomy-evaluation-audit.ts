@@ -11,7 +11,9 @@
  *   - 汇总父工作流与外部 Issue 级交付，防止子票拆分掩盖整体失败。
  */
 
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import { isInternalSupervisoryMenuOptions } from './supervisor-handoff.js'
 
 export type DataProvenance = 'production' | 'synthetic' | 'replay'
 
@@ -105,6 +107,17 @@ export interface NormalizedStageRow {
   readonly ended_at: string | null
 }
 
+export interface RequestOptionLike {
+  readonly id: string
+  readonly text: string
+}
+
+export interface RequestImpactLike {
+  readonly environment: string
+  readonly reversibility: string
+  readonly affected_resources: readonly string[]
+}
+
 export interface NormalizedRequestRow {
   readonly request_id: string
   readonly revision: number
@@ -113,6 +126,9 @@ export interface NormalizedRequestRow {
   readonly kind: string
   readonly question: string
   readonly action_category: string
+  readonly options: readonly RequestOptionLike[]
+  readonly constraints: readonly string[]
+  readonly impact: RequestImpactLike | null
   readonly status: string
   readonly created_at: string | null
   readonly updated_at: string | null
@@ -181,11 +197,22 @@ export interface AuditCheckObservationRow {
   readonly observed_at: string | null
 }
 
+export interface HumanInterventionRevisionAudit {
+  readonly revision: number
+  readonly status: string
+  readonly disposition: string | null
+  readonly created_at: string | null
+  readonly resolved_at: string | null
+  readonly updated_at: string | null
+}
+
 export interface HumanInterventionRecord {
   readonly intervention_id: string
   readonly source_kind: 'decision_request' | 'manual_event'
+  readonly episode_kind: 'human_ask' | 'human_override' | 'manual_operator_action'
   readonly request_id: string | null
   readonly revision: number | null
+  readonly decision_key: string | null
   readonly task_id: string
   readonly ticket_title: string
   readonly action_category: string
@@ -195,12 +222,17 @@ export interface HumanInterventionRecord {
   readonly prior_recovery_attempts: number
   readonly avoidable: boolean
   readonly avoidability_reason: string
+  readonly first_visible_at: string | null
+  readonly answered_at: string | null
   readonly wait_ms: number | null
   readonly wait_interval: {
     readonly start: string
     readonly end: string | null
   } | null
   readonly completed_action: boolean
+  readonly ask_signature: string | null
+  readonly dedup_basis: string
+  readonly revision_history: readonly HumanInterventionRevisionAudit[]
 }
 
 export interface RescueAttemptRecord {
@@ -388,50 +420,169 @@ export function normalizeStagesAsOf(
   return result
 }
 
+function parseRequestOptions(raw: unknown): readonly RequestOptionLike[] {
+  if (!Array.isArray(raw)) return []
+  const out: RequestOptionLike[] = []
+  for (const entry of raw) {
+    const obj = asObject(entry)
+    if (obj === null) continue
+    const id = asString(obj.id)
+    const text = asString(obj.text) ?? asString(obj.label)
+    if (id !== null && text !== null) {
+      out.push({ id, text })
+    }
+  }
+  return out
+}
+
+function parseRequestConstraints(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+    .map((s) => s.trim())
+}
+
+function parseRequestImpact(raw: unknown): RequestImpactLike | null {
+  const obj = asObject(raw)
+  if (obj === null) return null
+  const env = asString(obj.environment) ?? ''
+  const rev = asString(obj.reversibility) ?? ''
+  const resources = Array.isArray(obj.affected_resources)
+    ? obj.affected_resources.filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+    : []
+  return {
+    environment: env,
+    reversibility: rev,
+    affected_resources: resources,
+  }
+}
+
+function isRealHumanEscalationEvent(
+  eventType: string,
+  payload: Record<string, unknown> | null,
+): boolean {
+  if (
+    eventType === 'ManagedTicketDecisionEscalated' ||
+    eventType === 'ManagedTicketTianwenUnavailable' ||
+    eventType === 'ManagedTicketTianwenMemoryEscalated' ||
+    eventType === 'ManagedTicketDecisionAuthorityInvalidated'
+  ) {
+    return true
+  }
+  return (
+    eventType === 'ManagedTicketDecisionRequested' &&
+    payload?.code === 'DECISION_AUTHORITY_INVALIDATED'
+  )
+}
+
+function isProcessingOpenEvent(
+  eventType: string,
+  payload: Record<string, unknown> | null,
+): boolean {
+  return (
+    eventType === 'ManagedTicketTianwenStarted' ||
+    (eventType === 'ManagedTicketDecisionRequested' &&
+      payload?.code !== 'DECISION_AUTHORITY_INVALIDATED')
+  )
+}
+
+function isDirectHumanGateRequest(actionCategory: string, constraints: readonly string[]): boolean {
+  return (
+    actionCategory.startsWith('merge_pr.') ||
+    actionCategory === 'check_reobservation' ||
+    actionCategory.startsWith('ticket.check.') ||
+    actionCategory.startsWith('ticket.ci.') ||
+    constraints.includes('fail_closed_head_drift')
+  )
+}
+
 export function normalizeRequestsAsOf(
   requests: readonly Record<string, unknown>[],
   eventsAsOf: readonly Record<string, unknown>[],
   endMs: number,
 ): readonly NormalizedRequestRow[] {
   const cancelledRequestIds = new Set<string>()
-  const escalatedOrWaitingIds = new Set<string>()
+  const realEscalatedRevKeys = new Set<string>()
+  const processingRevKeys = new Set<string>()
   for (const ev of eventsAsOf) {
     const t = String(ev.type ?? '')
     const payload = asObject(ev.payload)
     const reqId = asString(payload?.requestId) ?? asString(payload?.request_id)
     if (reqId === null) continue
-    if (t === 'ManagedTicketDecisionRequested' || t === 'ManagedTicketDecisionEscalated') {
-      escalatedOrWaitingIds.add(reqId)
+    const revNum =
+      asNum(payload?.requestRevision) ??
+      asNum(payload?.revision) ??
+      asNum(payload?.newRevision) ??
+      1
+    if (isRealHumanEscalationEvent(t, payload)) {
+      realEscalatedRevKeys.add(`${reqId}:${revNum}`)
+    } else if (isProcessingOpenEvent(t, payload)) {
+      processingRevKeys.add(`${reqId}:${revNum}`)
     }
     if (t === 'ManagedSupervisorActionExecuted' && payload?.action === 'cancel_decision') {
       cancelledRequestIds.add(reqId)
     }
   }
 
-  const normalized: NormalizedRequestRow[] = []
+  const visibleRequests: Record<string, unknown>[] = []
+  const maxVisibleRevByReqId = new Map<string, number>()
+  const hasPostUntilSuccessor = new Set<string>()
   for (const r of requests) {
+    const reqId = String(r.request_id ?? '')
+    const revision = Number(r.revision ?? 1)
     const createdAt = asIso(r.created_at)
     const createdMs = createdAt === null ? Number.NaN : Date.parse(createdAt)
-    if (Number.isFinite(endMs) && Number.isFinite(createdMs) && createdMs > endMs) continue
+    if (Number.isFinite(endMs) && Number.isFinite(createdMs) && createdMs > endMs) {
+      hasPostUntilSuccessor.add(reqId)
+      continue
+    }
+    visibleRequests.push(r)
+    const prevMax = maxVisibleRevByReqId.get(reqId) ?? 0
+    if (revision > prevMax) maxVisibleRevByReqId.set(reqId, revision)
+  }
 
+  const normalized: NormalizedRequestRow[] = []
+  for (const r of visibleRequests) {
+    const createdAt = asIso(r.created_at)
     const reqId = String(r.request_id ?? '')
+    const revision = Number(r.revision ?? 1)
+    const revKey = `${reqId}:${revision}`
+    const actionCategory = String(r.action_category ?? '')
+    const parsedOptions = parseRequestOptions(r.options)
+    const parsedConstraints = parseRequestConstraints(r.constraints)
+    const parsedImpact = parseRequestImpact(r.impact)
     const resolvedAt = asIso(r.resolved_at)
     const resolvedMs = resolvedAt === null ? Number.NaN : Date.parse(resolvedAt)
     const resolutionValidAsOf =
       resolvedAt !== null &&
       Number.isFinite(resolvedMs) &&
       (!Number.isFinite(endMs) || resolvedMs <= endMs)
+    const validDisposition = resolutionValidAsOf ? asString(r.disposition) : null
 
     const updatedAt = asIso(r.updated_at)
     const updatedMs = updatedAt === null ? Number.NaN : Date.parse(updatedAt)
     const mutatedAfterUntil =
       Number.isFinite(endMs) && Number.isFinite(updatedMs) && updatedMs > endMs
 
+    const isHighestVisibleRev = (maxVisibleRevByReqId.get(reqId) ?? revision) === revision
     let status = String(r.status ?? 'OPEN')
-    if (mutatedAfterUntil && !resolutionValidAsOf) {
+    const supersededBeforeUntil = status === 'SUPERSEDED' && !isHighestVisibleRev
+    if (
+      !supersededBeforeUntil &&
+      (mutatedAfterUntil || (status === 'SUPERSEDED' && hasPostUntilSuccessor.has(reqId)))
+    ) {
+      // 该修订在 until 之后被原地修改、取消或由更高版本取代：按 <= until 的真实处置与事件还原当时状态
       if (cancelledRequestIds.has(reqId)) {
         status = 'CANCELLED'
-      } else if (escalatedOrWaitingIds.has(reqId)) {
+      } else if (validDisposition === 'owner_required') {
+        status = 'WAITING_HUMAN'
+      } else if (validDisposition === 'delegated' || validDisposition === 'human_confirmed') {
+        status = 'RESOLVED'
+      } else if (realEscalatedRevKeys.has(revKey)) {
+        status = 'WAITING_HUMAN'
+      } else if (processingRevKeys.has(revKey)) {
+        status = 'PROCESSING'
+      } else if (isDirectHumanGateRequest(actionCategory, parsedConstraints)) {
         status = 'WAITING_HUMAN'
       } else {
         status = 'OPEN'
@@ -440,16 +591,19 @@ export function normalizeRequestsAsOf(
 
     normalized.push({
       request_id: reqId,
-      revision: Number(r.revision ?? 1),
+      revision,
       task_id: String(r.task_id ?? ''),
       decision_key: String(r.decision_key ?? ''),
       kind: String(r.kind ?? 'approval'),
       question: String(r.question ?? ''),
-      action_category: String(r.action_category ?? ''),
+      action_category: actionCategory,
+      options: parsedOptions,
+      constraints: parsedConstraints,
+      impact: parsedImpact,
       status,
       created_at: createdAt,
       updated_at: updatedAt,
-      disposition: resolutionValidAsOf ? asString(r.disposition) : null,
+      disposition: validDisposition,
       resolution_actor: resolutionValidAsOf ? r.resolution_actor : null,
       resolved_at: resolutionValidAsOf ? resolvedAt : null,
     })
@@ -661,23 +815,48 @@ export function reconstructTaskStateAsOf(input: {
         break
       case 'ManagedTicketDecisionRequested':
       case 'ManagedTicketDecisionEscalated':
+      case 'ManagedTicketTianwenUnavailable':
+      case 'ManagedTicketTianwenMemoryEscalated':
+      case 'ManagedTicketDecisionAuthorityInvalidated':
         leaseUntilIso = null
         status = 'WAITING_HUMAN'
         pendingDecisionId = asString(p?.requestId) ?? asString(p?.request_id) ?? pendingDecisionId
-        lastError = asString(p?.reason) ?? asString(p?.question) ?? lastError
+        lastError = asString(p?.reason) ?? asString(p?.question) ?? asString(p?.code) ?? lastError
+        break
+      case 'ManagedTicketDecisionDelegated':
+        leaseUntilIso = null
+        pendingDecisionId = null
+        if (p?.taskStatus === 'CANCELLED' || p?.shouldContinue === false) {
+          status = 'CANCELLED'
+          lastError = 'STOPPED_BY_DECISION'
+        } else if (p?.taskStatus === 'PAUSED') {
+          status = 'PAUSED'
+          lastError =
+            p?.childWorkflowId !== undefined
+              ? `SCOPE_FOLLOWUP_WORKFLOW:${String(p.childWorkflowId)}`
+              : lastError
+        } else {
+          status = 'READY'
+          lastError = null
+        }
         break
       case 'ManagedTicketDecisionAnswered':
       case 'ManagedTicketDecisionOverridden':
       case 'ManagedPrDecisionResolved':
         pendingDecisionId = null
-        if (p?.disposition === 'denied' && p?.terminal === true) {
+        if (
+          p?.approvedContinue === false ||
+          (p?.disposition === 'denied' && p?.terminal === true)
+        ) {
           status = 'CANCELLED'
+          lastError = p?.approvedContinue === false ? 'STOPPED_BY_DECISION' : lastError
         } else if (ev.type === 'ManagedPrDecisionResolved' && p?.resolution === 'merged') {
           status = 'MERGED'
+          lastError = null
         } else {
           status = 'READY'
+          lastError = null
         }
-        lastError = null
         break
       case 'ManagedTicketPaused':
         leaseUntilIso = null
@@ -1005,11 +1184,74 @@ export function classifyHumanRiskPure(
   }
 }
 
+function normalizeAskText(text: string): string {
+  return text
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[?？。!！]+$/g, '')
+    .toLowerCase()
+}
+
+function normalizeScopeTarget(r: NormalizedRequestRow): {
+  readonly decision_key: string
+  readonly environment: string
+  readonly reversibility: string
+  readonly affected_resources: readonly string[]
+  readonly constraints: readonly string[]
+} {
+  return {
+    decision_key: r.decision_key,
+    environment: normalizeAskText(r.impact?.environment ?? ''),
+    reversibility: normalizeAskText(r.impact?.reversibility ?? ''),
+    affected_resources: [...(r.impact?.affected_resources ?? [])].map(normalizeAskText).sort(),
+    constraints: [...r.constraints].map(normalizeAskText).sort(),
+  }
+}
+
+function computeAskSignature(r: NormalizedRequestRow): string {
+  const internalMenu = isInternalSupervisoryMenuOptions(r.options)
+  const scope = normalizeScopeTarget(r)
+  const payload = {
+    ...scope,
+    kind: r.kind,
+    action_category: internalMenu ? 'business_tradeoff' : normalizeAskText(r.action_category),
+    question: normalizeAskText(r.question),
+    options: internalMenu ? [] : [...r.options].map((o) => normalizeAskText(o.text)).sort(),
+  }
+  const digest = sha256CanonicalJson(payload).slice(0, 16)
+  return `ask:${r.decision_key}:${digest}`
+}
+
+function toRevisionAudit(r: NormalizedRequestRow): HumanInterventionRevisionAudit {
+  return {
+    revision: r.revision,
+    status: r.status,
+    disposition: r.disposition,
+    created_at: r.created_at,
+    resolved_at: r.resolved_at,
+    updated_at: r.updated_at,
+  }
+}
+
+interface OpenAskEpisode {
+  readonly requestId: string
+  readonly firstVisibleAt: string | null
+  scopeKey: string
+  latest: NormalizedRequestRow
+  latestActionCategory: string
+  askSignature: string
+  priorWasInternalMenu: boolean
+  readonly revisions: HumanInterventionRevisionAudit[]
+}
+
 /**
- * 基于稳定 intervention ID 与请求关联关系严格去重人工介入。
- * - 人工审批（DecisionRequest）+ 独立手工操作（Manual Pause/Resume/Cancel）计为 2 次独立介入。
- * - 同一操作被重复记录或审计事件重复引用的，合并去重只计 1 次。
- * - 自动恢复事件（mode=supervisor、带 code 的自动暂停、天问恢复）绝不误计入人工。
+ * 基于稳定逻辑事件序列重建并去重人工介入（#378 / #555）：
+ * - 按请求与版本演进把 `owner_required` -> `human_confirmed` 合并为 1 次逻辑人工询问，保留逐版本历史与首次可见等待时刻；
+ * - 对先自动委托/已结算后的 `overrideManagedTicketDecision` 单独计为 `human_override`，不与未关闭询问或旧询问粗暴合并；
+ * - 人工询问 + 独立手工操作（Manual Pause/Resume/Cancel）计为 2 次独立介入；
+ * - 同一操作被重复记录或审计事件重复引用的，合并去重只计 1 次；
+ * - 自动恢复事件（mode=supervisor、带 code 的自动暂停、天问恢复）及未进入待人状态的内部处理版本绝不误计入人工。
  */
 export function auditHumanInterventions(input: {
   readonly taskId: string
@@ -1033,71 +1275,251 @@ export function auditHumanInterventions(input: {
   let requestsOpened = 0
   let actionsCompleted = 0
 
+  const escalationByReqRev = new Map<string, string>()
+  const escalationByReq = new Map<string, string>()
+  const overrideRevSet = new Set<string>()
+
+  for (const ev of input.eventsAsOf) {
+    const t = String(ev.type ?? '')
+    const payload = asObject(ev.payload)
+    const reqId = asString(payload?.requestId) ?? asString(payload?.request_id)
+    const occurredAt = asIso(ev.occurred_at)
+    if (reqId === null) continue
+    if (occurredAt !== null && isRealHumanEscalationEvent(t, payload)) {
+      const rev = asNum(payload?.requestRevision) ?? asNum(payload?.revision)
+      if (rev !== null) {
+        const rk = `${reqId}:${rev}`
+        if (!escalationByReqRev.has(rk)) escalationByReqRev.set(rk, occurredAt)
+      }
+      if (!escalationByReq.has(reqId)) escalationByReq.set(reqId, occurredAt)
+    }
+    if (t === 'ManagedTicketDecisionOverridden') {
+      const newRev = asNum(payload?.newRevision) ?? asNum(payload?.revision)
+      if (newRev !== null) overrideRevSet.add(`${reqId}:${newRev}`)
+    }
+  }
+
+  const reqsById = new Map<string, NormalizedRequestRow[]>()
   for (const r of input.requestsAsOf) {
-    const disp = r.disposition
-    const isHumanDecision =
-      r.status === 'WAITING_HUMAN' || disp === 'human_confirmed' || disp === 'owner_required'
-    if (!isHumanDecision) continue
+    const bucket = reqsById.get(r.request_id)
+    if (bucket) bucket.push(r)
+    else reqsById.set(r.request_id, [r])
+  }
 
-    knownRequestIds.add(r.request_id)
-    requestsOpened += 1
-    if (disp === 'human_confirmed') actionsCompleted += 1
-
-    const cAt = Date.parse(r.created_at ?? '')
-    const resAt = Date.parse(r.resolved_at ?? '')
+  const flushOpenAskEpisode = (
+    ep: OpenAskEpisode,
+    answeredRev: NormalizedRequestRow | null,
+    episodeIndex: number,
+  ): void => {
+    const finalRow = answeredRev ?? ep.latest
+    const revNums = ep.revisions.map((item) => item.revision)
+    const key = `decision:${ep.requestId}:ep${episodeIndex}`
+    const classified = classifyHumanRiskPure(
+      ep.latestActionCategory,
+      finalRow.decision_key,
+      finalRow.question,
+      input.lastError,
+    )
+    const startMs = ep.firstVisibleAt === null ? Number.NaN : Date.parse(ep.firstVisibleAt)
     let waitMs: number | null = null
     let waitEnd: string | null = null
-    if (
-      Number.isFinite(cAt) &&
-      disp === 'human_confirmed' &&
-      Number.isFinite(resAt) &&
-      resAt >= cAt
-    ) {
-      waitMs = resAt - cAt
-      waitEnd = r.resolved_at
-      waitDurationsMs.push(waitMs)
+    const answeredAt =
+      answeredRev !== null ? (answeredRev.resolved_at ?? answeredRev.created_at) : null
+
+    if (answeredRev !== null && answeredAt !== null) {
+      const ansMs = Date.parse(answeredAt)
+      if (Number.isFinite(startMs) && Number.isFinite(ansMs)) {
+        waitMs = Math.max(0, ansMs - startMs)
+        waitEnd = answeredAt
+        waitDurationsMs.push(waitMs)
+      }
+      actionsCompleted += 1
     } else if (
-      Number.isFinite(cAt) &&
-      r.status === 'WAITING_HUMAN' &&
+      finalRow.status === 'WAITING_HUMAN' &&
+      Number.isFinite(startMs) &&
       Number.isFinite(input.endMs) &&
-      input.endMs >= cAt
+      input.endMs >= startMs
     ) {
-      waitMs = input.endMs - cAt
+      waitMs = Math.max(0, input.endMs - startMs)
       waitEnd = input.endIso
       waitDurationsMs.push(waitMs)
     }
 
-    const classified = classifyHumanRiskPure(
-      r.action_category,
-      r.decision_key,
-      r.question,
-      input.lastError,
-    )
-    const key = `decision:${r.request_id}:${r.revision}`
+    requestsOpened += 1
     byId.set(key, {
       intervention_id: key,
       source_kind: 'decision_request',
-      request_id: r.request_id,
-      revision: r.revision,
+      episode_kind: 'human_ask',
+      request_id: ep.requestId,
+      revision: finalRow.revision,
+      decision_key: finalRow.decision_key,
       task_id: input.taskId,
       ticket_title: input.ticketTitle,
-      action_category: r.action_category,
-      status: r.status,
-      disposition: disp,
+      action_category: ep.latestActionCategory,
+      status: finalRow.status,
+      disposition: finalRow.disposition,
       actual_risk: classified.risk,
       prior_recovery_attempts: input.priorRecoveryAttempts,
       avoidable: classified.avoidable,
       avoidability_reason: classified.reason,
+      first_visible_at: ep.firstVisibleAt,
+      answered_at: answeredAt,
       wait_ms: waitMs,
-      wait_interval:
-        r.created_at !== null
-          ? {
-              start: r.created_at,
-              end: waitEnd,
-            }
-          : null,
-      completed_action: disp === 'human_confirmed',
+      wait_interval: ep.firstVisibleAt !== null ? { start: ep.firstVisibleAt, end: waitEnd } : null,
+      completed_action: answeredRev !== null,
+      ask_signature: ep.askSignature,
+      dedup_basis: `decision_episode:revisions=[${revNums.join(',')}]`,
+      revision_history: [...ep.revisions],
     })
+  }
+
+  for (const [reqId, rows] of reqsById) {
+    const sortedRevs = [...rows].sort((a, b) => a.revision - b.revision)
+    let episodeIndex = 0
+    let openEpisode: OpenAskEpisode | null = null
+    let hadNonHumanOrSettledPrior = false
+
+    for (const r of sortedRevs) {
+      const disp = r.disposition
+      const revKey = `${reqId}:${r.revision}`
+      const revScopeKey = sha256CanonicalJson(normalizeScopeTarget(r))
+      const hasExplicitRevEscalation = escalationByReqRev.has(revKey)
+      const revEscalatedAt =
+        escalationByReqRev.get(revKey) ??
+        (r.revision === 1 ? escalationByReq.get(reqId) : undefined) ??
+        null
+      const revIsHumanWait =
+        r.status === 'WAITING_HUMAN' ||
+        disp === 'owner_required' ||
+        (r.status === 'SUPERSEDED' && disp === null && hasExplicitRevEscalation)
+      const revIsHumanConfirmed = disp === 'human_confirmed'
+
+      if (!revIsHumanWait && !revIsHumanConfirmed) {
+        // 纯内部处理或已自动委托（delegated）：关闭未续接状态并记录此前存在过自动裁决
+        if (openEpisode !== null && disp === 'delegated') {
+          episodeIndex += 1
+          flushOpenAskEpisode(openEpisode, null, episodeIndex)
+          openEpisode = null
+        }
+        if (disp === 'delegated') {
+          hadNonHumanOrSettledPrior = true
+        }
+        continue
+      }
+
+      knownRequestIds.add(reqId)
+
+      if (revIsHumanWait) {
+        const visibleAt =
+          disp === 'owner_required'
+            ? (r.resolved_at ?? revEscalatedAt ?? r.created_at)
+            : (revEscalatedAt ?? r.created_at)
+        const revIsInternalMenu = isInternalSupervisoryMenuOptions(r.options)
+
+        if (openEpisode !== null) {
+          const sameScope = openEpisode.scopeKey === revScopeKey
+          if (sameScope || openEpisode.priorWasInternalMenu) {
+            // 同作用域重评或旧版内部监督菜单清洗：沿用同一待决周期的首次可见时刻，保留逐版本审计
+            openEpisode.revisions.push(toRevisionAudit(r))
+            openEpisode.latest = r
+            if (!revIsInternalMenu) {
+              openEpisode.latestActionCategory = r.action_category
+              openEpisode.askSignature = computeAskSignature(r)
+              openEpisode.scopeKey = revScopeKey
+              openEpisode.priorWasInternalMenu = false
+            }
+            continue
+          }
+          // 范围/目标发生实质变更：结算上一条未答询问并开启新询问周期
+          episodeIndex += 1
+          flushOpenAskEpisode(openEpisode, null, episodeIndex)
+          openEpisode = null
+        }
+
+        openEpisode = {
+          requestId: reqId,
+          firstVisibleAt: visibleAt,
+          scopeKey: revScopeKey,
+          latest: r,
+          latestActionCategory: r.action_category,
+          askSignature: computeAskSignature(r),
+          priorWasInternalMenu: revIsInternalMenu,
+          revisions: [toRevisionAudit(r)],
+        }
+        continue
+      }
+
+      // revIsHumanConfirmed
+      const isOverrideEvent = overrideRevSet.has(revKey)
+      if (openEpisode !== null) {
+        openEpisode.revisions.push(toRevisionAudit(r))
+        if (!isInternalSupervisoryMenuOptions(r.options)) {
+          openEpisode.latestActionCategory = r.action_category
+          openEpisode.askSignature = computeAskSignature(r)
+        }
+        episodeIndex += 1
+        flushOpenAskEpisode(openEpisode, r, episodeIndex)
+        openEpisode = null
+        hadNonHumanOrSettledPrior = true
+      } else if (isOverrideEvent || hadNonHumanOrSettledPrior) {
+        // 先前已由 AI 委托/结算，维护者主动发起覆盖：单独计为 1 次人工覆盖操作，不计为提问待答
+        actionsCompleted += 1
+        const ovTime = r.resolved_at ?? r.created_at
+        const classified = classifyHumanRiskPure(
+          r.action_category,
+          r.decision_key,
+          r.question,
+          input.lastError,
+        )
+        const key = `decision:${reqId}:override:${r.revision}`
+        byId.set(key, {
+          intervention_id: key,
+          source_kind: 'decision_request',
+          episode_kind: 'human_override',
+          request_id: reqId,
+          revision: r.revision,
+          decision_key: r.decision_key,
+          task_id: input.taskId,
+          ticket_title: input.ticketTitle,
+          action_category: r.action_category,
+          status: r.status,
+          disposition: disp,
+          actual_risk: classified.risk,
+          prior_recovery_attempts: input.priorRecoveryAttempts,
+          avoidable: classified.avoidable,
+          avoidability_reason: classified.reason,
+          first_visible_at: null,
+          answered_at: ovTime,
+          wait_ms: null,
+          wait_interval: ovTime !== null ? { start: ovTime, end: ovTime } : null,
+          completed_action: true,
+          ask_signature: null,
+          dedup_basis: `human_override:revision=${r.revision}`,
+          revision_history: [toRevisionAudit(r)],
+        })
+      } else {
+        // 单修订直达 human_confirmed（如测试夹具直接写入 RESOLVED / human_confirmed）
+        const ep: OpenAskEpisode = {
+          requestId: reqId,
+          firstVisibleAt: revEscalatedAt ?? r.created_at,
+          scopeKey: revScopeKey,
+          latest: r,
+          latestActionCategory: r.action_category,
+          askSignature: computeAskSignature(r),
+          priorWasInternalMenu: false,
+          revisions: [toRevisionAudit(r)],
+        }
+        episodeIndex += 1
+        flushOpenAskEpisode(ep, r, episodeIndex)
+        hadNonHumanOrSettledPrior = true
+      }
+    }
+
+    if (openEpisode !== null) {
+      episodeIndex += 1
+      flushOpenAskEpisode(openEpisode, null, episodeIndex)
+      openEpisode = null
+    }
   }
 
   for (const ev of input.eventsAsOf) {
@@ -1119,11 +1541,14 @@ export function auditHumanInterventions(input: {
       const key = `manual:${opId}`
       if (!byId.has(key)) {
         actionsCompleted += 1
+        const occurredAt = asIso(ev.occurred_at)
         byId.set(key, {
           intervention_id: key,
           source_kind: 'manual_event',
+          episode_kind: 'manual_operator_action',
           request_id: reqId,
           revision: asNum(payload?.revision),
+          decision_key: null,
           task_id: input.taskId,
           ticket_title: input.ticketTitle,
           action_category: asString(payload?.actionCategory) ?? evType,
@@ -1133,12 +1558,14 @@ export function auditHumanInterventions(input: {
           prior_recovery_attempts: input.priorRecoveryAttempts,
           avoidable: true,
           avoidability_reason: `独立人工决策操作（${evType}）`,
+          first_visible_at: occurredAt,
+          answered_at: occurredAt,
           wait_ms: null,
-          wait_interval:
-            asIso(ev.occurred_at) !== null
-              ? { start: String(asIso(ev.occurred_at)), end: String(asIso(ev.occurred_at)) }
-              : null,
+          wait_interval: occurredAt !== null ? { start: occurredAt, end: occurredAt } : null,
           completed_action: true,
+          ask_signature: null,
+          dedup_basis: `manual_decision_event:${opId}`,
+          revision_history: [],
         })
       }
       continue
@@ -1183,8 +1610,10 @@ export function auditHumanInterventions(input: {
     byId.set(key, {
       intervention_id: key,
       source_kind: 'manual_event',
+      episode_kind: 'manual_operator_action',
       request_id: null,
       revision: null,
+      decision_key: null,
       task_id: input.taskId,
       ticket_title: input.ticketTitle,
       action_category: `manual.${evType}`,
@@ -1194,9 +1623,14 @@ export function auditHumanInterventions(input: {
       prior_recovery_attempts: input.priorRecoveryAttempts,
       avoidable: false,
       avoidability_reason: `独立手工介入动作（${evType}）`,
+      first_visible_at: occurredAt,
+      answered_at: occurredAt,
       wait_ms: null,
       wait_interval: occurredAt !== null ? { start: occurredAt, end: occurredAt } : null,
       completed_action: true,
+      ask_signature: null,
+      dedup_basis: `manual_event:${explicitOpId ?? fallbackSignature}`,
+      revision_history: [],
     })
   }
 

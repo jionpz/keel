@@ -3,9 +3,38 @@ import type { DecisionRequest } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import type { QueueQueryFn } from '../intake-visibility.js'
 import {
+  type OwnerRecommendationSource,
+  resolveValidatedRecommendedOption,
+  type ValidatedOptionRecommendation,
+} from './decision-applicability.js'
+import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
 } from './supervisor-handoff.js'
+
+export type { OwnerRecommendationSource, ValidatedOptionRecommendation }
+export { resolveValidatedRecommendedOption }
+
+export type OwnerRecommendationStatus = 'none' | 'consensus' | 'partial' | 'divergent'
+
+export interface OwnerRecommendationOpinion {
+  readonly option_id: string
+  readonly option_text: string
+  readonly task_ids: readonly string[]
+  readonly request_ids: readonly string[]
+  readonly rationales: readonly string[]
+  readonly summary: string
+}
+
+export interface OwnerDecisionRecommendation {
+  readonly status: OwnerRecommendationStatus
+  /** 仅当全部成员一致推荐同一有效选项（status === 'consensus'）时非空；无建议、部分覆盖或分歧时均为 null */
+  readonly option_id: string | null
+  readonly option_text: string | null
+  readonly summary: string
+  readonly opinions: readonly OwnerRecommendationOpinion[]
+  readonly unrecommended_task_ids: readonly string[]
+}
 
 export interface StructuredOwnerDecisionCard {
   /** 同仓库同根因聚合去重键 */
@@ -31,11 +60,8 @@ export interface StructuredOwnerDecisionCard {
   }
   /** 可选决定 */
   readonly options: ReadonlyArray<{ readonly id: string; readonly text: string }>
-  /** 建议默认（来自天问提案或首个安全选项） */
-  readonly recommendation: {
-    readonly option_id: string | null
-    readonly summary: string
-  }
+  /** 建议与分歧摘要（仅在全体成员一致且选项有效时给出 option_id，绝不回退首项） */
+  readonly recommendation: OwnerDecisionRecommendation
   /** 为什么 AI 不能代决 */
   readonly why_ai_cannot_proceed: string
   /** 合并的受影响任务列表（避免同根因重复打扰） */
@@ -52,6 +78,11 @@ export interface StructuredOwnerDecisionCard {
     readonly pr_number: number | null
     readonly pr_url: string | null
     readonly head_sha: string | null
+    readonly recommended_option_id: string | null
+    readonly recommended_option_text: string | null
+    readonly recommendation_source: OwnerRecommendationSource | null
+    readonly recommendation_rationale: string | null
+    readonly why_ai_cannot_proceed: string
   }>
   readonly suppressed_duplicate_count: number
   readonly created_at: string
@@ -83,7 +114,10 @@ type OwnerRequest = Pick<
   | 'impact'
   | 'action_category'
   | 'created_at'
->
+> & {
+  readonly suggested_option_id?: string | null
+  readonly input_digest?: string
+}
 
 export interface RawOwnerEscalationInput {
   readonly request: OwnerRequest
@@ -94,6 +128,10 @@ export interface RawOwnerEscalationInput {
   readonly taskStatus?: string
   readonly operatorSummary?: string | null
   readonly recommendedOptionId?: string | null
+  readonly recommendationSource?: OwnerRecommendationSource | null
+  readonly proposalRecommendation?: string | null
+  readonly proposalRationale?: string | null
+  readonly proposalInputDigest?: string | null
   readonly whyAiCannotProceed?: string | null
 }
 
@@ -152,6 +190,19 @@ function projectEscalation(item: RawOwnerEscalationInput) {
         .toSorted(),
     },
   })
+  const memberRecommendation = resolveValidatedRecommendedOption({
+    sanitizedLegacy: sanitizedLegacy !== null,
+    options: projectedOptions,
+    requestInputDigest: request.input_digest,
+    requestSuggestedOptionId: request.suggested_option_id,
+    proposalRecommendation: item.proposalRecommendation,
+    proposalOptionId: item.recommendedOptionId,
+    proposalRationale: item.proposalRationale,
+    proposalInputDigest: item.proposalInputDigest,
+    fallbackSummary: item.operatorSummary,
+  })
+  const memberSource: OwnerRecommendationSource | null = memberRecommendation?.source ?? null
+  const memberWhy = inferWhyAiCannotProceed(item)
   return {
     item: {
       ...item,
@@ -181,6 +232,11 @@ function projectEscalation(item: RawOwnerEscalationInput) {
           ? downgrade.pr_url
           : null,
       head_sha: bound && typeof downgrade.head_sha === 'string' ? downgrade.head_sha : null,
+      recommended_option_id: memberRecommendation?.option_id ?? null,
+      recommended_option_text: memberRecommendation?.option_text ?? null,
+      recommendation_source: memberSource,
+      recommendation_rationale: memberRecommendation?.rationale ?? null,
+      why_ai_cannot_proceed: memberWhy,
     },
   }
 }
@@ -203,6 +259,103 @@ function inferWhyAiCannotProceed(item: RawOwnerEscalationInput): string {
     return '动作具有不可逆外部副作用，超出可逆自主委托权限边界。'
   }
   return '缺少覆盖当前问题范围的有效 ProjectDecision 或 DelegationPolicy 授权，需人工裁决。'
+}
+
+function aggregateGroupRecommendation(
+  members: ReadonlyArray<ReturnType<typeof projectEscalation>['member']>,
+): OwnerDecisionRecommendation {
+  const byOption = new Map<
+    string,
+    {
+      readonly optionId: string
+      readonly optionText: string
+      readonly taskIds: Set<string>
+      readonly requestIds: Set<string>
+      readonly rationales: Set<string>
+    }
+  >()
+  const unrecommendedTaskIds: string[] = []
+
+  for (const m of members) {
+    if (m.recommended_option_id === null || m.recommended_option_text === null) {
+      unrecommendedTaskIds.push(m.task_id)
+      continue
+    }
+    const bucket = byOption.get(m.recommended_option_id) ?? {
+      optionId: m.recommended_option_id,
+      optionText: m.recommended_option_text,
+      taskIds: new Set<string>(),
+      requestIds: new Set<string>(),
+      rationales: new Set<string>(),
+    }
+    bucket.taskIds.add(m.task_id)
+    bucket.requestIds.add(`${m.request_id}@${m.request_revision}`)
+    if (m.recommendation_rationale !== null && m.recommendation_rationale.trim() !== '') {
+      bucket.rationales.add(m.recommendation_rationale.trim())
+    }
+    byOption.set(m.recommended_option_id, bucket)
+  }
+
+  const opinions: OwnerRecommendationOpinion[] = [...byOption.values()]
+    .sort(
+      (a, b) => a.optionId.localeCompare(b.optionId) || a.optionText.localeCompare(b.optionText),
+    )
+    .map((bucket) => {
+      const taskIds = [...bucket.taskIds].sort()
+      const requestIds = [...bucket.requestIds].sort()
+      const rationales = [...bucket.rationales].sort()
+      const rationaleSuffix = rationales.length > 0 ? `（依据：${rationales.join('；')}）` : ''
+      return {
+        option_id: bucket.optionId,
+        option_text: bucket.optionText,
+        task_ids: taskIds,
+        request_ids: requestIds,
+        rationales,
+        summary: `[${bucket.optionId}] ${bucket.optionText}（${taskIds.length} 项）${rationaleSuffix}`,
+      }
+    })
+
+  const sortedUnrecommended = [...new Set(unrecommendedTaskIds)].sort()
+
+  if (opinions.length === 0) {
+    return {
+      status: 'none',
+      option_id: null,
+      option_text: null,
+      summary: '暂无建议，请根据项目目标选择处置项',
+      opinions: [],
+      unrecommended_task_ids: sortedUnrecommended,
+    }
+  }
+  const [only] = opinions
+  if (opinions.length === 1 && only !== undefined && sortedUnrecommended.length === 0) {
+    return {
+      status: 'consensus',
+      option_id: only.option_id,
+      option_text: only.option_text,
+      summary: `建议优先评估选项 [${only.option_id}]：${only.option_text}`,
+      opinions,
+      unrecommended_task_ids: [],
+    }
+  }
+  if (opinions.length === 1 && only !== undefined) {
+    return {
+      status: 'partial',
+      option_id: null,
+      option_text: null,
+      summary: `仅部分请求（${only.task_ids.length}/${members.length}）建议选项 [${only.option_id}]：${only.option_text}；其余 ${sortedUnrecommended.length} 项暂无建议`,
+      opinions,
+      unrecommended_task_ids: sortedUnrecommended,
+    }
+  }
+  return {
+    status: 'divergent',
+    option_id: null,
+    option_text: null,
+    summary: `存在建议分歧：${opinions.map((op) => `[${op.option_id}] ${op.option_text}（${op.task_ids.length} 项）`).join(' vs ')}，请结合各自依据裁决`,
+    opinions,
+    unrecommended_task_ids: sortedUnrecommended,
+  }
 }
 
 /**
@@ -232,11 +385,14 @@ export function deduplicateOwnerDecisionCards(
     const primary = first.item
     const allResources = [
       ...new Set(members.flatMap((m) => m.item.request.impact.affected_resources)),
-    ].slice(0, 16)
-    const preferredOpt =
-      (primary.recommendedOptionId !== undefined && primary.recommendedOptionId !== null
-        ? primary.request.options.find((o) => o.id === primary.recommendedOptionId)
-        : undefined) ?? primary.request.options[0]
+    ]
+      .sort()
+      .slice(0, 16)
+    const memberRecords = members.map((m) => m.member)
+    const recommendation = aggregateGroupRecommendation(memberRecords)
+    const combinedWhy = [...new Set(memberRecords.map((m) => m.why_ai_cannot_proceed))]
+      .sort()
+      .join('；')
     const factText =
       primary.operatorSummary !== undefined &&
       primary.operatorSummary !== null &&
@@ -259,15 +415,9 @@ export function deduplicateOwnerDecisionCards(
         affected_resources: allResources,
       },
       options: primary.request.options.map((o) => ({ id: o.id, text: o.text })),
-      recommendation: {
-        option_id: preferredOpt?.id ?? null,
-        summary:
-          preferredOpt === undefined
-            ? '请根据项目目标选择处置项'
-            : `建议优先评估选项 [${preferredOpt.id}]：${preferredOpt.text}`,
-      },
-      why_ai_cannot_proceed: inferWhyAiCannotProceed(primary),
-      affected_tasks: members.map((m) => m.member),
+      recommendation,
+      why_ai_cannot_proceed: combinedWhy,
+      affected_tasks: memberRecords,
       suppressed_duplicate_count: Math.max(0, members.length - 1),
       created_at: primary.request.created_at,
     })
@@ -288,13 +438,16 @@ export async function queryOwnerDecisionCards(
               WHEN 'merge_pr.review_rework_limit' THEN t.handoff->'pr_review_limit_downgrade'
             END AS downgrade,
             res.rationale, prop.payload->>'operator_summary' AS operator_summary,
-            prop.payload->>'answer_option_id' AS answer_option_id
+            COALESCE(prop.payload->>'answer_option_id', prop.payload->>'recommended_option_id') AS answer_option_id,
+            prop.payload->>'recommendation' AS proposal_recommendation,
+            prop.payload->>'rationale' AS proposal_rationale,
+            COALESCE(NULLIF(prop.payload->>'input_digest', ''), prop.input_digest) AS proposal_input_digest
      FROM managed_decision_request r
      JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
        AND t.pending_decision_id = r.id AND t.pending_decision_revision = r.revision
      LEFT JOIN managed_decision_resolution res ON res.request_id = r.id AND res.request_revision = r.revision
      LEFT JOIN LATERAL (
-       SELECT payload FROM managed_tianwen_proposal tp
+       SELECT payload, input_digest FROM managed_tianwen_proposal tp
        WHERE tp.request_id = r.id AND tp.request_revision = r.revision
        ORDER BY tp.created_at DESC LIMIT 1
      ) prop ON true
@@ -312,6 +465,9 @@ export async function queryOwnerDecisionCards(
       downgrade: row.downgrade as Record<string, unknown> | null,
       operatorSummary: row.operator_summary as string | null,
       recommendedOptionId: row.answer_option_id as string | null,
+      proposalRecommendation: (row.proposal_recommendation as string | null | undefined) ?? null,
+      proposalRationale: (row.proposal_rationale as string | null | undefined) ?? null,
+      proposalInputDigest: (row.proposal_input_digest as string | null | undefined) ?? null,
       whyAiCannotProceed: row.rationale as string | null,
     })),
   )

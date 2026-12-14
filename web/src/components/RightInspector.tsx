@@ -413,15 +413,19 @@ export function RightInspector({
     [redlineEvidence],
   )
 
-  const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
-  useEffect(() => {
-    void gateKey
+  const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
+    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+  }`
+  const [prevGateKey, setPrevGateKey] = useState(gateKey)
+  if (prevGateKey !== gateKey) {
+    setPrevGateKey(gateKey)
+    setSelectedOption(resolveDefaultGateOption(gate))
     setShowTianwenDetail(false)
-  }, [gateKey])
+  }
 
   useEffect(() => {
     if (!gate || gate.options.length === 0) return
-    if (gate.kind === 'managed_pr_decision' && !gate.suggestedOptionId) {
+    if (!gate.suggestedOptionId) {
       if (selectedOption && !gate.options.some((opt) => opt.id === selectedOption)) {
         setSelectedOption('')
       }

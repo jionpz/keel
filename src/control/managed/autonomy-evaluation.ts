@@ -39,6 +39,7 @@ import {
   detectTaskProvenance,
   type EvidenceAuditStatus,
   evaluateTaskMaturity,
+  type HumanInterventionRevisionAudit,
   type HumanRiskClassification,
   type IntakeAutonomyCohortSnapshot,
   isManualOperatorPauseEvent,
@@ -220,6 +221,7 @@ export interface CohortEvaluationMetrics {
 export interface HumanInterventionAuditItem {
   readonly intervention_id?: string
   readonly source_kind?: 'decision_request' | 'manual_event'
+  readonly episode_kind?: 'human_ask' | 'human_override' | 'manual_operator_action'
   readonly request_id: string
   readonly revision?: number | null
   readonly task_id: string
@@ -231,11 +233,16 @@ export interface HumanInterventionAuditItem {
   readonly prior_recovery_attempts: number
   readonly avoidable: boolean
   readonly avoidability_reason: string
+  readonly first_visible_at?: string | null
+  readonly answered_at?: string | null
   readonly wait_ms: number | null
   readonly wait_interval?: {
     readonly start: string
     readonly end: string | null
   } | null
+  readonly ask_signature?: string | null
+  readonly dedup_basis?: string
+  readonly revision_history?: readonly HumanInterventionRevisionAudit[]
   readonly final_outcome: TaskEvaluationCategory
 }
 
@@ -1356,7 +1363,8 @@ export async function evaluateAutonomyWithQuery(
     ),
     await query(
       `SELECT r.id AS request_id, r.revision, r.managed_ticket_task_id AS task_id,
-              r.decision_key, r.kind, r.question, r.action_category, r.status,
+              r.decision_key, r.kind, r.question, r.action_category,
+              r.options, r.constraints, r.impact, r.input_digest, r.status,
               r.created_at, r.updated_at,
               res.disposition, res.actor AS resolution_actor, res.resolved_at
        FROM managed_decision_request r
@@ -1978,14 +1986,12 @@ export async function evaluateAutonomyWithQuery(
         knownTokens,
         hasUnknownUsage,
         interventions: humanAudit.interventions,
-        decisionKeys: reqsAsOf
-          .filter(
-            (r) =>
-              r.status === 'WAITING_HUMAN' ||
-              r.disposition === 'human_confirmed' ||
-              r.disposition === 'owner_required',
-          )
-          .map((r) => r.decision_key),
+        decisionKeys: humanAudit.interventions.flatMap((i) =>
+          i.episode_kind === 'human_ask' && i.decision_key !== null ? [i.decision_key] : [],
+        ),
+        askSignatures: humanAudit.interventions.flatMap((i) =>
+          i.episode_kind === 'human_ask' && i.ask_signature !== null ? [i.ask_signature] : [],
+        ),
         humanActionsCompleted: humanAudit.actionsCompleted,
         hasActionRetryEvent,
         postDeliveryReworkCount: delivered && prReworkCount > 0 ? prReworkCount : 0,
@@ -2034,6 +2040,7 @@ export async function evaluateAutonomyWithQuery(
       const auditItem: HumanInterventionAuditItem = {
         intervention_id: item.intervention_id,
         source_kind: item.source_kind,
+        episode_kind: item.episode_kind,
         request_id: item.request_id ?? item.intervention_id,
         revision: item.revision,
         task_id: item.task_id,
@@ -2045,8 +2052,13 @@ export async function evaluateAutonomyWithQuery(
         prior_recovery_attempts: item.prior_recovery_attempts,
         avoidable: item.avoidable,
         avoidability_reason: item.avoidability_reason,
+        first_visible_at: item.first_visible_at,
+        answered_at: item.answered_at,
         wait_ms: item.wait_ms,
         wait_interval: item.wait_interval,
+        ask_signature: item.ask_signature,
+        dedup_basis: item.dedup_basis,
+        revision_history: item.revision_history,
         final_outcome: maturity.isMatured ? maturedCategory : cleanCategory,
       }
       humanInterventionItems.push(auditItem)

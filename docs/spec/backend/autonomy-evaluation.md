@@ -23,7 +23,11 @@
 ## 3. 双口径指标、父工作流汇总与人工介入去重
 
 - 同时报告 **`authorized_cohort`**、`all_tasks` 以及 **`parent_delivery`（父工作流与外部 Issue 级汇总）**，防止子票拆分掩盖整体失败。
-- **独立人工介入去重**：按稳定 `intervention_id`（`decision:<request_id>:<revision>` 与 `manual:<operation_id>`）合并审计记录，区分发起请求（`human_requests_opened`）、人工动作（`human_actions_completed`）与真实等待区间；审批加独立手工恢复计为两次，同操作重复审计仅计一次，自动恢复（`mode=supervisor`、带 `code` 的自动暂停、天问恢复）绝不误算人工。
+- **独立人工介入去重与逻辑询问周期还原（`#378` / `#555`）**：
+  - `normalizeRequestsAsOf` 在 `--until` 时点回放中，对时点后才被高版本替代或变更的 `SUPERSEDED` 修订按当时事件与处置还原为 `WAITING_HUMAN` / `RESOLVED` / `OPEN`，保证答复前后重算旧窗口严格一致。
+  - `auditHumanInterventions` 按 `(request_id, revision)` 演进还原面向人类的逻辑询问周期（`episode_kind = 'human_ask'`，如 `owner_required -> human_confirmed` 或旧版菜单清洗换版合并为 1 次介入与 1 次等待区间，保留完整 `revision_history` 与 `dedup_basis`；`delegated` 后人工主动覆盖单独记为 `human_override`；内部 `OPEN/PROCESSING` 与未入待人菜单不误计）；等待时间从首次向人类可见升级时刻（`owner_required` 裁决时刻 / 升级事件时刻）起算。
+  - 原单级 `repeated_decision_asks` 按主体与作用域规范化指纹（`ask_signature`，涵盖 `decision_key`、问题文本、动作分类、影响资源、约束与有效选项）计数，区分同一对象重复询问与不同对象/版本的独立裁决，并在 `outreach` / `episode_audits` 中区分通知重投去重、已送达、未交付、仅本地与触达未知。
+  - 审批加独立手工恢复仍计为两次，自动恢复（`mode=supervisor`、带 `code` 的自动暂停、天问恢复）绝不误算人工。
 - **按故障与按救援因果绑定**：通过 `auditRescueCausality` 按 `incident_id` 与 `attempt_id` 追踪每次恢复尝试的验证结果、复发率、延迟与人工代价；仅关闭关联系统修复单而原任务未通过验证交付，不计救援成功。
 
 ### 原始 Issue 的无人合并率
