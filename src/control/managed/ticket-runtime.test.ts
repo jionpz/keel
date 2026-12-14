@@ -29,6 +29,8 @@ import {
   recordProjectDecision,
 } from './decision-store.js'
 import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra-backoff.js'
+import { promoteHumanAnswerToProjectRule } from './project-decision-query.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
 import { pendingReviewRework } from './ticket-rework.js'
@@ -6516,5 +6518,615 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const doneExplore = await getManagedTicket(exploreSeed.taskId)
     expect(doneExplore.ok && doneExplore.value.current_stage).toBe('verify')
     expect(doneExplore.ok && doneExplore.value.rework_count).toBe(0)
+  })
+
+  it('#551/#552/#553/#559：权威决定阻断反向E1、执行前重验拦截陈旧委派、同义业务控制续跑、无关偏好不挤占检索及确定性E3兑现', async () => {
+    // 1. #551：有效 owner_confirmed 使用中文 + 相反 E1 默认使用英文，模型仅引委托选 option-2 仍必须停在 WAITING_HUMAN
+    const { repoId, taskId: task551 } = await seed()
+    const explicitZhId = randomUUID()
+    expect(
+      (
+        await recordProjectDecision({
+          schema_version: '1.0',
+          id: explicitZhId,
+          project_id: repoId,
+          decision_key: 'ticket.e2e.style',
+          version: 1,
+          statement: 'E2E 文档使用中文',
+          selected_option_id: 'option-1',
+          options: [
+            { id: 'option-1', text: '使用中文' },
+            { id: 'option-2', text: '使用英文' },
+          ],
+          scope: {
+            decision_kinds: ['preference'],
+            actions: ['ticket_stage'],
+            resource_selectors: ['*'],
+            environments: ['local'],
+            reversibilities: ['reversible'],
+          },
+          source_type: 'owner_confirmed',
+          source_ref: 'owner:551',
+          created_by: 'owner',
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: new Date().toISOString(),
+        })
+      ).ok,
+    ).toBe(true)
+    const oppositePolicyId = randomUUID()
+    const nowIso551 = new Date().toISOString()
+    expect(
+      (
+        await recordDelegationPolicy({
+          schema_version: '1.0',
+          id: oppositePolicyId,
+          project_id: repoId,
+          policy_id: 'ticket.opposite.en',
+          version: 1,
+          approved_by_owner: 'owner',
+          approved_at: nowIso551,
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: nowIso551,
+          rules: [
+            {
+              id: 'en-default',
+              decision_kinds: ['preference'],
+              actions: ['ticket_stage'],
+              resource_selectors: ['*'],
+              environments: ['local'],
+              reversibility: 'reversible',
+              impact_limits: { environments: ['local'], reversibilities: ['reversible'] },
+              budget_limits: {},
+              required_evidence: [],
+              required_checks: [],
+              mode: 'delegated',
+              default_option_id: 'option-2',
+            },
+          ],
+        })
+      ).ok,
+    ).toBe(true)
+
+    const worker551: ManagedTicketWorker = {
+      ...workerWith(async () => ({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'blocked',
+        summary: '需要确认文档语言',
+        decision: {
+          decision_key: 'ticket.e2e.style',
+          kind: 'preference',
+          question: 'E2E 文档使用哪种语言？',
+          options: ['使用中文', '使用英文'],
+          action_category: 'ticket_stage',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['fixture'],
+          },
+        },
+      })),
+      decide: async () => ({
+        ok: true,
+        value: {
+          output: {
+            recommendation: 'answer',
+            answer_option_id: 'option-2',
+            rationale: '尝试用英文默认委托覆盖',
+            basis_refs: [{ kind: 'delegation_policy', id: oppositePolicyId, version: 1 }],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: [],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+    const tick551 = await tickManagedTicket(worker551, task551)
+    expect(tick551.ok).toBe(true)
+    const res551 = (
+      await asRole('keel_control', (c) =>
+        c.query<{
+          disposition: string
+          evidence_grade: string
+          answer_option_id: string | null
+          answer: string | null
+          actor: { type: string }
+          authority_refs: readonly { kind: string; id: string; version: number }[]
+        }>(
+          `SELECT res.disposition, res.evidence_grade, res.answer_option_id, res.answer, res.actor, res.authority_refs
+           FROM managed_decision_request r
+           JOIN managed_decision_resolution res
+             ON res.request_id=r.id AND res.request_revision=r.revision
+           WHERE r.managed_ticket_task_id=$1
+           ORDER BY r.revision DESC LIMIT 1`,
+          [task551],
+        ),
+      )
+    ).rows[0]
+    expect(res551).toMatchObject({
+      disposition: 'delegated',
+      evidence_grade: 'E3',
+      answer_option_id: 'option-1',
+      answer: '使用中文',
+      actor: { type: 'policy' },
+      authority_refs: [{ kind: 'project_decision', id: explicitZhId, version: 1 }],
+    })
+
+    // 执行前权威重验：先由 E1 委派 READY，随后新增相反 owner_confirmed 决定使旧委派失效，下一轮不得带着旧答案跑 execute
+    const preExecSeed = await seed()
+    const preExecPolicyId = randomUUID()
+    const preExecNow = new Date().toISOString()
+    expect(
+      (
+        await recordDelegationPolicy({
+          schema_version: '1.0',
+          id: preExecPolicyId,
+          project_id: preExecSeed.repoId,
+          policy_id: 'ticket.preexec.en',
+          version: 1,
+          approved_by_owner: 'owner',
+          approved_at: preExecNow,
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: preExecNow,
+          rules: [
+            {
+              id: 'en-default',
+              decision_kinds: ['preference'],
+              actions: ['ticket_stage'],
+              resource_selectors: ['*'],
+              environments: ['local'],
+              reversibility: 'reversible',
+              impact_limits: { environments: ['local'], reversibilities: ['reversible'] },
+              budget_limits: {},
+              required_evidence: [],
+              required_checks: [],
+              mode: 'delegated',
+              default_option_id: 'option-2',
+            },
+          ],
+        })
+      ).ok,
+    ).toBe(true)
+    let executedAfterStale = false
+    let preExecCalls = 0
+    const preExecWorker: ManagedTicketWorker = {
+      ...workerWith(async () => {
+        preExecCalls += 1
+        if (preExecCalls === 1) {
+          return {
+            schema_version: '1.0',
+            stage: 'execute',
+            status: 'blocked',
+            summary: '需要语言选择',
+            decision: {
+              decision_key: 'ticket.e2e.style',
+              kind: 'preference',
+              question: 'E2E 文档使用哪种语言？',
+              options: ['使用中文', '使用英文'],
+              action_category: 'ticket_stage',
+              impact: {
+                environment: 'local',
+                reversibility: 'reversible',
+                affected_resources: ['fixture'],
+              },
+            },
+          }
+        }
+        executedAfterStale = true
+        const c = await commitFile(preExecSeed.root, 'out.md', 'stale')
+        return success('execute', { commit: c, worktree_head: c })
+      }),
+      decide: async () => ({
+        ok: true,
+        value: {
+          output: {
+            recommendation: 'answer',
+            answer_option_id: 'option-2',
+            rationale: '按 E1 默认使用英文',
+            basis_refs: [{ kind: 'delegation_policy', id: preExecPolicyId, version: 1 }],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: [],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+    expect(await tickManagedTicket(preExecWorker, preExecSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY' },
+    })
+    expect(
+      (
+        await recordProjectDecision({
+          schema_version: '1.0',
+          id: randomUUID(),
+          project_id: preExecSeed.repoId,
+          decision_key: 'ticket.e2e.style',
+          version: 1,
+          statement: '改为使用中文',
+          selected_option_id: 'option-1',
+          options: [
+            { id: 'option-1', text: '使用中文' },
+            { id: 'option-2', text: '使用英文' },
+          ],
+          scope: {
+            decision_kinds: ['preference'],
+            actions: ['ticket_stage'],
+            resource_selectors: ['*'],
+            environments: ['local'],
+            reversibilities: ['reversible'],
+          },
+          source_type: 'owner_confirmed',
+          source_ref: 'owner:late-override',
+          created_by: 'owner',
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: new Date().toISOString(),
+        })
+      ).ok,
+    ).toBe(true)
+    const preExecBlocked = await tickManagedTicket(preExecWorker, preExecSeed.taskId)
+    expect(executedAfterStale).toBe(false)
+    expect(preExecBlocked.ok).toBe(true)
+    const reopenedTask = await getManagedTicket(preExecSeed.taskId)
+    expect(reopenedTask.ok && reopenedTask.value.last_error).not.toBe('UNAUTHORIZED_ACTION')
+
+    // 2. #552：“停止支持旧格式，继续实现新格式”与对调语序同属 business_choice，人工答复后都 READY 并注入下一阶段
+    for (const optionText of ['停止支持旧格式，继续实现新格式', '继续实现新格式，停止支持旧格式']) {
+      const s552 = await seed()
+      let observedAnswers: readonly string[] = []
+      let calls552 = 0
+      const w552: ManagedTicketWorker = {
+        ...workerWith(async (input) => {
+          const facts = JSON.parse(
+            input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+          ) as { human_decisions?: readonly { readonly answer: string }[] }
+          calls552 += 1
+          if (calls552 === 1) {
+            return {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'blocked',
+              summary: '确认格式方案',
+              decision: {
+                decision_key: 'ticket.format.compat',
+                kind: 'preference',
+                question: '如何支持数据格式？',
+                options: ['同时支持两种格式', optionText],
+                action_category: 'ticket_stage',
+                impact: {
+                  environment: 'local',
+                  reversibility: 'reversible',
+                  affected_resources: ['src/format.ts'],
+                },
+              },
+            }
+          }
+          observedAnswers = (facts.human_decisions ?? []).map((d) => d.answer)
+          const c = await commitFile(s552.root, 'fmt.txt', optionText)
+          return success('execute', { commit: c, worktree_head: c })
+        }),
+      }
+      expect(await tickManagedTicket(w552, s552.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'WAITING_HUMAN' },
+      })
+      const t552 = await getManagedTicket(s552.taskId)
+      if (
+        !t552.ok ||
+        t552.value.pending_decision_id === null ||
+        t552.value.pending_decision_revision === null
+      )
+        throw new Error('missing pending decision')
+      const ans = await answerManagedTicketDecision(
+        t552.value.pending_decision_id,
+        t552.value.pending_decision_revision,
+        'option-2',
+        new Date().toISOString(),
+      )
+      expect(ans.ok && ans.value.taskStatus).toBe('READY')
+      expect(await tickManagedTicket(w552, s552.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'execute' },
+      })
+      const advanced552 = await getManagedTicket(s552.taskId)
+      expect(advanced552.ok && advanced552.value.current_stage).toBe('verify')
+      expect(observedAnswers).toEqual([optionText])
+    }
+
+    // 3. #553：存在 10 条同动作不同 key 的无关 preference 时，不触发记忆预算升级，正常调用 decide 到 READY
+    const s553 = await seed()
+    const exact553Id = randomUUID()
+    expect(
+      (
+        await recordProjectDecision({
+          schema_version: '1.0',
+          id: exact553Id,
+          project_id: s553.repoId,
+          decision_key: 'ticket.e2e.style',
+          version: 1,
+          statement: 'E2E 文档使用中文',
+          selected_option_id: 'option-1',
+          options: [
+            { id: 'option-1', text: '使用中文' },
+            { id: 'option-2', text: '使用英文' },
+          ],
+          scope: {
+            decision_kinds: ['preference'],
+            actions: ['ticket_stage'],
+            resource_selectors: ['*'],
+            environments: ['local'],
+            reversibilities: ['reversible'],
+          },
+          source_type: 'owner_confirmed',
+          source_ref: 'owner:553',
+          created_by: 'owner',
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: new Date().toISOString(),
+        })
+      ).ok,
+    ).toBe(true)
+    for (let i = 1; i <= 10; i += 1) {
+      expect(
+        (
+          await recordProjectDecision({
+            schema_version: '1.0',
+            id: randomUUID(),
+            project_id: s553.repoId,
+            decision_key: `other.rule.${i}`,
+            version: 1,
+            statement: `其他排版偏好 ${i}：使用大号或小号字号 ${i}`,
+            selected_option_id: 'option-1',
+            options: [
+              { id: 'option-1', text: '大号' },
+              { id: 'option-2', text: '小号' },
+            ],
+            scope: {
+              decision_kinds: ['preference'],
+              actions: ['ticket_stage'],
+              resource_selectors: ['*'],
+              environments: ['local'],
+              reversibilities: ['reversible'],
+            },
+            source_type: 'owner_confirmed',
+            source_ref: `owner:other:${i}`,
+            created_by: 'owner',
+            valid_from: new Date(Date.now() - 60_000).toISOString(),
+            created_at: new Date().toISOString(),
+          })
+        ).ok,
+      ).toBe(true)
+    }
+    let calledDecide553 = false
+    const w553: ManagedTicketWorker = {
+      ...workerWith(async () => ({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'blocked',
+        summary: '确认文档语言',
+        decision: {
+          decision_key: 'ticket.e2e.style',
+          kind: 'preference',
+          question: 'E2E 文档使用哪种语言？',
+          options: ['使用中文', '使用英文'],
+          action_category: 'ticket_stage',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['fixture'],
+          },
+        },
+      })),
+      decide: async () => {
+        calledDecide553 = true
+        return {
+          ok: true,
+          value: {
+            output: {
+              recommendation: 'answer',
+              answer_option_id: 'option-1',
+              rationale: '采用项目决定',
+              basis_refs: [{ kind: 'project_decision', id: exact553Id, version: 1 }],
+              assumptions: [],
+              alternatives: [],
+              unresolved_conflicts: [],
+              missing_authority: [],
+            },
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+    expect(await tickManagedTicket(w553, s553.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(calledDecide553).toBe(true)
+    const memEscEvents = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT 1 FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketTianwenMemoryEscalated'`,
+        [s553.taskId],
+      ),
+    )
+    expect(memEscEvents.rowCount).toBe(0)
+
+    // 4. #559：同仓多票 A（WAITING_HUMAN）、B（新提问反向/漏引）与 C（模型瞬时故障）；
+    //    人工答复参考请求并经 promoteHumanAnswerToProjectRule 提升为唯一决定后，
+    //    B 与 C 确定性兑现 READY；监督器无 model/人干预重评 A 推进 READY，各单下游拿到同一答案
+    const seedRef = await seed({ files: { 'docs/out.md': 'init\n' } })
+    const makeSiblingWt = async (
+      name: string,
+      ticketId: string,
+    ): Promise<{ wt: string; pkg: string }> => {
+      const wtDir = join(seedRef.base, `wt-${name}`)
+      await run('git', ['clone', '--no-hardlinks', seedRef.root, wtDir])
+      await git(wtDir, 'config', 'user.name', 'Keel Test')
+      await git(wtDir, 'config', 'user.email', 'keel@example.test')
+      await git(wtDir, 'checkout', '-b', `ai/${name}`)
+      const pkg = join(seedRef.base, `pkg-${name}.json`)
+      await writeFile(pkg, JSON.stringify(fixtureTicketPackage({ ticketId })))
+      return { wt: wtDir, pkg }
+    }
+    const [sibA, sibB, sibC] = await Promise.all([
+      makeSiblingWt('a', 'T-559-A'),
+      makeSiblingWt('b', 'T-559-B'),
+      makeSiblingWt('c', 'T-559-C'),
+    ])
+    const [wtA, wtB, wtC] = [sibA.wt, sibB.wt, sibC.wt]
+    const decisionPromptB = {
+      schema_version: '1.0' as const,
+      stage: 'execute' as const,
+      status: 'blocked' as const,
+      summary: '确认模板语言',
+      decision: {
+        decision_key: 'ticket.shared.lang',
+        kind: 'preference' as const,
+        question: '本项目输出使用中文还是英文？',
+        options: ['使用中文', '使用英文'],
+        action_category: 'ticket_stage',
+        impact: {
+          environment: 'local' as const,
+          reversibility: 'reversible' as const,
+          affected_resources: ['docs/out.md'],
+        },
+      },
+    }
+    let observedAnswerA: string | undefined
+    let callsA = 0
+    const workerA = workerWith(async (input) => {
+      callsA += 1
+      if (callsA === 1) return decisionPromptB
+      const facts = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as { human_decisions?: readonly { readonly answer: string }[] }
+      observedAnswerA = facts.human_decisions?.[0]?.answer
+      const c = await commitFile(wtA, 'docs/out.md', '使用中文 A\n')
+      return success('execute', { commit: c, worktree_head: c })
+    })
+    const wNoDecide = workerWith(async () => decisionPromptB)
+    const taskA = await createManagedTicketTask(seedRef.repoId, sibA.pkg, wtA)
+    const taskB = await createManagedTicketTask(seedRef.repoId, sibB.pkg, wtB)
+    const taskC = await createManagedTicketTask(seedRef.repoId, sibC.pkg, wtC)
+    if (!taskA.ok) throw new Error(`taskA failed: ${taskA.error.kind}: ${taskA.error.detail}`)
+    if (!taskB.ok) throw new Error(`taskB failed: ${taskB.error.kind}: ${taskB.error.detail}`)
+    if (!taskC.ok) throw new Error(`taskC failed: ${taskC.error.kind}: ${taskC.error.detail}`)
+
+    expect(await tickManagedTicket(wNoDecide, seedRef.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN' },
+    })
+    expect(await tickManagedTicket(workerA, taskA.value)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN' },
+    })
+    const refTaskLoaded = await getManagedTicket(seedRef.taskId)
+    if (
+      !refTaskLoaded.ok ||
+      refTaskLoaded.value.pending_decision_id === null ||
+      refTaskLoaded.value.pending_decision_revision === null
+    )
+      throw new Error('missing ref pending decision')
+    const answeredRef = await answerManagedTicketDecision(
+      refTaskLoaded.value.pending_decision_id,
+      refTaskLoaded.value.pending_decision_revision,
+      'option-1',
+      new Date().toISOString(),
+    )
+    expect(answeredRef.ok).toBe(true)
+    if (!answeredRef.ok) throw new Error(answeredRef.error.detail)
+    const promoted = await promoteHumanAnswerToProjectRule({
+      request_id: refTaskLoaded.value.pending_decision_id,
+      revision: answeredRef.value.resolution.request_revision,
+      decision_key: 'ticket.shared.lang',
+      actor: 'owner',
+      now: new Date().toISOString(),
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['ticket_stage'],
+        resource_selectors: ['docs/*'],
+        environments: ['local'],
+        reversibilities: ['reversible'],
+      },
+    })
+    expect(promoted.ok).toBe(true)
+
+    // B 遇到模型返回相反 option-2 且漏引决定，仍然确定性兑现使用中文并推进 READY
+    let observedAnswerB: string | undefined
+    let callsB = 0
+    const workerB: ManagedTicketWorker = {
+      ...workerWith(async (input) => {
+        callsB += 1
+        if (callsB === 1) return decisionPromptB
+        const facts = JSON.parse(
+          input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+        ) as { human_decisions?: readonly { readonly answer: string }[] }
+        observedAnswerB = facts.human_decisions?.[0]?.answer
+        const c = await commitFile(wtB, 'docs/out.md', '使用中文 B\n')
+        return success('execute', { commit: c, worktree_head: c })
+      }),
+      decide: async () => ({
+        ok: true,
+        value: {
+          output: {
+            recommendation: 'answer',
+            answer_option_id: 'option-2',
+            rationale: '反向试探',
+            basis_refs: [],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: [],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+    expect(await tickManagedTicket(workerB, taskB.value)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(workerB, taskB.value)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const advancedB = await getManagedTicket(taskB.value)
+    expect(advancedB.ok && advancedB.value.current_stage).toBe('verify')
+    expect(observedAnswerB).toBe('使用中文')
+
+    // C 遇到天问模型短时不可用（HARNESS_UNAVAILABLE），仍由确定性 E3 兜底兑现 READY
+    const workerC: ManagedTicketWorker = {
+      ...workerWith(async () => decisionPromptB),
+      decide: async () => ({
+        ok: false,
+        error: makeError('HARNESS_UNAVAILABLE', 'transient rate limit'),
+        usage: ZERO_USAGE,
+      }),
+    }
+    expect(await tickManagedTicket(workerC, taskC.value)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+
+    // 监督器无需 decide runner 即可确定性重评等待中的 A 并推进 READY，下一轮 execute 收到“使用中文”
+    const supA = await tickTianwenSupervisor({}, { taskId: taskA.value })
+    expect(supA.ok).toBe(true)
+    if (supA.ok) {
+      expect(supA.value).toMatchObject({
+        taskId: taskA.value,
+        kind: 'deterministic_recovery',
+        action: 'reeval_project_decision_fulfilled',
+        status: 'READY',
+      })
+    }
+    expect(await tickManagedTicket(workerA, taskA.value)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(observedAnswerA).toBe('使用中文')
+    const loadedA = await getManagedTicket(taskA.value)
+    expect(loadedA.ok && loadedA.value.current_stage).toBe('verify')
   })
 })

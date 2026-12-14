@@ -5,7 +5,11 @@ import type {
   ProjectDecision,
   TianwenProposal,
 } from '../../generated/managed.js'
-import { acceptDecision, type DecisionAcceptanceInput } from './decision-acceptor.js'
+import {
+  acceptDecision,
+  type DecisionAcceptanceInput,
+  evaluateDeterministicDecisionFulfillment,
+} from './decision-acceptor.js'
 import {
   decisionRequestDigest,
   validateTianwenDecision,
@@ -1020,5 +1024,238 @@ describe('确定性决策接纳器', () => {
         }),
       ),
     ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+  })
+
+  it('#551：相反提案即使带同键决定引用与已验证 observed_facts 也必须 owner_required，且未引用决定时同样拦截 E1 覆盖', () => {
+    const req = request()
+    const factSha = 'a'.repeat(40)
+    const factDigest = 'b'.repeat(64)
+    const explicitZh = decision({
+      id: DECISION_ID,
+      selected_option_id: 'zh',
+      statement: '使用中文',
+    })
+    const oppositeWithFacts = proposal(req, {
+      answer_option_id: 'en',
+      basis_refs: [{ kind: 'project_decision', id: DECISION_ID, version: 1 }],
+      observed_fact_refs: [`git:${factSha}:verify`],
+      validation_plan: '检查文档语言一致性',
+      rollback_plan: '回退至中文模板',
+    })
+    const factRes = acceptDecision(
+      input({
+        request: req,
+        proposal: oppositeWithFacts,
+        decisions: [explicitZh],
+        observed_facts: [
+          {
+            ref: `git:${factSha}:verify`,
+            commit_sha: factSha,
+            digest: factDigest,
+            project_id: PROJECT_A,
+            fresh: true,
+          },
+        ],
+      }),
+    )
+    expect(factRes.ok).toBe(true)
+    if (factRes.ok) {
+      expect(factRes.value.disposition).toBe('owner_required')
+      expect(factRes.value.answer).toBeUndefined()
+    }
+
+    // 仅引用委托默认 en、故意省略 project_decision 引用，同样被全量 owner_confirmed 决定阻断
+    const enDefaultPolicy = policy({
+      rules: [
+        {
+          id: 'default-en',
+          decision_kinds: ['preference'],
+          actions: ['write_file'],
+          resource_selectors: ['docs/*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: { environments: ['local'], reversibilities: ['reversible'] },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'en',
+        },
+      ],
+    })
+    const omittedRef = proposal(req, {
+      answer_option_id: 'en',
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+    })
+    const policyRes = acceptDecision(
+      input({
+        request: req,
+        proposal: omittedRef,
+        decisions: [explicitZh],
+        policy: enDefaultPolicy,
+      }),
+    )
+    expect(policyRes.ok && policyRes.value.disposition).toBe('owner_required')
+
+    // 重排选项后按唯一文本仍可命中，文案漂移则 fail closed
+    const reorderedReq = request({
+      options: [
+        { id: 'opt-first', text: '英文' },
+        { id: 'opt-second', text: '中文' },
+      ],
+    })
+    const reorderedMatch = acceptDecision(
+      input({
+        request: reorderedReq,
+        proposal: proposal(reorderedReq, { answer_option_id: 'opt-second', basis_refs: [] }),
+        decisions: [
+          decision({
+            id: DECISION_ID,
+            selected_option_id: 'option-1',
+            options: [
+              { id: 'option-1', text: '中文' },
+              { id: 'option-2', text: '英文' },
+            ],
+          }),
+        ],
+      }),
+    )
+    expect(reorderedMatch.ok).toBe(true)
+    if (reorderedMatch.ok) {
+      expect(reorderedMatch.value.disposition).toBe('delegated')
+      expect(reorderedMatch.value.evidence_grade).toBe('E3')
+      expect(reorderedMatch.value.answer_option_id).toBe('opt-second')
+    }
+
+    const driftedReq = request({
+      options: [
+        { id: 'zh', text: '简体中文与繁体混排' },
+        { id: 'en', text: '英文' },
+      ],
+    })
+    const driftedRes = acceptDecision(
+      input({
+        request: driftedReq,
+        proposal: proposal(driftedReq, { answer_option_id: 'zh', basis_refs: [] }),
+        decisions: [explicitZh],
+      }),
+    )
+    expect(driftedRes.ok && driftedRes.value.disposition).toBe('owner_required')
+  })
+
+  it('#551/#559：exclude 极性禁止被排除选项并允许剩余合法选择，确定性 E3 兑现遵循所有安全边界', () => {
+    const threeReq = request({
+      options: [
+        { id: 'opt-legacy', text: '旧格式' },
+        { id: 'opt-json', text: 'JSON' },
+        { id: 'opt-md', text: 'Markdown' },
+      ],
+    })
+    const baseScope = decision().scope
+    const excludeLegacy = decision({
+      id: DECISION_ID,
+      selected_option_id: 'opt-legacy',
+      options: threeReq.options,
+      statement: '不用旧格式',
+      scope: { ...baseScope, polarity: 'exclude' },
+    })
+    const jsonDefaultPolicy = policy({
+      rules: [
+        {
+          id: 'default-json',
+          decision_kinds: ['preference'],
+          actions: ['write_file'],
+          resource_selectors: ['docs/*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: { environments: ['local'], reversibilities: ['reversible'] },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'opt-json',
+        },
+      ],
+    })
+    // 尝试选择被 exclude 的选项必须拦截
+    const resurrect = acceptDecision(
+      input({
+        request: threeReq,
+        proposal: proposal(threeReq, {
+          answer_option_id: 'opt-legacy',
+          basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+        }),
+        decisions: [excludeLegacy],
+        policy: jsonDefaultPolicy,
+      }),
+    )
+    expect(resurrect.ok && resurrect.value.disposition).toBe('owner_required')
+
+    // 多个剩余选项时，纯 exclude 不得擅自确定性代答；但结合有效委托默认选择未排除项时可通过
+    const detOnlyExclude = evaluateDeterministicDecisionFulfillment({
+      request: threeReq,
+      resolution_id: RESOLUTION_ID,
+      now: NOW,
+      decisions: [excludeLegacy],
+      policies: [jsonDefaultPolicy],
+      control: { state: 'active', task_active: true, budget_available: true },
+    })
+    expect(detOnlyExclude).toEqual({ ok: true, value: null })
+
+    const pickRemaining = acceptDecision(
+      input({
+        request: threeReq,
+        proposal: proposal(threeReq, {
+          answer_option_id: 'opt-json',
+          basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+        }),
+        decisions: [excludeLegacy],
+        policy: jsonDefaultPolicy,
+      }),
+    )
+    expect(pickRemaining.ok && pickRemaining.value.disposition).toBe('delegated')
+
+    // unique_select 满足条件时直接确定性兑现 E3 / actor.type='policy'；approval 与 deny 策略保持阻断
+    const req = request()
+    const explicitZh = decision({ id: DECISION_ID, selected_option_id: 'zh' })
+    const fulfilled = evaluateDeterministicDecisionFulfillment({
+      request: req,
+      resolution_id: RESOLUTION_ID,
+      now: NOW,
+      decisions: [explicitZh],
+      policies: [],
+      control: { state: 'active', task_active: true, budget_available: true },
+    })
+    expect(fulfilled.ok).toBe(true)
+    if (fulfilled.ok) {
+      expect(fulfilled.value).toMatchObject({
+        disposition: 'delegated',
+        evidence_grade: 'E3',
+        answer_option_id: 'zh',
+        answer: '中文',
+        actor: { type: 'policy' },
+      })
+    }
+
+    const approvalReq = request({ kind: 'approval', action_category: 'merge_pr' })
+    const blockedApproval = evaluateDeterministicDecisionFulfillment({
+      request: approvalReq,
+      resolution_id: RESOLUTION_ID,
+      now: NOW,
+      decisions: [
+        decision({
+          id: DECISION_ID,
+          selected_option_id: 'zh',
+          scope: {
+            ...baseScope,
+            decision_kinds: ['approval'],
+            actions: ['merge_pr'],
+          },
+        }),
+      ],
+      policies: [],
+      control: { state: 'active', task_active: true, budget_available: true },
+    })
+    expect(blockedApproval).toEqual({ ok: true, value: null })
   })
 })
