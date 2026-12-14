@@ -132,8 +132,9 @@
 4. **防修复任务饥饿调度**：
    - 系统修复单携带 `keel-systemic-fix` 标签，在 `src/ingress/poller.ts` 中赋予最高 `urgent` 接入优先级，并在 `claimManagedWorkflow` / `claimManagedTicketTask` 的 `ORDER BY` 中优先于普通 backlog 认领，防止受影响业务任务占满执行位导致目标仓修复流程饥饿。
 5. **以 4 道修复证据驱动恢复（Issue 关闭仅作信号）**：
-   - `evaluateSystemicRecoveryEvidence` 要求同时满足：**① 非 `not_planned`/重复关闭且有关联修复 PR 已合入目标分支；② 修复 PR 必要 CI 检查全部核验通过；③ 对应组件实际加载了满足版本/能力要求的运行时（版本号缺失或 `unknown` 一律拒绝跳过，已合并但仍运行旧版本时进入 `FIX_MERGED_PENDING_DEPLOY` 明确记录待部署依赖，仅当显式注入预授权 `upgradeChannel` 时方可受控触发升级并记录审计与回滚索引）；④ 原故障定向探针 `systemicFaultProbe` 实测通过**。
-   - 验证失败、依赖长期不可用或超等待截止期限时，按指数退避重排并在 `maxRecoveryFailures` 次后安全收敛为 `ISOLATED`（高自治下安全终结 `FAILED` 并保留兄弟节点独立推进），杜绝无限死等与误恢复。
+   - `evaluateSystemicRecoveryEvidence` 对所有非外部故障归属（含 `business_project` 与 `keel` / `jstack` / `jspace`）统一强制核验：**① 非 `not_planned`/重复关闭且有关联修复 PR 已合入目标分支；② 修复 PR 必要 CI 检查全部核验通过；③ 对应组件实际加载了满足版本与 `requiredCapability` 要求的运行时（版本号缺失或 `unknown` 一律拒绝跳过，已合并但仍运行旧版本或缺失能力指纹时进入 `FIX_MERGED_PENDING_DEPLOY` 明确记录待部署依赖，仅当显式注入预授权 `upgradeChannel` 时方可受控触发升级并记录审计与回滚索引）；④ 原故障定向探针 `systemicFaultProbe` 实测通过（默认探针遇到未配置专用探测的 `requiredCapability` 时 fail-closed 返回 `not_configured`，禁止退化为基线 SHA 放行）**。
+   - 恢复前在 `resumeWaitingTasksForVerifiedIncident` 内按 `workflow -> task` 锁序加锁复核 `SYSTEMIC_*_WAIT` 前缀、人工任务暂停、父工作流终止/人工暂停、仓库授权策略撤销、所有者根预算上限及传统切片尝试额度；被保护任务在自愈恢复瞬间保持 `PAUSED` 并剥离 `systemic_wait`（写入 `systemic_resume_protected` 与 `ManagedSupervisorSystemicResumeProtected` 事件）确保台账收敛至 `VERIFIED_RECOVERED` 不自旋；随后在正常服务驱动下，人工暂停与超预算任务保持 `PAUSED`，策略撤销任务转入 `WAITING_HUMAN`（`missing_or_denied_authority`）待重授后评估且零越权阶段执行；授权 `high_autonomy` 任务切片用尽时安全展期继续交付 `DONE`。
+   - 验证失败、依赖长期不可用或超等待截止期限时，按指数退避重排并在 `maxRecoveryFailures` 次后安全收敛为 `ISOLATED`（高自治下安全终结 `FAILED` 并保留兄弟节点独立推进）；同时在聚合建单前阻止来自系统修复工作流自身的递归故障衍生（`ManagedSupervisorSystemicRecursionBlocked`），并对同指纹复发施加有界轮次上限（`maxIncidentEpochsPerFingerprint` 默认 `2`，合法 `e2` 保留 `e1` 血缘与既有修复证据，超限或无变化隔离后阻断并审计 `ManagedSupervisorSystemicRecurrenceBlocked`）。
 
 ---
 

@@ -7,6 +7,7 @@ import {
   computeNextSystemicBackoffIso,
   computeSystemicFingerprint,
   evaluateSystemicRecoveryEvidence,
+  evaluateSystemicRecurrenceEligibility,
   isCandidateTaskEligibleForSystemicLink,
   isVersionKnown,
   parseRequiredFixSpec,
@@ -533,5 +534,137 @@ describe('systemic-healing-policy · 纯策略单元测试', () => {
         '{"keel":{"repoId":"22222222-2222-4222-8222-222222222222","enabled":true}}',
       ).ok,
     ).toBe(true)
+  })
+
+  it('#568 business_project 同样强制校验 requiredCapability，且复发资格严格受最大轮次与组件变更约束', () => {
+    const now = '2026-12-07T02:00:00.000Z'
+    const mergeSha = 'c'.repeat(40)
+    expect(
+      parseRequiredFixSpec('keel', 'runtime: >= 0.8.0 capability:keel_v2_runner_guard', {
+        keel: '0.7.4',
+      }),
+    ).toEqual({
+      component: 'keel',
+      requiredVersion: '0.8.0',
+      requiredCapability: 'keel_v2_runner_guard',
+      observedBrokenVersion: '0.7.4',
+      fixProbeHint: null,
+    })
+    const bizSpec = parseRequiredFixSpec('business_project', 'capability:custom_cap', {
+      keel: '0.8.0',
+    })
+
+    expect(
+      evaluateSystemicRecoveryEvidence({
+        attribution: 'business_project',
+        issue: {
+          number: 30,
+          title: 'biz fix',
+          body: '',
+          state: 'closed',
+          stateReason: 'completed',
+        },
+        linkedPullRequests: [{ number: 31, merged: true, mergeCommitSha: mergeSha }],
+        requiredSpec: bizSpec,
+        currentComponents: { keel: '0.8.0', capabilities: {} },
+        checksVerified: true,
+        passedChecks: ['ci/test'],
+        failedChecks: [],
+        fixMergedToTargetBranch: true,
+        probeResult: { passed: true, summary: 'ok', checkedAt: now },
+        now,
+      }).verdict,
+    ).toBe('pending_deploy')
+
+    expect(
+      evaluateSystemicRecoveryEvidence({
+        attribution: 'business_project',
+        issue: {
+          number: 30,
+          title: 'biz fix',
+          body: '',
+          state: 'closed',
+          stateReason: 'completed',
+        },
+        linkedPullRequests: [{ number: 31, merged: true, mergeCommitSha: mergeSha }],
+        requiredSpec: bizSpec,
+        currentComponents: { keel: '0.8.0', capabilities: { custom_cap: true } },
+        checksVerified: true,
+        passedChecks: ['ci/test'],
+        failedChecks: [],
+        fixMergedToTargetBranch: true,
+        probeResult: { passed: true, summary: 'ok', checkedAt: now },
+        now,
+      }).verdict,
+    ).toBe('verified_ready')
+
+    // e1 -> e2 合法复发保留前序血缘；组件未变 ISOLATED 拒绝复发；e3 超过上限拒绝
+    expect(
+      evaluateSystemicRecurrenceEligibility({
+        priors: [],
+        currentComponents: { keel: '0.7.4' },
+      }),
+    ).toEqual({ allowed: true, nextEpoch: 1, lineage: null })
+
+    const e2 = evaluateSystemicRecurrenceEligibility({
+      priors: [
+        {
+          id: 'inc-1',
+          status: 'VERIFIED_RECOVERED',
+          attribution: 'keel',
+          component_fingerprint: { keel: '0.7.4', keelCommit: '1'.repeat(40) },
+          fix_merge_sha: mergeSha,
+        },
+      ],
+      currentComponents: { keel: '0.8.0', keelCommit: mergeSha },
+    })
+    expect(e2).toEqual({
+      allowed: true,
+      nextEpoch: 2,
+      lineage: {
+        previousIncidentId: 'inc-1',
+        priorEpochs: 1,
+        previousStatus: 'VERIFIED_RECOVERED',
+        previousFixMergeSha: mergeSha,
+      },
+    })
+
+    expect(
+      evaluateSystemicRecurrenceEligibility({
+        priors: [
+          {
+            id: 'inc-iso',
+            status: 'ISOLATED',
+            attribution: 'keel',
+            component_fingerprint: {
+              keel: '0.8.0',
+              keelCommit: mergeSha,
+              keelDigest: 'sha256:aaa',
+            },
+          },
+        ],
+        currentComponents: { keel: '0.8.0', keelCommit: mergeSha, keelDigest: 'sha256:aaa' },
+      }),
+    ).toMatchObject({ allowed: false, reasonCode: 'unchanged_isolated_component' })
+
+    expect(
+      evaluateSystemicRecurrenceEligibility({
+        priors: [
+          {
+            id: 'inc-1',
+            status: 'VERIFIED_RECOVERED',
+            attribution: 'keel',
+            component_fingerprint: { keel: '0.7.4' },
+          },
+          {
+            id: 'inc-2',
+            status: 'VERIFIED_RECOVERED',
+            attribution: 'keel',
+            component_fingerprint: { keel: '0.8.0' },
+          },
+        ],
+        currentComponents: { keel: '0.8.1' },
+      }),
+    ).toMatchObject({ allowed: false, reasonCode: 'recurrence_budget_exhausted' })
   })
 })

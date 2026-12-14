@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerRepoMain } from '../../cli/register-repo.js'
+import { buildDefaultComponents } from '../../cli/service.js'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -50,17 +51,34 @@ import type {
   RequiredCheckSnapshot,
 } from '../../contracts/required-checks.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
+import { loadModelRoutingSettings } from '../../execution/model-routing.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
+import type { GitHubProvider } from '../../fact/github-provider.js'
 import type { JstackRoutePackage, TianwenDecision } from '../../generated/managed.js'
-import { orderDrivesForRound, type PollerDeps, scanOnce } from '../../ingress/poller.js'
+import {
+  createStopToken,
+  orderDrivesForRound,
+  type PollerDeps,
+  scanOnce,
+} from '../../ingress/poller.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { runService } from '../service/runtime.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
-import { listDelegationPolicies } from './decision-store.js'
+import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
-import type { SystemicHealingConfig, SystemicUpgradeChannel } from './systemic-healing-policy.js'
+import type {
+  ComponentVersionSnapshot,
+  SystemicHealingConfig,
+  SystemicUpgradeChannel,
+} from './systemic-healing-policy.js'
+import {
+  aggregateAndLinkSystemicFault,
+  defaultSystemicFaultProbe,
+} from './systemic-healing-store.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -2033,5 +2051,704 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
       )
     }
     expect(execDenied).toBe(true)
+  })
+
+  it('#568 正常服务驱动（buildDefaultComponents+runService）3+1+1 全链路验证、恢复守卫、防递归与有界 e1->e2 复发演进', async () => {
+    const mustFirst = <T>(items: readonly T[], label: string): T => {
+      const value = items[0]
+      if (value === undefined) throw new Error(`missing ${label}`)
+      return value
+    }
+
+    const keelTarget = await initRepoFixture('keel-568')
+    const repoOk = await initRepoFixture('biz-568-a')
+    const repoOther = await initRepoFixture('biz-568-b')
+    const repoProtected = await initRepoFixture('biz-568-prot')
+    const repoBudget = await initRepoFixture('biz-568-budget')
+    const stub = new MultiRepoGitHubStub()
+    const pushGw = new GitCliPushGateway()
+    stub.failCreateOnceWithLostResponse = true
+
+    const healingConfig: SystemicHealingConfig = {
+      targetRepos: {
+        keel: { repoId: keelTarget.repoId, remoteUrl: keelTarget.remoteUrl, enabled: true },
+      },
+      minAffectedTasks: 2,
+      probeBackoffBaseMs: 0,
+      maxRecoveryFailures: 5,
+      maxIncidentEpochsPerFingerprint: 2,
+    }
+
+    // 3 个同源故障原单 + 1 个同类不同因 + 1 个健康无关单 + 3 个恢复保护对照单（人工暂停 / 策略撤销 / 预算耗尽）
+    const same1 = await createTaskInRepo(repoOk, stub, {
+      title: 'same-cause-1',
+      completionTarget: 'merged',
+    })
+    const same2 = await createTaskInRepo(repoOk, stub, {
+      title: 'same-cause-2',
+      completionTarget: 'merged',
+    })
+    const same3 = await createTaskInRepo(repoOther, stub, {
+      title: 'same-cause-3',
+      completionTarget: 'merged',
+    })
+    const healthy = await createTaskInRepo(repoOther, stub, {
+      title: 'unrelated-healthy',
+      completionTarget: 'merged',
+    })
+    const diffCause = await createTaskInRepo(repoOk, stub, {
+      title: 'similar-diff-cause',
+      completionTarget: 'merged',
+    })
+    const protManual = await createTaskInRepo(repoOk, stub, {
+      title: 'protected-manual',
+      completionTarget: 'merged',
+    })
+    const protRevoked = await createTaskInRepo(repoProtected, stub, {
+      title: 'protected-revoked',
+      completionTarget: 'merged',
+    })
+    const protBudget = await createTaskInRepo(repoBudget, stub, {
+      title: 'protected-budget',
+      completionTarget: 'merged',
+    })
+
+    const same1Id = mustFirst(same1.taskIds, 'same1')
+    const same2Id = mustFirst(same2.taskIds, 'same2')
+    const same3Id = mustFirst(same3.taskIds, 'same3')
+    const healthyId = mustFirst(healthy.taskIds, 'healthy')
+    const diffCauseId = mustFirst(diffCause.taskIds, 'diffCause')
+    const protManualId = mustFirst(protManual.taskIds, 'protManual')
+    const protRevokedId = mustFirst(protRevoked.taskIds, 'protRevoked')
+    const protBudgetId = mustFirst(protBudget.taskIds, 'protBudget')
+
+    const sameIds = [same1Id, same2Id, same3Id, protManualId, protRevokedId, protBudgetId]
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='SYS_568_MISSING_GUARD: crash' WHERE id=ANY($1::uuid[])`,
+        [sameIds],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='BIZ_LOCAL_CACHE_MISMATCH' WHERE id=$1`,
+        [diffCauseId],
+      )
+    })
+
+    const taskRepoPolicy = new Map<string, { readonly id: string; readonly version: number }>([
+      [same1Id, { id: repoOk.policyId, version: repoOk.policyVersion }],
+      [same2Id, { id: repoOk.policyId, version: repoOk.policyVersion }],
+      [same3Id, { id: repoOther.policyId, version: repoOther.policyVersion }],
+      [diffCauseId, { id: repoOk.policyId, version: repoOk.policyVersion }],
+      [protManualId, { id: repoOk.policyId, version: repoOk.policyVersion }],
+      [protRevokedId, { id: repoProtected.policyId, version: repoProtected.policyVersion }],
+      [protBudgetId, { id: repoBudget.policyId, version: repoBudget.policyVersion }],
+    ])
+
+    // 动态 worker + decide（在正常 buildDefaultComponents/runService 内驱动所有组件）
+    let currentComp: ComponentVersionSnapshot = { keel: '0.7.4' }
+    let capabilityDeployed = false
+    let beforeUpgradePausedCount = 0
+    const dynamicDecide: ManagedTicketDecisionRunner = async (input) => {
+      const ctxJson = JSON.stringify(input.context)
+      let taskId = same1Id
+      for (const tid of taskRepoPolicy.keys()) {
+        if (ctxJson.includes(tid)) {
+          taskId = tid
+          break
+        }
+      }
+      const pol = taskRepoPolicy.get(taskId) ?? {
+        id: repoOk.policyId,
+        version: repoOk.policyVersion,
+      }
+      if (taskId === diffCauseId) {
+        return makeDecisionRunner(pol.id, pol.version, {
+          fault_class: 'systemic_keel_defect',
+          root_cause_code: 'business.local.cache_mismatch',
+          fault_attribution: 'business_project',
+          diagnosis: '相似表象但属于仓库自身业务缓存问题，不应并入 keel 系统故障指纹',
+          recommended_action: 'rework',
+          guidance: '刷新本地缓存',
+          expected_effect: '仅本地返工恢复',
+          rescue_budget: { max_rescue_attempts: 1 },
+          rollback_method: '保留',
+          systemic: false,
+        })(input)
+      }
+      return makeDecisionRunner(pol.id, pol.version, {
+        fault_class: 'systemic_keel_defect',
+        root_cause_code: 'keel.verify.runner_guard_568',
+        fault_attribution: 'keel',
+        diagnosis: '系统验证器缺失 runner guard',
+        recommended_action: 'rework',
+        guidance: '修复 guard 并验证 capability 上线后恢复原任务',
+        expected_effect: '3+1+1 全局收敛且被保护任务不误唤醒',
+        rescue_budget: { max_rescue_attempts: 1 },
+        rollback_method: '保留',
+        systemic: true,
+        compatible_fix_hint: 'runtime:0.8.0 capability:keel_v2_runner_guard',
+      })(input)
+    }
+
+    const baseWorker = createScriptedWorker(stub, 'src/svc568', false)
+    const serviceWorker: ManagedWorkflowWorker = {
+      ...baseWorker,
+      decide: dynamicDecide,
+    }
+
+    // 1. 并发诊断 + 创建回执丢失(UNCERTAIN_ISSUE) + 重启游标：最终只建唯一 1 张系统修复单且 0 重复建单
+    await Promise.all([
+      tickTianwenSupervisor(
+        {
+          decide: dynamicDecide,
+          issueGateway: stub,
+          runtimeVersion: '0.7.4',
+          systemicHealing: healingConfig,
+        },
+        { taskId: same1Id },
+      ),
+      tickTianwenSupervisor(
+        {
+          decide: dynamicDecide,
+          issueGateway: stub,
+          runtimeVersion: '0.7.4',
+          systemicHealing: healingConfig,
+        },
+        { taskId: same2Id },
+      ),
+    ])
+    resetSupervisorScanCursor()
+    const linkCohort = await tickTianwenSupervisor(
+      {
+        decide: dynamicDecide,
+        issueGateway: stub,
+        runtimeVersion: '0.7.4',
+        systemicHealing: healingConfig,
+      },
+      { taskId: same3Id },
+    )
+    expect(linkCohort.ok).toBe(true)
+    // 也挂载 protManual、protRevoked、protBudget；随后冻结 protManual、撤销 protRevoked 策略、将 repoBudget 设为已超预算
+    await tickTianwenSupervisor(
+      {
+        decide: dynamicDecide,
+        issueGateway: stub,
+        runtimeVersion: '0.7.4',
+        systemicHealing: healingConfig,
+      },
+      { taskId: protManualId },
+    )
+    await tickTianwenSupervisor(
+      {
+        decide: dynamicDecide,
+        issueGateway: stub,
+        runtimeVersion: '0.7.4',
+        systemicHealing: healingConfig,
+      },
+      { taskId: protRevokedId },
+    )
+    await tickTianwenSupervisor(
+      {
+        decide: dynamicDecide,
+        issueGateway: stub,
+        runtimeVersion: '0.7.4',
+        systemicHealing: healingConfig,
+      },
+      { taskId: protBudgetId },
+    )
+    // diffCause 走独立非同源处理，绝不被吸收到同源修复单
+    await tickTianwenSupervisor(
+      {
+        decide: dynamicDecide,
+        issueGateway: stub,
+        runtimeVersion: '0.7.4',
+        systemicHealing: healingConfig,
+      },
+      { taskId: diffCauseId },
+    )
+
+    expect(stub.createdFor(keelTarget.remoteUrl).length).toBe(1)
+    const incRow = mustFirst(
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string; issue_number: number; affected_task_ids: string[] }>(
+            `SELECT id, issue_number, affected_task_ids FROM managed_systemic_incident
+             WHERE root_cause_code='keel.verify.runner_guard_568' ORDER BY created_at DESC LIMIT 1`,
+          ),
+        )
+      ).rows,
+      'incRow',
+    )
+    expect(incRow.affected_task_ids).not.toContain(diffCauseId)
+    expect(incRow.affected_task_ids).not.toContain(healthyId)
+
+    // 修复目标仓的合入 PR + 关单先发生（但 runtime capability 尚缺失，defaultSystemicFaultProbe 必须 fail-closed 返回 not_configured）
+    const fixHeadSha = '7'.repeat(40)
+    const fixMergeSha = '8'.repeat(40)
+    stub.seedMergedPrForIssue(
+      keelTarget.remoteUrl,
+      incRow.issue_number,
+      {
+        number: 777,
+        url: 'https://github.com/stub/keel/pull/777',
+        state: 'closed',
+        merged: true,
+        mergedAt: currentIso(),
+        mergeSha: fixMergeSha,
+        closedAt: currentIso(),
+        headSha: fixHeadSha,
+        headBranch: 'fix/guard-568',
+        baseBranch: 'main',
+        mergeableState: 'clean',
+      },
+      true,
+    )
+    await stub.closeIssue(keelTarget.remoteUrl, incRow.issue_number, 'completed')
+
+    const notConfiguredProbe = await defaultSystemicFaultProbe({
+      incidentId: incRow.id,
+      attribution: 'keel',
+      rootCauseCode: 'keel.verify.runner_guard_568',
+      fingerprint: 'fp',
+      targetRepoId: keelTarget.repoId,
+      targetRemoteUrl: keelTarget.remoteUrl,
+      issueNumber: incRow.issue_number,
+      fixPrNumber: 777,
+      fixMergeSha,
+      componentVersions: { keel: '0.8.0', capabilities: {} },
+      requiredSpec: {
+        component: 'keel',
+        requiredVersion: '0.8.0',
+        requiredCapability: 'keel_v2_runner_guard',
+        observedBrokenVersion: '0.7.4',
+        fixProbeHint: null,
+      },
+      affectedTaskIds: [same1Id],
+      now: currentIso(),
+    })
+    expect(notConfiguredProbe).toMatchObject({ passed: false, probeKind: 'not_configured' })
+
+    // 预授权升级先失败回滚再部署上线：未部署能力时即使关单合并也不能提前唤醒原单
+    let rollbackPhase = true
+    const upgradeChannel: SystemicUpgradeChannel = {
+      channelId: 'svc-channel-568',
+      requestUpgrade: async (req) => {
+        if (rollbackPhase) {
+          rollbackPhase = false
+          return {
+            status: 'rolled_back',
+            channelId: 'svc-channel-568',
+            upgradeId: 'upg-568-rb',
+            rollbackRef: 'prev-0.7.4',
+            rollbackVerified: true,
+            auditRef: 'audit-rb-568',
+            detail: 'smoke probe failed, cleanly rolled back',
+          }
+        }
+        beforeUpgradePausedCount =
+          (
+            await asRole('keel_control', (c) =>
+              c.query<{ cnt: number }>(
+                `SELECT count(*)::int AS cnt FROM managed_ticket_task
+                 WHERE id = ANY($1::uuid[]) AND status = 'PAUSED'`,
+                [[same1Id, same2Id, same3Id]],
+              ),
+            )
+          ).rows[0]?.cnt ?? 0
+        capabilityDeployed = true
+        currentComp = {
+          keel: '0.8.0',
+          keelCommit: req.mergeSha,
+          keelDigest: `sha256:${'d'.repeat(64)}`,
+          keelSourceRepo: keelTarget.remoteUrl,
+          keelIncludedMergeShas: [req.mergeSha],
+          keelManifestStatus: 'verified',
+          capabilities: { keel_v2_runner_guard: true },
+        }
+        return {
+          status: 'applied',
+          channelId: 'svc-channel-568',
+          upgradeId: 'upg-568-ok',
+          newVersion: '0.8.0',
+          appliedCommit: req.mergeSha,
+          appliedDigest: `sha256:${'d'.repeat(64)}`,
+          auditRef: 'audit-ok-568',
+          detail: 'upgraded and verified',
+        }
+      },
+    }
+
+    // 阻塞修复单：在升级成功前对 protManual 执行 pauseManagedTicket、撤销 protRevoked 策略、封顶 repoBudget 并记录超限消费
+    await pauseManagedTicket(protManualId, 'operator hold during incident', currentIso())
+    await revokeDelegationPolicy(
+      repoProtected.policyId,
+      'owner-alice',
+      'revoke before systemic recover',
+      currentIso(),
+    )
+    const cappedBudgetPol = await publishHighAutonomyPolicy({
+      projectId: repoBudget.repoId,
+      owner: 'owner-alice',
+      now: currentIso(),
+      maxCostUsd: 5,
+    })
+    if (!cappedBudgetPol.ok) throw new Error(cappedBudgetPol.error.detail)
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, input_digest, usage
+         )
+         SELECT $1,$2,'execute',1,'FAILED',t.package_digest,t.baseline_commit,t.baseline_commit,repeat('a',64),$3::jsonb
+         FROM managed_ticket_task t WHERE t.id=$2`,
+        [
+          randomUUID(),
+          protBudgetId,
+          JSON.stringify({ tokens_in: 10, tokens_out: 10, cost_usd: 10 }),
+        ],
+      )
+      await c.query(`UPDATE managed_ticket_task SET attempts=1 WHERE id=$1`, [protBudgetId])
+    })
+
+    const seedActiveFaultOnPausedTask = async (
+      taskId: string,
+      fingerprint: string,
+      comp: ComponentVersionSnapshot,
+      errText: string,
+    ) => {
+      await asOwner(async (c) => {
+        const meta = mustFirst(
+          (
+            await c.query<{ gen: number; max_seq: number }>(
+              `SELECT t.control_generation::int AS gen,
+                      COALESCE((SELECT MAX(e.seq)::int FROM managed_ticket_event e WHERE e.task_id = t.id), 0) AS max_seq
+               FROM managed_ticket_task t WHERE t.id = $1`,
+              [taskId],
+            )
+          ).rows,
+          `meta:${taskId}`,
+        )
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', last_error=$2,
+               handoff=jsonb_set(
+                 jsonb_set(COALESCE(handoff,'{}'::jsonb), '{supervision}', COALESCE(handoff->'supervision','{}'::jsonb), true),
+                 '{supervision,active_systemic_fault}',
+                 $3::jsonb,
+                 true
+               )
+           WHERE id=$1`,
+          [
+            taskId,
+            errText,
+            JSON.stringify({
+              attribution: 'keel',
+              root_cause_code: 'keel.verify.runner_guard_568',
+              fingerprint,
+              control_generation: meta.gen,
+              diagnosed_event_seq: meta.max_seq,
+              stage: 'verify',
+              fault_error_digest: sha256Text(errText),
+              component_fingerprint: comp,
+              diagnosed_at: currentIso(),
+            }),
+          ],
+        )
+      })
+    }
+
+    // 2. 防递归验证：目标仓库修复工作流自身发生同根因诊断时，阻止递归衍生新修复单并审计
+    const fixWfOnTarget = await createTaskInRepo(keelTarget, stub, {
+      title: `systemic fix #${incRow.issue_number}`,
+      externalIssue: `#${incRow.issue_number}`,
+      completionTarget: 'merged',
+    })
+    const fixWfTaskId = mustFirst(fixWfOnTarget.taskIds, 'fixWfOnTarget')
+    let fixWfFingerprint = ''
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_systemic_incident SET fix_workflow_id=$2 WHERE id=$1`, [
+        incRow.id,
+        fixWfOnTarget.workflowId,
+      ])
+      const fpRow = mustFirst(
+        (
+          await c.query<{ fingerprint: string }>(
+            'SELECT fingerprint FROM managed_systemic_incident WHERE id=$1',
+            [incRow.id],
+          )
+        ).rows,
+        'fingerprintRow',
+      )
+      fixWfFingerprint = fpRow.fingerprint
+    })
+    await seedActiveFaultOnPausedTask(
+      fixWfTaskId,
+      fixWfFingerprint,
+      currentComp,
+      'SYS_568_MISSING_GUARD',
+    )
+    const recursionRes = await aggregateAndLinkSystemicFault({
+      originRepoId: keelTarget.repoId,
+      rootCauseCode: 'keel.verify.runner_guard_568',
+      faultClass: 'systemic_keel_defect',
+      diagnosis: '修复单本身复现',
+      latestTaskId: fixWfTaskId,
+      componentVersions: currentComp,
+      healingConfig: { ...healingConfig, minAffectedTasks: 1 },
+      issueGateway: stub,
+      now: currentIso(),
+    })
+    expect(recursionRes.outcome).toBe('not_ready')
+    expect(stub.createdFor(keelTarget.remoteUrl).length).toBe(1)
+    const recEv = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT 1 FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedSupervisorSystemicRecursionBlocked'`,
+        [fixWfTaskId],
+      ),
+    )
+    expect(recEv.rowCount).toBe(1)
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET status='CANCELLED' WHERE id=$1`, [fixWfTaskId]),
+    )
+
+    // 3. 使用 buildDefaultComponents + runService 启动正常后台服务循环：
+    //    - 第1轮 upgrade 回滚、能力未部署前不唤醒；第2轮升级并注入能力 + 定向探针通过后：
+    //      healthyTask + diffCause + same1 + same2 + same3 全部自动收敛至 DONE；
+    //      protManual + protRevoked 保持 PAUSED（带 ManagedSupervisorSystemicResumeProtected）且 incident 干净结算 VERIFIED_RECOVERED
+    const routingSettings = loadModelRoutingSettings({})
+    if (!routingSettings.ok) throw new Error(routingSettings.error.detail)
+    const components = buildDefaultComponents({
+      worker: serviceWorker,
+      push: pushGw,
+      provider: stub as unknown as GitHubProvider,
+      modelRouting: routingSettings.value,
+      now: currentIso,
+      ticketWorkers: 1,
+      systemicSettings: {
+        componentVersions: currentComp,
+        getComponentVersions: () => currentComp,
+        systemicHealing: healingConfig,
+        upgradeChannel,
+      },
+      systemicFaultProbe: async (p) => ({
+        passed:
+          capabilityDeployed && p.componentVersions.capabilities?.keel_v2_runner_guard === true,
+        probeKind: 'targeted',
+        faultEliminationVerified: capabilityDeployed,
+        summary: capabilityDeployed ? 'runtime guard capability verified' : 'awaiting upgrade',
+        checkedAt: p.now,
+      }),
+      intervals: { managed: 15, issueScan: 60_000, outbox: 15, checks: 15 },
+    })
+
+    const svcStop = createStopToken()
+    const svcPromise = runService({
+      components,
+      externalStop: svcStop,
+      signals: { on() {}, off() {} },
+      heartbeatMs: 5_000,
+      onLog: () => undefined,
+      recordHealth: async () => undefined,
+    })
+
+    const targetDoneIds = [same1Id, same2Id, same3Id, healthyId, diffCauseId]
+    const deadline = Date.now() + 25_000
+    while (Date.now() < deadline) {
+      const doneRes = await asRole('keel_control', async (c) => {
+        const t = await c.query<{ id: string; status: string }>(
+          'SELECT id, status FROM managed_ticket_task WHERE id=ANY($1::uuid[])',
+          [targetDoneIds],
+        )
+        const inc = await c.query<{ status: string }>(
+          'SELECT status FROM managed_systemic_incident WHERE id=$1',
+          [incRow.id],
+        )
+        return {
+          allDone:
+            t.rows.length === targetDoneIds.length && t.rows.every((r) => r.status === 'DONE'),
+          incStatus: inc.rows[0]?.status,
+        }
+      })
+      if (doneRes.allDone && doneRes.incStatus === 'VERIFIED_RECOVERED') break
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    }
+    svcStop.request()
+    await svcPromise
+
+    expect(beforeUpgradePausedCount).toBe(3)
+    const snapshotRows = await asRole('keel_control', async (c) => {
+      const tasks = await c.query<{
+        id: string
+        ticket_title: string
+        status: string
+        last_error: string | null
+      }>(
+        'SELECT id, ticket_title, status, last_error FROM managed_ticket_task WHERE id=ANY($1::uuid[])',
+        [targetDoneIds],
+      )
+      const inc = await c.query<{
+        status: string
+        last_error: string | null
+        recovery_failures: number
+      }>(
+        'SELECT status, last_error, recovery_failures FROM managed_systemic_incident WHERE id=$1',
+        [incRow.id],
+      )
+      return { tasks: tasks.rows, inc: inc.rows[0], rollbackPhase, capabilityDeployed }
+    })
+    expect(snapshotRows.inc?.status).toBe('VERIFIED_RECOVERED')
+    for (const row of snapshotRows.tasks) {
+      expect(row).toMatchObject({ status: 'DONE' })
+    }
+    const manAfter = await getManagedTicket(protManualId)
+    const revAfter = await getManagedTicket(protRevokedId)
+    const budgetAfter = await getManagedTicket(protBudgetId)
+    expect(manAfter.ok && manAfter.value.status).toBe('PAUSED')
+    expect(budgetAfter.ok && budgetAfter.value.status).toBe('PAUSED')
+    expect(
+      budgetAfter.ok && budgetAfter.value.last_error?.startsWith('OWNER_BUDGET_EXHAUSTED:'),
+    ).toBe(true)
+    expect(revAfter.ok && revAfter.value.status).toBe('WAITING_HUMAN')
+
+    const protStages = await asRole('keel_control', (c) =>
+      c.query<{ task_id: string; cnt: number }>(
+        `SELECT task_id, count(*)::int AS cnt FROM managed_ticket_stage
+         WHERE task_id=ANY($1::uuid[]) GROUP BY task_id`,
+        [[protManualId, protRevokedId, protBudgetId]],
+      ),
+    )
+    const stageCountByTask = new Map(protStages.rows.map((r) => [r.task_id, r.cnt]))
+    expect(stageCountByTask.get(protManualId) ?? 0).toBe(0)
+    expect(stageCountByTask.get(protRevokedId) ?? 0).toBe(0)
+    expect(stageCountByTask.get(protBudgetId) ?? 0).toBe(1)
+
+    const protEvs = await asRole('keel_control', (c) =>
+      c.query<{ task_id: string; guard_reason: string | null }>(
+        `SELECT task_id, payload->>'guardReason' AS guard_reason
+         FROM managed_ticket_event
+         WHERE type='ManagedSupervisorSystemicResumeProtected' AND task_id=ANY($1::uuid[])`,
+        [[protManualId, protRevokedId, protBudgetId]],
+      ),
+    )
+    const guardReasonByTask = new Map(protEvs.rows.map((r) => [r.task_id, r.guard_reason]))
+    expect(guardReasonByTask.get(protManualId)).toBe('manual_pause')
+    expect(guardReasonByTask.get(protRevokedId)).toBe('policy_revoked')
+    expect(guardReasonByTask.get(protBudgetId)).toBe('owner_budget_exhausted')
+
+    const e1After = mustFirst(
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{
+            id: string
+            status: string
+            fingerprint: string
+            fix_evidence: Record<string, unknown>
+          }>(
+            'SELECT id, status, fingerprint, fix_evidence FROM managed_systemic_incident WHERE id=$1',
+            [incRow.id],
+          ),
+        )
+      ).rows,
+      'e1After',
+    )
+    expect(e1After.status).toBe('VERIFIED_RECOVERED')
+    expect(e1After.fix_evidence).toBeTruthy()
+
+    // 4. 升级后同类型新任务可直接恢复交付 DONE；接着注入回归复发验证 e1 -> e2 渊源保存与 e3 有界阻断
+    const reg2 = await createTaskInRepo(repoOk, stub, {
+      title: 'recurrence-e2',
+      completionTarget: 'merged',
+    })
+    const reg2Id = mustFirst(reg2.taskIds, 'reg2')
+    await seedActiveFaultOnPausedTask(
+      reg2Id,
+      e1After.fingerprint,
+      currentComp,
+      'SYS_568_REGRESSION',
+    )
+    const e2Res = await aggregateAndLinkSystemicFault({
+      originRepoId: repoOk.repoId,
+      rootCauseCode: 'keel.verify.runner_guard_568',
+      faultClass: 'systemic_keel_defect',
+      diagnosis: 'e2 regression',
+      latestTaskId: reg2Id,
+      componentVersions: currentComp,
+      healingConfig: { ...healingConfig, minAffectedTasks: 1 },
+      issueGateway: stub,
+      now: currentIso(),
+    })
+    expect(e2Res.outcome).toBe('linked')
+    const e2Row = mustFirst(
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{
+            id: string
+            idempotency_key: string
+            required_fix_spec: { recurrence_lineage?: { previousIncidentId: string } }
+          }>(
+            'SELECT id, idempotency_key, required_fix_spec FROM managed_systemic_incident WHERE id=$1',
+            [e2Res.incidentId],
+          ),
+        )
+      ).rows,
+      'e2Row',
+    )
+    expect(e2Row.idempotency_key).toContain(':e2')
+    expect(e2Row.required_fix_spec.recurrence_lineage?.previousIncidentId).toBe(e1After.id)
+
+    // 保留 e1 的 fix_evidence 不被破坏
+    const e1Preserved = mustFirst(
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ status: string; fix_evidence: Record<string, unknown> }>(
+            'SELECT status, fix_evidence FROM managed_systemic_incident WHERE id=$1',
+            [e1After.id],
+          ),
+        )
+      ).rows,
+      'e1Preserved',
+    )
+    expect(e1Preserved).toEqual({
+      status: 'VERIFIED_RECOVERED',
+      fix_evidence: e1After.fix_evidence,
+    })
+
+    // e2 终结后尝试触发第 3 轮 (e3) -> 达到 maxIncidentEpochsPerFingerprint=2 被有界阻断，不建新单
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_systemic_incident SET status='VERIFIED_RECOVERED', updated_at=$2 WHERE id=$1`,
+        [e2Row.id, currentIso()],
+      ),
+    )
+    const reg3 = await createTaskInRepo(repoOk, stub, {
+      title: 'recurrence-e3',
+      completionTarget: 'merged',
+    })
+    const reg3Id = mustFirst(reg3.taskIds, 'reg3')
+    await seedActiveFaultOnPausedTask(
+      reg3Id,
+      e1After.fingerprint,
+      { ...currentComp, keel: '0.8.1' },
+      'SYS_568_REGRESSION_3',
+    )
+    const e3Res = await aggregateAndLinkSystemicFault({
+      originRepoId: repoOk.repoId,
+      rootCauseCode: 'keel.verify.runner_guard_568',
+      faultClass: 'systemic_keel_defect',
+      diagnosis: 'e3 overflow',
+      latestTaskId: reg3Id,
+      componentVersions: { ...currentComp, keel: '0.8.1' },
+      healingConfig: { ...healingConfig, minAffectedTasks: 1 },
+      issueGateway: stub,
+      now: currentIso(),
+    })
+    expect(e3Res.outcome).toBe('budget_exhausted')
+    expect(stub.createdFor(keelTarget.remoteUrl).length).toBe(2)
+    const recBlockEv = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT 1 FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedSupervisorSystemicRecurrenceBlocked'`,
+        [reg3Id],
+      ),
+    )
+    expect(recBlockEv.rowCount).toBe(1)
   })
 })
