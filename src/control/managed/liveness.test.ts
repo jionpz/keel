@@ -2154,4 +2154,139 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('#557 依赖/热点等待与旧超时记录的活性投影明确区分重观测、重建与缺证停人工职责', () => {
+    const baseFacts = (overrides: Partial<TicketLivenessFacts>): TicketLivenessFacts => ({
+      status: 'PAUSED',
+      currentStage: 'execute',
+      completionTarget: 'branch_ready',
+      attempts: 0,
+      maxAttempts: 4,
+      leaseToken: null,
+      leaseUntil: null,
+      pendingDecisionId: null,
+      lastError: null,
+      handoff: {},
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      activeDecisionStatus: null,
+      activeDecisionCategory: null,
+      activeDecisionExpiresAt: null,
+      activeDecisionCreatedAt: null,
+      hasUncertainOutbox: false,
+      hasExpiredExecutingOutbox: false,
+      hasInflightOutbox: false,
+      latestOutboxStatus: null,
+      latestOutboxAction: null,
+      latestOutboxLeaseUntil: null,
+      latestOutboxNextAttemptAt: null,
+      latestOutboxUpdatedAt: null,
+      latestOutboxCreatedAt: null,
+      latestCheckTargetId: null,
+      latestCheckStatus: null,
+      latestCheckDeadlineAt: null,
+      latestCheckReobserveDeadlineAt: null,
+      latestCheckLeaseUntil: null,
+      latestCheckUpdatedAt: null,
+      lastMeaningfulProgressAt: '2026-12-14T00:00:00.000Z',
+      lastHeartbeatAt: '2026-12-14T00:00:00.000Z',
+      hasManualPauseEvent: false,
+      worktreeAnomalyKind: null,
+      recentFailedStageCount: 0,
+      controlGeneration: 1,
+      ...overrides,
+    })
+    const targetId = randomUUID()
+    const nowIso = '2026-12-14T00:20:00.000Z'
+
+    const validWait = evaluateTicketLiveness(
+      baseFacts({
+        lastError: `DEPENDENCY_WAIT:${targetId}:proactive_hotspot_coordination`,
+        handoff: {
+          supervision: {
+            dependency_wait: {
+              target_task_id: targetId,
+              wait_deadline_at: '2026-12-14T00:30:00.000Z',
+              reason: 'proactive_hotspot_contention',
+            },
+          },
+        },
+      }),
+      nowIso,
+    )
+    expect(validWait).toMatchObject({
+      liveness_state: 'valid_wait',
+      owner: 'tianwen_supervisor',
+      next_eligible_action: 'reconcile_dependency_wait',
+    })
+
+    const dueReobserve = evaluateTicketLiveness(
+      baseFacts({
+        lastError: `DEPENDENCY_WAIT:${targetId}:proactive_hotspot_coordination`,
+        handoff: {
+          supervision: {
+            dependency_wait: {
+              target_task_id: targetId,
+              wait_deadline_at: '2026-12-14T00:15:00.000Z',
+              reason: 'proactive_hotspot_contention',
+            },
+          },
+        },
+      }),
+      nowIso,
+    )
+    expect(dueReobserve).toMatchObject({
+      liveness_state: 'expired_wait',
+      owner: 'tianwen_supervisor',
+      next_eligible_action: 'reobserve_dependency_wait',
+    })
+
+    const missingTarget = evaluateTicketLiveness(
+      baseFacts({
+        lastError: `DEPENDENCY_WAIT:${targetId}:broken`,
+        handoff: {},
+      }),
+      nowIso,
+    )
+    expect(missingTarget).toMatchObject({
+      liveness_state: 'anomalous',
+      owner: 'human_operator',
+      next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+    })
+
+    const legacyPending = evaluateTicketLiveness(
+      baseFacts({
+        lastError: `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${targetId} 超时`,
+        handoff: {},
+      }),
+      nowIso,
+    )
+    expect(legacyPending).toMatchObject({
+      liveness_state: 'expired_wait',
+      owner: 'tianwen_supervisor',
+      next_eligible_action: 'reconstruct_legacy_dependency_wait',
+    })
+
+    const legacyGap = evaluateTicketLiveness(
+      baseFacts({
+        lastError: `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${targetId} 超时`,
+        handoff: {
+          supervision: {
+            dependency_wait_legacy_gap: {
+              detected_at: nowIso,
+              missing_evidence: 'missing_structured_dependency_source',
+              owner: 'human_operator',
+              next_trigger: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+            },
+          },
+        },
+      }),
+      nowIso,
+    )
+    expect(legacyGap).toMatchObject({
+      liveness_state: 'anomalous',
+      owner: 'human_operator',
+      next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+    })
+  })
 })
