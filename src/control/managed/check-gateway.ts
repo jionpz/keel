@@ -12,6 +12,7 @@ import { computeIntegrationProof } from '../../fact/git-merge-proof.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
+import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { getManagedActionTask, getRepoBinding } from './action-store.js'
 import {
   checkAuthorizationAvailable,
@@ -30,6 +31,7 @@ import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 export interface ManagedCheckGatewayDeps {
   readonly checks: RequiredCheckGateway
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly reviewRework?: ReviewReworkConfig
   readonly now?: () => string
   readonly pollIntervalMs?: number
   readonly untriggeredTimeoutMs?: number
@@ -684,6 +686,7 @@ export async function runCheckGatewayOnce(
       taskId: claim.target.task_id,
       now: () => clock(deps),
       ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+      ...(deps.reviewRework === undefined ? {} : { reviewRework: deps.reviewRework }),
     })
   }
   return ok(result(claim, 'READY', { evidenceDigest: digest }))

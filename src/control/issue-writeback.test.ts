@@ -321,4 +321,46 @@ describe('managed Issue 回写投递', () => {
     const ids = await loadKeelPrCommentIds(repoId, 88)
     expect([...ids]).toEqual([777])
   })
+
+  it('#544 单仓截断或失败不阻塞同一轮 drainIssueWriteback 内其他仓库的投递', async () => {
+    const repoB = randomUUID()
+    const wfB = randomUUID()
+    const { api, create } = gateway()
+    await enable()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo (id,provider,remote_url,default_branch,ingress_engine,issue_writeback)
+         VALUES ($1,'github','https://github.example.com/acme/other.git','main','managed','comment')`,
+        [repoB],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow
+           (id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+            request,scope_paths,external_issue,completion_target,status,current_graph_version,
+            created_at,updated_at)
+         VALUES ($1,$2,$3,$4,$5,'/tmp/wf-b','回写测试 B','["*"]'::jsonb,'acme/other#9',
+                 'merged','READY',0,$6,$6)`,
+        [wfB, repoB, pkgDigest, 'b'.repeat(64), 'c'.repeat(40), now],
+      )
+    })
+    await asRole('keel_control', async (c) => {
+      await enqueueManagedWorkflowWriteback(c, { workflowId, event: 'accepted', now })
+      await enqueueManagedWorkflowWriteback(c, { workflowId: wfB, event: 'accepted', now })
+    })
+    const isolatedApi: IssueGateway = {
+      ...api,
+      listIssueComments: async (remoteUrl) =>
+        remoteUrl.includes('widget')
+          ? ok({ comments: [], truncated: true })
+          : ok({ comments: [], truncated: false }),
+    }
+
+    expect(await drainIssueWriteback(isolatedApi, now)).toBe(1)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create).toHaveBeenCalledWith(
+      'https://github.example.com/acme/other.git',
+      9,
+      expect.any(String),
+    )
+  })
 })

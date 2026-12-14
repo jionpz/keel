@@ -1,6 +1,6 @@
 /** JT-06 内置服务角色：决策、执行、摘要、outbox 与 checks。 */
 
-import type { KeelError, Result } from '../../contracts/errors.js'
+import { errorFrom, type KeelError, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { DEFAULT_INTERVAL_MS, interruptibleSleep } from '../../ingress/poller.js'
@@ -13,7 +13,10 @@ import {
 } from '../managed/action-gateway.js'
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
-import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
+import {
+  type ManagedPrReviewPollFailure,
+  pollManagedPrReviewReworkDetailedOnce,
+} from '../managed/pr-review-poller.js'
 import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
 import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/tianwen-supervisor.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
@@ -362,13 +365,38 @@ export function createOutboxComponent(options: {
       const nowIso = context.now()
       const now = Date.parse(nowIso)
       const shouldStop = () => context.stop.requested
+      const phaseFailures: Array<{
+        readonly phase: string
+        readonly reasonCode: string
+        readonly detail: string
+      }> = []
+      const recordPhaseFailure = (phase: string, error: unknown) => {
+        const errObj =
+          typeof error === 'object' && error !== null && 'kind' in error && 'detail' in error
+            ? (error as KeelError)
+            : errorFrom(error, 'CONFLICT', `${phase} 阶段执行失败`)
+        phaseFailures.push({
+          phase,
+          reasonCode: serviceReasonCode(errObj),
+          detail: `${phase}: ${errObj.detail}`,
+        })
+      }
+
       let reconciled = 0
       if (now - lastReconcileAt >= reconcileIntervalMs) {
-        const result = await reconcileUncertainActions(options.deps, shouldStop)
-        if (!result.ok) throw result.error
-        reconciled = result.value.length
-        lastReconcileAt = now
+        try {
+          const result = await reconcileUncertainActions(options.deps, shouldStop)
+          if (!result.ok) {
+            recordPhaseFailure('reconcile_uncertain', result.error)
+          } else {
+            reconciled = result.value.length
+            lastReconcileAt = now
+          }
+        } catch (error) {
+          recordPhaseFailure('reconcile_uncertain', error)
+        }
       }
+
       const candidateStateGw = options.deps.pullRequests as unknown as
         | Partial<PullRequestStateGateway>
         | undefined
@@ -377,71 +405,149 @@ export function createOutboxComponent(options: {
         (typeof candidateStateGw?.getPullRequest === 'function'
           ? (candidateStateGw as PullRequestStateGateway)
           : undefined)
+
       let prReviewReworks = 0
+      let prReviewFailures: readonly ManagedPrReviewPollFailure[] = []
       if (
         !context.stop.requested &&
         options.issues !== undefined &&
         options.reviewRework !== undefined &&
         isReviewReworkEnabled(options.reviewRework)
       ) {
-        const prReview = await pollManagedPrReviewReworkOnce({
-          issues: options.issues,
-          shouldStop,
-          ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
-          reviewRework: options.reviewRework,
-          now: () => nowIso,
-        })
-        if (!prReview.ok) throw prReview.error
-        prReviewReworks = prReview.value.length
+        try {
+          const prReview = await pollManagedPrReviewReworkDetailedOnce({
+            issues: options.issues,
+            shouldStop,
+            ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+            reviewRework: options.reviewRework,
+            now: () => nowIso,
+          })
+          if (!prReview.ok) {
+            recordPhaseFailure('pr_review', prReview.error)
+          } else {
+            prReviewReworks = prReview.value.outcomes.length
+            prReviewFailures = prReview.value.failures
+            const firstFailure = prReviewFailures[0]
+            if (firstFailure !== undefined) {
+              const firstRetryAt = prReviewFailures.find((f) => f.retryAt !== null)?.retryAt ?? null
+              phaseFailures.push({
+                phase: 'pr_review',
+                reasonCode: serviceReasonCode(firstFailure.error),
+                detail: `pr_review: ${prReviewFailures.length} 项隔离失败（首项 repo=${firstFailure.repoId} PR#${firstFailure.prNumber}: ${firstFailure.error.detail}${firstRetryAt === null ? '' : `，retry_at=${firstRetryAt}`}）`,
+              })
+            }
+          }
+        } catch (error) {
+          recordPhaseFailure('pr_review', error)
+        }
       }
-      if (context.stop.requested) return { worked: reconciled > 0 || prReviewReworks > 0 }
-      const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
-        shouldStop,
-        now: () => nowIso,
-        ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
-      })
-      if (!queuedMerges.ok) throw queuedMerges.error
-      const mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
-      if (context.stop.requested)
+
+      if (context.stop.requested) {
+        return { worked: reconciled > 0 || prReviewReworks > 0 }
+      }
+
+      let mergeEvaluated = 0
+      try {
+        const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
+          shouldStop,
+          now: () => nowIso,
+          ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
+        })
+        if (!queuedMerges.ok) {
+          recordPhaseFailure('merge_eval', queuedMerges.error)
+        } else {
+          mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
+        }
+      } catch (error) {
+        recordPhaseFailure('merge_eval', error)
+      }
+
+      if (context.stop.requested) {
         return { worked: reconciled > 0 || prReviewReworks > 0 || mergeEvaluated > 0 }
-      const action = await runActionGatewayOnce(options.deps, shouldStop)
-      if (!action.ok) throw action.error
-      const writebacks =
-        options.issues === undefined || context.stop.requested
-          ? 0
-          : await drainIssueWriteback(options.issues, nowIso, { shouldStop })
+      }
+
+      let actionValue: {
+        readonly outboxId: string
+        readonly taskId: string
+        readonly status: string
+      } | null = null
+      try {
+        const action = await runActionGatewayOnce(options.deps, shouldStop)
+        if (!action.ok) {
+          recordPhaseFailure('action_gateway', action.error)
+        } else {
+          actionValue = action.value
+        }
+      } catch (error) {
+        recordPhaseFailure('action_gateway', error)
+      }
+
+      let writebacks = 0
+      if (options.issues !== undefined && !context.stop.requested) {
+        try {
+          writebacks = await drainIssueWriteback(options.issues, nowIso, { shouldStop })
+        } catch (error) {
+          recordPhaseFailure('issue_writeback', error)
+        }
+      }
+
       let specSupplements = 0
       if (options.issues !== undefined && !context.stop.requested && now >= nextSupplementPollAt) {
-        const result = await syncManagedSpecSupplements(options.issues, nowIso, {
-          shouldStop,
-          ...(options.reviewRework?.explicitMaxRounds === true
-            ? { maxPrReworkRounds: options.reviewRework.maxRounds }
-            : {}),
-        })
-        nextSupplementPollAt = Date.parse(context.now()) + supplementPollIntervalMs
-        specSupplements = result.applied.filter((item) => item.outcome === 'applied').length
+        try {
+          const result = await syncManagedSpecSupplements(options.issues, nowIso, {
+            shouldStop,
+            ...(options.reviewRework?.explicitMaxRounds === true
+              ? { maxPrReworkRounds: options.reviewRework.maxRounds }
+              : {}),
+          })
+          nextSupplementPollAt = Date.parse(context.now()) + supplementPollIntervalMs
+          specSupplements = result.applied.filter((item) => item.outcome === 'applied').length
+        } catch (error) {
+          recordPhaseFailure('spec_supplements', error)
+        }
       }
+
+      const firstRetryAt = prReviewFailures.find((f) => f.retryAt !== null)?.retryAt ?? null
+      const worked =
+        actionValue !== null ||
+        reconciled > 0 ||
+        prReviewReworks > 0 ||
+        mergeEvaluated > 0 ||
+        writebacks > 0 ||
+        specSupplements > 0
+      const firstPhaseFailure = phaseFailures[0]
       return {
-        worked:
-          action.value !== null ||
-          reconciled > 0 ||
-          prReviewReworks > 0 ||
-          mergeEvaluated > 0 ||
-          writebacks > 0 ||
-          specSupplements > 0,
+        worked,
+        ...(firstPhaseFailure === undefined
+          ? {}
+          : {
+              reasonCode: firstPhaseFailure.reasonCode,
+              detail: phaseFailures.map((item) => item.detail).join('; '),
+            }),
         checkpoint: {
           phase: 'outbox',
           reconciled,
           ...(prReviewReworks === 0 ? {} : { pr_review_reworks: prReviewReworks }),
+          ...(prReviewFailures.length === 0
+            ? {}
+            : {
+                pr_review_failed_count: prReviewFailures.length,
+                pr_review_failed_repos: Array.from(new Set(prReviewFailures.map((f) => f.repoId))),
+                ...(firstRetryAt === null ? {} : { pr_review_retry_at: firstRetryAt }),
+              }),
+          ...(phaseFailures.length === 0
+            ? {}
+            : { failed_phases: phaseFailures.map((item) => item.phase) }),
           ...(mergeEvaluated === 0 ? {} : { merge_evaluated: mergeEvaluated }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
           ...(specSupplements === 0 ? {} : { spec_supplements_applied: specSupplements }),
-          ...(action.value === null
+          ...(actionValue === null
             ? {}
             : {
-                outbox_id: action.value.outboxId,
-                task_id: action.value.taskId,
-                status: action.value.status,
+                outbox_id: actionValue.outboxId,
+                task_id: actionValue.taskId,
+                status: actionValue.status,
               }),
         },
       }

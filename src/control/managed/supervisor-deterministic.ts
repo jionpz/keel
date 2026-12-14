@@ -864,6 +864,7 @@ export async function tryDeterministicRecovery(
       ...(pullRequestStates === undefined
         ? {}
         : { pullRequestStates: pullRequestStates as PullRequestStateGateway }),
+      ...(deps.reviewRework === undefined ? {} : { reviewRework: deps.reviewRework }),
       now: () => now,
     })
     if (mergeRes.ok) {

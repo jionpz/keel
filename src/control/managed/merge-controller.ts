@@ -18,6 +18,7 @@ import {
   type MergeGovernanceEvaluation,
   matchesProtectedPath,
 } from '../../shared/redline-policy.js'
+import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import {
   enqueueMergeActionIntent,
   getActionOutboxMergeSlotBinding,
@@ -45,6 +46,56 @@ function objectRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+async function checkExternalPrReviewGateInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  candidate: { readonly pr_number: number; readonly head_sha: string },
+  reviewRework: ReviewReworkConfig | undefined,
+): Promise<MergeQueueDecision | null> {
+  const extReview = objectRecord(objectRecord(task.handoff)?.external_pr_review)
+  if (
+    extReview !== null &&
+    extReview.head_sha === candidate.head_sha &&
+    extReview.status === 'incomplete'
+  ) {
+    return {
+      taskId: task.id,
+      outcome: 'SKIPPED',
+      reasons: ['EXTERNAL_PR_REVIEW_INCOMPLETE'],
+    }
+  }
+  if (reviewRework === undefined || !isReviewReworkEnabled(reviewRework)) {
+    return null
+  }
+  if (
+    extReview !== null &&
+    extReview.head_sha === candidate.head_sha &&
+    extReview.status === 'clean'
+  ) {
+    return null
+  }
+  const approval = objectRecord(objectRecord(task.handoff)?.pr_decision_approval)
+  const hasMatchingApproval =
+    approval !== null &&
+    approval.head_sha === candidate.head_sha &&
+    approval.pr_number === candidate.pr_number &&
+    typeof approval.resolution_id === 'string'
+  if (hasMatchingApproval) {
+    const limitRev = await c.query(
+      `SELECT 1 FROM managed_pr_review_revision
+       WHERE task_id=$1 AND pr_number=$2 AND head_sha=$3 AND outcome='limit_reached'
+       LIMIT 1`,
+      [task.id, candidate.pr_number, candidate.head_sha],
+    )
+    if (limitRev.rowCount !== 0) return null
+  }
+  return {
+    taskId: task.id,
+    outcome: 'SKIPPED',
+    reasons: ['EXTERNAL_PR_REVIEW_UNOBSERVED'],
+  }
 }
 
 function hasOpenFindings(result: unknown): boolean {
@@ -568,6 +619,7 @@ export interface EvaluateMergeOptions {
   readonly now?: () => string
   readonly pullRequestStates?: PullRequestStateGateway
   readonly headDriftLimit?: number
+  readonly reviewRework?: ReviewReworkConfig
 }
 
 interface ReadyMergeCandidate {
@@ -653,17 +705,32 @@ export async function evaluateAndQueueMergeForReadyTicket(
     const busyRepoBranches = new Map<string, 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY'>()
     for (const candidate of candidates) {
       if (options.shouldStop?.()) break
-      const taskPreview = await asRole('keel_control', async (c) => {
+      const previewBlock = await asRole('keel_control', async (c) => {
         const row = await c.query<ManagedTicketTask>(
           'SELECT * FROM managed_ticket_task WHERE id=$1',
           [candidate.task_id],
         )
-        return row.rows[0] ?? null
+        const task = row.rows[0] ?? null
+        if (task === null || task.status !== 'PR_READY') {
+          return {
+            task: null,
+            blocked: { taskId: candidate.task_id, outcome: 'SKIPPED' as const },
+          }
+        }
+        const blocked = await checkExternalPrReviewGateInTx(
+          c,
+          task,
+          candidate,
+          options.reviewRework,
+        )
+        return { task, blocked }
       })
-      if (taskPreview === null || taskPreview.status !== 'PR_READY') {
-        decisions.push({ taskId: candidate.task_id, outcome: 'SKIPPED' })
+      if (previewBlock.blocked !== null) {
+        decisions.push(previewBlock.blocked)
         continue
       }
+      const taskPreview = previewBlock.task
+      if (taskPreview === null) continue
       const repo = await getRepoBinding(taskPreview.repo_id)
       if (repo === null) {
         return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
@@ -897,6 +964,15 @@ export async function evaluateAndQueueMergeForReadyTicket(
             return ok({ taskId: task.id, outcome: 'SKIPPED' })
           }
 
+          const extBlocked = await checkExternalPrReviewGateInTx(
+            c,
+            task,
+            candidate,
+            options.reviewRework,
+          )
+          if (extBlocked !== null) {
+            return ok(extBlocked)
+          }
           const approval = objectRecord(objectRecord(task.handoff)?.pr_decision_approval)
           const matchingApproval =
             approval !== null &&

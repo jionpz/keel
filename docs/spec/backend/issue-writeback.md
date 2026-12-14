@@ -98,7 +98,7 @@ PM 只将仓库信号当作只读线索。证据不足不得断言已修复；
 - `sha` 必须等于 PR 当前 `head` 提交，旧提交上的审核结论一律忽略。
 - 排除 Keel 自己发出的评论：同时按 `issue_delivery` 记录的 `comment_id` 与 `<!-- keel:delivery=... -->` / `<!-- keel:v1 ... -->` 标记过滤，即使 Keel 与外部审核共用同一 GitHub 账号也不会误认。
 - 若配置了 `KEEL_REVIEW_HMAC_SECRET`，`sig` 必须等于 `HMAC-SHA256(secret, "<owner>/<repo>#<pr_number>:<verdict>:<sha>")` 的小写十六进制摘要（例如对 `example-org/example-repo#42` 上提交的校验），使用常量时间比对。
-- 在同时满足全部条件的评论中取最新一条：`verdict=pass` 不做任何事；`verdict=changes` 按 `pr_review_revision` 去重（同评论 ID 或同 PR+SHA 重启后也不重复返工）。
+- 在同时满足全部条件的评论中取最新一条：`verdict=pass` 不做任何事并持久化 `handoff.external_pr_review`（`status=clean` 且绑定当前 `head_sha`）；`verdict=changes` 按 `pr_review_revision` 去重（同评论 ID 或同 PR+SHA 重启后也不重复返工）。开启外部评审开关时，单 PR 分页截断/读取失败/429 域退避写入 `status=incomplete` 仅阻断该 PR 当前 `head_sha` 的 `merge_pr`（且旧 SHA 的 `clean` 不会放行新提交），不阻塞其他 PR 或仓库轮询、`action gateway` 或 `issue_delivery` 投递；恢复后仅消费一次 `verdict=changes` 或清理 `clean` 状态。
 - 传入返工上下文的审核正文会剔除末行标记及所有 HTML 注释，并仅作为待修问题清单（纯数据）与原 Issue 正文一同提供给 `revise` 阶段。
 
 ### PR 进度回写节点
@@ -139,4 +139,4 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 
 ### 投递解耦与审计事件
 
-`drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移。成功与失败分别在 `managed_workflow_event` 记录 `ManagedWorkflowWritebackApplied` 与 `ManagedWorkflowWritebackFailed`（保留 `error_kind` 与 `http_status`）。
+`drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移，并在单轮内按仓库公平轮转跳过本轮已失败条目（及同域 429 限流主机），避免单仓截断或瞬态故障阻塞其他仓库的回写投递。成功与失败分别在 `managed_workflow_event` 记录 `ManagedWorkflowWritebackApplied` 与 `ManagedWorkflowWritebackFailed`（保留 `error_kind` 与 `http_status`）。

@@ -14,6 +14,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
+import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import type { AdaptiveRescuePolicyConfig } from './adaptive-rescue-policy.js'
 import {
@@ -66,6 +67,7 @@ export interface TianwenSupervisorDeps {
   readonly pullRequestStates?: PullRequestStateGateway
   readonly requiredChecks?: RequiredCheckGateway
   readonly issueGateway?: IssueGateway
+  readonly reviewRework?: ReviewReworkConfig
   readonly allowedProfiles?: readonly string[]
   readonly runtimeVersion?: string
   readonly componentVersions?:

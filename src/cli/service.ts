@@ -240,6 +240,7 @@ function buildDefaultComponents(options: {
           pullRequestStates: provider,
           requiredChecks: provider,
           issueGateway: provider,
+          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
           allowedProfiles,
           runtimeVersion: readRuntimeVersion(),
           componentVersions: systemic.getComponentVersions,
@@ -268,7 +269,11 @@ function buildDefaultComponents(options: {
     },
     {
       ...createChecksComponent({
-        deps: { checks: provider, pollIntervalMs: options.intervals.checks },
+        deps: {
+          checks: provider,
+          pollIntervalMs: options.intervals.checks,
+          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
+        },
         intervalMs: options.intervals.checks,
       }),
     },
