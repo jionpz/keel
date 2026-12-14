@@ -66,7 +66,7 @@ export interface ServiceSignalSource {
   off(signal: 'SIGTERM' | 'SIGINT', handler: () => void): void
 }
 
-const processSignals: ServiceSignalSource = {
+export const processSignals: ServiceSignalSource = {
   on: (signal, handler) => {
     process.on(signal, handler)
   },

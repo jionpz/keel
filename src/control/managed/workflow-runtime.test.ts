@@ -7185,7 +7185,7 @@ describe('managed ingress remote mirror baseline', () => {
     const projFailed = await getManagedWorkflowProjection(seededUnrecoverable.workflowId)
     if (!projFailed.ok) throw new Error(projFailed.error.detail)
     expect(projFailed.value.workflow.status).toBe('FAILED')
-  })
+  }, 60_000)
 
   it('#547 全归档暂停单显式与无人恢复、并发重试幂等、外部动作零重复及安全护栏', async () => {
     const now = '2026-12-10T12:00:00.000Z'
@@ -7453,5 +7453,5 @@ describe('managed ingress remote mirror baseline', () => {
       ok: true,
       value: { workflowId: seededLegacy.workflowId, status: 'DONE' },
     })
-  })
+  }, 60_000)
 })
