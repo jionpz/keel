@@ -32,7 +32,10 @@ import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { acceptDecision } from './decision-acceptor.js'
 import { decisionRequestDigest } from './decision-protocol.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
-import { deduplicateOwnerDecisionCards } from './owner-decision-card.js'
+import {
+  deduplicateOwnerDecisionCards,
+  resolveValidatedRecommendedOption,
+} from './owner-decision-card.js'
 import { revokeDelegationPolicy } from './policy-store.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -313,7 +316,11 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
     expect(cards[0]?.affected_tasks).toHaveLength(2)
     expect(cards[0]?.suppressed_duplicate_count).toBe(1)
     expect(cards[0]?.why_ai_cannot_proceed).toContain('授权')
-    expect(cards[0]?.recommendation.option_id).toBe('approve-preview')
+    expect(cards[0]?.recommendation.status).toBe('partial')
+    expect(cards[0]?.recommendation.option_id).toBeNull()
+    expect(cards[0]?.recommendation.opinions).toHaveLength(1)
+    expect(cards[0]?.recommendation.opinions[0]?.option_id).toBe('approve-preview')
+    expect(cards[0]?.recommendation.unrecommended_task_ids).toEqual(['task-b'])
   })
 
   it('preserves dirty WIP and partial commits across model failover in protocol 2.0 execute turns', async () => {
@@ -1375,5 +1382,291 @@ describe('#557 热点持有者健康重观测、释放自动唤醒与保守重�
       owner: 'human_operator',
       next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
     })
+  })
+
+  it('#554 决策卡保留建议来源与分歧，绝不用首个选项冒充推荐，且交换顺序不改变结论', async () => {
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const makeExportReq = (
+      id: string,
+      options: ReadonlyArray<{ readonly id: string; readonly text: string }>,
+      createdAt: string,
+    ): DecisionRequest => {
+      const req: DecisionRequest = {
+        schema_version: '1.0',
+        id,
+        revision: 1,
+        idempotency_key: `key-${id}`,
+        project_id: projectId,
+        repo_id: projectId,
+        decision_key: 'export.format',
+        kind: 'preference',
+        question: '导出格式？',
+        options: [...options],
+        constraints: ['format'],
+        missing_information: [],
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        action_category: 'ticket_stage',
+        input_digest: '',
+        status: 'WAITING_HUMAN',
+        created_at: createdAt,
+        expires_at: '2026-12-31T00:00:00.000Z',
+      }
+      req.input_digest = decisionRequestDigest(req)
+      return req
+    }
+
+    const csvFirst = [
+      { id: 'opt-csv', text: 'CSV' },
+      { id: 'opt-jsonl', text: 'JSONL' },
+    ] as const
+    const jsonlFirst = [
+      { id: 'opt-jsonl', text: 'JSONL' },
+      { id: 'opt-csv', text: 'CSV' },
+    ] as const
+
+    // 1) 复现表前两组：无建议时不回退 options[0]（无论 CSV 在前还是 JSONL 在前）
+    const noRecA = deduplicateOwnerDecisionCards([
+      {
+        request: makeExportReq(
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+          csvFirst,
+          '2026-12-10T01:00:00Z',
+        ),
+        taskId: 't-1',
+        ticketId: 'GH-1',
+        ticketTitle: 'Export A',
+      },
+    ])
+    const noRecB = deduplicateOwnerDecisionCards([
+      {
+        request: makeExportReq(
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+          jsonlFirst,
+          '2026-12-10T01:00:00Z',
+        ),
+        taskId: 't-2',
+        ticketId: 'GH-2',
+        ticketTitle: 'Export B',
+      },
+    ])
+    expect(noRecA[0]?.recommendation.status).toBe('none')
+    expect(noRecA[0]?.recommendation.option_id).toBeNull()
+    expect(noRecB[0]?.recommendation.status).toBe('none')
+    expect(noRecB[0]?.recommendation.option_id).toBeNull()
+
+    // 2) 复现表后两组：相反建议保留双方依据并标 divergent，交换主请求顺序结论一致
+    const req1 = makeExportReq(
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+      csvFirst,
+      '2026-12-10T01:00:00Z',
+    )
+    const req2 = makeExportReq(
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2',
+      csvFirst,
+      '2026-12-10T02:00:00Z',
+    )
+    const divOrderA = deduplicateOwnerDecisionCards([
+      {
+        request: req1,
+        taskId: 't-csv',
+        ticketId: 'GH-10',
+        ticketTitle: 'Task CSV',
+        recommendedOptionId: 'opt-csv',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'CSV 与现有报表工具兼容',
+        proposalInputDigest: req1.input_digest,
+      },
+      {
+        request: req2,
+        taskId: 't-jsonl',
+        ticketId: 'GH-11',
+        ticketTitle: 'Task JSONL',
+        recommendedOptionId: 'opt-jsonl',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'JSONL 支持流式追加',
+        proposalInputDigest: req2.input_digest,
+      },
+    ])
+    const divOrderB = deduplicateOwnerDecisionCards([
+      {
+        request: req1,
+        taskId: 't-jsonl',
+        ticketId: 'GH-10',
+        ticketTitle: 'Task JSONL',
+        recommendedOptionId: 'opt-jsonl',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'JSONL 支持流式追加',
+        proposalInputDigest: req1.input_digest,
+      },
+      {
+        request: req2,
+        taskId: 't-csv',
+        ticketId: 'GH-11',
+        ticketTitle: 'Task CSV',
+        recommendedOptionId: 'opt-csv',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'CSV 与现有报表工具兼容',
+        proposalInputDigest: req2.input_digest,
+      },
+    ])
+    expect(divOrderA[0]?.recommendation.status).toBe('divergent')
+    expect(divOrderA[0]?.recommendation.option_id).toBeNull()
+    expect(divOrderA[0]?.recommendation.opinions.map((o) => o.option_id)).toEqual([
+      'opt-csv',
+      'opt-jsonl',
+    ])
+    expect(divOrderB[0]?.recommendation.status).toBe('divergent')
+    expect(divOrderB[0]?.recommendation.option_id).toBeNull()
+    expect(divOrderB[0]?.recommendation.opinions.map((o) => o.option_id)).toEqual([
+      'opt-csv',
+      'opt-jsonl',
+    ])
+    expect(divOrderA[0]?.recommendation.summary).toBe(divOrderB[0]?.recommendation.summary)
+
+    // 2b) 反转请求时间/传入数组顺序（req2 在前，req1 在后）仍输出完全相同的分歧结论与依据顺序
+    const divOrderReversed = deduplicateOwnerDecisionCards([
+      {
+        request: req2,
+        taskId: 't-jsonl',
+        ticketId: 'GH-11',
+        ticketTitle: 'Task JSONL',
+        recommendedOptionId: 'opt-jsonl',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'JSONL 支持流式追加',
+        proposalInputDigest: req2.input_digest,
+      },
+      {
+        request: req1,
+        taskId: 't-csv',
+        ticketId: 'GH-10',
+        ticketTitle: 'Task CSV',
+        recommendedOptionId: 'opt-csv',
+        proposalRecommendation: 'answer',
+        proposalRationale: 'CSV 与现有报表工具兼容',
+        proposalInputDigest: req1.input_digest,
+      },
+    ])
+    expect(divOrderReversed[0]?.recommendation).toEqual(divOrderA[0]?.recommendation)
+
+    // 3) 全体一致（consensus）与逐成员依据保留；无提案时允许回退 request.suggested_option_id 且来源标为 request_suggested
+    const consensusCards = deduplicateOwnerDecisionCards([
+      {
+        request: req1,
+        taskId: 't-c1',
+        ticketId: 'GH-21',
+        ticketTitle: 'C1',
+        recommendedOptionId: 'opt-jsonl',
+        proposalRecommendation: 'answer',
+        proposalRationale: '流式写入优先',
+        proposalInputDigest: req1.input_digest,
+      },
+      {
+        request: req2,
+        taskId: 't-c2',
+        ticketId: 'GH-22',
+        ticketTitle: 'C2',
+        recommendedOptionId: 'opt-jsonl',
+        proposalRecommendation: 'answer',
+        proposalRationale: '流式写入优先',
+        proposalInputDigest: req2.input_digest,
+      },
+    ])
+    expect(consensusCards[0]?.recommendation.status).toBe('consensus')
+    expect(consensusCards[0]?.recommendation.option_id).toBe('opt-jsonl')
+
+    const presetReq = { ...req1, suggested_option_id: 'opt-jsonl' }
+    const presetCard = deduplicateOwnerDecisionCards([
+      {
+        request: presetReq,
+        taskId: 't-preset',
+        ticketId: 'GH-23',
+        ticketTitle: 'Preset',
+        recommendationSource: 'tianwen_proposal',
+      },
+    ])
+    expect(presetCard[0]?.recommendation.status).toBe('consensus')
+    expect(presetCard[0]?.recommendation.option_id).toBe('opt-jsonl')
+    expect(presetCard[0]?.affected_tasks[0]?.recommendation_source).toBe('request_suggested')
+
+    // 4) 失效选项 / reject 或 defer（即使带 preset 也阻断） / input_digest 不匹配 / 旧版 14 项监督菜单：均不冒充推荐
+    expect(
+      resolveValidatedRecommendedOption({
+        sanitizedLegacy: false,
+        options: csvFirst,
+        requestInputDigest: req1.input_digest,
+        proposalRecommendation: 'answer',
+        proposalOptionId: 'opt-csv',
+        proposalInputDigest: '0'.repeat(64),
+      }),
+    ).toBeNull()
+    const digestMismatchCards = deduplicateOwnerDecisionCards([
+      {
+        request: req1,
+        taskId: 't-stale-digest',
+        ticketId: 'GH-24',
+        ticketTitle: 'Stale Digest',
+        recommendedOptionId: 'opt-csv',
+        proposalRecommendation: 'answer',
+        proposalRationale: '陈旧摘要建议',
+        proposalInputDigest: '0'.repeat(64),
+      },
+    ])
+    expect(digestMismatchCards[0]?.recommendation.status).toBe('none')
+    expect(digestMismatchCards[0]?.recommendation.option_id).toBeNull()
+    expect(
+      resolveValidatedRecommendedOption({
+        sanitizedLegacy: false,
+        options: csvFirst,
+        proposalRecommendation: 'answer',
+        proposalOptionId: 'opt-missing',
+      }),
+    ).toBeNull()
+    expect(
+      resolveValidatedRecommendedOption({
+        sanitizedLegacy: false,
+        options: csvFirst,
+        requestSuggestedOptionId: 'opt-csv',
+        proposalRecommendation: 'reject',
+        proposalOptionId: 'opt-csv',
+      }),
+    ).toBeNull()
+    expect(
+      resolveValidatedRecommendedOption({
+        sanitizedLegacy: false,
+        options: csvFirst,
+        requestSuggestedOptionId: 'opt-csv',
+        proposalRecommendation: 'defer',
+        proposalOptionId: 'opt-csv',
+      }),
+    ).toBeNull()
+    const legacyMenuCard = deduplicateOwnerDecisionCards([
+      {
+        request: {
+          ...makeExportReq(
+            'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
+            [
+              { id: 'option-1', text: 'reobserve_checks' },
+              { id: 'option-2', text: 'reverify' },
+              { id: 'option-3', text: 'rework' },
+            ],
+            '2026-12-10T01:00:00Z',
+          ),
+          suggested_option_id: 'option-1',
+        },
+        taskId: 't-legacy',
+        ticketId: 'GH-30',
+        ticketTitle: 'Legacy Menu',
+        recommendedOptionId: 'option-1',
+        proposalRecommendation: 'answer',
+        proposalRationale: '内部菜单项不得保留为业务推荐',
+      },
+    ])
+    expect(legacyMenuCard[0]?.recommendation.status).toBe('none')
+    expect(legacyMenuCard[0]?.recommendation.option_id).toBeNull()
+    expect(legacyMenuCard[0]?.affected_tasks[0]?.recommended_option_id).toBeNull()
   })
 })

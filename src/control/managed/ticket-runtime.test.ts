@@ -22,6 +22,7 @@ import {
 } from '../../shared/managed-limits.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { enqueueActionIntent } from './action-store.js'
+import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import {
   answerManagedTicketDecision,
   overrideManagedTicketDecision,
@@ -7149,5 +7150,246 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(observedAnswerA).toBe('使用中文')
     const loadedA = await getManagedTicket(taskA.value)
     expect(loadedA.ok && loadedA.value.current_stage).toBe('verify')
+  })
+
+  it('#555 一次偏好人工答复跨两个 revision：T+30s/T+60s 等待时长、0 重复询问与历史重放一致', async () => {
+    const s555 = await seed({
+      ticketPackage: fixtureTicketPackage({ completionTarget: 'branch_ready' }),
+    })
+    await bindWorkflowIssue(
+      s555.repoId,
+      s555.taskId,
+      'jionpz/keel#555',
+      ['feature.txt'],
+      undefined,
+      ['feature.txt'],
+      ['fixture'],
+      { completionTarget: 'branch_ready' },
+    )
+
+    const w555: ManagedTicketWorker = {
+      ...workerWith(async () => ({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'blocked',
+        summary: '需要业务口径确认',
+        decision: {
+          decision_key: 'billing.cycle.format',
+          kind: 'preference',
+          question: '账单周期按自然月还是滚动 30 天？',
+          options: ['自然月', '滚动 30 天'],
+          action_category: 'ticket_stage',
+          impact: {
+            environment: 'production',
+            reversibility: 'reversible',
+            affected_resources: ['src/billing.ts'],
+          },
+        },
+      })),
+      decide: async () => ({
+        ok: true,
+        value: {
+          output: {
+            recommendation: 'defer',
+            rationale: '缺少本人账期决定，升级所有者裁决',
+            basis_refs: [],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: ['missing owner decision'],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+
+    const blockedTick = await tickManagedTicket(w555, s555.taskId)
+    expect(blockedTick.ok && blockedTick.value?.status).toBe('WAITING_HUMAN')
+
+    const rev1Row = (
+      await asRole('keel_control', (c) =>
+        c.query<{ id: string; revision: number; status: string; resolved_at: string | Date }>(
+          `SELECT r.id, r.revision, r.status, res.resolved_at
+           FROM managed_decision_request r
+           JOIN managed_decision_resolution res
+             ON res.request_id = r.id AND res.request_revision = r.revision
+           WHERE r.managed_ticket_task_id = $1 AND r.revision = 1`,
+          [s555.taskId],
+        ),
+      )
+    ).rows[0]
+    if (rev1Row === undefined) throw new Error('missing revision 1 owner_required row')
+
+    const tMs =
+      rev1Row.resolved_at instanceof Date
+        ? rev1Row.resolved_at.getTime()
+        : Date.parse(rev1Row.resolved_at)
+    const sinceIso = new Date(tMs - 3_600_000).toISOString()
+    const tPlus30Iso = new Date(tMs + 30_000).toISOString()
+    const tPlus60Iso = new Date(tMs + 60_000).toISOString()
+    const tPlus48hIso = new Date(tMs + 48 * 3_600_000).toISOString()
+
+    // 答复前在 T+30s 观测：保留 WAITING_HUMAN 与 30000 ms 等待
+    const beforeAt30s = await evaluateAutonomyProductionReadiness({
+      repoId: s555.repoId,
+      since: sinceIso,
+      until: tPlus30Iso,
+      now: () => tPlus30Iso,
+    })
+    const beforeAudit30 = beforeAt30s.human_requests.find((r) => r.request_id === rev1Row.id)
+    expect(beforeAudit30?.status).toBe('WAITING_HUMAN')
+    expect(beforeAudit30?.wait_ms).toBe(30_000)
+
+    // 在 T+60s 调用一次 answerManagedTicketDecision
+    const ans = await answerManagedTicketDecision(rev1Row.id, 1, 'option-1', tPlus60Iso)
+    expect(ans.ok && ans.value.taskStatus).toBe('READY')
+
+    // 两版 revision 在数据库均真实可查（rev 1 SUPERSEDED/owner_required, rev 2 RESOLVED/human_confirmed）
+    const revs = await asRole('keel_control', (c) =>
+      c.query<{ revision: number; status: string; disposition: string | null }>(
+        `SELECT r.revision, r.status, res.disposition
+         FROM managed_decision_request r
+         LEFT JOIN managed_decision_resolution res
+           ON res.request_id = r.id AND res.request_revision = r.revision
+         WHERE r.id = $1 ORDER BY r.revision ASC`,
+        [rev1Row.id],
+      ),
+    )
+    expect(revs.rows).toEqual([
+      { revision: 1, status: 'SUPERSEDED', disposition: 'owner_required' },
+      { revision: 2, status: 'RESOLVED', disposition: 'human_confirmed' },
+    ])
+
+    // 覆盖原单到期日的窗口（T+48h）：1 次介入、1 次人工动作、0 次重复询问、60000 ms 等待
+    const afterAt48h = await evaluateAutonomyProductionReadiness({
+      repoId: s555.repoId,
+      since: sinceIso,
+      until: tPlus48hIso,
+      now: () => tPlus48hIso,
+    })
+    const origMetrics = afterAt48h.original_issue_delivery.all_original_issues
+    expect(origMetrics.interventions.total).toBe(1)
+    expect(origMetrics.interventions.human_actions).toBe(1)
+    expect(origMetrics.interventions.repeated_decision_asks).toBe(0)
+    expect(origMetrics.interventions.wait_duration_ms.max_ms).toBe(60_000)
+    const ep = afterAt48h.original_issue_delivery.items[0]?.interventions.episode_audits?.[0]
+    expect(ep?.revisions).toEqual([1, 2])
+    expect(ep?.wait_ms).toBe(60_000)
+
+    // 答复后重放 T+30s 旧窗口：严格恢复 WAITING_HUMAN 与 30000 ms，与答复前一致
+    const replayAt30s = await evaluateAutonomyProductionReadiness({
+      repoId: s555.repoId,
+      since: sinceIso,
+      until: tPlus30Iso,
+      now: () => tPlus48hIso,
+    })
+    const replayAudit30 = replayAt30s.human_requests.find((r) => r.request_id === rev1Row.id)
+    expect(replayAudit30?.status).toBe('WAITING_HUMAN')
+    expect(replayAudit30?.wait_ms).toBe(30_000)
+    expect(replayAudit30?.revision_history).toHaveLength(1)
+
+    // 续跑至交付完成（branch_ready）并验证：真实人工答复必须阻止计入无人按期交付（unattended = 0）
+    const resumeWorker = happyWorker(s555.root)
+    for (let step = 0; step < 4; step++) {
+      const tick = await tickManagedTicket(resumeWorker, s555.taskId)
+      expect(tick.ok).toBe(true)
+    }
+    const doneTask = await getManagedTicket(s555.taskId)
+    expect(doneTask.ok && doneTask.value.status).toBe('DONE')
+    const postDeliveryReport = await evaluateAutonomyProductionReadiness({
+      repoId: s555.repoId,
+      since: sinceIso,
+      until: new Date(Date.now() + 48 * 3_600_000).toISOString(),
+      now: () => new Date(Date.now() + 48 * 3_600_000).toISOString(),
+    })
+    expect(postDeliveryReport.cohorts.all_tasks.delivered_with_human).toBe(1)
+    expect(postDeliveryReport.cohorts.all_tasks.delivered_unattended).toBe(0)
+    expect(
+      postDeliveryReport.original_issue_delivery.all_original_issues.unattended_on_time_delivered,
+    ).toBe(0)
+
+    // 验证仅处于 PROCESSING（已发射 ManagedTicketDecisionRequested）并随后 delegated 的内部请求：0 人工介入，0 等待时长
+    const sDelegated = await seed()
+    const delPolicyId = randomUUID()
+    await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: delPolicyId,
+      policy_id: 'allow-pref-555',
+      version: 1,
+      project_id: sDelegated.repoId,
+      approved_by_owner: 'owner',
+      approved_at: new Date(Date.now() - 60_000).toISOString(),
+      valid_from: new Date(Date.now() - 60_000).toISOString(),
+      created_at: new Date().toISOString(),
+      rules: [
+        {
+          id: 'r-pref-555',
+          decision_kinds: ['preference'],
+          actions: ['ticket_stage'],
+          resource_selectors: ['*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 4,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+          default_option_id: 'option-1',
+        },
+      ],
+    })
+    const wDelegated: ManagedTicketWorker = {
+      ...workerWith(async () => ({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'blocked',
+        summary: '确认偏好',
+        decision: {
+          decision_key: 'doc.lang.555',
+          kind: 'preference',
+          question: '使用中文还是英文？',
+          options: ['使用中文', '使用英文'],
+          action_category: 'ticket_stage',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['docs'],
+          },
+        },
+      })),
+      decide: async () => ({
+        ok: true,
+        value: {
+          output: {
+            recommendation: 'answer',
+            answer_option_id: 'option-1',
+            rationale: '按委托策略自动采纳',
+            basis_refs: [{ kind: 'delegation_policy', id: delPolicyId, version: 1 }],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: [],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+    let sawExecRequested = true
+    const tickDel = await tickManagedTicket(wDelegated, sDelegated.taskId)
+    expect(tickDel.ok && tickDel.value?.status).toBe('READY')
+    const delReport = await evaluateAutonomyProductionReadiness({
+      repoId: sDelegated.repoId,
+      since: new Date(Date.now() - 3_600_000).toISOString(),
+      until: new Date(Date.now() + 3_600_000).toISOString(),
+      now: () => new Date(Date.now() + 3_600_000).toISOString(),
+    })
+    expect(sawExecRequested).toBe(true)
+    expect(delReport.human_requests).toHaveLength(0)
+    expect(delReport.cohorts.all_tasks.human_requests_opened).toBe(0)
+    expect(delReport.cohorts.all_tasks.human_actions_completed).toBe(0)
   })
 })

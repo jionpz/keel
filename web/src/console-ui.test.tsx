@@ -34,7 +34,11 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
-import { decisionSubmissionCount, resetDecisionSubmissions } from './utils/decisionGate.js'
+import {
+  decisionSubmissionCount,
+  resetDecisionSubmissions,
+  resolveDefaultGateOption,
+} from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
 import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
@@ -58,6 +62,7 @@ import {
   parseSubTicketRef,
   recordNeedsHuman,
   statusDisplayLabel,
+  withOwnerDecisionCards,
 } from './utils/workItems.js'
 
 const REPO_URL = 'https://github.com/jionpz/keel.git'
@@ -983,6 +988,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
@@ -1005,6 +1011,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
       timeout: 2000,
@@ -1016,6 +1023,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(document.querySelector('[data-decided="true"]')).not.toBeNull())
 
@@ -1045,6 +1053,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
@@ -1080,6 +1089,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
       timeout: 2000,
@@ -1101,6 +1111,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
@@ -1138,6 +1149,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /方案一/ }))
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
@@ -2602,5 +2614,431 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     const rescueMsg = model.chatMessages.find((m) => m.id === 'chat-ev-3')
     expect(rescueMsg?.senderKind).toBe('tianwen')
     expect(rescueMsg?.text).toBe('重复失败 → 切换诊断模型配置 → 已恢复交付')
+  })
+
+  it('#554 无建议不回退首项、revision 递增清空旧选择且分诊台渲染建议分歧与无建议态', async () => {
+    setTokenMeta('tok-554')
+    const noRecGate = {
+      kind: 'managed_decision' as const,
+      requestId: DECISION_ID,
+      revision: 1,
+      actionCategory: 'ticket_stage',
+      question: '导出格式？',
+      suggestedOptionId: null,
+      options: [
+        { id: 'option-1', text: 'CSV' },
+        { id: 'option-2', text: 'JSONL' },
+      ],
+      cliCommands: [],
+    }
+    expect(resolveDefaultGateOption(noRecGate)).toBe('')
+    expect(resolveDefaultGateOption({ ...noRecGate, suggestedOptionId: 'option-invalid' })).toBe('')
+    expect(resolveDefaultGateOption({ ...noRecGate, suggestedOptionId: 'option-2' })).toBe(
+      'option-2',
+    )
+
+    // RightInspector：无建议时主按钮禁用，用户选 option-1 后进入 revision 2 且无建议，旧选择必须被清空
+    const resV1 = makeTicketRes({
+      ticket: {
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'ticket_stage',
+          status: 'WAITING_HUMAN',
+          question: '导出格式？',
+          options: [
+            { id: 'option-1', label: 'CSV' },
+            { id: 'option-2', label: 'JSONL' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const { rerender } = render(
+      <RightInspector itemId="t-554" model={must(resV1.view_model)} onActionSuccess={vi.fn()} />,
+    )
+    const csvBtn = screen.getByRole('button', { name: 'CSV' })
+    const submitBtn = () =>
+      must(document.querySelector<HTMLButtonElement>('.keel-gate-dock .ant-btn-primary'))
+    expect(csvBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(submitBtn().disabled).toBe(true)
+    fireEvent.click(csvBtn)
+    expect(csvBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(submitBtn().disabled).toBe(false)
+
+    const resV2 = makeTicketRes({
+      ticket: {
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 2,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 2,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'ticket_stage',
+          status: 'WAITING_HUMAN',
+          question: '导出格式（新版本）？',
+          options: [
+            { id: 'option-1', label: 'CSV' },
+            { id: 'option-2', label: 'JSONL' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    rerender(
+      <RightInspector itemId="t-554" model={must(resV2.view_model)} onActionSuccess={vi.fn()} />,
+    )
+    expect(screen.getByRole('button', { name: 'CSV' }).getAttribute('aria-pressed')).toBe('false')
+    expect(submitBtn().disabled).toBe(true)
+    cleanup()
+
+    // TeamChatBox + projectTicketViewModel：reject/defer/input_digest 不匹配时不预选且不透出「建议选择」，rev 递增清空旧选
+    const deferModel = must(
+      makeTicketRes({
+        ticket: {
+          status: 'WAITING_HUMAN',
+          pending_decision_id: DECISION_ID,
+          pending_decision_revision: 1,
+        },
+        decisions: [
+          {
+            id: DECISION_ID,
+            revision: 1,
+            decision_key: 'export.defer',
+            kind: 'preference',
+            action_category: 'ticket_stage',
+            input_digest: 'a'.repeat(64),
+            suggested_option_id: 'option-1',
+            status: 'WAITING_HUMAN',
+            question: '高风险操作？',
+            options: [
+              { id: 'option-1', label: '继续' },
+              { id: 'option-2', label: '暂停' },
+            ],
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+          },
+        ],
+        proposals: [
+          {
+            id: 'prop-defer',
+            request_id: DECISION_ID,
+            request_revision: 1,
+            input_digest: 'a'.repeat(64),
+            payload: {
+              recommendation: 'defer',
+              recommended_option_id: 'option-1',
+            },
+            created_at: NOW_ISO,
+          },
+        ],
+      }).view_model,
+    )
+    expect(deferModel.inspector.gate?.suggestedOptionId).toBeNull()
+    expect(deferModel.chatMessages.some((m) => m.text.includes('建议选择'))).toBe(false)
+    expect(deferModel.inspector.dialogueMessages.some((m) => m.text.includes('建议选择'))).toBe(
+      false,
+    )
+    const { rerender: rerenderChat } = render(
+      <TeamChatBox
+        itemId="t-defer"
+        itemTitle="延期决策"
+        messages={deferModel.chatMessages}
+        gate={deferModel.inspector.gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
+    const sendBtn = screen.getByRole('button', { name: /发送回复/ }) as HTMLButtonElement
+    expect(sendBtn.disabled).toBe(true)
+    const continueOptBtn = screen
+      .getAllByRole('button', { name: /继\s*续/ })
+      .find((b) => b.hasAttribute('aria-pressed'))
+    expect(continueOptBtn?.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(must(continueOptBtn))
+    expect(continueOptBtn?.getAttribute('aria-pressed')).toBe('true')
+    expect(sendBtn.disabled).toBe(false)
+    const v2ChatGate = { ...must(deferModel.inspector.gate), revision: 2 }
+    rerenderChat(
+      <TeamChatBox
+        itemId="t-defer"
+        itemTitle="延期决策"
+        messages={deferModel.chatMessages}
+        gate={v2ChatGate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
+    expect((screen.getByRole('button', { name: /发送回复/ }) as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    cleanup()
+
+    // TriageInboxView：展示建议分歧、部分建议依据、一致建议与无默认建议，且展开后展示成员推荐来源与依据
+    const divCard: OwnerDecisionCard = {
+      dedup_key: 'r1:export-div',
+      repo_id: 'r1',
+      action_category: 'ticket_stage',
+      root_cause: null,
+      fact: '导出格式存在相反建议',
+      why_ai_cannot_proceed: '不同模块提案建议冲突',
+      recommendation: {
+        status: 'divergent',
+        option_id: null,
+        option_text: null,
+        summary: '存在建议分歧：[option-1] CSV（1 项） vs [option-2] JSONL（1 项）',
+        opinions: [
+          {
+            option_id: 'option-1',
+            option_text: 'CSV',
+            task_ids: ['t-csv'],
+            request_ids: ['r-csv@1'],
+            rationales: ['CSV 兼容旧报表'],
+            summary: '[option-1] CSV（1 项）（依据：CSV 兼容旧报表）',
+          },
+          {
+            option_id: 'option-2',
+            option_text: 'JSONL',
+            task_ids: ['t-jsonl'],
+            request_ids: ['r-jsonl@1'],
+            rationales: ['JSONL 支持流式写入'],
+            summary: '[option-2] JSONL（1 项）（依据：JSONL 支持流式写入）',
+          },
+        ],
+        unrecommended_task_ids: [],
+      },
+      affected_tasks: [
+        {
+          task_id: 't-csv',
+          ticket_id: 'T-1',
+          ticket_title: 'Export CSV',
+          task_status: 'WAITING_HUMAN',
+          request_id: 'r-csv',
+          request_revision: 1,
+          decision_key: 'export.format',
+          created_at: NOW_ISO,
+          question: '导出格式？',
+          pr_number: null,
+          pr_url: null,
+          head_sha: null,
+          recommended_option_id: 'option-1',
+          recommended_option_text: 'CSV',
+          recommendation_source: 'tianwen_proposal',
+          recommendation_rationale: 'CSV 兼容旧报表',
+          why_ai_cannot_proceed: '需要所有者确认业务优先级',
+        },
+        {
+          task_id: 't-jsonl',
+          ticket_id: 'T-2',
+          ticket_title: 'Export JSONL',
+          task_status: 'WAITING_HUMAN',
+          request_id: 'r-jsonl',
+          request_revision: 1,
+          decision_key: 'export.format',
+          created_at: NOW_ISO,
+          question: '导出格式？',
+          pr_number: null,
+          pr_url: null,
+          head_sha: null,
+          recommended_option_id: 'option-2',
+          recommended_option_text: 'JSONL',
+          recommendation_source: 'tianwen_proposal',
+          recommendation_rationale: 'JSONL 支持流式写入',
+          why_ai_cannot_proceed: '需要所有者确认业务优先级',
+        },
+      ],
+      created_at: NOW_ISO,
+    }
+    const partialCard: OwnerDecisionCard = {
+      dedup_key: 'r1:export-partial',
+      repo_id: 'r1',
+      action_category: 'ticket_stage',
+      root_cause: null,
+      fact: '部分成员有建议',
+      why_ai_cannot_proceed: '仅一个任务有有效提案',
+      recommendation: {
+        status: 'partial',
+        option_id: null,
+        option_text: null,
+        summary: '仅部分请求（1/2）建议选项 [option-1]：CSV；其余 1 项暂无建议',
+        opinions: [
+          {
+            option_id: 'option-1',
+            option_text: 'CSV',
+            task_ids: ['t-p1'],
+            request_ids: ['r-p1@1'],
+            rationales: ['部分依据 A'],
+            summary: '[option-1] CSV（1 项）（依据：部分依据 A）',
+          },
+        ],
+        unrecommended_task_ids: ['t-p2'],
+      },
+      affected_tasks: [
+        {
+          task_id: 't-p1',
+          ticket_id: 'T-4',
+          ticket_title: 'Partial 1',
+          task_status: 'WAITING_HUMAN',
+          request_id: 'r-p1',
+          request_revision: 1,
+          decision_key: 'export.partial',
+          created_at: NOW_ISO,
+          question: '部分？',
+          pr_number: null,
+          pr_url: null,
+          head_sha: null,
+          recommended_option_id: 'option-1',
+          recommended_option_text: 'CSV',
+          recommendation_source: 'request_suggested',
+          recommendation_rationale: '部分依据 A',
+          why_ai_cannot_proceed: '需要确认',
+        },
+        {
+          task_id: 't-p2',
+          ticket_id: 'T-5',
+          ticket_title: 'Partial 2',
+          task_status: 'WAITING_HUMAN',
+          request_id: 'r-p2',
+          request_revision: 1,
+          decision_key: 'export.partial',
+          created_at: NOW_ISO,
+          question: '部分？',
+          pr_number: null,
+          pr_url: null,
+          head_sha: null,
+          recommended_option_id: null,
+          recommended_option_text: null,
+          recommendation_source: null,
+          recommendation_rationale: null,
+          why_ai_cannot_proceed: '需要确认',
+        },
+      ],
+      created_at: NOW_ISO,
+    }
+    const noneCard: OwnerDecisionCard = {
+      dedup_key: 'r1:export-none',
+      repo_id: 'r1',
+      action_category: 'ticket_stage',
+      root_cause: null,
+      fact: '无默认建议取舍',
+      why_ai_cannot_proceed: '无授权项目决定',
+      recommendation: {
+        status: 'none',
+        option_id: null,
+        option_text: null,
+        summary: '暂无建议，请根据项目目标选择处置项',
+        opinions: [],
+        unrecommended_task_ids: ['t-none'],
+      },
+      affected_tasks: [
+        {
+          task_id: 't-none',
+          ticket_id: 'T-3',
+          ticket_title: 'No Rec Task',
+          task_status: 'WAITING_HUMAN',
+          request_id: 'r-none',
+          request_revision: 1,
+          decision_key: 'export.none',
+          created_at: NOW_ISO,
+          question: '无默认建议？',
+          pr_number: null,
+          pr_url: null,
+          head_sha: null,
+          recommended_option_id: null,
+          recommended_option_text: null,
+          recommendation_source: null,
+          recommendation_rationale: null,
+          why_ai_cannot_proceed: '无授权项目决定',
+        },
+      ],
+      created_at: NOW_ISO,
+    }
+    const wf = makeWorkflowRecord({
+      repo_id: 'r1',
+      tickets: [
+        {
+          ticket_task_id: 't-csv',
+          ticket_id: 'T-1',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          pending_decision_id: 'r-csv',
+          pending_decision_revision: 1,
+        },
+        {
+          ticket_task_id: 't-jsonl',
+          ticket_id: 'T-2',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          pending_decision_id: 'r-jsonl',
+          pending_decision_revision: 1,
+        },
+        {
+          ticket_task_id: 't-none',
+          ticket_id: 'T-3',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          pending_decision_id: 'r-none',
+          pending_decision_revision: 1,
+        },
+        {
+          ticket_task_id: 't-p1',
+          ticket_id: 'T-4',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          pending_decision_id: 'r-p1',
+          pending_decision_revision: 1,
+        },
+        {
+          ticket_task_id: 't-p2',
+          ticket_id: 'T-5',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          pending_decision_id: 'r-p2',
+          pending_decision_revision: 1,
+        },
+      ],
+    })
+    const items = withOwnerDecisionCards(
+      projectWorkItems([wf as unknown as ServerWorkflowRecord]),
+      [divCard, partialCard, noneCard],
+      [],
+    )
+    render(
+      <TriageInboxView
+        items={items}
+        meta={null}
+        doctor={null}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    const groups = screen.getAllByTestId('triage-decision-group')
+    const divGroup = must(groups.find((g) => g.textContent?.includes('建议分歧')))
+    expect(divGroup.textContent).toContain('CSV 兼容旧报表')
+    expect(divGroup.textContent).toContain('JSONL 支持流式写入')
+    expect(divGroup.textContent).toContain('不同模块提案建议冲突')
+    fireEvent.click(within(divGroup).getByRole('button', { name: '展开待决请求' }))
+    expect(screen.getByTestId('triage-row-T-1').textContent).toContain('天问提案')
+    expect(screen.getByTestId('triage-row-T-1').textContent).toContain('需要所有者确认业务优先级')
+
+    const partialGroup = must(groups.find((g) => g.textContent?.includes('部分有建议')))
+    expect(partialGroup.textContent).toContain('部分依据 A')
+
+    expect(screen.getByTestId('triage-row-T-3').textContent).toContain('当前请求暂无推荐选项')
+    expect(screen.getByTestId('triage-row-T-3').textContent).toContain('无授权项目决定')
   })
 })

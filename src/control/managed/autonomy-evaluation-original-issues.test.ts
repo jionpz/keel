@@ -13,6 +13,7 @@ import {
   formatAutonomyReportText,
   formatAutonomyTrialReportMarkdown,
 } from './autonomy-evaluation.js'
+import { auditHumanInterventions, normalizeRequestsAsOf } from './autonomy-evaluation-audit.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { revokeDelegationPolicy } from './decision-store.js'
 
@@ -1185,5 +1186,603 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
     expect(rep.original_issue_delivery.all_original_issues.on_time_delivered).toBe(1)
     expect(rep.original_issue_delivery.all_original_issues.unattended_on_time_delivered).toBe(1)
     expect(rep.merged_original_issues.authorized_cohort.on_time_unattended).toBe(1)
+  })
+
+  it('#555 同键不同主体（套餐 A vs 套餐 B）不计重复询问，同主体重问与菜单清洗/主动覆盖边界准确', async () => {
+    const repo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/repeat-scope.git',
+      preset: 'high_autonomy',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    const t0 = '2026-10-10T00:00:00.000Z'
+    const doneAt = '2026-10-10T03:00:00.000Z'
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/repeat-scope#55',
+      createdAt: t0,
+      updatedAt: doneAt,
+      status: 'DONE',
+      prNumberStart: 55,
+    })
+
+    const taskRow = await asRole('keel_control', (c) =>
+      c.query<{ id: string }>(`SELECT id FROM managed_ticket_task WHERE repo_id = $1 LIMIT 1`, [
+        repo.repoId,
+      ]),
+    )
+    const taskId = taskRow.rows[0]?.id
+    if (!taskId) throw new Error('missing taskId for #555 scope test')
+
+    await asRole('keel_control', async (c) => {
+      // 1) price.adjust 两次均针对 套餐 A -> 重复询问 = 1
+      for (const offsetMin of [10, 20]) {
+        const reqId = randomUUID()
+        const cAt = new Date(Date.parse(t0) + offsetMin * 60_000).toISOString()
+        const rAt = new Date(Date.parse(t0) + (offsetMin + 1) * 60_000).toISOString()
+        await c.query(
+          `INSERT INTO managed_decision_request (
+             id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+             decision_key, kind, question, options, constraints, missing_information,
+             impact, action_category, input_digest, status, created_at, updated_at
+           ) VALUES ($1,1,$2,$3,$3,$4,'price.adjust','preference','是否上调 套餐 A 价格？',
+             '[{"id":"opt-1","text":"上调"},{"id":"opt-2","text":"保持"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+             '{"environment":"production","reversibility":"reversible","affected_resources":["plan:A"]}'::jsonb,
+             'ticket_stage',$5,'RESOLVED',$6,$7)`,
+          [reqId, `k-${reqId}`, repo.repoId, taskId, sha256Text(reqId), cAt, rAt],
+        )
+        await c.query(
+          `INSERT INTO managed_decision_resolution (
+             id, request_id, request_revision, input_digest, disposition,
+             answer_option_id, answer, rationale, evidence_grade,
+             basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+           ) VALUES ($1,$2,1,$3,'human_confirmed','opt-1','上调','owner ok','E3','[]'::jsonb,
+             '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4)`,
+          [randomUUID(), reqId, sha256Text(reqId), rAt],
+        )
+      }
+
+      // 2) price.adjust 针对 套餐 B（不同主体与资源）-> 不算重复，repeated_decision_asks 仍为 1
+      const reqB = randomUUID()
+      const bAt = new Date(Date.parse(t0) + 30 * 60_000).toISOString()
+      const bResAt = new Date(Date.parse(t0) + 31 * 60_000).toISOString()
+      await c.query(
+        `INSERT INTO managed_decision_request (
+           id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+           decision_key, kind, question, options, constraints, missing_information,
+           impact, action_category, input_digest, status, created_at, updated_at
+         ) VALUES ($1,1,$2,$3,$3,$4,'price.adjust','preference','是否上调 套餐 B 价格？',
+           '[{"id":"opt-1","text":"上调"},{"id":"opt-2","text":"保持"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+           '{"environment":"production","reversibility":"reversible","affected_resources":["plan:B"]}'::jsonb,
+           'ticket_stage',$5,'RESOLVED',$6,$7)`,
+        [reqB, `k-${reqB}`, repo.repoId, taskId, sha256Text(reqB), bAt, bResAt],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_resolution (
+           id, request_id, request_revision, input_digest, disposition,
+           answer_option_id, answer, rationale, evidence_grade,
+           basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+         ) VALUES ($1,$2,1,$3,'human_confirmed','opt-1','上调','owner ok','E3','[]'::jsonb,
+           '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4)`,
+        [randomUUID(), reqB, sha256Text(reqB), bResAt],
+      )
+
+      // 3) 同一 decision_key 下针对不同 head_sha 的两次重新批准 -> 不算重复
+      for (const sha of ['1'.repeat(40), '2'.repeat(40)]) {
+        const reqSha = randomUUID()
+        const sAt = new Date(Date.parse(t0) + 40 * 60_000).toISOString()
+        const sResAt = new Date(Date.parse(t0) + 41 * 60_000).toISOString()
+        await c.query(
+          `INSERT INTO managed_decision_request (
+             id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+             decision_key, kind, question, options, constraints, missing_information,
+             impact, action_category, input_digest, status, created_at, updated_at
+           ) VALUES ($1,1,$2,$3,$3,$4,'merge_pr.redline','approval',$5,
+             '[{"id":"opt-1","text":"批准"},{"id":"opt-2","text":"拒绝"}]'::jsonb,$6::jsonb,'[]'::jsonb,
+             '{"environment":"production","reversibility":"reversible","affected_resources":[".github/workflows/ci.yml"]}'::jsonb,
+             'merge_pr.redline',$7,'RESOLVED',$8,$9)`,
+          [
+            reqSha,
+            `k-${reqSha}`,
+            repo.repoId,
+            taskId,
+            `批准合并提交 ${sha.slice(0, 7)}`,
+            JSON.stringify([`head_sha:${sha}`]),
+            sha256Text(reqSha),
+            sAt,
+            sResAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_decision_resolution (
+             id, request_id, request_revision, input_digest, disposition,
+             answer_option_id, answer, rationale, evidence_grade,
+             basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+           ) VALUES ($1,$2,1,$3,'human_confirmed','opt-1','批准','owner ok','E3','[]'::jsonb,
+             '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4)`,
+          [randomUUID(), reqSha, sha256Text(reqSha), sResAt],
+        )
+      }
+
+      // 4) 内部监督菜单换版（rev 1 14 项菜单 SUPERSEDED -> rev 2 清洗后 WAITING_HUMAN -> human_confirmed）仅计 1 次询问
+      const reqMenu = randomUUID()
+      const m1At = new Date(Date.parse(t0) + 50 * 60_000).toISOString()
+      const m2At = new Date(Date.parse(t0) + 51 * 60_000).toISOString()
+      const m3At = new Date(Date.parse(t0) + 52 * 60_000).toISOString()
+      await c.query(
+        `INSERT INTO managed_decision_request (
+           id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+           decision_key, kind, question, options, constraints, missing_information,
+           impact, action_category, input_digest, status, created_at, updated_at
+         ) VALUES
+           ($1,1,$2,$3,$3,$4,'legacy.menu','recovery','旧版内部监督菜单',
+            '[{"id":"option-1","text":"reobserve_checks"},{"id":"option-2","text":"reverify"},{"id":"option-3","text":"rework"}]'::jsonb,
+            '[]'::jsonb,'[]'::jsonb,'{"environment":"local","reversibility":"reversible","affected_resources":["src"]}'::jsonb,
+            'supervisor_recovery',$5,'SUPERSEDED',$6,$7),
+           ($1,2,$8,$3,$3,$4,'legacy.menu','preference','清洗后业务问题',
+            '[{"id":"option-1","text":"仅用方案 X"},{"id":"option-2","text":"暂停并等待"}]'::jsonb,
+            '[]'::jsonb,'[]'::jsonb,'{"environment":"local","reversibility":"reversible","affected_resources":["src"]}'::jsonb,
+            'business_tradeoff',$9,'RESOLVED',$7,$10)`,
+        [
+          reqMenu,
+          `k-${reqMenu}-r1`,
+          repo.repoId,
+          taskId,
+          sha256Text(`${reqMenu}-1`),
+          m1At,
+          m2At,
+          `k-${reqMenu}-r2`,
+          sha256Text(`${reqMenu}-2`),
+          m3At,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedTicketDecisionEscalated', $2::jsonb, $3)`,
+        [taskId, JSON.stringify({ requestId: reqMenu, revision: 1 }), m1At],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_resolution (
+           id, request_id, request_revision, input_digest, disposition,
+           answer_option_id, answer, rationale, evidence_grade,
+           basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+         ) VALUES ($1,$2,2,$3,'human_confirmed','option-1','仅用方案 X','owner ok','E3','[]'::jsonb,
+           '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4)`,
+        [randomUUID(), reqMenu, sha256Text(`${reqMenu}-2`), m3At],
+      )
+
+      // 5) 先自动 delegated 后由维护者主动 override：计 1 次 human_actions，不计为 repeated_decision_asks
+      const reqOv = randomUUID()
+      const ov1At = new Date(Date.parse(t0) + 60 * 60_000).toISOString()
+      const ov2At = new Date(Date.parse(t0) + 61 * 60_000).toISOString()
+      await c.query(
+        `INSERT INTO managed_decision_request (
+           id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+           decision_key, kind, question, options, constraints, missing_information,
+           impact, action_category, input_digest, status, created_at, updated_at
+         ) VALUES
+           ($1,1,$2,$3,$3,$4,'doc.lang','preference','文档语言？',
+            '[{"id":"o1","text":"中文"},{"id":"o2","text":"英文"}]'::jsonb,
+            '[]'::jsonb,'[]'::jsonb,'{"environment":"local","reversibility":"reversible","affected_resources":["docs"]}'::jsonb,
+            'ticket_stage',$5,'SUPERSEDED',$6,$7),
+           ($1,2,$8,$3,$3,$4,'doc.lang','preference','文档语言？',
+            '[{"id":"o1","text":"中文"},{"id":"o2","text":"英文"}]'::jsonb,
+            '[]'::jsonb,'[]'::jsonb,'{"environment":"local","reversibility":"reversible","affected_resources":["docs"]}'::jsonb,
+            'ticket_stage',$9,'RESOLVED',$7,$7)`,
+        [
+          reqOv,
+          `k-${reqOv}-r1`,
+          repo.repoId,
+          taskId,
+          sha256Text(`${reqOv}-1`),
+          ov1At,
+          ov2At,
+          `k-${reqOv}-r2`,
+          sha256Text(`${reqOv}-2`),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_resolution (
+           id, request_id, request_revision, input_digest, disposition,
+           answer_option_id, answer, rationale, evidence_grade,
+           basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+         ) VALUES
+           ($1,$2,1,$3,'delegated','o2','英文','auto delegated','E1','[]'::jsonb,
+            '{"kind":"tianwen","id":"tianwen"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4),
+           ($5,$2,2,$6,'human_confirmed','o1','中文','owner override','E3','[]'::jsonb,
+            '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$6,$7)`,
+        [
+          randomUUID(),
+          reqOv,
+          sha256Text(`${reqOv}-1`),
+          ov1At,
+          randomUUID(),
+          sha256Text(`${reqOv}-2`),
+          ov2At,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedTicketDecisionOverridden', $2::jsonb, $3)`,
+        [taskId, JSON.stringify({ requestId: reqOv, priorRevision: 1, newRevision: 2 }), ov2At],
+      )
+    })
+
+    const rep = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-11T12:00:00.000Z',
+      now: () => '2026-10-11T12:00:00.000Z',
+    })
+    const m = rep.original_issue_delivery.all_original_issues
+    expect(m.on_time_delivered).toBe(1)
+    expect(m.human_decided_on_time_delivered).toBe(1)
+    expect(m.unattended_on_time_delivered).toBe(0)
+    expect(m.interventions.repeated_decision_asks).toBe(1)
+    expect(m.interventions.human_actions).toBe(7)
+    expect(m.interventions.total).toBe(7)
+    const ovItem = rep.original_issue_delivery.items[0]?.interventions.episode_audits?.find(
+      (ep) => ep.episode_kind === 'human_override',
+    )
+    expect(ovItem?.dedup_basis).toBe('human_override:revision=2')
+    const menuEp = rep.original_issue_delivery.items[0]?.interventions.episode_audits?.find(
+      (ep) => ep.decision_key === 'legacy.menu',
+    )
+    expect(menuEp?.revisions).toEqual([1, 2])
+    expect(menuEp?.wait_ms).toBe(120_000)
+
+    // 纯函数重放边界验证：
+    // 1) PROCESSING（发 ManagedTicketDecisionRequested）后被委托（delegated）：0 介入；mid-PROCESSING 回放维持 PROCESSING
+    // 2) owner_required 后在 until 之后被 cancelStaleDecisionRequestForReevalInTx 原地 CANCELLED：回放 until 必须恢复 WAITING_HUMAN
+    const reqProcId = randomUUID()
+    const procNormMid = normalizeRequestsAsOf(
+      [
+        {
+          request_id: reqProcId,
+          revision: 1,
+          task_id: taskId,
+          decision_key: 'doc.style',
+          kind: 'preference',
+          question: '中文还是英文？',
+          action_category: 'ticket_stage',
+          status: 'SUPERSEDED',
+          created_at: '2026-10-10T00:00:00.000Z',
+          updated_at: '2026-10-10T00:02:00.000Z',
+          disposition: null,
+          resolution_actor: null,
+          resolved_at: null,
+        },
+        {
+          request_id: reqProcId,
+          revision: 2,
+          task_id: taskId,
+          decision_key: 'doc.style',
+          kind: 'preference',
+          question: '中文还是英文？',
+          action_category: 'ticket_stage',
+          status: 'RESOLVED',
+          created_at: '2026-10-10T00:02:00.000Z',
+          updated_at: '2026-10-10T00:02:00.000Z',
+          disposition: 'delegated',
+          resolution_actor: { kind: 'policy' },
+          resolved_at: '2026-10-10T00:02:00.000Z',
+        },
+      ],
+      [
+        {
+          type: 'ManagedTicketDecisionRequested',
+          payload: { requestId: reqProcId, requestRevision: 1 },
+          occurred_at: '2026-10-10T00:00:00.000Z',
+        },
+      ],
+      Date.parse('2026-10-10T00:01:00.000Z'),
+    )
+    expect(procNormMid).toHaveLength(1)
+    expect(procNormMid[0]?.status).toBe('PROCESSING')
+
+    const reqCancelledId = randomUUID()
+    const cancelNormMid = normalizeRequestsAsOf(
+      [
+        {
+          request_id: reqCancelledId,
+          revision: 1,
+          task_id: taskId,
+          decision_key: 'scope.check',
+          kind: 'preference',
+          question: '继续？',
+          action_category: 'business_tradeoff',
+          status: 'CANCELLED',
+          created_at: '2026-10-10T00:00:00.000Z',
+          updated_at: '2026-10-10T00:05:00.000Z',
+          disposition: 'owner_required',
+          resolution_actor: { kind: 'tianwen' },
+          resolved_at: '2026-10-10T00:01:00.000Z',
+        },
+      ],
+      [],
+      Date.parse('2026-10-10T00:02:00.000Z'),
+    )
+    expect(cancelNormMid[0]?.status).toBe('WAITING_HUMAN')
+    const procFinalAudit = auditHumanInterventions({
+      taskId,
+      ticketTitle: 'proc-to-delegated',
+      lastError: null,
+      requestsAsOf: [
+        {
+          request_id: reqProcId,
+          revision: 1,
+          task_id: taskId,
+          decision_key: 'doc.style',
+          kind: 'preference',
+          question: '中文还是英文？',
+          action_category: 'ticket_stage',
+          options: [],
+          constraints: [],
+          impact: null,
+          status: 'SUPERSEDED',
+          created_at: '2026-10-10T00:00:00.000Z',
+          updated_at: '2026-10-10T00:02:00.000Z',
+          disposition: null,
+          resolution_actor: null,
+          resolved_at: null,
+        },
+        {
+          request_id: reqProcId,
+          revision: 2,
+          task_id: taskId,
+          decision_key: 'doc.style',
+          kind: 'preference',
+          question: '中文还是英文？',
+          action_category: 'ticket_stage',
+          options: [],
+          constraints: [],
+          impact: null,
+          status: 'RESOLVED',
+          created_at: '2026-10-10T00:02:00.000Z',
+          updated_at: '2026-10-10T00:02:00.000Z',
+          disposition: 'delegated',
+          resolution_actor: { kind: 'policy' },
+          resolved_at: '2026-10-10T00:02:00.000Z',
+        },
+      ],
+      eventsAsOf: [
+        {
+          type: 'ManagedTicketDecisionRequested',
+          payload: { requestId: reqProcId, requestRevision: 1 },
+          occurred_at: '2026-10-10T00:00:00.000Z',
+        },
+      ],
+      priorRecoveryAttempts: 0,
+      endMs: Date.parse('2026-10-10T00:05:00.000Z'),
+      endIso: '2026-10-10T00:05:00.000Z',
+    })
+    expect(procFinalAudit.uniqueCount).toBe(0)
+    expect(procFinalAudit.waitDurationsMs).toEqual([])
+  })
+
+  it('#555/#556 单原单触达证据对账：4 次未答触达 + 1 次通知 4 次重投 + 1 次跨两版答复 + 1 次人工解卡，区分未交付与未知', async () => {
+    const repo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/outreach-audit.git',
+      preset: 'high_autonomy',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET issue_writeback = 'comment' WHERE id = $1`, [repo.repoId]),
+    )
+
+    const t0 = '2026-10-10T00:00:00.000Z'
+    const wfId = await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/outreach-audit#99',
+      createdAt: t0,
+      updatedAt: '2026-10-10T03:00:00.000Z',
+      status: 'RUNNING',
+      childCount: 5,
+      childStatus: 'WAITING_HUMAN',
+      withRootPassed: false,
+      prNumberStart: 99,
+    })
+
+    const taskRows = await asRole('keel_control', (c) =>
+      c.query<{ id: string }>(
+        `SELECT id FROM managed_ticket_task WHERE repo_id = $1 ORDER BY created_at ASC, ticket_id ASC`,
+        [repo.repoId],
+      ),
+    )
+    const taskIds = taskRows.rows.map((r) => r.id)
+    const [childTaskId0, childTaskId1, childTaskId2, childTaskId3, mainTaskId] = taskIds
+    if (!childTaskId0 || !childTaskId1 || !childTaskId2 || !childTaskId3 || !mainTaskId) {
+      throw new Error('missing 5 child taskIds for outreach test')
+    }
+
+    const reqDeliveredRetried = randomUUID()
+    const reqDeliveredSingle = randomUUID()
+    const reqUndelivered = randomUUID()
+    const reqUnknown = randomUUID()
+    const reqAnsweredTwoRevs = randomUUID()
+
+    await asRole('keel_control', async (c) => {
+      // A) 4 次独立未答 WAITING_HUMAN 询问（分属同原单下的 4 个子任务，各自主题不同 -> 0 次重复）
+      const unansReqs = [
+        {
+          id: reqDeliveredRetried,
+          childTaskId: childTaskId0,
+          key: 'scope.api',
+          q: '是否开放 API？',
+          min: 10,
+        },
+        {
+          id: reqDeliveredSingle,
+          childTaskId: childTaskId1,
+          key: 'scope.ui',
+          q: '是否保留暗色主题？',
+          min: 20,
+        },
+        {
+          id: reqUndelivered,
+          childTaskId: childTaskId2,
+          key: 'scope.cli',
+          q: '是否新增 CLI 别名？',
+          min: 30,
+        },
+        {
+          id: reqUnknown,
+          childTaskId: childTaskId3,
+          key: 'scope.docs',
+          q: '是否更新 CHANGELOG？',
+          min: 40,
+        },
+      ]
+      for (const item of unansReqs) {
+        const at = new Date(Date.parse(t0) + item.min * 60_000).toISOString()
+        await c.query(
+          `INSERT INTO managed_decision_request (
+             id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+             decision_key, kind, question, options, constraints, missing_information,
+             impact, action_category, input_digest, status, created_at, updated_at
+           ) VALUES ($1,1,$2,$3,$3,$4,$5,'preference',$6,
+             '[{"id":"o1","text":"是"},{"id":"o2","text":"否"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+             '{"environment":"production","reversibility":"reversible","affected_resources":["src"]}'::jsonb,
+             'business_tradeoff',$7,'WAITING_HUMAN',$8,$8)`,
+          [
+            item.id,
+            `k-${item.id}`,
+            repo.repoId,
+            item.childTaskId,
+            item.key,
+            item.q,
+            sha256Text(item.id),
+            at,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+           VALUES ($1, 'ManagedTicketDecisionEscalated', $2::jsonb, $3)`,
+          [item.childTaskId, JSON.stringify({ requestId: item.id, revision: 1 }), at],
+        )
+      }
+
+      // 注入 issue_delivery：1) 1 次通知重投 4 次终交付，2) 1 次直接交付，3) 1 次未交付，4) reqUnknown 故意缺行
+      await c.query(
+        `INSERT INTO issue_delivery (
+           managed_workflow_id, repo_id, remote_url, issue_number, target_kind,
+           event_name, dedupe_key, body, attempts, delivered_at, comment_id, created_at
+         ) VALUES
+           ($1,$2,'https://github.com/acme/outreach-audit.git',99,'issue','waiting_human',$3,'ask1',4,$4,9001,$5),
+           ($1,$2,'https://github.com/acme/outreach-audit.git',99,'issue','waiting_human',$6,'ask2',1,$7,9002,$7),
+           ($1,$2,'https://github.com/acme/outreach-audit.git',99,'issue','waiting_human',$8,'ask3',2,NULL,NULL,$9),
+           ($1,$2,'https://github.com/acme/outreach-audit.git',99,'issue','waiting_human',$10,'ask5',1,$11,9005,$11)`,
+        [
+          wfId,
+          repo.repoId,
+          `managed-issue:${wfId}:waiting_human:${reqDeliveredRetried}:r1:acme/outreach-audit#99`,
+          '2026-10-10T00:11:00.000Z',
+          '2026-10-10T00:10:05.000Z',
+          `managed-issue:${wfId}:waiting_human:${reqDeliveredSingle}:r1:acme/outreach-audit#99`,
+          '2026-10-10T00:20:05.000Z',
+          `managed-issue:${wfId}:waiting_human:${reqUndelivered}:r1:acme/outreach-audit#99`,
+          '2026-10-10T00:30:05.000Z',
+          `managed-issue:${wfId}:waiting_human:${reqAnsweredTwoRevs}:r1:acme/outreach-audit#99`,
+          '2026-10-10T01:00:05.000Z',
+        ],
+      )
+
+      // B) 1 次答复跨越 rev 1 (owner_required @ 01:00) -> rev 2 (human_confirmed @ 01:01)
+      const askT = '2026-10-10T01:00:00.000Z'
+      const ansT = '2026-10-10T01:01:00.000Z'
+      await c.query(
+        `INSERT INTO managed_decision_request (
+           id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+           decision_key, kind, question, options, constraints, missing_information,
+           impact, action_category, input_digest, status, created_at, updated_at
+         ) VALUES
+           ($1,1,$2,$3,$3,$4,'release.channel','preference','发布渠道？',
+            '[{"id":"o1","text":"稳定版"},{"id":"o2","text":"预览版"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+            '{"environment":"production","reversibility":"reversible","affected_resources":["release"]}'::jsonb,
+            'business_tradeoff',$5,'SUPERSEDED',$6,$7),
+           ($1,2,$8,$3,$3,$4,'release.channel','preference','发布渠道？',
+            '[{"id":"o1","text":"稳定版"},{"id":"o2","text":"预览版"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+            '{"environment":"production","reversibility":"reversible","affected_resources":["release"]}'::jsonb,
+            'business_tradeoff',$9,'RESOLVED',$7,$7)`,
+        [
+          reqAnsweredTwoRevs,
+          `k-${reqAnsweredTwoRevs}-r1`,
+          repo.repoId,
+          mainTaskId,
+          sha256Text(`${reqAnsweredTwoRevs}-1`),
+          askT,
+          ansT,
+          `k-${reqAnsweredTwoRevs}-r2`,
+          sha256Text(`${reqAnsweredTwoRevs}-2`),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_resolution (
+           id, request_id, request_revision, input_digest, disposition,
+           answer_option_id, answer, rationale, evidence_grade,
+           basis_refs, actor, authority_refs, validity_conditions, context_digest, resolved_at
+         ) VALUES
+           ($1,$2,1,$3,'owner_required',NULL,NULL,'need owner','E1','[]'::jsonb,
+            '{"kind":"tianwen","id":"tianwen"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$4),
+           ($5,$2,2,$6,'human_confirmed','o1','稳定版','owner choice','E3','[]'::jsonb,
+            '{"kind":"human","id":"owner"}'::jsonb,'[]'::jsonb,'[]'::jsonb,$6,$7)`,
+        [
+          randomUUID(),
+          reqAnsweredTwoRevs,
+          sha256Text(`${reqAnsweredTwoRevs}-1`),
+          askT,
+          randomUUID(),
+          sha256Text(`${reqAnsweredTwoRevs}-2`),
+          ansT,
+        ],
+      )
+
+      // C) 1 次独立人工解卡恢复
+      await c.query(
+        `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedTicketResumed', '{"mode":"manual","operationId":"op-unstuck-555"}'::jsonb, '2026-10-10T01:05:00.000Z')`,
+        [mainTaskId],
+      )
+    })
+
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-11T12:00:00.000Z',
+      now: () => '2026-10-11T12:00:00.000Z',
+    })
+    const origItem = report.original_issue_delivery.items[0]
+    expect(origItem?.interventions.total).toBe(6)
+    expect(origItem?.interventions.human_actions).toBe(2)
+    expect(origItem?.interventions.repeated_decision_asks).toBe(0)
+    expect(origItem?.interventions.outreach).toEqual({
+      effective_outreaches: 3,
+      delivered_notifications: 3,
+      undelivered_notifications: 1,
+      local_only_prompts: 0,
+      reachability_unknown: 1,
+      deduplicated_retry_attempts: 4,
+    })
+
+    const twoRevAudit = origItem?.interventions.episode_audits?.find(
+      (ep) => ep.request_id === reqAnsweredTwoRevs,
+    )
+    expect(twoRevAudit).toMatchObject({
+      episode_kind: 'human_ask',
+      revisions: [1, 2],
+      first_visible_at: '2026-10-10T01:00:00.000Z',
+      answered_at: '2026-10-10T01:01:00.000Z',
+      wait_ms: 60_000,
+      completed_action: true,
+      dedup_basis: 'decision_episode:revisions=[1,2]',
+      outreach_status: 'delivered',
+      outreach_delivery_attempts: 1,
+    })
+
+    const text = formatAutonomyReportText(report)
+    const md = formatAutonomyTrialReportMarkdown(report)
+    expect(text).toContain('总=6 动作=2 必要决策=5 技术误问=0 重复询问=0')
+    expect(text).toContain('触达[已送达=3 未交付=1 本地=0 未知=1 重投去重=4]')
+    expect(md).toContain('重复询问=0')
+    expect(md).toContain('触达[已送达=3 未交付=1 本地=0 未知=1 重投去重=4]')
   })
 })

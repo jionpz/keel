@@ -3,6 +3,7 @@
  */
 
 import type { ManagedTicketStatus, ManagedWorkflowStatus } from '../contracts/managed.js'
+import { resolveValidatedRecommendedOption } from '../control/managed/decision-applicability.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
@@ -1928,6 +1929,18 @@ export function projectTicketViewModel(
     if (prop) {
       const pPayload = prop.payload ?? {}
       const presentation = extractTianwenPresentation(pPayload)
+      const validatedDialogueRec = resolveValidatedRecommendedOption({
+        sanitizedLegacy: isInternalSupervisoryMenuOptions(dec.options ?? []),
+        options: dec.options ?? [],
+        requestInputDigest: dec.input_digest,
+        requestSuggestedOptionId: null,
+        proposalRecommendation: textOf(pPayload.recommendation),
+        proposalOptionId:
+          textOf(pPayload.answer_option_id) ?? textOf(pPayload.recommended_option_id),
+        proposalRationale: textOf(pPayload.rationale),
+        proposalInputDigest: textOf(pPayload.input_digest) ?? textOf(prop.input_digest),
+        fallbackSummary: presentation.summary,
+      })
       dialogueMessages.push({
         id: `prop-${prop.id}`,
         sender: 'tianwen',
@@ -1935,8 +1948,8 @@ export function projectTicketViewModel(
         timeIso: isoText(prop.created_at) ?? '',
         text:
           presentation.summary ??
-          (typeof pPayload.recommended_option_id === 'string'
-            ? `建议选择：${pPayload.recommended_option_id}`
+          (validatedDialogueRec !== null
+            ? `建议选择：${validatedDialogueRec.option_text}`
             : '已提交天问分析提案'),
       })
     }
@@ -2005,14 +2018,27 @@ export function projectTicketViewModel(
       }
     } else if (activeDecision.action_category === 'check_reobservation') {
       const targetIdForCli = latestCt?.id ?? '<target-id>'
+      const checkOptions = activeDecision.options ?? []
+      const validatedRec = resolveValidatedRecommendedOption({
+        sanitizedLegacy: false,
+        options: checkOptions,
+        requestInputDigest: activeDecision.input_digest,
+        requestSuggestedOptionId: activeDecision.suggested_option_id,
+        proposalRecommendation: textOf(prop?.payload?.recommendation),
+        proposalOptionId:
+          textOf(prop?.payload?.answer_option_id) ?? textOf(prop?.payload?.recommended_option_id),
+        proposalRationale: textOf(prop?.payload?.rationale),
+        proposalInputDigest: textOf(prop?.payload?.input_digest) ?? textOf(prop?.input_digest),
+        fallbackSummary: tianwenNote,
+      })
       gate = {
         kind: 'managed_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
         actionCategory: activeDecision.action_category,
         question: activeDecision.question,
-        suggestedOptionId: activeDecision.suggested_option_id ?? null,
-        options: activeDecision.options ?? [],
+        suggestedOptionId: validatedRec?.option_id ?? null,
+        options: checkOptions,
         tianwenNote,
         tianwenDetail,
         cliCommands: [
@@ -2041,13 +2067,25 @@ export function projectTicketViewModel(
               })),
             }
       const scopePresentation = resolveScopeDecisionPresentation(sanitizedDecision, ticket, node)
+      const validatedRec = resolveValidatedRecommendedOption({
+        sanitizedLegacy: sanitizedLegacy !== null,
+        options: scopePresentation.options,
+        requestInputDigest: sanitizedDecision.input_digest,
+        requestSuggestedOptionId: sanitizedDecision.suggested_option_id,
+        proposalRecommendation: textOf(prop?.payload?.recommendation),
+        proposalOptionId:
+          textOf(prop?.payload?.answer_option_id) ?? textOf(prop?.payload?.recommended_option_id),
+        proposalRationale: textOf(prop?.payload?.rationale),
+        proposalInputDigest: textOf(prop?.payload?.input_digest) ?? textOf(prop?.input_digest),
+        fallbackSummary: tianwenNote,
+      })
       gate = {
         kind: 'managed_decision',
         requestId: sanitizedDecision.id,
         revision: sanitizedDecision.revision,
         actionCategory: sanitizedDecision.action_category,
         question: sanitizedDecision.question,
-        suggestedOptionId: sanitizedDecision.suggested_option_id ?? null,
+        suggestedOptionId: validatedRec?.option_id ?? null,
         options: scopePresentation.options,
         tianwenNote,
         tianwenDetail,
@@ -2069,14 +2107,29 @@ export function projectTicketViewModel(
     !isInternalSupervisoryMenuOptions(activeDecision.options ?? []) &&
     !activeDecision.action_category?.startsWith('merge_pr.')
   ) {
+    const overrideProp = propByReqRev.get(`${activeDecision.id}:${activeDecision.revision}`)
+    const overrideOptions = activeDecision.options ?? []
+    const overrideRec = resolveValidatedRecommendedOption({
+      sanitizedLegacy: false,
+      options: overrideOptions,
+      requestInputDigest: activeDecision.input_digest,
+      requestSuggestedOptionId: activeDecision.suggested_option_id,
+      proposalRecommendation: textOf(overrideProp?.payload?.recommendation),
+      proposalOptionId:
+        textOf(overrideProp?.payload?.answer_option_id) ??
+        textOf(overrideProp?.payload?.recommended_option_id),
+      proposalRationale: textOf(overrideProp?.payload?.rationale),
+      proposalInputDigest:
+        textOf(overrideProp?.payload?.input_digest) ?? textOf(overrideProp?.input_digest),
+    })
     gate = {
       kind: 'managed_override',
       requestId: activeDecision.id,
       revision: activeDecision.revision,
       actionCategory: activeDecision.action_category,
       question: activeDecision.question,
-      suggestedOptionId: activeDecision.suggested_option_id ?? null,
-      options: activeDecision.options ?? [],
+      suggestedOptionId: overrideRec?.option_id ?? null,
+      options: overrideOptions,
       cliCommands: [
         `pnpm keel managed ticket-override ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id> --reason "<原因>"`,
       ],

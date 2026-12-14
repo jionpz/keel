@@ -2,6 +2,8 @@
  * 控制台服务端纯投影辅助：状态文案、工作流请求拆解、阶段收据、时间线事件与关键节点群聊流。
  */
 
+import { resolveValidatedRecommendedOption } from '../control/managed/decision-applicability.js'
+import { isInternalSupervisoryMenuOptions } from '../control/managed/supervisor-handoff.js'
 import { supervisorActionLabel, supervisorTriggerLabel } from '../shared/rescue-causality-labels.js'
 import type {
   ConsoleMeta,
@@ -1972,9 +1974,19 @@ export function buildTicketChatMessages(
       const rationale = textOf(prop.payload?.rationale) ?? textOf(prop.payload?.summary)
       const note = summary ?? rationale
       const detail = summary && rationale && rationale !== summary ? rationale : null
-      const recId = textOf(prop.payload?.recommended_option_id)
-      const recOpt = recId ? dec.options.find((o) => o.id === recId) : undefined
-      const recLabel = recOpt ? (recOpt.label ?? recOpt.text ?? recId) : recId
+      const validatedChatRec = resolveValidatedRecommendedOption({
+        sanitizedLegacy: isInternalSupervisoryMenuOptions(dec.options ?? []),
+        options: dec.options ?? [],
+        requestInputDigest: dec.input_digest,
+        requestSuggestedOptionId: null,
+        proposalRecommendation: textOf(prop.payload?.recommendation),
+        proposalOptionId:
+          textOf(prop.payload?.answer_option_id) ?? textOf(prop.payload?.recommended_option_id),
+        proposalRationale: rationale,
+        proposalInputDigest: textOf(prop.payload?.input_digest) ?? textOf(prop.input_digest),
+        fallbackSummary: summary,
+      })
+      const recLabel = validatedChatRec?.option_text ?? null
       messages.push({
         id: `chat-prop-${prop.id}`,
         senderKind: 'tianwen',

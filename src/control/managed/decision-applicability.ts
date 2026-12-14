@@ -331,3 +331,87 @@ export function evaluateApplicableProjectDecisions(
     reason: '同一 decision_key 存在有效的排除型项目决定约束',
   }
 }
+
+export type OwnerRecommendationSource = 'tianwen_proposal' | 'request_suggested'
+
+export interface ValidatedOptionRecommendation {
+  readonly option_id: string
+  readonly option_text: string
+  readonly source: OwnerRecommendationSource
+  readonly rationale: string | null
+}
+
+function nonEmptyRecText(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+/**
+ * 校验单条决策请求/提案的推荐选项：
+ * - 旧版内部监督菜单被清洗后，绝不保留原菜单 option ID；
+ * - 提案 `input_digest` 与当前请求不匹配或 `recommendation` 为 `reject`/`defer` 时，不视为采纳建议；
+ * - 推荐 ID 不在当前有效选项集合中时返回 `null`，严禁回退 `options[0]`。
+ */
+export function resolveValidatedRecommendedOption(input: {
+  readonly sanitizedLegacy: boolean
+  readonly options: ReadonlyArray<{
+    readonly id: string
+    readonly text?: string
+    readonly label?: string
+  }>
+  readonly requestInputDigest?: string | null | undefined
+  readonly requestSuggestedOptionId?: string | null | undefined
+  readonly proposalRecommendation?: string | null | undefined
+  readonly proposalOptionId?: string | null | undefined
+  readonly proposalRationale?: string | null | undefined
+  readonly proposalInputDigest?: string | null | undefined
+  readonly fallbackSummary?: string | null | undefined
+}): ValidatedOptionRecommendation | null {
+  if (input.sanitizedLegacy) return null
+
+  const digestMismatch =
+    typeof input.proposalInputDigest === 'string' &&
+    input.proposalInputDigest.trim() !== '' &&
+    typeof input.requestInputDigest === 'string' &&
+    input.requestInputDigest.trim() !== '' &&
+    input.proposalInputDigest !== input.requestInputDigest
+
+  const proposalRec = nonEmptyRecText(input.proposalRecommendation)
+  const proposalIsBlocking =
+    !digestMismatch && (proposalRec === 'reject' || proposalRec === 'defer')
+  if (proposalIsBlocking) return null
+
+  const proposalAllowsSelection =
+    !digestMismatch &&
+    (proposalRec === null || proposalRec === 'answer' || proposalRec === 'approve')
+
+  const candidates: Array<{
+    readonly id: string | null
+    readonly source: OwnerRecommendationSource
+  }> = []
+  if (proposalAllowsSelection) {
+    candidates.push({ id: nonEmptyRecText(input.proposalOptionId), source: 'tianwen_proposal' })
+  }
+  candidates.push({
+    id: nonEmptyRecText(input.requestSuggestedOptionId),
+    source: 'request_suggested',
+  })
+
+  for (const candidate of candidates) {
+    if (candidate.id === null) continue
+    const matched = input.options.find((opt) => opt.id === candidate.id)
+    if (matched === undefined) continue
+    const text = nonEmptyRecText(matched.text) ?? nonEmptyRecText(matched.label) ?? matched.id
+    return {
+      option_id: matched.id,
+      option_text: text,
+      source: candidate.source,
+      rationale:
+        candidate.source === 'tianwen_proposal' && !digestMismatch
+          ? (nonEmptyRecText(input.proposalRationale) ?? nonEmptyRecText(input.fallbackSummary))
+          : null,
+    }
+  }
+  return null
+}

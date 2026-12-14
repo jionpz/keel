@@ -347,6 +347,138 @@ export function TriageInboxView({
                       <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                         {r.reasonText}
                       </div>
+                      {(() => {
+                        const card = r.item.owner_decision_card
+                        if (!card) return null
+                        if (!r.children && r.item.ticket_task_id) {
+                          const member = card.affected_tasks.find(
+                            (m) => m.task_id === r.item.ticket_task_id,
+                          )
+                          if (member && member.recommended_option_id !== undefined) {
+                            const sourceLabel =
+                              member.recommendation_source === 'request_suggested'
+                                ? '请求预设'
+                                : '天问提案'
+                            const whyLine =
+                              member.why_ai_cannot_proceed &&
+                              member.why_ai_cannot_proceed !== r.reasonText ? (
+                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                  需人工原因：{member.why_ai_cannot_proceed}
+                                </Typography.Text>
+                              ) : null
+                            if (member.recommended_option_id === null) {
+                              return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                                    当前请求暂无推荐选项，请根据影响自行选择
+                                  </Typography.Text>
+                                  {whyLine}
+                                </div>
+                              )
+                            }
+                            return (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                                  <Tag color="green" className="keel-compact-tag">
+                                    推荐 [{member.recommended_option_id}] · {sourceLabel}
+                                  </Tag>
+                                  <span>
+                                    {member.recommended_option_text ?? member.recommended_option_id}
+                                  </span>
+                                  {member.recommendation_rationale ? (
+                                    <span style={{ color: 'var(--keel-ink-3)' }}>
+                                      {' '}
+                                      · 依据：{member.recommendation_rationale}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {whyLine}
+                              </div>
+                            )
+                          }
+                        }
+                        const rec = card.recommendation
+                        const cardWhyLine =
+                          card.why_ai_cannot_proceed &&
+                          card.why_ai_cannot_proceed !== r.reasonText ? (
+                            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                              需人工原因：{card.why_ai_cannot_proceed}
+                            </Typography.Text>
+                          ) : null
+                        if (!rec) return cardWhyLine
+                        if (rec.status === 'divergent') {
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                                <Tag color="warning" className="keel-compact-tag">
+                                  建议分歧
+                                </Tag>
+                                <span>{rec.summary}</span>
+                              </div>
+                              {rec.opinions.map((op) => (
+                                <Typography.Text
+                                  key={op.option_id}
+                                  type="secondary"
+                                  style={{ fontSize: 11 }}
+                                >
+                                  · {op.summary}
+                                </Typography.Text>
+                              ))}
+                              {cardWhyLine}
+                            </div>
+                          )
+                        }
+                        if (rec.status === 'partial') {
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                                <Tag color="processing" className="keel-compact-tag">
+                                  部分有建议
+                                </Tag>
+                                <span>{rec.summary}</span>
+                              </div>
+                              {rec.opinions.map((op) => (
+                                <Typography.Text
+                                  key={op.option_id}
+                                  type="secondary"
+                                  style={{ fontSize: 11 }}
+                                >
+                                  · {op.summary}
+                                </Typography.Text>
+                              ))}
+                              {cardWhyLine}
+                            </div>
+                          )
+                        }
+                        if (rec.status === 'consensus' && rec.option_id) {
+                          const rationales = rec.opinions[0]?.rationales ?? []
+                          return (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                                <Tag color="green" className="keel-compact-tag">
+                                  一致建议 [{rec.option_id}]
+                                </Tag>
+                                <span>{rec.option_text ?? rec.summary}</span>
+                                {rationales.length > 0 ? (
+                                  <span style={{ color: 'var(--keel-ink-3)' }}>
+                                    {' '}
+                                    · 依据：{rationales.join('；')}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {cardWhyLine}
+                            </div>
+                          )
+                        }
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                              暂无默认建议（{rec.summary}）
+                            </Typography.Text>
+                            {cardWhyLine}
+                          </div>
+                        )
+                      })()}
                       {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
                         <Typography.Text type="secondary">
                           命中规则：

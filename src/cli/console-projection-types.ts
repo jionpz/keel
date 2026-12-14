@@ -204,6 +204,7 @@ export interface DecisionRequestRecord {
   readonly missing_information?: readonly unknown[]
   readonly impact?: Record<string, unknown>
   readonly action_category: string
+  readonly input_digest?: string | null
   readonly status: 'OPEN' | 'PROCESSING' | 'WAITING_HUMAN' | 'RESOLVED' | 'CANCELLED' | 'SUPERSEDED'
   readonly expires_at?: string | null
   readonly created_at: string
@@ -214,6 +215,7 @@ export interface TianwenProposalRecord {
   readonly id: string
   readonly request_id: string
   readonly request_revision: number
+  readonly input_digest?: string | null
   readonly payload: Record<string, unknown>
   readonly created_at: string
 }

@@ -69,6 +69,7 @@ export interface OriginalIssueWorkflowRow {
   readonly autonomy_preset: IntakeAutonomyCohortSnapshot['autonomy_preset']
   readonly remote_url: string
   readonly default_branch: string
+  readonly issue_writeback?: string
   readonly stamp: IntakeAutonomyCohortSnapshot | null
 }
 
@@ -122,6 +123,16 @@ export interface OriginalIssueWorkflowEvidenceRow {
   readonly invalidated_at: string | null
 }
 
+export interface OriginalIssueDeliveryRow {
+  readonly id: string
+  readonly workflow_id: string
+  readonly dedupe_key: string
+  readonly attempts: number
+  readonly delivered_at: string | null
+  readonly comment_id: string | null
+  readonly created_at: string
+}
+
 export interface OriginalIssueFamilyData {
   readonly workflows: readonly OriginalIssueWorkflowRow[]
   readonly nodes: readonly OriginalIssueWorkflowNodeRow[]
@@ -129,6 +140,7 @@ export interface OriginalIssueFamilyData {
   readonly postUntilWorkflowIds: readonly string[]
   readonly evidence: readonly OriginalIssueWorkflowEvidenceRow[]
   readonly intakeStatuses: readonly OriginalIssueIntakeStatusRow[]
+  readonly deliveries?: readonly OriginalIssueDeliveryRow[]
 }
 
 export interface OriginalIssueTaskAudit {
@@ -148,6 +160,7 @@ export interface OriginalIssueTaskAudit {
   readonly hasUnknownUsage: boolean
   readonly interventions: readonly HumanInterventionRecord[]
   readonly decisionKeys: readonly string[]
+  readonly askSignatures?: readonly string[]
   readonly humanActionsCompleted: number
   readonly hasActionRetryEvent: boolean
   readonly postDeliveryReworkCount: number
@@ -175,6 +188,38 @@ export interface OriginalIssueDiagnostics {
   readonly last_progress_at: string | null
   readonly next_trigger: string
   readonly missing_evidence: readonly string[]
+}
+
+export type OriginalIssueOutreachStatus =
+  | 'delivered'
+  | 'undelivered'
+  | 'reachability_unknown'
+  | 'local_only'
+  | 'not_applicable'
+
+export interface OriginalIssueEpisodeAudit {
+  readonly intervention_id: string
+  readonly episode_kind: HumanInterventionRecord['episode_kind']
+  readonly request_id: string | null
+  readonly decision_key: string | null
+  readonly revisions: readonly number[]
+  readonly first_visible_at: string | null
+  readonly answered_at: string | null
+  readonly wait_ms: number | null
+  readonly completed_action: boolean
+  readonly dedup_basis: string
+  readonly outreach_status: OriginalIssueOutreachStatus
+  readonly outreach_dedupe_key: string | null
+  readonly outreach_delivery_attempts: number
+}
+
+export interface OriginalIssueOutreachSummary {
+  readonly effective_outreaches: number
+  readonly delivered_notifications: number
+  readonly undelivered_notifications: number
+  readonly local_only_prompts: number
+  readonly reachability_unknown: number
+  readonly deduplicated_retry_attempts: number
 }
 
 export interface OriginalIssueLedgerItem {
@@ -219,6 +264,8 @@ export interface OriginalIssueLedgerItem {
     readonly repeated_decision_asks: number
     readonly workflow_manual_ops: number
     readonly wait_ms: readonly number[]
+    readonly outreach?: OriginalIssueOutreachSummary
+    readonly episode_audits?: readonly OriginalIssueEpisodeAudit[]
   }
   readonly cost: {
     readonly known_cost_usd: number
@@ -329,6 +376,7 @@ export interface OriginalIssueCohortMetrics {
     readonly avoidable_technical_asks: number
     readonly repeated_decision_asks: number
     readonly wait_duration_ms: OriginalIssueLatencySummary
+    readonly outreach?: OriginalIssueOutreachSummary
   }
   readonly unknown_evidence_issues: number
   readonly reopen_or_rollback_count: number
@@ -524,7 +572,7 @@ export async function readOriginalIssueFamilyData(
                AND b.occurred_at <= $2::timestamptz
              ORDER BY b.seq ASC
              LIMIT 1) AS parent_workflow_id,
-            r.autonomy_preset, r.remote_url, r.default_branch,
+            r.autonomy_preset, r.remote_url, r.default_branch, r.issue_writeback,
             (SELECT b.payload->'intakeAutonomyCohort'
              FROM public.managed_workflow_event b
              WHERE b.workflow_id = w.id
@@ -557,16 +605,18 @@ export async function readOriginalIssueFamilyData(
     autonomy_preset: row.autonomy_preset === 'high_autonomy' ? 'high_autonomy' : 'conservative',
     remote_url: String(row.remote_url ?? ''),
     default_branch: String(row.default_branch ?? 'main'),
+    issue_writeback: typeof row.issue_writeback === 'string' ? row.issue_writeback : 'off',
     stamp: asObject(row.stamp) as IntakeAutonomyCohortSnapshot | null,
   }))
 
   const wfIds = workflows.map((w) => w.id)
 
-  const [nodeRows, eventRows, postUntilRows, evidenceRows, intakeRows] = await Promise.all([
-    wfIds.length === 0
-      ? Promise.resolve([] as readonly Record<string, unknown>[])
-      : query(
-          `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
+  const [nodeRows, eventRows, postUntilRows, evidenceRows, intakeRows, deliveryRows] =
+    await Promise.all([
+      wfIds.length === 0
+        ? Promise.resolve([] as readonly Record<string, unknown>[])
+        : query(
+            `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
                   COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AS ticket_task_id,
                   n.status, n.created_at::text AS created_at,
                   n.updated_at::text AS updated_at,
@@ -668,40 +718,40 @@ export async function readOriginalIssueFamilyData(
            WHERE n.workflow_id = ANY($1::uuid[])
              AND n.created_at <= $2::timestamptz
            ORDER BY n.workflow_id ASC, n.graph_version ASC, n.created_at ASC, n.id ASC`,
-          [wfIds, until],
-        ),
-    wfIds.length === 0
-      ? Promise.resolve([] as readonly Record<string, unknown>[])
-      : query(
-          `SELECT seq, workflow_id, type, payload, occurred_at::text AS occurred_at
+            [wfIds, until],
+          ),
+      wfIds.length === 0
+        ? Promise.resolve([] as readonly Record<string, unknown>[])
+        : query(
+            `SELECT seq, workflow_id, type, payload, occurred_at::text AS occurred_at
            FROM public.managed_workflow_event
            WHERE workflow_id = ANY($1::uuid[])
              AND occurred_at <= $2::timestamptz
            ORDER BY seq ASC`,
-          [wfIds, until],
-        ),
-    wfIds.length === 0
-      ? Promise.resolve([] as readonly Record<string, unknown>[])
-      : query(
-          `SELECT DISTINCT workflow_id
+            [wfIds, until],
+          ),
+      wfIds.length === 0
+        ? Promise.resolve([] as readonly Record<string, unknown>[])
+        : query(
+            `SELECT DISTINCT workflow_id
            FROM public.managed_workflow_event
            WHERE workflow_id = ANY($1::uuid[])
              AND occurred_at > $2::timestamptz`,
-          [wfIds, until],
-        ),
-    wfIds.length === 0
-      ? Promise.resolve([] as readonly Record<string, unknown>[])
-      : query(
-          `SELECT id, workflow_id, node_id, evidence_digest, status,
+            [wfIds, until],
+          ),
+      wfIds.length === 0
+        ? Promise.resolve([] as readonly Record<string, unknown>[])
+        : query(
+            `SELECT id, workflow_id, node_id, evidence_digest, status,
                   created_at::text AS created_at, invalidated_at::text AS invalidated_at
            FROM public.managed_workflow_evidence
            WHERE workflow_id = ANY($1::uuid[])
              AND created_at <= $2::timestamptz
            ORDER BY created_at ASC, id ASC`,
-          [wfIds, until],
-        ),
-    query(
-      `SELECT s.repo_id, s.issue_number, s.issue_title, s.status, s.reason,
+            [wfIds, until],
+          ),
+      query(
+        `SELECT s.repo_id, s.issue_number, s.issue_title, s.status, s.reason,
               s.first_seen_at::text AS first_seen_at, s.updated_at::text AS updated_at,
               r.autonomy_preset, r.remote_url, r.default_branch,
               COALESCE(
@@ -718,9 +768,23 @@ export async function readOriginalIssueFamilyData(
          AND s.first_seen_at >= $2::timestamptz
          AND s.first_seen_at < $3::timestamptz
        ORDER BY s.first_seen_at ASC, s.issue_number ASC`,
-      [repoId, since, until],
-    ),
-  ])
+        [repoId, since, until],
+      ),
+      wfIds.length === 0
+        ? Promise.resolve([] as readonly Record<string, unknown>[])
+        : query(
+            `SELECT id::text AS id, managed_workflow_id::text AS workflow_id,
+                  dedupe_key, attempts, delivered_at::text AS delivered_at,
+                  comment_id::text AS comment_id, created_at::text AS created_at
+           FROM public.issue_delivery
+           WHERE managed_workflow_id = ANY($1::uuid[])
+             AND target_kind = 'issue'
+             AND event_name = 'waiting_human'
+             AND created_at <= $2::timestamptz
+           ORDER BY id ASC`,
+            [wfIds, until],
+          ),
+    ])
 
   return {
     workflows,
@@ -776,6 +840,16 @@ export async function readOriginalIssueFamilyData(
       remote_url: String(row.remote_url ?? ''),
       default_branch: String(row.default_branch ?? 'main'),
       inferred_target: normalizeCompletionTarget(row.inferred_target),
+    })),
+    deliveries: deliveryRows.map((row) => ({
+      id: String(row.id ?? ''),
+      workflow_id: String(row.workflow_id ?? ''),
+      dedupe_key: String(row.dedupe_key ?? ''),
+      attempts: Number(row.attempts ?? 0),
+      delivered_at: asIso(row.delivered_at),
+      comment_id:
+        row.comment_id === null || row.comment_id === undefined ? null : String(row.comment_id),
+      created_at: asIso(row.created_at) ?? until,
     })),
   }
 }
@@ -1354,6 +1428,13 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     evidenceByWfId.set(ev.workflow_id, list)
   }
 
+  const deliveriesByWfId = new Map<string, OriginalIssueDeliveryRow[]>()
+  for (const d of familyData.deliveries ?? []) {
+    const list = deliveriesByWfId.get(d.workflow_id) ?? []
+    list.push(d)
+    deliveriesByWfId.set(d.workflow_id, list)
+  }
+
   const childrenByParent = new Map<string, string[]>()
   for (const wf of familyData.workflows) {
     if (wf.parent_workflow_id !== null) {
@@ -1499,7 +1580,7 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     }
 
     const seenInterventions = new Map<string, HumanInterventionRecord>()
-    const decisionKeyCounts = new Map<string, number>()
+    const legacyAskKeys: string[] = []
     let taskHumanActions = 0
     let actionRetryCount = 0
     let reopenOrRollback = 0
@@ -1551,8 +1632,10 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       for (const item of audit.interventions) {
         seenInterventions.set(item.intervention_id, item)
       }
-      for (const dk of audit.decisionKeys) {
-        decisionKeyCounts.set(dk, (decisionKeyCounts.get(dk) ?? 0) + 1)
+      if (audit.interventions.length === 0) {
+        for (const sig of audit.askSignatures ?? audit.decisionKeys) {
+          legacyAskKeys.push(sig)
+        }
       }
       if (audit.completedAtMs !== null && audit.completedAtMs > latestProgressMs) {
         latestProgressMs = audit.completedAtMs
@@ -1564,19 +1647,136 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       workflowManualOps += workflowManualOpsFromEvents(wfId, eventsByWfId.get(wfId) ?? [])
     }
 
+    const askSignatureCounts = new Map<string, number>()
     let necessaryOwnerDecisions = 0
     let avoidableTechnicalAsks = 0
     const waitMs: number[] = []
     for (const item of seenInterventions.values()) {
-      if (item.source_kind === 'decision_request') {
+      if (item.source_kind === 'decision_request' && item.episode_kind !== 'human_override') {
         if (item.avoidable) avoidableTechnicalAsks += 1
         else necessaryOwnerDecisions += 1
+        const sig = item.ask_signature ?? item.decision_key ?? item.intervention_id
+        askSignatureCounts.set(sig, (askSignatureCounts.get(sig) ?? 0) + 1)
       }
       if (item.wait_ms !== null) waitMs.push(item.wait_ms)
     }
+    if (seenInterventions.size === 0) {
+      for (const sig of legacyAskKeys) {
+        askSignatureCounts.set(sig, (askSignatureCounts.get(sig) ?? 0) + 1)
+      }
+    }
     let repeatedDecisionAsks = 0
-    for (const count of decisionKeyCounts.values()) {
+    for (const count of askSignatureCounts.values()) {
       if (count > 1) repeatedDecisionAsks += count - 1
+    }
+
+    const suppressedDedupeKeys = new Set<string>()
+    const familyDeliveries: OriginalIssueDeliveryRow[] = []
+    for (const wfId of allFamilyWorkflowIds) {
+      for (const d of deliveriesByWfId.get(wfId) ?? []) {
+        familyDeliveries.push(d)
+      }
+      for (const ev of eventsByWfId.get(wfId) ?? []) {
+        if (
+          ev.type === 'ManagedWorkflowWritebackApplied' &&
+          ev.payload?.event_name === 'waiting_human' &&
+          ev.payload?.suppressed_already_resolved === true &&
+          typeof ev.payload?.dedupe_key === 'string'
+        ) {
+          suppressedDedupeKeys.add(ev.payload.dedupe_key)
+        }
+      }
+    }
+    const deliveriesByReqId = new Map<string, OriginalIssueDeliveryRow[]>()
+    for (const d of familyDeliveries) {
+      const m =
+        /waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::|$)/i.exec(
+          d.dedupe_key,
+        )
+      if (m?.[1] !== undefined) {
+        const list = deliveriesByReqId.get(m[1]) ?? []
+        list.push(d)
+        deliveriesByReqId.set(m[1], list)
+      }
+    }
+
+    let deliveredNotifications = 0
+    let undeliveredNotifications = 0
+    let localOnlyPrompts = 0
+    let reachabilityUnknown = 0
+    let deduplicatedRetryAttempts = 0
+    const episodeAudits: OriginalIssueEpisodeAudit[] = []
+    const issueWritebackMode = firstRoot.issue_writeback ?? 'off'
+
+    for (const item of seenInterventions.values()) {
+      const revisions =
+        item.revision_history.length > 0
+          ? item.revision_history.map((h) => h.revision)
+          : item.revision !== null
+            ? [item.revision]
+            : []
+      let outreachStatus: OriginalIssueOutreachStatus = 'not_applicable'
+      let outreachDedupeKey: string | null = null
+      let outreachAttempts = 0
+
+      if (item.episode_kind === 'human_ask' && item.request_id !== null) {
+        const rowsForReq = deliveriesByReqId.get(item.request_id) ?? []
+        if (rowsForReq.length > 0) {
+          outreachAttempts = rowsForReq.reduce((sum, r) => sum + Math.max(0, r.attempts), 0)
+          const deliveredRow = rowsForReq.find((r) => {
+            if (r.delivered_at === null) return false
+            const delMs = Date.parse(r.delivered_at)
+            if (Number.isFinite(endMs) && Number.isFinite(delMs) && delMs > endMs) return false
+            if (suppressedDedupeKeys.has(r.dedupe_key) && r.comment_id === null) return false
+            return true
+          })
+          if (deliveredRow !== undefined) {
+            outreachStatus = 'delivered'
+            outreachDedupeKey = deliveredRow.dedupe_key
+            deliveredNotifications += 1
+            deduplicatedRetryAttempts += Math.max(0, outreachAttempts - 1)
+          } else {
+            outreachStatus = 'undelivered'
+            outreachDedupeKey = rowsForReq[rowsForReq.length - 1]?.dedupe_key ?? null
+            undeliveredNotifications += 1
+            deduplicatedRetryAttempts += rowsForReq.reduce(
+              (sum, r) => sum + Math.max(0, r.attempts - 1),
+              0,
+            )
+          }
+        } else if (issueWritebackMode === 'off' || firstRoot.external_issue === null) {
+          outreachStatus = 'local_only'
+          localOnlyPrompts += 1
+        } else {
+          outreachStatus = 'reachability_unknown'
+          reachabilityUnknown += 1
+        }
+      }
+
+      episodeAudits.push({
+        intervention_id: item.intervention_id,
+        episode_kind: item.episode_kind,
+        request_id: item.request_id,
+        decision_key: item.decision_key,
+        revisions,
+        first_visible_at: item.first_visible_at,
+        answered_at: item.answered_at,
+        wait_ms: item.wait_ms,
+        completed_action: item.completed_action,
+        dedup_basis: item.dedup_basis,
+        outreach_status: outreachStatus,
+        outreach_dedupe_key: outreachDedupeKey,
+        outreach_delivery_attempts: outreachAttempts,
+      })
+    }
+
+    const outreachSummary: OriginalIssueOutreachSummary = {
+      effective_outreaches: deliveredNotifications + localOnlyPrompts,
+      delivered_notifications: deliveredNotifications,
+      undelivered_notifications: undeliveredNotifications,
+      local_only_prompts: localOnlyPrompts,
+      reachability_unknown: reachabilityUnknown,
+      deduplicated_retry_attempts: deduplicatedRetryAttempts,
     }
 
     const interventionsTotal = seenInterventions.size + workflowManualOps
@@ -1729,6 +1929,8 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
         repeated_decision_asks: repeatedDecisionAsks,
         workflow_manual_ops: workflowManualOps,
         wait_ms: waitMs,
+        outreach: outreachSummary,
+        episode_audits: episodeAudits,
       },
       cost: {
         known_cost_usd: Number(knownCostUsd.toFixed(6)),
@@ -2112,6 +2314,32 @@ export function summarizeOriginalIssueDelivery(
           0,
         ),
         wait_duration_ms: summarizeLatencies(allWaits),
+        outreach: {
+          effective_outreaches: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.effective_outreaches ?? 0),
+            0,
+          ),
+          delivered_notifications: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.delivered_notifications ?? 0),
+            0,
+          ),
+          undelivered_notifications: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.undelivered_notifications ?? 0),
+            0,
+          ),
+          local_only_prompts: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.local_only_prompts ?? 0),
+            0,
+          ),
+          reachability_unknown: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.reachability_unknown ?? 0),
+            0,
+          ),
+          deduplicated_retry_attempts: due.reduce(
+            (sum, item) => sum + (item.interventions.outreach?.deduplicated_retry_attempts ?? 0),
+            0,
+          ),
+        },
       },
       unknown_evidence_issues: due.filter((item) => item.evidence_status === 'UNKNOWN').length,
       reopen_or_rollback_count: due.reduce((sum, item) => sum + item.reopen_or_rollback_count, 0),
@@ -2292,7 +2520,11 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
       m.cost.total_cost_usd === null
         ? `未知(已观测 $${m.cost.known_cost_usd.toFixed(4)}, 缺用量=${m.cost.unknown_usage_issues})`
         : `$${m.cost.total_cost_usd.toFixed(4)}`
-    return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}] ｜ 成本=${costStr}`
+    const outreachSuffix =
+      m.interventions.outreach === undefined
+        ? ''
+        : ` ｜ 触达[已送达=${m.interventions.outreach.delivered_notifications} 未交付=${m.interventions.outreach.undelivered_notifications} 本地=${m.interventions.outreach.local_only_prompts} 未知=${m.interventions.outreach.reachability_unknown} 重投去重=${m.interventions.outreach.deduplicated_retry_attempts}]`
+    return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}]${outreachSuffix} ｜ 成本=${costStr}`
   }
   const cert = report.production_scale_certification
   return [

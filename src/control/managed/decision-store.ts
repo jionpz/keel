@@ -718,21 +718,33 @@ export async function recheckAndReopenInvalidatedStageDecisionsInTx(
        WHERE id=$1`,
       [input.taskId, next.id, next.revision, input.now],
     )
-    await ticketEvent(c, input.taskId, 'ManagedTicketDecisionAuthorityInvalidated', {
-      stage: input.stage,
-      requestId: current.id,
-      priorRevision: current.revision,
-      newRevision: next.revision,
-      resolutionId: row.resolution_id,
-    })
-    await ticketEvent(c, input.taskId, 'ManagedTicketDecisionRequested', {
-      stage: input.stage,
-      requestId: next.id,
-      requestRevision: next.revision,
-      code: 'DECISION_AUTHORITY_INVALIDATED',
-      question: next.question,
-      options: next.options.map((o) => o.text),
-    })
+    await ticketEvent(
+      c,
+      input.taskId,
+      'ManagedTicketDecisionAuthorityInvalidated',
+      {
+        stage: input.stage,
+        requestId: current.id,
+        priorRevision: current.revision,
+        newRevision: next.revision,
+        resolutionId: row.resolution_id,
+      },
+      input.now,
+    )
+    await ticketEvent(
+      c,
+      input.taskId,
+      'ManagedTicketDecisionRequested',
+      {
+        stage: input.stage,
+        requestId: next.id,
+        requestRevision: next.revision,
+        code: 'DECISION_AUTHORITY_INVALIDATED',
+        question: next.question,
+        options: next.options.map((o) => o.text),
+      },
+      input.now,
+    )
     return { invalidated: true, requestId: next.id, revision: next.revision }
   }
   return { invalidated: false }
@@ -1353,18 +1365,24 @@ export async function answerManagedTicketDecision(
         ],
       )
       const optionControlEffect = (option as DecisionOptionLike).control_effect
-      await ticketEvent(c, request.managed_ticket_task_id, 'ManagedTicketDecisionAnswered', {
-        requestId,
-        revision: target.revision,
-        optionId,
-        optionText: option.text,
-        ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
-        approvedContinue: shouldContinue,
-        disposition: resolution.disposition,
-        taskStatus,
-        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-        ...boundary,
-      })
+      await ticketEvent(
+        c,
+        request.managed_ticket_task_id,
+        'ManagedTicketDecisionAnswered',
+        {
+          requestId,
+          revision: target.revision,
+          optionId,
+          optionText: option.text,
+          ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
+          approvedContinue: shouldContinue,
+          disposition: resolution.disposition,
+          taskStatus,
+          ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+          ...boundary,
+        },
+        now,
+      )
       return ok({
         requestId,
         optionId,
@@ -1512,23 +1530,29 @@ export async function overrideManagedTicketDecision(
       ],
     )
     const optionControlEffect = (option as DecisionOptionLike).control_effect
-    await ticketEvent(c, request.managed_ticket_task_id, 'ManagedTicketDecisionOverridden', {
-      requestId,
-      priorRevision: revision,
-      newRevision: target.revision,
-      optionId,
-      optionText: option.text,
-      ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
-      approvedContinue: shouldContinue,
-      reason: reason.trim(),
-      disposition: resolution.disposition,
-      taskStatus,
-      resolutionId: resolution.id,
-      contextDigest: resolution.context_digest,
-      controlGeneration: nextGeneration,
-      ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-      ...boundary,
-    })
+    await ticketEvent(
+      c,
+      request.managed_ticket_task_id,
+      'ManagedTicketDecisionOverridden',
+      {
+        requestId,
+        priorRevision: revision,
+        newRevision: target.revision,
+        optionId,
+        optionText: option.text,
+        ...(optionControlEffect === undefined ? {} : { controlEffect: optionControlEffect }),
+        approvedContinue: shouldContinue,
+        reason: reason.trim(),
+        disposition: resolution.disposition,
+        taskStatus,
+        resolutionId: resolution.id,
+        contextDigest: resolution.context_digest,
+        controlGeneration: nextGeneration,
+        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+        ...boundary,
+      },
+      now,
+    )
     return ok({
       requestId,
       optionId,
@@ -1846,20 +1870,26 @@ export async function tryFulfillDecisionDeterministicallyInTx(
       }),
     ],
   )
-  await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
-    requestId: request.id,
-    requestRevision: request.revision,
-    resolution,
-    taskStatus,
-    deterministicFulfillment: true,
-    modelUsed: input.modelUsed ?? false,
-    modelNecessary: false,
-    ...(input.usage === undefined ? {} : { usage: input.usage }),
-    ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
-    ...(input.rejectedProposal === undefined
-      ? {}
-      : { proposal: input.rejectedProposal, deterministicOverride: true }),
-  })
+  await ticketEvent(
+    c,
+    task.id,
+    'ManagedTicketDecisionDelegated',
+    {
+      requestId: request.id,
+      requestRevision: request.revision,
+      resolution,
+      taskStatus,
+      deterministicFulfillment: true,
+      modelUsed: input.modelUsed ?? false,
+      modelNecessary: false,
+      ...(input.usage === undefined ? {} : { usage: input.usage }),
+      ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+      ...(input.rejectedProposal === undefined
+        ? {}
+        : { proposal: input.rejectedProposal, deterministicOverride: true }),
+    },
+    input.now,
+  )
   return ok({ request, resolution, taskStatus, expandedScopePaths })
 }
 

@@ -1,16 +1,40 @@
 import type { StructuredOwnerDecisionCard } from '../../src/control/managed/owner-decision-card.js'
 import type { WorkspaceDetailModel } from './utils/detailViewModel.js'
 
+export type OwnerDecisionCardMember = {
+  readonly task_id: string
+  readonly ticket_id: string
+  readonly ticket_title: string
+  readonly task_status: string
+  readonly request_id: string
+  readonly request_revision: number
+  readonly decision_key: string
+  readonly created_at: string
+  readonly question: string
+  readonly pr_number: number | null
+  readonly pr_url: string | null
+  readonly head_sha: string | null
+  readonly recommended_option_id?: string | null
+  readonly recommended_option_text?: string | null
+  readonly recommendation_source?: 'tianwen_proposal' | 'request_suggested' | null
+  readonly recommendation_rationale?: string | null
+  readonly why_ai_cannot_proceed?: string
+}
+
 export type OwnerDecisionCard = Pick<
   StructuredOwnerDecisionCard,
-  | 'dedup_key'
-  | 'repo_id'
-  | 'action_category'
-  | 'root_cause'
-  | 'fact'
-  | 'affected_tasks'
-  | 'created_at'
->
+  'dedup_key' | 'repo_id' | 'action_category' | 'root_cause' | 'fact' | 'created_at'
+> & {
+  readonly affected_tasks: readonly OwnerDecisionCardMember[]
+  readonly primary_request_id?: StructuredOwnerDecisionCard['primary_request_id']
+  readonly primary_revision?: StructuredOwnerDecisionCard['primary_revision']
+  readonly decision_key?: StructuredOwnerDecisionCard['decision_key']
+  readonly impact?: StructuredOwnerDecisionCard['impact']
+  readonly options?: StructuredOwnerDecisionCard['options']
+  readonly recommendation?: StructuredOwnerDecisionCard['recommendation']
+  readonly why_ai_cannot_proceed?: StructuredOwnerDecisionCard['why_ai_cannot_proceed']
+  readonly suppressed_duplicate_count?: StructuredOwnerDecisionCard['suppressed_duplicate_count']
+}
 
 export type ViewMode = 'workspace' | 'triage' | 'overview' | 'workflow'
 
@@ -247,6 +271,7 @@ export interface DecisionRequestRecord {
   readonly missing_information?: readonly unknown[]
   readonly impact?: Record<string, unknown>
   readonly action_category: string
+  readonly input_digest?: string | null
   readonly status: 'OPEN' | 'PROCESSING' | 'WAITING_HUMAN' | 'RESOLVED' | 'CANCELLED' | 'SUPERSEDED'
   readonly expires_at?: string | null
   readonly created_at: string
@@ -257,6 +282,7 @@ export interface TianwenProposalRecord {
   readonly id: string
   readonly request_id: string
   readonly request_revision: number
+  readonly input_digest?: string | null
   readonly payload: Record<string, unknown>
   readonly created_at: string
 }

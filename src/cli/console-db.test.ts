@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManagedTicketTask } from '../contracts/managed.js'
+import { answerManagedTicketDecision } from '../control/managed/decision-store.js'
 import { downgradeTaskOnRedlineInTx } from '../control/managed/merge-controller.js'
 import {
   queryOwnerAttentionProjection,
@@ -549,5 +550,286 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       (card) => card.dedup_key === legacy?.dedup_key,
     )
     expect(remaining?.affected_tasks).toEqual([expect.objectContaining(second)])
+  })
+
+  it('#554 CLI JSON、文本与控制台 API 对账：无建议、分歧交换及回答成员后其余项即时更新', async () => {
+    const repo = repoId
+    const digest = sha256Text('pkg-554')
+    const now1 = '2026-12-12T01:00:00.000Z'
+    const now2 = '2026-12-12T02:00:00.000Z'
+    const nowAnswer = '2026-12-12T03:00:00.000Z'
+
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO managed_package(digest,body) VALUES($1,'{}'::jsonb) ON CONFLICT DO NOTHING`,
+        [digest],
+      ),
+    )
+
+    async function seedWaitingBizTask(opts: {
+      readonly ticketId: string
+      readonly reqId: string
+      readonly createdAt: string
+      readonly decisionKey: string
+      readonly question: string
+      readonly options: readonly { readonly id: string; readonly text: string }[]
+      readonly proposal?: {
+        readonly optionId: string
+        readonly rationale: string
+        readonly recommendation?: 'answer' | 'approve' | 'reject' | 'defer'
+        readonly proposalDigest?: string
+      }
+    }) {
+      const taskId = randomUUID()
+      const inputDigest = sha256Text(`digest-${opts.reqId}`)
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+             id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,
+             current_stage,status,created_at,updated_at
+           ) VALUES($1,$2,$3,$4,$4,$5,$6,'execute','READY',$7,$7)`,
+          [taskId, repo, digest, opts.ticketId, 'b'.repeat(40), `/tmp/${taskId}`, opts.createdAt],
+        )
+        await c.query(
+          `INSERT INTO managed_decision_request(
+             id,revision,idempotency_key,project_id,repo_id,managed_ticket_task_id,
+             decision_key,kind,question,options,constraints,missing_information,impact,
+             action_category,input_digest,status,created_at,updated_at
+           ) VALUES($1,1,$2,$3,$3,$4,$5,'preference',$6,$7::jsonb,'[]'::jsonb,'[]'::jsonb,
+             '{"environment":"local","reversibility":"reversible","affected_resources":["src/export.ts"]}'::jsonb,
+             'ticket_stage',$8,'WAITING_HUMAN',$9,$9)`,
+          [
+            opts.reqId,
+            `idem-${opts.reqId}`,
+            repo,
+            taskId,
+            opts.decisionKey,
+            opts.question,
+            JSON.stringify(opts.options),
+            inputDigest,
+            opts.createdAt,
+          ],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1
+           WHERE id=$1`,
+          [taskId, opts.reqId],
+        )
+        if (opts.proposal !== undefined) {
+          const propDigest = opts.proposal.proposalDigest ?? inputDigest
+          await c.query(
+            `INSERT INTO managed_tianwen_proposal(id,request_id,request_revision,input_digest,payload,created_at)
+             VALUES($1,$2,1,$3,$4::jsonb,$5)`,
+            [
+              randomUUID(),
+              opts.reqId,
+              propDigest,
+              JSON.stringify({
+                schema_version: '1.0',
+                request_id: opts.reqId,
+                request_revision: 1,
+                input_digest: propDigest,
+                recommendation: opts.proposal.recommendation ?? 'answer',
+                answer_option_id: opts.proposal.optionId,
+                rationale: opts.proposal.rationale,
+                claimed_evidence_grade: 'E1',
+                basis_refs: [],
+                observed_fact_refs: [],
+                assumptions: [],
+                alternatives: [],
+                unresolved_conflicts: [],
+                missing_authority: [],
+              }),
+              opts.createdAt,
+            ],
+          )
+        }
+      })
+      return { taskId, reqId: opts.reqId }
+    }
+
+    const opts = [
+      { id: 'option-1', text: 'CSV' },
+      { id: 'option-2', text: 'JSONL' },
+    ] as const
+    // 1) 无建议卡
+    const noRec = await seedWaitingBizTask({
+      ticketId: 'T-554-NONE',
+      reqId: randomUUID(),
+      createdAt: now1,
+      decisionKey: 'export.none',
+      question: '独立无建议选项？',
+      options: opts,
+    })
+    // 2) 分歧组卡（成员 1 建议 CSV，成员 2 建议 JSONL）
+    const divA = await seedWaitingBizTask({
+      ticketId: 'T-554-CSV',
+      reqId: randomUUID(),
+      createdAt: now1,
+      decisionKey: 'export.format',
+      question: '导出格式？',
+      options: opts,
+      proposal: { optionId: 'option-1', rationale: 'CSV 兼容性优先' },
+    })
+    const divB = await seedWaitingBizTask({
+      ticketId: 'T-554-JSONL',
+      reqId: randomUUID(),
+      createdAt: now2,
+      decisionKey: 'export.format',
+      question: '导出格式？',
+      options: opts,
+      proposal: { optionId: 'option-2', rationale: 'JSONL 流式追加优先' },
+    })
+    // 3) 独立红线审批卡（不同 head_sha）
+    const redTaskId = randomUUID()
+    const redHead = sha256Text('red-554').slice(0, 40)
+    const redTask = await asOwner(
+      async (c) =>
+        (
+          await c.query<ManagedTicketTask>(
+            `INSERT INTO managed_ticket_task(id,repo_id,package_digest,ticket_id,ticket_title,
+              baseline_commit,worktree_path,current_stage,status)
+             VALUES($1,$2,$3,'T-554-RED','T-554-RED',$4,$5,'land','PR_READY') RETURNING *`,
+            [redTaskId, repo, digest, 'b'.repeat(40), `/tmp/${redTaskId}`],
+          )
+        ).rows[0],
+    )
+    if (!redTask) throw new Error('redTask seed 失败')
+    const redReq = await asRole('keel_control', (c) =>
+      downgradeTaskOnRedlineInTx(
+        c,
+        redTask,
+        {
+          prNumber: 91,
+          prUrl: 'https://example.test/pull/91',
+          headSha: redHead,
+          headBranch: `ai/${redTaskId}`,
+          baseBranch: 'main',
+          remoteUrl: 'file:///tmp/console-db',
+          reasons: ['命中受保护路径'],
+          matchedFiles: ['.github/workflows/ci.yml'],
+          fileCount: 1,
+        },
+        now1,
+      ),
+    )
+    expect(redReq.ok).toBe(true)
+
+    // 4) defer / input_digest 不匹配的陈旧提案：即使存在 answer_option_id 也不得冒充推荐
+    const deferredReq = await seedWaitingBizTask({
+      ticketId: 'T-554-DEFER',
+      reqId: randomUUID(),
+      createdAt: now1,
+      decisionKey: 'export.defer',
+      question: '高风险切换是否继续？',
+      options: opts,
+      proposal: {
+        optionId: 'option-1',
+        recommendation: 'defer',
+        rationale: '信息不足，请本人确认',
+      },
+    })
+    const staleDigestReq = await seedWaitingBizTask({
+      ticketId: 'T-554-STALE',
+      reqId: randomUUID(),
+      createdAt: now1,
+      decisionKey: 'export.stale',
+      question: '按新版上下文选择方案？',
+      options: opts,
+      proposal: {
+        optionId: 'option-1',
+        recommendation: 'answer',
+        rationale: '旧摘要提案',
+        proposalDigest: '0'.repeat(64),
+      },
+    })
+
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await statusMain(['--json'], { detectOriginUrl: () => null })
+      const cli = JSON.parse(String(output.mock.calls[0]?.[0])) as {
+        owner_attention: { needs_owner: StructuredOwnerDecisionCard[] }
+      }
+      output.mockClear()
+      await statusMain([], { detectOriginUrl: () => null })
+      const cliText = output.mock.calls.map(([line]) => String(line)).join('\n')
+      expect(cliText).toContain('recommendation=divergent')
+      expect(cliText).toContain('opinion=option-1')
+      expect(cliText).toContain('CSV 兼容性优先')
+      expect(cliText).toContain('recommendation=none')
+      expect(cliText).toContain('rec=option-1(tianwen_proposal)')
+      expect(cliText).toContain('rec=none')
+
+      await withConsole(async (api) => {
+        const res = await api('/api/workflows?limit=20')
+        expect(res.status).toBe(200)
+        const web = (await res.json()) as {
+          owner_decision_cards: StructuredOwnerDecisionCard[]
+        }
+        expect(web.owner_decision_cards).toEqual(cli.owner_attention.needs_owner)
+
+        // /api/tickets/:id 真实 PostgreSQL 投影：defer 与 input_digest 不匹配的请求 suggestedOptionId 必须为 null
+        const [deferRes, staleRes, divARes] = await Promise.all([
+          api(`/api/tickets/${deferredReq.taskId}`),
+          api(`/api/tickets/${staleDigestReq.taskId}`),
+          api(`/api/tickets/${divA.taskId}`),
+        ])
+        expect(deferRes.status).toBe(200)
+        expect(staleRes.status).toBe(200)
+        expect(divARes.status).toBe(200)
+        const deferDetail = (await deferRes.json()) as {
+          view_model: { inspector: { gate: { suggestedOptionId: string | null } | null } }
+        }
+        const staleDetail = (await staleRes.json()) as {
+          view_model: { inspector: { gate: { suggestedOptionId: string | null } | null } }
+        }
+        const divADetail = (await divARes.json()) as {
+          view_model: { inspector: { gate: { suggestedOptionId: string | null } | null } }
+        }
+        expect(deferDetail.view_model.inspector.gate?.suggestedOptionId).toBeNull()
+        expect(staleDetail.view_model.inspector.gate?.suggestedOptionId).toBeNull()
+        expect(divADetail.view_model.inspector.gate?.suggestedOptionId).toBe('option-1')
+
+        // 答复其中一个分歧成员后，CLI JSON、文本与 /api/workflows 其余成员即时更新为 consensus
+        const ans = await answerManagedTicketDecision(divA.reqId, 1, 'option-1', nowAnswer)
+        expect(ans.ok).toBe(true)
+        const afterRes = await api('/api/workflows?limit=20')
+        expect(afterRes.status).toBe(200)
+        const afterWeb = (await afterRes.json()) as {
+          owner_decision_cards: StructuredOwnerDecisionCard[]
+        }
+        const updatedCard = afterWeb.owner_decision_cards.find(
+          (c) => c.decision_key === 'export.format',
+        )
+        expect(updatedCard?.affected_tasks).toHaveLength(1)
+        expect(updatedCard?.affected_tasks[0]?.task_id).toBe(divB.taskId)
+        expect(updatedCard?.recommendation.status).toBe('consensus')
+        expect(updatedCard?.recommendation.option_id).toBe('option-2')
+
+        output.mockClear()
+        await statusMain(['--json'], { detectOriginUrl: () => null })
+        const afterCli = JSON.parse(String(output.mock.calls[0]?.[0])) as {
+          owner_attention: { needs_owner: StructuredOwnerDecisionCard[] }
+        }
+        expect(afterWeb.owner_decision_cards).toEqual(afterCli.owner_attention.needs_owner)
+      })
+    } finally {
+      output.mockRestore()
+    }
+
+    const deferCard = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+      (c) => c.primary_request_id === deferredReq.reqId,
+    )
+    const staleCard = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+      (c) => c.primary_request_id === staleDigestReq.reqId,
+    )
+    expect(deferCard?.recommendation.option_id).toBeNull()
+    expect(staleCard?.recommendation.option_id).toBeNull()
+    const noneCard = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+      (c) => c.primary_request_id === noRec.reqId,
+    )
+    expect(noneCard?.recommendation.status).toBe('none')
+    expect(noneCard?.recommendation.option_id).toBeNull()
   })
 })
