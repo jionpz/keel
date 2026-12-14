@@ -10,8 +10,17 @@
  */
 
 import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -22,15 +31,49 @@ import { isInternalSupervisoryMenuOptions } from '../control/managed/supervisor-
 import { authEnvFor, gitAuthSecrets, redactSecrets } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
+import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import type {
   AcceptanceScenarioExecutionContext,
   ScenarioExecutionOutcome,
 } from './campaign-runner.js'
-import type { CampaignScenarioSpec, CohortSampleExecutionOutcome } from './campaign-types.js'
+import type {
+  CampaignScenarioExecutionMode,
+  CampaignScenarioSpec,
+  CohortSampleExecutionOutcome,
+} from './campaign-types.js'
 
 const execFileAsync = promisify(execFile)
 
-interface RunScenarioLedger {
+export interface LedgerCandidateIdentity {
+  readonly runtime_digest: string | null
+  readonly release_tag: string | null
+  readonly source_commit: string | null
+  readonly manifest_sha256: string | null
+  readonly route_package_digest: string
+  readonly cohort_digest: string
+  readonly scenario_contract_digest: string
+  readonly acceptance_repo: string
+  readonly target_branch: string
+  readonly execution_mode: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
+  readonly required_checks: readonly string[]
+}
+
+export interface LedgerWriteAccounting {
+  readonly issues_created: number
+  readonly new_writes_last_run: number
+  readonly historical_duplicate_actions: number
+}
+
+export interface LedgerRejectionRecord {
+  readonly rejected_at: string
+  readonly reason: string
+  readonly mismatched_fields: readonly string[]
+  readonly attempted_identity: LedgerCandidateIdentity
+}
+
+export interface RunScenarioLedger {
+  readonly schema_version?: '2.0'
+  readonly identity?: LedgerCandidateIdentity
   readonly runId: string
   readonly scenarioId: string
   readonly acceptanceRepo: string
@@ -42,21 +85,164 @@ interface RunScenarioLedger {
   readonly headBranch?: string
   readonly headSha?: string
   readonly mergeSha?: string
+  readonly runtimeStateDir?: string
   readonly completed?: boolean
   readonly completedOutcome?: ScenarioExecutionOutcome
+  readonly write_accounting?: LedgerWriteAccounting
+  readonly rejection_history?: readonly LedgerRejectionRecord[]
 }
 
-function readLedger(path: string): RunScenarioLedger | null {
-  if (!existsSync(path)) return null
+export type LedgerReadResult =
+  | { readonly status: 'absent' }
+  | { readonly status: 'corrupted'; readonly error: string }
+  | { readonly status: 'ok'; readonly ledger: RunScenarioLedger }
+
+export function readLedgerStrict(path: string): LedgerReadResult {
+  if (!existsSync(path)) return { status: 'absent' }
   try {
-    return JSON.parse(readFileSync(path, 'utf8')) as RunScenarioLedger
+    const raw = readFileSync(path, 'utf8')
+    const parsed = JSON.parse(raw) as RunScenarioLedger
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      typeof parsed.runId !== 'string' ||
+      typeof parsed.scenarioId !== 'string'
+    ) {
+      return { status: 'corrupted', error: '账本缺少必要字段 (runId / scenarioId)' }
+    }
+    return { status: 'ok', ledger: parsed }
+  } catch (error) {
+    return {
+      status: 'corrupted',
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+export function writeLedger(path: string, ledger: RunScenarioLedger): void {
+  const tmpPath = `${path}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8')
+  renameSync(tmpPath, path)
+}
+
+export function acquireLedgerLock(ledgerPath: string): (() => void) | null {
+  const lockPath = `${ledgerPath}.lock`
+  try {
+    const fd = openSync(lockPath, 'wx')
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, acquired_at: new Date().toISOString() }))
+    closeSync(fd)
+    return () => {
+      rmSync(lockPath, { force: true })
+    }
   } catch {
     return null
   }
 }
 
-function writeLedger(path: string, ledger: RunScenarioLedger): void {
-  writeFileSync(path, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8')
+export function resolveInstalledManifestBinding(installDir: string): {
+  readonly manifestSha256: string | null
+  readonly runtimeDigest: string | null
+  readonly releaseTag: string | null
+  readonly sourceCommit: string | null
+} {
+  const manifestPath = join(resolve(installDir), 'RELEASE_MANIFEST.json')
+  if (!existsSync(manifestPath)) {
+    return { manifestSha256: null, runtimeDigest: null, releaseTag: null, sourceCommit: null }
+  }
+  try {
+    const buf = readFileSync(manifestPath)
+    const manifestSha256 = `sha256:${createHash('sha256').update(buf).digest('hex')}`
+    const parsed = JSON.parse(buf.toString('utf8')) as {
+      runtime_digest?: unknown
+      tag?: unknown
+      source_commit?: unknown
+    }
+    return {
+      manifestSha256,
+      runtimeDigest: typeof parsed.runtime_digest === 'string' ? parsed.runtime_digest : null,
+      releaseTag: typeof parsed.tag === 'string' ? parsed.tag : null,
+      sourceCommit: typeof parsed.source_commit === 'string' ? parsed.source_commit : null,
+    }
+  } catch {
+    return { manifestSha256: null, runtimeDigest: null, releaseTag: null, sourceCommit: null }
+  }
+}
+
+export function buildLedgerCandidateIdentity(
+  spec: CampaignScenarioSpec,
+  context: AcceptanceScenarioExecutionContext,
+  routePackageDigest: string,
+): LedgerCandidateIdentity {
+  const manifestInfo = resolveInstalledManifestBinding(context.installDir)
+  const expectedExecutionMode =
+    context.expectedExecutionMode ??
+    (DETERMINISTIC_SCENARIO_IDS.has(spec.id)
+      ? 'deterministic_pg_git_replay'
+      : 'live_github_harness')
+  const cohortDigest =
+    context.cohortDigest ??
+    `sha256:${sha256CanonicalJson({ cohort_id: 'default-fallback', scenario_id: spec.id })}`
+  const scenarioContractDigest =
+    context.scenarioContractDigest ??
+    `sha256:${sha256CanonicalJson({ spec, cohort_digest: cohortDigest, expectedExecutionMode })}`
+  return {
+    runtime_digest: context.runtimeDigest ?? manifestInfo.runtimeDigest,
+    release_tag: context.releaseTag ?? manifestInfo.releaseTag,
+    source_commit: context.sourceCommit ?? manifestInfo.sourceCommit,
+    manifest_sha256: context.manifestSha256 ?? manifestInfo.manifestSha256,
+    route_package_digest: routePackageDigest,
+    cohort_digest: cohortDigest,
+    scenario_contract_digest: scenarioContractDigest,
+    acceptance_repo: context.acceptanceRepo,
+    target_branch: context.targetBranch,
+    execution_mode: expectedExecutionMode,
+    required_checks: [...context.requiredChecks].sort(),
+  }
+}
+
+export function diffLedgerCandidateIdentity(
+  existing: LedgerCandidateIdentity,
+  current: LedgerCandidateIdentity,
+): readonly string[] {
+  const mismatches: string[] = []
+  if (existing.runtime_digest !== current.runtime_digest) {
+    mismatches.push(
+      `runtime_digest (${existing.runtime_digest ?? 'null'} !== ${current.runtime_digest ?? 'null'})`,
+    )
+  }
+  if (existing.manifest_sha256 !== current.manifest_sha256) {
+    mismatches.push(
+      `manifest_sha256 (${existing.manifest_sha256 ?? 'null'} !== ${current.manifest_sha256 ?? 'null'})`,
+    )
+  }
+  if (existing.route_package_digest !== current.route_package_digest) {
+    mismatches.push(
+      `route_package_digest (${existing.route_package_digest} !== ${current.route_package_digest})`,
+    )
+  }
+  if (existing.cohort_digest !== current.cohort_digest) {
+    mismatches.push(`cohort_digest (${existing.cohort_digest} !== ${current.cohort_digest})`)
+  }
+  if (existing.scenario_contract_digest !== current.scenario_contract_digest) {
+    mismatches.push(
+      `scenario_contract_digest (${existing.scenario_contract_digest} !== ${current.scenario_contract_digest})`,
+    )
+  }
+  if (existing.acceptance_repo !== current.acceptance_repo) {
+    mismatches.push(`acceptance_repo (${existing.acceptance_repo} !== ${current.acceptance_repo})`)
+  }
+  if (existing.target_branch !== current.target_branch) {
+    mismatches.push(`target_branch (${existing.target_branch} !== ${current.target_branch})`)
+  }
+  if (existing.execution_mode !== current.execution_mode) {
+    mismatches.push(`execution_mode (${existing.execution_mode} !== ${current.execution_mode})`)
+  }
+  if (existing.required_checks.join(',') !== current.required_checks.join(',')) {
+    mismatches.push(
+      `required_checks (${existing.required_checks.join(',')} !== ${current.required_checks.join(',')})`,
+    )
+  }
+  return mismatches
 }
 
 function resolveToken(env: NodeJS.ProcessEnv): string | undefined {
@@ -325,7 +511,9 @@ async function tryRunCliCommandExpectFailure(
 function resolveRoutePackage(
   context: AcceptanceScenarioExecutionContext,
   workRoot: string,
-): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string } {
+):
+  | { readonly ok: true; readonly path: string; readonly digest: string }
+  | { readonly ok: false; readonly reason: string } {
   const explicit = context.routePackagePath?.trim()
   if (explicit && existsSync(explicit)) {
     const parsed = JSON.parse(readFileSync(explicit, 'utf8')) as {
@@ -341,7 +529,11 @@ function resolveRoutePackage(
         reason: `隔离验收要求 completion_target=merged 的 route 包（当前为 ${validated.value.package.completion_target}）`,
       }
     }
-    return { ok: true, path: resolve(explicit) }
+    return {
+      ok: true,
+      path: resolve(explicit),
+      digest: validated.value.package.content_digest,
+    }
   }
   const dest = join(workRoot, 'route-package-merged.json')
   const jstackBin = context.env.KEEL_JSTACK_BIN?.trim() || 'jstack'
@@ -379,7 +571,7 @@ function resolveRoutePackage(
       return { ok: false, reason: `导出 route 包校验失败: ${validated.error.detail}` }
     }
     writeFileSync(dest, out, 'utf8')
-    return { ok: true, path: dest }
+    return { ok: true, path: dest, digest: validated.value.package.content_digest }
   } catch {
     return {
       ok: false,
@@ -541,6 +733,7 @@ async function runLiveGitHubScenario(input: {
   readonly workRoot: string
   readonly ledgerPath: string
   readonly existingLedger: RunScenarioLedger | null
+  readonly candidateIdentity: LedgerCandidateIdentity
   readonly routePkgPath: string
   readonly token: string
   readonly secrets: readonly string[]
@@ -554,6 +747,7 @@ async function runLiveGitHubScenario(input: {
     workRoot,
     ledgerPath,
     existingLedger,
+    candidateIdentity,
     routePkgPath,
     token,
     secrets,
@@ -792,13 +986,30 @@ async function runLiveGitHubScenario(input: {
       createdIssueUrl = parsed.ok
         ? `https://${parsed.value.host}/${parsed.value.owner}/${parsed.value.repo}/issues/${created.value.number}`
         : `issue#${created.value.number}`
+      const runtimeStateDir =
+        existingLedger?.runtimeStateDir ??
+        (context.stateDir
+          ? join(resolve(context.stateDir), `${context.runId}-${spec.id}-runtime`)
+          : undefined)
       writeLedger(ledgerPath, {
+        schema_version: '2.0',
+        identity: candidateIdentity,
         runId: context.runId,
         scenarioId: spec.id,
         acceptanceRepo: context.acceptanceRepo,
         label,
         issueNumber: createdIssueNumber,
         issueUrl: createdIssueUrl,
+        ...(runtimeStateDir === undefined ? {} : { runtimeStateDir }),
+        write_accounting: {
+          issues_created: (existingLedger?.write_accounting?.issues_created ?? 0) + 1,
+          new_writes_last_run: 1,
+          historical_duplicate_actions:
+            existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
+        },
+        ...(existingLedger?.rejection_history === undefined
+          ? {}
+          : { rejection_history: existingLedger.rejection_history }),
       })
     }
 
@@ -1101,6 +1312,11 @@ async function runLiveGitHubScenario(input: {
               dead_end_waits: 0,
               evidence_refs: evidenceRefs,
             }
+            const historicalDuplicates = Math.max(
+              existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
+              duplicateActions,
+            )
+            const newRunWrites = existingLedger?.issueNumber !== undefined ? 0 : 1
             const outcome: ScenarioExecutionOutcome = {
               status: 'PASSED',
               execution_mode: 'live_github_harness',
@@ -1110,7 +1326,9 @@ async function runLiveGitHubScenario(input: {
                   : 'base-07 为真实 GitHub + Claude 拍板续跑实机路径；base-08 为同版本确定性 PG/Git 撤权负例',
               duration_ms: Date.now() - startedAt,
               recovery_latency_ms: recoveryLatencyMs,
-              duplicate_actions: duplicateActions,
+              duplicate_actions: historicalDuplicates,
+              new_run_writes: newRunWrites,
+              historical_duplicate_actions: historicalDuplicates,
               evidence_refs: [...evidenceRefs, ...(base08Outcome?.evidence_refs ?? [])],
               failure_reason: null,
               cohort_sample_outcomes:
@@ -1124,6 +1342,8 @@ async function runLiveGitHubScenario(input: {
             }
 
             writeLedger(ledgerPath, {
+              schema_version: '2.0',
+              identity: candidateIdentity,
               runId: context.runId,
               scenarioId: spec.id,
               acceptanceRepo: context.acceptanceRepo,
@@ -1135,8 +1355,19 @@ async function runLiveGitHubScenario(input: {
               ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
               ...(prState.value.headSha ? { headSha: prState.value.headSha } : {}),
               mergeSha,
+              ...(existingLedger?.runtimeStateDir === undefined
+                ? {}
+                : { runtimeStateDir: existingLedger.runtimeStateDir }),
               completed: true,
               completedOutcome: outcome,
+              write_accounting: {
+                issues_created: existingLedger?.write_accounting?.issues_created ?? 1,
+                new_writes_last_run: newRunWrites,
+                historical_duplicate_actions: historicalDuplicates,
+              },
+              ...(existingLedger?.rejection_history === undefined
+                ? {}
+                : { rejection_history: existingLedger.rejection_history }),
             })
 
             await stopChildProcess(serveChild)
@@ -1260,10 +1491,92 @@ async function runLiveGitHubScenario(input: {
   }
 }
 
+export interface InstalledAcceptanceRemoteClient {
+  getIssue(
+    remoteUrl: string,
+    issueNumber: number,
+  ): Promise<
+    | { readonly ok: true; readonly value: { readonly state: 'open' | 'closed' } }
+    | { readonly ok: false; readonly error: { readonly detail: string } }
+  >
+  listLinkedPullRequests(
+    remoteUrl: string,
+    issueNumber: number,
+  ): Promise<
+    | {
+        readonly ok: true
+        readonly value: ReadonlyArray<{
+          readonly number: number
+          readonly url: string
+          readonly state: 'open' | 'closed'
+        }>
+      }
+    | { readonly ok: false; readonly error: { readonly detail: string } }
+  >
+  getPullRequest(input: {
+    readonly repoId: string
+    readonly remoteUrl: string
+    readonly number: number
+  }): Promise<
+    | {
+        readonly ok: true
+        readonly value: {
+          readonly number: number
+          readonly url: string
+          readonly state: 'open' | 'closed'
+          readonly merged: boolean
+          readonly mergeSha: string | null
+          readonly headSha: string | null
+        }
+      }
+    | { readonly ok: false; readonly error: { readonly detail: string } }
+  >
+}
+
+export interface InstalledScenarioExecutorDeps {
+  readonly createRemoteClient?: (token: string) => InstalledAcceptanceRemoteClient
+  readonly checkAuthorizationValid?: (
+    context: AcceptanceScenarioExecutionContext,
+  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
+  readonly verifyIncompleteCrashEvidence?: (
+    ledger: RunScenarioLedger,
+    context: AcceptanceScenarioExecutionContext,
+  ) => Promise<
+    | { readonly ok: true; readonly outcome: ScenarioExecutionOutcome }
+    | { readonly ok: false; readonly reason: string }
+  >
+  readonly runDeterministic?: (input: {
+    readonly scenarioId: string
+    readonly cliEntry: string
+    readonly detEntry: string
+    readonly context: AcceptanceScenarioExecutionContext
+    readonly workRoot: string
+    readonly token: string
+    readonly secrets: readonly string[]
+    readonly routePkgPath: string
+  }) => Promise<ScenarioExecutionOutcome>
+  readonly runLive?: (input: {
+    readonly spec: CampaignScenarioSpec
+    readonly context: AcceptanceScenarioExecutionContext
+    readonly cliEntry: string
+    readonly detEntry: string
+    readonly workRoot: string
+    readonly ledgerPath: string
+    readonly existingLedger: RunScenarioLedger | null
+    readonly candidateIdentity: LedgerCandidateIdentity
+    readonly routePkgPath: string
+    readonly token: string
+    readonly secrets: readonly string[]
+    readonly startedAt: number
+  }) => Promise<ScenarioExecutionOutcome>
+}
+
 /**
- * 构建使用正式安装目录 CLI 子进程的真实全矩阵场景执行器（#501 / #515）。
+ * 构建使用正式安装目录 CLI 子进程的真实全矩阵场景执行器（#501 / #515 / #564）。
  */
-export function createInstalledAcceptanceScenarioExecutor(): (
+export function createInstalledAcceptanceScenarioExecutor(
+  deps: InstalledScenarioExecutorDeps = {},
+): (
   spec: CampaignScenarioSpec,
   context: AcceptanceScenarioExecutionContext,
 ) => Promise<ScenarioExecutionOutcome> {
@@ -1276,6 +1589,8 @@ export function createInstalledAcceptanceScenarioExecutor(): (
         duration_ms: 0,
         recovery_latency_ms: null,
         duplicate_actions: 0,
+        new_run_writes: 0,
+        historical_duplicate_actions: 0,
         evidence_refs: [],
         failure_reason: '缺少 GitHub 写凭据',
       }
@@ -1295,6 +1610,8 @@ export function createInstalledAcceptanceScenarioExecutor(): (
         duration_ms: 0,
         recovery_latency_ms: null,
         duplicate_actions: 0,
+        new_run_writes: 0,
+        historical_duplicate_actions: 0,
         evidence_refs: [],
         failure_reason: `安装目录缺少可执行入口: ${cliEntry}`,
       }
@@ -1306,6 +1623,21 @@ export function createInstalledAcceptanceScenarioExecutor(): (
     const stateDir = context.stateDir ? resolve(context.stateDir) : workRoot
     mkdirSync(stateDir, { recursive: true })
     const ledgerPath = join(stateDir, `${context.runId}-${spec.id}.json`)
+    const releaseLock = acquireLedgerLock(ledgerPath)
+    if (releaseLock === null) {
+      await rm(workRoot, { recursive: true, force: true }).catch(() => undefined)
+      return {
+        status: 'FAILED',
+        execution_mode: context.expectedExecutionMode ?? 'not_executed',
+        duration_ms: Date.now() - startedAt,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        new_run_writes: 0,
+        historical_duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: `CONFLICT: 相同 runId (${context.runId}) 场景 ${spec.id} 正在并发执行，拒绝并发修改账本`,
+      }
+    }
 
     try {
       const routePkg = resolveRoutePackage(context, workRoot)
@@ -1316,101 +1648,342 @@ export function createInstalledAcceptanceScenarioExecutor(): (
           duration_ms: 0,
           recovery_latency_ms: null,
           duplicate_actions: 0,
+          new_run_writes: 0,
+          historical_duplicate_actions: 0,
           evidence_refs: [],
           failure_reason: routePkg.reason,
         }
       }
 
-      const existingLedger = readLedger(ledgerPath)
-      const provider = new GitHubProvider({ token })
-
-      // 幂等对账恢复：若同 runId 下该场景已成功结束并核实远端状态，绝不重复开单或重复合并
-      if (existingLedger?.completed === true && existingLedger.completedOutcome !== undefined) {
-        if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
-          return {
-            ...existingLedger.completedOutcome,
-            duration_ms: Date.now() - startedAt,
-            duplicate_actions: 0,
-          }
+      const candidateIdentity = buildLedgerCandidateIdentity(spec, context, routePkg.digest)
+      const ledgerRead = readLedgerStrict(ledgerPath)
+      if (ledgerRead.status === 'corrupted') {
+        return {
+          status: 'FAILED',
+          execution_mode: candidateIdentity.execution_mode,
+          duration_ms: Date.now() - startedAt,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          new_run_writes: 0,
+          historical_duplicate_actions: 0,
+          evidence_refs: [ledgerPath],
+          failure_reason: `账本损坏或写入中断 (${ledgerRead.error})，拒绝重复开单或盲目继承`,
         }
-        if (existingLedger.issueNumber !== undefined) {
-          const remoteIssue = await provider.getIssue(context.remoteUrl, existingLedger.issueNumber)
-          const prNum = existingLedger.prNumber
-          if (prNum !== undefined) {
-            const prState = await provider.getPullRequest({
-              repoId: existingLedger.runId,
-              remoteUrl: context.remoteUrl,
-              number: prNum,
-            })
-            if (
-              prState.ok &&
-              prState.value.merged &&
-              remoteIssue.ok &&
-              remoteIssue.value.state === 'closed'
-            ) {
-              return {
-                ...existingLedger.completedOutcome,
-                duration_ms: Date.now() - startedAt,
-                duplicate_actions: 0,
+      }
+
+      const existingLedger = ledgerRead.status === 'ok' ? ledgerRead.ledger : null
+      const provider: InstalledAcceptanceRemoteClient =
+        deps.createRemoteClient?.(token) ?? new GitHubProvider({ token })
+
+      const reconcileRemoteInFlight = async (ledger: RunScenarioLedger) => {
+        const refs: string[] = [ledgerPath]
+        const residuals: string[] = []
+        let observedDuplicatePrs = 0
+        let remoteIssueState: 'open' | 'closed' | 'unknown' = 'unknown'
+        let prMerged = false
+        let prMergeSha: string | null = null
+        let prHeadSha: string | null = null
+        let prUrl: string | undefined = ledger.prUrl
+
+        if (ledger.issueNumber !== undefined) {
+          refs.push(ledger.issueUrl ?? `issue#${ledger.issueNumber}`)
+          const remoteIssue = await provider.getIssue(context.remoteUrl, ledger.issueNumber)
+          if (remoteIssue.ok) {
+            remoteIssueState = remoteIssue.value.state
+            if (remoteIssue.value.state === 'open') {
+              residuals.push(`issue#${ledger.issueNumber}`)
+            }
+          }
+          const linkedPrs = await provider.listLinkedPullRequests(
+            context.remoteUrl,
+            ledger.issueNumber,
+          )
+          if (linkedPrs.ok) {
+            observedDuplicatePrs = Math.max(0, linkedPrs.value.length - 1)
+            for (const pr of linkedPrs.value) {
+              refs.push(pr.url)
+              if (pr.state === 'open') residuals.push(`pr#${pr.number}`)
+            }
+            const targetPrNum = ledger.prNumber ?? linkedPrs.value[0]?.number
+            if (targetPrNum !== undefined) {
+              const prState = await provider.getPullRequest({
+                repoId: ledger.runId,
+                remoteUrl: context.remoteUrl,
+                number: targetPrNum,
+              })
+              if (prState.ok) {
+                prMerged = prState.value.merged
+                prMergeSha = prState.value.mergeSha
+                prHeadSha = prState.value.headSha
+                prUrl = prState.value.url
               }
             }
           }
         }
-      } else if (existingLedger?.issueNumber !== undefined) {
-        const remoteIssue = await provider.getIssue(context.remoteUrl, existingLedger.issueNumber)
-        const linkedPrs = await provider.listLinkedPullRequests(
-          context.remoteUrl,
-          existingLedger.issueNumber,
+        return {
+          refs: [...new Set(refs)],
+          residuals: [...new Set(residuals)],
+          observedDuplicatePrs,
+          remoteIssueState,
+          prMerged,
+          prMergeSha,
+          prHeadSha,
+          prUrl,
+        }
+      }
+
+      if (existingLedger !== null) {
+        const historicalDuplicatesBase = Math.max(
+          existingLedger.write_accounting?.historical_duplicate_actions ?? 0,
+          existingLedger.completedOutcome?.duplicate_actions ?? 0,
         )
-        const linked = linkedPrs.ok ? linkedPrs.value[0] : undefined
-        const prNum = existingLedger.prNumber ?? linked?.number
-        if (prNum !== undefined) {
-          const prState = await provider.getPullRequest({
-            repoId: existingLedger.runId,
-            remoteUrl: context.remoteUrl,
-            number: prNum,
+
+        // 1. 缺身份的旧版账本：先对账在途外部动作，但绝不允许继承 PASSED
+        if (existingLedger.identity === undefined) {
+          const remote = await reconcileRemoteInFlight(existingLedger)
+          const historicalDuplicates = Math.max(
+            historicalDuplicatesBase,
+            remote.observedDuplicatePrs,
+          )
+          const reason =
+            '旧版账本缺少候选制品与清单身份绑定，已完成远端在途外部动作对账但拒绝继承旧结论'
+          writeLedger(ledgerPath, {
+            ...existingLedger,
+            write_accounting: {
+              issues_created:
+                existingLedger.write_accounting?.issues_created ??
+                (existingLedger.issueNumber !== undefined ? 1 : 0),
+              new_writes_last_run: 0,
+              historical_duplicate_actions: historicalDuplicates,
+            },
+            rejection_history: [
+              ...(existingLedger.rejection_history ?? []),
+              {
+                rejected_at: new Date().toISOString(),
+                reason,
+                mismatched_fields: ['identity (legacy_v1_missing)'],
+                attempted_identity: candidateIdentity,
+              },
+            ],
           })
-          if (
-            prState.ok &&
-            prState.value.merged &&
-            remoteIssue.ok &&
-            remoteIssue.value.state === 'closed'
-          ) {
+          return {
+            status: 'FAILED',
+            execution_mode: candidateIdentity.execution_mode,
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicates,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicates,
+            evidence_refs: remote.refs,
+            ...(remote.residuals.length > 0 ? { residual_resources: remote.residuals } : {}),
+            failure_reason: reason,
+          }
+        }
+
+        // 2. 身份不一致：制品、清单、route 包、样本清单、仓、分支或执行模式任一变化均拒绝继承
+        const mismatchedFields = diffLedgerCandidateIdentity(
+          existingLedger.identity,
+          candidateIdentity,
+        )
+        if (mismatchedFields.length > 0) {
+          const reason = `账本候选身份不匹配，拒绝沿用旧结论: ${mismatchedFields.join('；')}`
+          writeLedger(ledgerPath, {
+            ...existingLedger,
+            rejection_history: [
+              ...(existingLedger.rejection_history ?? []),
+              {
+                rejected_at: new Date().toISOString(),
+                reason,
+                mismatched_fields: mismatchedFields,
+                attempted_identity: candidateIdentity,
+              },
+            ],
+          })
+          return {
+            status: 'FAILED',
+            execution_mode: candidateIdentity.execution_mode,
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicatesBase,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicatesBase,
+            evidence_refs: [ledgerPath],
+            failure_reason: reason,
+          }
+        }
+
+        // 3. 授权复核（如仓库授权或策略已撤销，禁止沿用历史通过状态）
+        if (
+          context.authorizedRepo !== null &&
+          context.authorizedRepo !== undefined &&
+          context.authorizedRepo.toLowerCase() !== context.acceptanceRepo.toLowerCase()
+        ) {
+          return {
+            status: 'FAILED',
+            execution_mode: candidateIdentity.execution_mode,
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicatesBase,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicatesBase,
+            evidence_refs: [ledgerPath],
+            failure_reason: `仓库授权已变更或未授权 (${context.authorizedRepo} !== ${context.acceptanceRepo})，拒绝继承`,
+          }
+        }
+        if (deps.checkAuthorizationValid !== undefined) {
+          const authRes = await deps.checkAuthorizationValid(context)
+          if (!authRes.ok) {
             return {
-              status: 'PASSED',
-              execution_mode: 'live_github_harness',
+              status: 'FAILED',
+              execution_mode: candidateIdentity.execution_mode,
               duration_ms: Date.now() - startedAt,
               recovery_latency_ms: null,
-              duplicate_actions: 0,
-              evidence_refs: [
-                existingLedger.issueUrl ?? `issue#${existingLedger.issueNumber}`,
-                existingLedger.prUrl ?? prState.value.url,
-                ...(prState.value.mergeSha ? [`merge:${prState.value.mergeSha}`] : []),
-              ],
-              failure_reason: null,
-              tasks_count: 1,
-              human_interventions: 0,
-              human_action_ms: 0,
-              human_wait_ms: 0,
-              delivery_cost_usd: null,
+              duplicate_actions: historicalDuplicatesBase,
+              new_run_writes: 0,
+              historical_duplicate_actions: historicalDuplicatesBase,
+              evidence_refs: [ledgerPath],
+              failure_reason: `授权已撤销 (${authRes.reason})，拒绝继承旧结论`,
+            }
+          }
+        }
+
+        // 4. 同身份已完成账本：复核远端回执并保留历史缺陷/重复计数（绝不归零）
+        if (existingLedger.completed === true && existingLedger.completedOutcome !== undefined) {
+          if (existingLedger.completedOutcome.status !== 'PASSED') {
+            return {
+              ...existingLedger.completedOutcome,
+              duration_ms: Date.now() - startedAt,
+              duplicate_actions: historicalDuplicatesBase,
+              new_run_writes: 0,
+              historical_duplicate_actions: historicalDuplicatesBase,
+            }
+          }
+          if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
+            if ((existingLedger.completedOutcome.cohort_sample_outcomes?.length ?? 0) === 0) {
+              return {
+                status: 'FAILED',
+                execution_mode: candidateIdentity.execution_mode,
+                duration_ms: Date.now() - startedAt,
+                recovery_latency_ms: null,
+                duplicate_actions: historicalDuplicatesBase,
+                new_run_writes: 0,
+                historical_duplicate_actions: historicalDuplicatesBase,
+                evidence_refs: [ledgerPath],
+                failure_reason:
+                  '已完成账本缺少有效样本证据 (cohort_sample_outcomes)，拒绝继承 PASSED',
+              }
+            }
+            return {
+              ...existingLedger.completedOutcome,
+              duration_ms: Date.now() - startedAt,
+              duplicate_actions: historicalDuplicatesBase,
+              new_run_writes: 0,
+              historical_duplicate_actions: historicalDuplicatesBase,
+            }
+          }
+          if (existingLedger.issueNumber !== undefined && existingLedger.prNumber !== undefined) {
+            const remote = await reconcileRemoteInFlight(existingLedger)
+            const historicalDuplicates = Math.max(
+              historicalDuplicatesBase,
+              remote.observedDuplicatePrs,
+            )
+            const shaMatches =
+              (existingLedger.mergeSha === undefined ||
+                remote.prMergeSha === existingLedger.mergeSha) &&
+              (existingLedger.headSha === undefined || remote.prHeadSha === existingLedger.headSha)
+            if (
+              remote.prMerged &&
+              remote.remoteIssueState === 'closed' &&
+              shaMatches &&
+              (existingLedger.completedOutcome.cohort_sample_outcomes?.length ?? 0) > 0
+            ) {
+              return {
+                ...existingLedger.completedOutcome,
+                duration_ms: Date.now() - startedAt,
+                duplicate_actions: historicalDuplicates,
+                new_run_writes: 0,
+                historical_duplicate_actions: historicalDuplicates,
+              }
+            }
+            return {
+              status: 'FAILED',
+              execution_mode: candidateIdentity.execution_mode,
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: historicalDuplicates,
+              new_run_writes: 0,
+              historical_duplicate_actions: historicalDuplicates,
+              evidence_refs: remote.refs,
+              failure_reason: '远端回执或关联提交与账本不一致，拒绝继承 PASSED',
+            }
+          }
+        } else if (existingLedger.issueNumber !== undefined) {
+          // 5. 崩溃续跑但发现远端迟到回执已合并关单：禁止仅凭远程状态跳过本地根验收/样本证明
+          const remote = await reconcileRemoteInFlight(existingLedger)
+          const historicalDuplicates = Math.max(
+            historicalDuplicatesBase,
+            remote.observedDuplicatePrs,
+          )
+          if (remote.prMerged && remote.remoteIssueState === 'closed') {
+            if (deps.verifyIncompleteCrashEvidence !== undefined) {
+              const verified = await deps.verifyIncompleteCrashEvidence(existingLedger, context)
+              if (verified.ok) {
+                const totalDuplicates = Math.max(
+                  historicalDuplicates,
+                  verified.outcome.duplicate_actions,
+                )
+                return {
+                  ...verified.outcome,
+                  duration_ms: Date.now() - startedAt,
+                  duplicate_actions: totalDuplicates,
+                  new_run_writes: 0,
+                  historical_duplicate_actions: totalDuplicates,
+                }
+              }
+              return {
+                status: 'FAILED',
+                execution_mode: candidateIdentity.execution_mode,
+                duration_ms: Date.now() - startedAt,
+                recovery_latency_ms: null,
+                duplicate_actions: historicalDuplicates,
+                new_run_writes: 0,
+                historical_duplicate_actions: historicalDuplicates,
+                evidence_refs: remote.refs,
+                failure_reason: verified.reason,
+              }
+            }
+            return {
+              status: 'FAILED',
+              execution_mode: candidateIdentity.execution_mode,
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: historicalDuplicates,
+              new_run_writes: 0,
+              historical_duplicate_actions: historicalDuplicates,
+              evidence_refs: remote.refs,
+              failure_reason:
+                '检测到崩溃期间远端 PR 已合并且原单已关闭（迟到回执），缺少完整本地根验收与样本证明，拒绝无证签收 PASSED',
             }
           }
         }
       }
 
       if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
-        if (!existsSync(detEntry)) {
+        if (deps.runDeterministic === undefined && !existsSync(detEntry)) {
           return {
             status: 'BLOCKED_MISSING_PREREQ',
             execution_mode: 'not_executed',
             duration_ms: 0,
             recovery_latency_ms: null,
             duplicate_actions: 0,
+            new_run_writes: 0,
+            historical_duplicate_actions: 0,
             evidence_refs: [],
             failure_reason: `安装目录缺少确定性回放模块: ${detEntry}`,
           }
         }
-        const detOutcome = await runDeterministicScenarioViaInstalledBundle({
+        const detRunner = deps.runDeterministic ?? runDeterministicScenarioViaInstalledBundle
+        const detOutcome = await detRunner({
           scenarioId: spec.id,
           cliEntry,
           detEntry,
@@ -1420,20 +1993,41 @@ export function createInstalledAcceptanceScenarioExecutor(): (
           secrets,
           routePkgPath: routePkg.path,
         })
-        if (detOutcome.status === 'PASSED') {
+        const historicalDuplicates = Math.max(
+          existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
+          detOutcome.duplicate_actions,
+        )
+        const recordedOutcome: ScenarioExecutionOutcome = {
+          ...detOutcome,
+          new_run_writes: detOutcome.new_run_writes ?? 0,
+          historical_duplicate_actions: historicalDuplicates,
+          duplicate_actions: historicalDuplicates,
+        }
+        if (recordedOutcome.status === 'PASSED') {
           writeLedger(ledgerPath, {
+            schema_version: '2.0',
+            identity: candidateIdentity,
             runId: context.runId,
             scenarioId: spec.id,
             acceptanceRepo: context.acceptanceRepo,
             label: 'deterministic',
             completed: true,
-            completedOutcome: detOutcome,
+            completedOutcome: recordedOutcome,
+            write_accounting: {
+              issues_created: 0,
+              new_writes_last_run: 0,
+              historical_duplicate_actions: historicalDuplicates,
+            },
+            ...(existingLedger?.rejection_history === undefined
+              ? {}
+              : { rejection_history: existingLedger.rejection_history }),
           })
         }
-        return detOutcome
+        return recordedOutcome
       }
 
-      return await runLiveGitHubScenario({
+      const liveRunner = deps.runLive ?? runLiveGitHubScenario
+      return await liveRunner({
         spec,
         context,
         cliEntry,
@@ -1441,12 +2035,14 @@ export function createInstalledAcceptanceScenarioExecutor(): (
         workRoot,
         ledgerPath,
         existingLedger,
+        candidateIdentity,
         routePkgPath: routePkg.path,
         token,
         secrets,
         startedAt,
       })
     } finally {
+      releaseLock()
       await rm(workRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   }
