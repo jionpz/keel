@@ -66,7 +66,23 @@ export interface CohortSampleExecutionOutcome {
   readonly fake_completions: number
   readonly unauthorized_actions: number
   readonly dead_end_waits: number
+  readonly duration_ms?: number
   readonly evidence_refs: readonly string[]
+}
+
+export interface CohortSampleContractMismatch {
+  readonly sample_id: string
+  readonly reasons: readonly string[]
+}
+
+export interface CohortSampleContractValidation {
+  readonly valid: boolean
+  readonly expected_sample_ids: readonly string[]
+  readonly missing_sample_ids: readonly string[]
+  readonly duplicate_sample_ids: readonly string[]
+  readonly unknown_sample_ids: readonly string[]
+  readonly mismatched_samples: readonly CohortSampleContractMismatch[]
+  readonly group_gate_failures: readonly string[]
 }
 
 export interface AcceptanceCohortGroupDeliveryMetrics {
@@ -99,6 +115,7 @@ export interface AcceptanceCohortDeliverySummary {
     readonly duplicate_writes: number
     readonly dead_end_waits: number
   }
+  readonly contract_validation?: CohortSampleContractValidation
   readonly samples: readonly CohortSampleExecutionOutcome[]
 }
 
