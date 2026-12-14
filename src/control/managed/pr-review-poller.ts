@@ -193,7 +193,11 @@ async function selectPrReviewCandidates(
          ORDER BY repo_id ASC, updated_at ASC, task_id ASC`,
       )
     ).rows
-    const probes = rotateFairRepoProbes(probeHeads, lastServedPrReviewRepoId, PR_REVIEW_PROBE_LIMIT)
+    const probes = rotateFairRepoProbes(
+      probeHeads,
+      lastServedPrReviewRepoId,
+      Math.min(PR_REVIEW_PROBE_LIMIT, batchSize),
+    )
 
     const seqLimit = Math.max(0, batchSize - probes.length)
     const activeCursor = prReviewPollCursor
