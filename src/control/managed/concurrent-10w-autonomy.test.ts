@@ -61,6 +61,7 @@ import { recoverFailedPrChecks } from './check-rework.js'
 import { listDelegationPolicies, recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { evaluateRepoReadiness } from './readiness-preflight.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { getManagedTicket, type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { prepareScopeExpansionDecisionInTx } from './ticket-scope.js'
 import { getManagedTicketTask } from './ticket-store.js'
@@ -826,6 +827,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
             const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
             const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
             if (!digest.ok) throw new Error(digest.error.detail)
+            const snap = extractStageObligationSnapshot(input.context)
             return {
               ok: true,
               value: {
@@ -840,11 +842,21 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
                     diff_digest: digest.value,
                     findings: [],
                   },
+                  ...(snap.obligations.length === 0
+                    ? {}
+                    : {
+                        obligation_verifications: snap.obligations.map((o) => ({
+                          obligation_id: o.obligation_id,
+                          status: 'satisfied',
+                          basis: `reviewed obligation ${o.obligation_id}`,
+                        })),
+                      }),
                 } as never,
               },
             }
           }
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -864,6 +876,16 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `verified obligation ${o.obligation_id}`,
+                        check_commands: ['git status --short'],
+                      })),
+                    }),
               } as never,
             },
           }
@@ -1586,6 +1608,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -1596,6 +1619,15 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
                 status: 'completed',
                 summary: 'review ok',
                 review: { reviewed_commit: current, diff_digest: digest.value, findings: [] },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed obligation ${o.obligation_id}`,
+                      })),
+                    }),
               } as never,
             },
           }

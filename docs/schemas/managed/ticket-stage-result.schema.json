@@ -18,7 +18,7 @@
     },
     "commit": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
     "worktree_head": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
-    "checks": {
+        "checks": {
       "type": "array",
       "items": {
         "type": "object",
@@ -30,6 +30,25 @@
           "passed": {"type": "boolean"},
           "output_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
           "output_excerpt": {"type": "string", "minLength": 1, "maxLength": 16000}
+        }
+      }
+    },
+    "obligation_verifications": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["obligation_id", "status", "basis"],
+        "properties": {
+          "obligation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "status": {"enum": ["satisfied", "unsatisfied"]},
+          "basis": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "check_commands": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {"type": "string", "minLength": 1, "maxLength": 4000}
+          }
         }
       }
     },

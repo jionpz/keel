@@ -24,10 +24,7 @@ import {
 } from './check-reconcile.js'
 import { listCheckEvidence, listCheckEvidenceInTx } from './check-store.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
-import {
-  readLatestObligationLedgerInTx,
-  recordObligationEvidenceInTx,
-} from './requirement-obligations.js'
+import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
@@ -981,22 +978,6 @@ async function archiveNode(
         workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
           ? resolvedOutputMergeCommit
           : head
-      const observedLedgerRevision =
-        typeof handoff.requirement_ledger_revision === 'number' &&
-        Number.isInteger(handoff.requirement_ledger_revision) &&
-        handoff.requirement_ledger_revision >= 1
-          ? handoff.requirement_ledger_revision
-          : 1
-      await recordObligationEvidenceInTx(c, {
-        workflowId: workflow.id,
-        nodeId: node.id,
-        nodeKey: node.node_key,
-        stage: 'archive',
-        commitSha: finalOutputCommit,
-        evidenceDigest: sha256CanonicalJson(evidence),
-        evidenceLedgerRevision: observedLedgerRevision,
-        verifiedAt: new Date().toISOString(),
-      })
       await setNodeStatus(c, node.id, 'ARCHIVED', {
         outputCommit: finalOutputCommit,
         lastError: null,

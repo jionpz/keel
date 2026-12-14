@@ -1514,6 +1514,7 @@ async function runClaimedManagedTicket(
       workflowNode,
       changedDiffDigest: changedDiff.value,
       repoBinding,
+      stageContext: context,
     })
     if (!verifyGate.ok) return verifyGate
     if (verifyGate.value !== null) {

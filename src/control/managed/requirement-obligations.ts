@@ -1,9 +1,15 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedWorkflowEvidence, ManagedWorkflowNode } from '../../contracts/managed.js'
+import type { ProjectCheckResult } from '../../contracts/project-verification.js'
+import type { Context } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
-import type { JstackRoutePlan } from '../../generated/managed.js'
+import type { JstackRoutePlan, ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+
+const runExecFile = promisify(execFile)
 
 export const MAX_RAW_REQUEST_CHARS = 256_000
 export const WORKFLOW_REQUEST_PREVIEW_MAX_CHARS = 16_000
@@ -49,6 +55,8 @@ export interface ObligationEvidenceBinding {
   readonly evidence_digest: string
   readonly ledger_revision: number
   readonly verified_at: string
+  readonly basis?: string
+  readonly check_commands?: readonly string[]
 }
 
 export interface RequirementObligationEntry {
@@ -949,6 +957,268 @@ function preserveOrDiffObligations(
   }
 }
 
+const EXPLICIT_REPO_FILE_REGEX =
+  /(?:^|[\s`"'(（【：:])((?:src|web|scripts|migrations|docs|tests?|app|packages)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?=$|[\s`"',.;:!?)\]}）】])/g
+
+/**
+ * 从需求/验收条款文本中抽取显式声明的仓库相对文件路径（如 `src/red.txt`），
+ * 供执行阶段验收门禁与根验收 Git 内容核查复用。
+ */
+export function extractExplicitRepoFilePaths(text: string): readonly string[] {
+  const paths = new Set<string>()
+  for (const match of text.matchAll(EXPLICIT_REPO_FILE_REGEX)) {
+    const candidate = match[1]?.trim()
+    if (
+      candidate !== undefined &&
+      candidate !== '' &&
+      !candidate.includes('..') &&
+      !candidate.endsWith('.')
+    ) {
+      paths.add(candidate)
+    }
+  }
+  return [...paths]
+}
+
+export async function listCommittedTreeFiles(
+  workspacePath: string,
+  commitSha: string,
+): Promise<ReadonlySet<string> | null> {
+  if (!/^[a-f0-9]{7,64}$/.test(commitSha)) return null
+  try {
+    const res = await runExecFile(
+      'git',
+      ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', workspacePath, 'ls-tree', '-rz', '--name-only', commitSha],
+      {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      },
+    )
+    return new Set(res.stdout.split('\0').map((s) => s.trim()).filter(Boolean))
+  } catch {
+    return null
+  }
+}
+
+export interface StageObligationSnapshot {
+  readonly ledgerRevision: number | null
+  readonly obligations: readonly {
+    readonly obligation_id: string
+    readonly text: string
+    readonly min_valid_ledger_revision: number
+  }[]
+}
+
+export function extractStageObligationSnapshot(context: Context): StageObligationSnapshot {
+  const factsText = context.sections.find((s) => s.id === 'facts')?.content
+  if (factsText === undefined) return { ledgerRevision: null, obligations: [] }
+  try {
+    const parsed = JSON.parse(factsText) as Record<string, unknown>
+    const rev =
+      typeof parsed.requirement_ledger_revision === 'number' &&
+      Number.isInteger(parsed.requirement_ledger_revision) &&
+      parsed.requirement_ledger_revision >= 1
+        ? parsed.requirement_ledger_revision
+        : null
+    const rawObls = Array.isArray(parsed.requirement_obligations)
+      ? parsed.requirement_obligations
+      : []
+    const obligations = rawObls.flatMap((item) => {
+      if (typeof item !== 'object' || item === null) return []
+      const rec = item as Record<string, unknown>
+      if (typeof rec.obligation_id !== 'string' || typeof rec.text !== 'string') return []
+      const minRev =
+        typeof rec.min_valid_ledger_revision === 'number' &&
+        Number.isInteger(rec.min_valid_ledger_revision)
+          ? rec.min_valid_ledger_revision
+          : 1
+      return [
+        {
+          obligation_id: rec.obligation_id,
+          text: rec.text,
+          min_valid_ledger_revision: minRev,
+        },
+      ]
+    })
+    return { ledgerRevision: rev, obligations }
+  } catch {
+    return { ledgerRevision: null, obligations: [] }
+  }
+}
+
+export interface ValidatedObligationVerificationItem {
+  readonly obligationId: string
+  readonly basis: string
+  readonly checkCommands?: readonly string[]
+}
+
+export async function validateStageObligationVerifications(input: {
+  readonly stage: 'verify' | 'review'
+  readonly result: ManagedTicketStageResult
+  readonly afterHead: string
+  readonly worktreePath: string
+  readonly projectResults: readonly ProjectCheckResult[] | null
+  readonly snapshot: StageObligationSnapshot
+  readonly openReviewFindingsCount?: number
+}): Promise<
+  Result<{
+    readonly satisfied: readonly ValidatedObligationVerificationItem[]
+    readonly unsatisfiedIds: readonly string[]
+  }>
+> {
+  const entries = input.result.obligation_verifications
+  if (entries === undefined || entries.length === 0) {
+    return ok({ satisfied: [], unsatisfiedIds: [] })
+  }
+
+  const assignedMap = new Map(input.snapshot.obligations.map((o) => [o.obligation_id, o]))
+  const seen = new Set<string>()
+  const satisfied: ValidatedObligationVerificationItem[] = []
+  const unsatisfiedIds: string[] = []
+
+  const passingStageChecks = (input.result.checks ?? []).filter(
+    (chk) => chk.passed && chk.exit_code === 0,
+  )
+  const passingProjectChecks = (input.projectResults ?? []).filter((chk) => chk.exit_code === 0)
+  const executedPassingCommands = new Set<string>([
+    ...passingStageChecks.map((chk) => chk.command.trim()),
+    ...passingProjectChecks.map((chk) => chk.id.trim()),
+    ...passingProjectChecks.map((chk) => chk.argv.join(' ').trim()),
+    ...passingProjectChecks.map((chk) => JSON.stringify(chk.argv)),
+  ])
+
+  const treeFiles = await listCommittedTreeFiles(input.worktreePath, input.afterHead)
+
+  for (const entry of entries) {
+    if (seen.has(entry.obligation_id)) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `obligation_verifications 存在重复的 obligation_id：${entry.obligation_id}`,
+        ),
+      )
+    }
+    seen.add(entry.obligation_id)
+
+    const assigned = assignedMap.get(entry.obligation_id)
+    if (assigned === undefined) {
+      return err(
+        makeError(
+          'STAGE_GATE_FAILED',
+          `obligation_verifications 包含未知或未分派给当前票据的需求 ID：${entry.obligation_id}`,
+        ),
+      )
+    }
+
+    if (entry.status === 'unsatisfied') {
+      unsatisfiedIds.push(entry.obligation_id)
+      if (input.result.status === 'completed') {
+        return err(
+          makeError(
+            'STAGE_GATE_FAILED',
+            `需求义务 ${entry.obligation_id} 核验状态为 unsatisfied，拒绝完成阶段：${entry.basis}`,
+          ),
+        )
+      }
+      continue
+    }
+
+    if (input.stage === 'verify') {
+      if (executedPassingCommands.size === 0) {
+        return err(
+          makeError(
+            'VERIFICATION_EVIDENCE_MISSING',
+            `verify 对需求 ${entry.obligation_id} 声明 satisfied，但缺少通过的检查命令证据`,
+          ),
+        )
+      }
+      if (entry.check_commands !== undefined && entry.check_commands.length > 0) {
+        const allMatched = entry.check_commands.every((cmd) => {
+          const trimmed = cmd.trim()
+          return (
+            executedPassingCommands.has(trimmed) ||
+            [...executedPassingCommands].some((execCmd) => execCmd === trimmed || execCmd.includes(trimmed))
+          )
+        })
+        if (!allMatched) {
+          return err(
+            makeError(
+              'STAGE_GATE_FAILED',
+              `需求 ${entry.obligation_id} 声称的验证命令未在本轮真实通过的 checks 中执行`,
+            ),
+          )
+        }
+      }
+    } else if (input.stage === 'review') {
+      if (input.result.review === undefined || (input.openReviewFindingsCount ?? 0) > 0) {
+        return err(
+          makeError(
+            'STAGE_GATE_FAILED',
+            `review 存在未消除 finding，禁止将需求 ${entry.obligation_id} 标为 satisfied`,
+          ),
+        )
+      }
+    }
+
+    const requiredFiles = extractExplicitRepoFilePaths(assigned.text)
+    if (requiredFiles.length > 0) {
+      if (treeFiles === null) {
+        return err(
+          makeError(
+            'STAGE_GATE_FAILED',
+            `无法读取提交 ${input.afterHead.slice(0, 7)} 的 Git 文件树以核对需求 ${entry.obligation_id} 交付文件`,
+          ),
+        )
+      }
+      const missing = requiredFiles.filter((filePath) => !treeFiles.has(filePath))
+      if (missing.length > 0) {
+        return err(
+          makeError(
+            'STAGE_GATE_FAILED',
+            `需求 ${entry.obligation_id} 要求交付文件 [${missing.join(', ')}]，但在提交 ${input.afterHead.slice(0, 7)} 中缺失，拒绝假绿标记 satisfied`,
+          ),
+        )
+      }
+    }
+
+    satisfied.push({
+      obligationId: entry.obligation_id,
+      basis: entry.basis,
+      ...(entry.check_commands === undefined ? {} : { checkCommands: entry.check_commands }),
+    })
+  }
+
+  return ok({ satisfied, unsatisfiedIds })
+}
+
+export function collectTransitiveDependentNodeIds(
+  nodes: readonly ManagedWorkflowNode[],
+  initialNodeIds: ReadonlySet<string>,
+): readonly string[] {
+  const affected = new Set<string>(initialNodeIds)
+  let changed = true
+  while (changed) {
+    changed = false
+    const affectedKeys = new Set(
+      nodes.filter((n) => affected.has(n.id)).map((n) => n.node_key),
+    )
+    for (const node of nodes) {
+      if (affected.has(node.id)) continue
+      if (node.depends_on.some((depKey) => affectedKeys.has(depKey))) {
+        affected.add(node.id)
+        changed = true
+      }
+    }
+  }
+  return [...affected]
+}
+
 export async function applySourceRevisionToObligationLedgerInTx(
   c: PoolClient,
   input: {
@@ -992,15 +1262,23 @@ export async function applySourceRevisionToObligationLedgerInTx(
         }
       : preserveOrDiffObligations(current.obligations, extracted.obligations, nextLedgerRevision)
 
-  // 将新增/保留义务重新映射到当前活动节点
+  // 将新增/保留义务重新映射到当前活动节点，并传播受影响节点及其下游依赖
+  const affectedSeedIds = new Set<string>(diffed.affectedNodeIds)
   const rebound = diffed.obligations.map((obl) => {
-    if (obl.status !== 'ACTIVE' || obl.assigned_node_keys.length > 0) return obl
+    if (obl.status !== 'ACTIVE') return obl
+    if (obl.assigned_node_keys.length > 0) {
+      if (diffed.invalidatedObligationIds.includes(obl.obligation_id)) {
+        for (const nid of obl.assigned_node_ids) affectedSeedIds.add(nid)
+      }
+      return obl
+    }
     const matchedKeys: string[] = []
     const matchedIds: string[] = []
     for (const node of input.nodes) {
       if (matchAcceptanceItemCoversObligation(node.acceptance, undefined, obl)) {
         matchedKeys.push(node.node_key)
         matchedIds.push(node.id)
+        affectedSeedIds.add(node.id)
       }
     }
     return {
@@ -1026,11 +1304,11 @@ export async function applySourceRevisionToObligationLedgerInTx(
   await appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
   return {
     snapshot: nextSnapshot,
-    affectedNodeIds: diffed.affectedNodeIds,
+    affectedNodeIds: collectTransitiveDependentNodeIds(input.nodes, affectedSeedIds),
   }
 }
 
-export async function applyTrustedCommentToObligationLedgerInTx(
+export async function applyTrustedCommentWithImpactToObligationLedgerInTx(
   c: PoolClient,
   input: {
     readonly workflowId: string
@@ -1042,7 +1320,10 @@ export async function applyTrustedCommentToObligationLedgerInTx(
     readonly nodes: readonly ManagedWorkflowNode[]
     readonly now: string
   },
-): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+): Promise<{
+  readonly snapshot: ManagedWorkflowObligationLedgerSnapshot
+  readonly affectedNodeIds: readonly string[]
+}> {
   const current = await readLatestObligationLedgerInTx(c, input.workflowId)
   const nextLedgerRevision = (current?.ledger_revision ?? 0) + 1
   const sourceRevision = (current?.source_revision ?? 1) + 1
@@ -1064,8 +1345,35 @@ export async function applyTrustedCommentToObligationLedgerInTx(
     author: input.author,
   })
 
-  const priorObls = [...(current?.obligations ?? [])]
+  let priorObls = [...(current?.obligations ?? [])]
   const priorNonGoals = [...(current?.non_goals ?? [])]
+  const affectedSeedIds = new Set<string>()
+
+  // 识别评论中是否点名变更既有需求（如 "[OBL-xxx]" / "替换 ..."），精确使被改项失效并保留其余已完成项
+  const referencedIds = new Set<string>()
+  for (const idMatch of input.sanitizedBody.matchAll(/\b(OBL-[A-Za-z0-9-]+)\b/gi)) {
+    const id = idMatch[1]
+    if (id !== undefined) referencedIds.add(id.toUpperCase())
+  }
+  const supersededAssignments = new Map<string, string>()
+  if (referencedIds.size > 0) {
+    priorObls = priorObls.map((obl) => {
+      if (obl.status !== 'ACTIVE' || !referencedIds.has(obl.obligation_id.toUpperCase())) {
+        return obl
+      }
+      for (const nid of obl.assigned_node_ids) affectedSeedIds.add(nid)
+      for (let i = 0; i < obl.assigned_node_ids.length; i += 1) {
+        const nid = obl.assigned_node_ids[i]
+        const nkey = obl.assigned_node_keys[i]
+        if (nid !== undefined && nkey !== undefined) supersededAssignments.set(nkey, nid)
+      }
+      return {
+        ...obl,
+        status: 'SUPERSEDED',
+      }
+    })
+  }
+
   const existingDigests = new Set(
     priorObls.filter((o) => o.status === 'ACTIVE').map((o) => o.text_digest),
   )
@@ -1080,6 +1388,14 @@ export async function applyTrustedCommentToObligationLedgerInTx(
       if (matchAcceptanceItemCoversObligation(node.acceptance, undefined, added)) {
         matchedKeys.push(node.node_key)
         matchedIds.push(node.id)
+        affectedSeedIds.add(node.id)
+      }
+    }
+    if (matchedKeys.length === 0 && supersededAssignments.size > 0) {
+      for (const [nkey, nid] of supersededAssignments) {
+        matchedKeys.push(nkey)
+        matchedIds.push(nid)
+        affectedSeedIds.add(nid)
       }
     }
     priorObls.push({
@@ -1107,11 +1423,32 @@ export async function applyTrustedCommentToObligationLedgerInTx(
     reason: `trusted_comment:#${input.commentId}`,
     updated_at: input.now,
   }
-  return appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+  const saved = await appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+  return {
+    snapshot: saved,
+    affectedNodeIds: collectTransitiveDependentNodeIds(input.nodes, affectedSeedIds),
+  }
+}
+
+export async function applyTrustedCommentToObligationLedgerInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly fallbackTitle: string
+    readonly commentId: number
+    readonly sanitizedBody: string
+    readonly author: string
+    readonly nodes: readonly ManagedWorkflowNode[]
+    readonly now: string
+  },
+): Promise<ManagedWorkflowObligationLedgerSnapshot> {
+  const { snapshot } = await applyTrustedCommentWithImpactToObligationLedgerInTx(c, input)
+  return snapshot
 }
 
 /**
- * 在事务内校验并绑定一条验证/评审证据到指定需求义务。
+ * 在事务内校验并绑定一条验证/评审证据到指定需求义务（必须显式指定逐项 ID，拒绝无 ID 整单放行）。
  * 若证据对应的账本版本低于义务 `min_valid_ledger_revision`，拒绝覆盖新需求（防止旧版迟到回执关闭新版要求）。
  */
 export async function recordObligationEvidenceInTx(
@@ -1121,6 +1458,7 @@ export async function recordObligationEvidenceInTx(
     readonly nodeId: string
     readonly nodeKey: string
     readonly obligationIds?: readonly string[]
+    readonly verifications?: readonly ValidatedObligationVerificationItem[]
     readonly stage: ManagedWorkflowEvidence['stage']
     readonly commitSha: string
     readonly evidenceDigest: string
@@ -1135,20 +1473,53 @@ export async function recordObligationEvidenceInTx(
   if (current === null) {
     return { acceptedIds: [], rejectedStaleIds: [] }
   }
-  const targetSet = input.obligationIds === undefined ? null : new Set<string>(input.obligationIds)
+  const verificationMap = new Map<string, ValidatedObligationVerificationItem>()
+  for (const item of input.verifications ?? []) {
+    verificationMap.set(item.obligationId, item)
+  }
+  for (const id of input.obligationIds ?? []) {
+    if (!verificationMap.has(id)) {
+      verificationMap.set(id, {
+        obligationId: id,
+        basis: `verified at ${input.stage}`,
+      })
+    }
+  }
+  if (verificationMap.size === 0) {
+    return { acceptedIds: [], rejectedStaleIds: [] }
+  }
+  const isDeltaNode = input.nodeKey.startsWith('delta-repair-r')
+  const anyAssignedInLedger = current.obligations.some(
+    (o) =>
+      o.status === 'ACTIVE' &&
+      (o.assigned_node_ids.length > 0 || o.assigned_node_keys.length > 0),
+  )
   const acceptedIds: string[] = []
   const rejectedStaleIds: string[] = []
 
   const updatedObligations = current.obligations.map((obl) => {
     if (obl.status !== 'ACTIVE') return obl
-    const targetsThisObl =
-      targetSet !== null
-        ? targetSet.has(obl.obligation_id)
-        : obl.assigned_node_ids.includes(input.nodeId) ||
-          obl.assigned_node_keys.includes(input.nodeKey)
-    if (!targetsThisObl) return obl
+    const item = verificationMap.get(obl.obligation_id)
+    if (item === undefined) return obl
+    const hasExplicitAssignment =
+      obl.assigned_node_ids.length > 0 || obl.assigned_node_keys.length > 0
+    const assignedToThisNode =
+      obl.assigned_node_ids.includes(input.nodeId) ||
+      obl.assigned_node_keys.includes(input.nodeKey)
+    if (hasExplicitAssignment && !assignedToThisNode && !isDeltaNode) {
+      return obl
+    }
     if (input.evidenceLedgerRevision < obl.min_valid_ledger_revision) {
       rejectedStaleIds.push(obl.obligation_id)
+      return obl
+    }
+    if (
+      !isDeltaNode &&
+      !hasExplicitAssignment &&
+      obl.source_kind === 'intake' &&
+      obl.min_valid_ledger_revision === 1 &&
+      anyAssignedInLedger
+    ) {
       return obl
     }
     acceptedIds.push(obl.obligation_id)
@@ -1162,6 +1533,8 @@ export async function recordObligationEvidenceInTx(
         evidence_digest: input.evidenceDigest,
         ledger_revision: input.evidenceLedgerRevision,
         verified_at: input.verifiedAt,
+        basis: item.basis,
+        ...(item.checkCommands === undefined ? {} : { check_commands: item.checkCommands }),
       },
     }
   })

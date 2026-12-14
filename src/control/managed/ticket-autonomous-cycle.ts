@@ -1763,6 +1763,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         workflowNode,
         changedDiffDigest: changedDiff.value,
         repoBinding,
+        stageContext: verifyBranch.stageInput.context,
       })
       if (!verifyGate.ok) return verifyGate
       if (verifyGate.value !== null) {
@@ -1794,6 +1795,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       workflowNode,
       changedDiffDigest: changedDiff.value,
       repoBinding,
+      stageContext: verifyBranch.stageInput.context,
     })
     if (!verifyGate.ok) {
       if (reviewBranch !== null) {

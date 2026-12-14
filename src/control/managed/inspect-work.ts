@@ -102,6 +102,18 @@ type WorkflowEvidence = {
     readonly satisfied: number
     readonly uncovered: number
     readonly stale: number
+    readonly items: readonly {
+      readonly obligation_id: string
+      readonly coverage_status: string
+      readonly min_valid_ledger_revision: number
+      readonly node_key?: string
+      readonly commit_sha?: string
+      readonly stage?: string
+      readonly evidence_digest?: string
+      readonly ledger_revision?: number
+      readonly basis?: string
+      readonly check_commands?: readonly string[]
+    }[]
   }
   readonly root_verification?: {
     readonly status: 'PASSED' | 'FAILED'
@@ -532,6 +544,26 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
               satisfied: ledgerSummary.value.satisfied_count,
               uncovered: ledgerSummary.value.uncovered_obligation_ids.length,
               stale: ledgerSummary.value.stale_obligation_ids.length,
+              items: ledgerSummary.value.obligations
+                .filter((o) => o.status === 'ACTIVE')
+                .map((o) => ({
+                  obligation_id: o.obligation_id,
+                  coverage_status: o.coverage_status,
+                  min_valid_ledger_revision: o.min_valid_ledger_revision,
+                  ...(o.satisfied_by === null
+                    ? {}
+                    : {
+                        node_key: o.satisfied_by.node_key,
+                        commit_sha: o.satisfied_by.commit_sha,
+                        stage: o.satisfied_by.stage,
+                        evidence_digest: o.satisfied_by.evidence_digest,
+                        ledger_revision: o.satisfied_by.ledger_revision,
+                        ...(o.satisfied_by.basis === undefined ? {} : { basis: o.satisfied_by.basis }),
+                        ...(o.satisfied_by.check_commands === undefined
+                          ? {}
+                          : { check_commands: o.satisfied_by.check_commands }),
+                      }),
+                })),
             },
           }
         : {}),
