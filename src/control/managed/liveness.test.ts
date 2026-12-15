@@ -1602,8 +1602,14 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
     },
   )
 
-  it.each(['原终止依据不变', '同码新原因另定到期'] as const)(
-    '#589 扫描后同码的新冷却原因不得冒称原终止依据（%s）',
+  const currentNonBusinessCauseArms = [
+    '原终止依据不变',
+    '同码新原因另定到期',
+    '更新为未知归因',
+    '同码新依据仍能终止',
+  ] as const
+  it.each(currentNonBusinessCauseArms)(
+    '#594 扫描后同码的新冷却原因不得冒称原终止依据（%s）',
     async (arm) => {
       const { repoId, digest } = await seedRawRepoAndPackage()
       const exhausted: NonBusinessExitMetadata = {
@@ -1623,14 +1629,19 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         cooldown_attempts: 0,
         exited_at: '2026-12-07T11:58:00.000Z',
       }
-      const handoff = (value: NonBusinessExitMetadata) => ({
+      const handoff = (
+        value:
+          | NonBusinessExitMetadata
+          | (Omit<NonBusinessExitMetadata, 'attribution'> & { attribution: 'unknown' }),
+      ) => ({
         supervision: { non_business_exit: value },
       })
+      const oldError = `${exhausted.code}: ${exhausted.reason}`
       const taskId = await insertRawTask({
         repoId,
         digest,
         status: 'PAUSED',
-        lastError: `${exhausted.code}: ${exhausted.reason}`,
+        lastError: oldError,
         handoff: handoff(exhausted),
       })
       const providerRead = vi.fn<PullRequestStateGateway['getPullRequest']>(async () => {
@@ -1649,43 +1660,69 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         handoff: handoff(exhausted),
       })
 
-      const lockedFacts = arm === '同码新原因另定到期' ? renewed : exhausted
-      if (arm === '同码新原因另定到期') {
+      const lockedFacts = {
+        原终止依据不变: exhausted,
+        同码新原因另定到期: renewed,
+        更新为未知归因: { ...exhausted, attribution: 'unknown' },
+        同码新依据仍能终止: {
+          ...exhausted,
+          reason: '夹具下次扫描才能采用的独立终止依据',
+          exited_at: '2026-12-07T11:58:00.000Z',
+        },
+      } as const
+      const current = lockedFacts[arm]
+      if (arm !== '原终止依据不变') {
+        // 只变当前停机证据；不借 last_error、状态或代次变化触发其他守卫。
         const updated = await asRole('keel_control', (c) =>
           c.query(
-            `UPDATE managed_ticket_task SET handoff=$2::jsonb,last_error=$3,updated_at=$4
+            `UPDATE managed_ticket_task SET handoff=$2::jsonb
              WHERE id=$1 AND status='PAUSED' AND control_generation=0`,
-            [
-              taskId,
-              JSON.stringify(handoff(renewed)),
-              `${renewed.code}: ${renewed.reason}`,
-              renewed.exited_at,
-            ],
+            [taskId, JSON.stringify(handoff(current))],
           ),
         )
         expect(updated.rowCount).toBe(1)
-        expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
-        expect(await getManagedTicket(taskId)).toMatchObject({
-          ok: true,
-          value: { status: 'PAUSED', control_generation: 0, handoff: handoff(renewed) },
-        })
       }
 
       const observed = await tryDeterministicRecovery(captured, sha256Text(taskId), deps)
-      expect(observed).toMatchObject({
-        taskId,
-        action: 'non_business_exit_failed',
-        status: 'FAILED',
-      })
-      expect(await getManagedTicket(taskId)).toMatchObject({
-        ok: true,
-        value: {
-          status: 'FAILED',
-          control_generation: 1,
-          last_error: lockedFacts.reason,
-          handoff: handoff({ ...lockedFacts, next_retry_at: null, exited_at: NOW }),
-        },
-      })
+      if (arm !== '原终止依据不变') {
+        expect(observed).toBeNull()
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            status: 'PAUSED',
+            control_generation: 0,
+            last_error: oldError,
+            handoff: handoff(current),
+          },
+        })
+      }
+      if (arm === '原终止依据不变' || arm === '同码新依据仍能终止') {
+        const fresh = arm === '原终止依据不变' ? observed : await tickTianwenSupervisor(deps, scope)
+        expect(fresh).toMatchObject(
+          arm === '原终止依据不变'
+            ? {
+                taskId,
+                action: 'non_business_exit_failed',
+                status: 'FAILED',
+              }
+            : ok({
+                taskId,
+                action: 'non_business_exit_failed',
+                status: 'FAILED',
+              }),
+        )
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            status: 'FAILED',
+            control_generation: 1,
+            last_error: current.reason,
+            handoff: handoff({ ...current, next_retry_at: null, exited_at: NOW }),
+          },
+        })
+      } else {
+        expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
+      }
       expect(providerRead).not.toHaveBeenCalled()
     },
   )
