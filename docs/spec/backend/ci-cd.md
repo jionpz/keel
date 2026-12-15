@@ -39,7 +39,7 @@ pull_request / merge_group / push(main)
 - 并发分组按 PR 编号、merge_group SHA 或 `push-<ref>-<sha>` 隔离：PR 更新取消旧 PR 运行，**`merge_group` 与 `main` 按 SHA 隔离且绝不相互取消或替换等待队列**，保留每个合入提交的完整审计轨迹。
 - `GITHUB_TOKEN` 仅授 `contents: read`，checkout 不持久化写凭据。第三方 Actions 固定到**确切提交 SHA**，由 Dependabot 周期性发起升级 PR。
 - PostgreSQL 服务是 16；`pg_dump`/`pg_restore` 必须明确选 16 客户端，防止较新客户端写入 PG16 不认识的 `transaction_timeout`（2026-11-14/15 的历史失败根因）。
-- check、package 是独立 job。必须在仓库分支保护中把两者设为 **required checks**，否则「工作流存在」不等于「合并时被强制」；仓库规则本身需由有相应权限的维护者核实。
+- `check`、`package` 是分支保护要求的两个检查。`package` 等两项前置检查结算后启动，只有同一次运行的 `check`、`git-234-regression` 均成功才打包；失败、取消、跳过或缺失结果会明确报错，不会因依赖跳过而放行。仓库规则本身需由有相应权限的维护者核实。
 
 ## 本地重现
 
