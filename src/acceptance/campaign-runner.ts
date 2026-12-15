@@ -1047,7 +1047,11 @@ export async function runAcceptanceCampaign(
     const outcome = await deps.executeScenario(spec, {
       acceptanceRepo: repoCheck.canonicalSlug,
       remoteUrl: repoCheck.remoteUrl,
-      authorizedRepo: rawAuthorizedRepo?.trim() || null,
+      // 实机规则读取和续跑均使用已获授权的规范仓库标识；不改变纯回放的历史指纹。
+      authorizedRepo:
+        expectedExecutionMode === 'live_github_harness' && rawAuthorizedRepo?.trim()
+          ? repoCheck.canonicalSlug
+          : rawAuthorizedRepo?.trim() || null,
       targetBranch,
       installDir: options.installDir,
       runtimeDigest,

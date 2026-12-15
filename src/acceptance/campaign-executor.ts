@@ -106,6 +106,8 @@ export interface LedgerCandidateIdentity {
   readonly target_branch: string
   readonly execution_mode: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
   readonly required_checks: readonly string[]
+  /** 只用于真实远端；旧回放没有观测 GitHub 规则，不能升级为真实证据。 */
+  readonly repository_rules_digest?: string
 }
 
 export interface LedgerWriteAccounting {
@@ -177,6 +179,8 @@ export function readLedgerStrict(path: string): LedgerReadResult {
         typeof parsed.identity.scenario_contract_digest !== 'string' ||
         typeof parsed.identity.acceptance_repo !== 'string' ||
         typeof parsed.identity.target_branch !== 'string' ||
+        (parsed.identity.repository_rules_digest !== undefined &&
+          !isRepositoryRulesDigest(parsed.identity.repository_rules_digest)) ||
         !Array.isArray(parsed.identity.required_checks) ||
         !parsed.identity.required_checks.every((check) => typeof check === 'string'))
     ) {
@@ -210,6 +214,10 @@ const deterministicAttemptStatuses = new Set([
   'INSUFFICIENT_SAMPLE',
 ])
 const exactDigest = /^(?:sha256:)?[a-f0-9]{64}$/
+
+function isRepositoryRulesDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)
+}
 
 function deterministicTrialFingerprint(ledger: RunScenarioLedger): string | null {
   const identity = ledger.identity
@@ -369,12 +377,14 @@ export function buildLedgerCandidateIdentity(
   spec: CampaignScenarioSpec,
   context: AcceptanceScenarioExecutionContext,
   routePackageDigest: string,
+  repositoryRulesDigest?: string,
 ): LedgerCandidateIdentity {
   return buildIdentity(
     spec,
     context,
     routePackageDigest,
     freezeAcceptanceRouting(context.env).digests,
+    repositoryRulesDigest,
   )
 }
 
@@ -383,6 +393,7 @@ function buildIdentity(
   context: AcceptanceScenarioExecutionContext,
   routePackageDigest: string,
   routing: ReturnType<typeof freezeAcceptanceRouting>['digests'],
+  repositoryRulesDigest?: string,
 ): LedgerCandidateIdentity {
   const manifestInfo = resolveInstalledManifestBinding(context.installDir)
   const expectedExecutionMode =
@@ -427,6 +438,9 @@ function buildIdentity(
     target_branch: context.targetBranch,
     execution_mode: expectedExecutionMode,
     required_checks: [...context.requiredChecks].sort(),
+    ...(repositoryRulesDigest === undefined
+      ? {}
+      : { repository_rules_digest: repositoryRulesDigest }),
   }
 }
 
@@ -476,6 +490,9 @@ export function diffLedgerCandidateIdentity(
   }
   if (existing.execution_mode !== current.execution_mode) {
     mismatches.push(`execution_mode (${existing.execution_mode} !== ${current.execution_mode})`)
+  }
+  if (existing.repository_rules_digest !== current.repository_rules_digest) {
+    mismatches.push('repository_rules_digest（缺少或变更的真实仓库规则）')
   }
   const priorChecks = JSON.stringify([...existing.required_checks].sort())
   const currentChecks = JSON.stringify([...current.required_checks].sort())
@@ -1751,8 +1768,19 @@ async function runLiveGitHubScenario(input: {
               verification.duplicateActions,
             )
             const newRunWrites = existingLedger?.issueNumber !== undefined ? 0 : 1
+            const finalRules = verification.passed
+              ? await provider.readEffectiveRepositoryRules(context.remoteUrl, context.targetBranch)
+              : null
+            const rulesUnverified =
+              verification.passed &&
+              (!finalRules?.ok ||
+                finalRules.value.digest !== candidateIdentity.repository_rules_digest)
             const outcome: ScenarioExecutionOutcome = {
-              status: verification.passed ? 'PASSED' : 'FAILED',
+              status: rulesUnverified
+                ? 'INSUFFICIENT_SAMPLE'
+                : verification.passed
+                  ? 'PASSED'
+                  : 'FAILED',
               execution_mode: 'live_github_harness',
               simulation_boundary:
                 base08Outcome === undefined
@@ -1767,9 +1795,17 @@ async function runLiveGitHubScenario(input: {
                 ...verification.evidenceRefs,
                 ...(base08Outcome?.evidence_refs ?? []),
               ],
-              failure_reason: verification.failureReason,
-              cohort_sample_outcomes:
-                base08Outcome === undefined ? [primaryOutcome] : [primaryOutcome, base08Outcome],
+              failure_reason: rulesUnverified
+                ? '实机结算时验收仓库有效规则不可核验或已变化，保留原始观测但不记通过'
+                : verification.failureReason,
+              ...(rulesUnverified
+                ? {}
+                : {
+                    cohort_sample_outcomes:
+                      base08Outcome === undefined
+                        ? [primaryOutcome]
+                        : [primaryOutcome, base08Outcome],
+                  }),
               residual_resources: residualResources,
               tasks_count: base08Outcome === undefined ? 1 : 2,
               human_interventions: verification.breakdown.total,
@@ -1778,7 +1814,7 @@ async function runLiveGitHubScenario(input: {
               delivery_cost_usd: verification.costUsd,
             }
 
-            if (verification.passed) {
+            if (outcome.status === 'PASSED') {
               const resolvedPrUrl = prState?.ok ? prState.value.url : trackedPrUrl
               writeLedger(ledgerPath, {
                 schema_version: '2.0',
@@ -2067,6 +2103,7 @@ async function runLiveGitHubScenario(input: {
 }
 
 export interface InstalledAcceptanceRemoteClient {
+  readonly readEffectiveRepositoryRules?: GitHubProvider['readEffectiveRepositoryRules']
   getIssue(
     remoteUrl: string,
     issueNumber: number,
@@ -2282,7 +2319,7 @@ export function createInstalledAcceptanceScenarioExecutor(
         }
       }
       context = { ...context, env: routing.env }
-      const candidateIdentity = buildIdentity(spec, context, routePkg.digest, routing.digests)
+      let candidateIdentity = buildIdentity(spec, context, routePkg.digest, routing.digests)
       const ledgerRead = readLedgerStrict(ledgerPath)
       if (ledgerRead.status === 'corrupted') {
         return {
@@ -2301,6 +2338,38 @@ export function createInstalledAcceptanceScenarioExecutor(
       const existingLedger = ledgerRead.status === 'ok' ? ledgerRead.ledger : null
       const provider: InstalledAcceptanceRemoteClient =
         deps.createRemoteClient?.(token) ?? new GitHubProvider({ token })
+      if (!DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
+        const authorized = context.authorizedRepo?.toLowerCase()
+        const boundRepo = canonicalSlugOf(context.remoteUrl)
+        const observation =
+          candidateIdentity.execution_mode === 'live_github_harness' &&
+          authorized === boundRepo &&
+          boundRepo === context.acceptanceRepo.toLowerCase()
+            ? await provider.readEffectiveRepositoryRules?.(context.remoteUrl, context.targetBranch)
+            : undefined
+        if (!observation?.ok || !isRepositoryRulesDigest(observation.value.digest)) {
+          const historicalDuplicates = Math.max(
+            existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
+            existingLedger?.completedOutcome?.duplicate_actions ?? 0,
+          )
+          return {
+            status: 'BLOCKED_MISSING_PREREQ',
+            execution_mode: 'not_executed',
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicates,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicates,
+            tasks_count: 0,
+            evidence_refs: existingLedger ? [ledgerPath] : [],
+            failure_reason: '不能核验已授权验收仓库分支的有效规则；不启动实机或继承通过结果',
+          }
+        }
+        candidateIdentity = {
+          ...candidateIdentity,
+          repository_rules_digest: observation.value.digest,
+        }
+      }
 
       const reconcileRemoteInFlight = async (ledger: RunScenarioLedger) => {
         const refs: string[] = [ledgerPath]
@@ -2429,26 +2498,32 @@ export function createInstalledAcceptanceScenarioExecutor(
         )
         if (mismatchedFields.length > 0) {
           const reason = `账本候选身份不匹配，拒绝沿用旧结论: ${mismatchedFields.join('；')}`
-          writeLedger(ledgerPath, {
-            ...existingLedger,
-            rejection_history: [
-              ...(existingLedger.rejection_history ?? []),
-              {
-                rejected_at: new Date().toISOString(),
-                reason,
-                mismatched_fields: mismatchedFields,
-                attempted_identity: candidateIdentity,
-              },
-            ],
-          })
+          const rulesDiffer =
+            existingLedger.identity.repository_rules_digest !==
+            candidateIdentity.repository_rules_digest
+          if (!rulesDiffer) {
+            writeLedger(ledgerPath, {
+              ...existingLedger,
+              rejection_history: [
+                ...(existingLedger.rejection_history ?? []),
+                {
+                  rejected_at: new Date().toISOString(),
+                  reason,
+                  mismatched_fields: mismatchedFields,
+                  attempted_identity: candidateIdentity,
+                },
+              ],
+            })
+          }
           return {
             status: 'FAILED',
-            execution_mode: candidateIdentity.execution_mode,
+            execution_mode: rulesDiffer ? 'not_executed' : candidateIdentity.execution_mode,
             duration_ms: Date.now() - startedAt,
             recovery_latency_ms: null,
             duplicate_actions: historicalDuplicatesBase,
             new_run_writes: 0,
             historical_duplicate_actions: historicalDuplicatesBase,
+            ...(rulesDiffer ? { tasks_count: 0 } : {}),
             evidence_refs: [ledgerPath],
             failure_reason: reason,
           }
