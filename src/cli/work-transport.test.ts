@@ -75,7 +75,7 @@ it('从命令帮助发现唯一 inspect 入口，缺参或多余参数返回结�
   ])
   expect(root.code).toBe(0)
   expect(root.stdout).toContain('work inspect <ref> [--json]')
-  expect(root.stdout).toContain('inspect <ref> [-v|--view state|checks] [--json]')
+  expect(root.stdout).toContain('inspect <ref> [-v|--view state|checks|queue] [--json]')
   expect(root.stdout).toContain(tool)
   expect(help.code).toBe(0)
   expect(topHelp).toEqual(help)
@@ -114,7 +114,11 @@ it('SDK 客户端通过真实 stdio 列出一个工具并获得与 CLI 一致的
     const { tools } = await client.listTools()
     expect(tools.map(({ name }) => name)).toEqual([tool])
     expect(tools[0]).toMatchObject({
-      inputSchema: { required: ['ref'], additionalProperties: false },
+      inputSchema: {
+        required: ['ref'],
+        additionalProperties: false,
+        properties: { view: { enum: ['state', 'checks', 'queue'] } },
+      },
       outputSchema: { required: ['version', 'ok'] },
       annotations: { readOnlyHint: true },
     })

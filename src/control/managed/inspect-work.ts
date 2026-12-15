@@ -9,10 +9,12 @@ import type {
 import { isControlPlaneSecretKey } from '../../execution/host-env.js'
 import { asRole } from '../../fact/db.js'
 import { collectConfiguredGitHubSecrets } from '../../fact/github-auth.js'
+import type { PullRequestMergeQueueSnapshot } from '../../fact/github-merge-queue-read.js'
 import { parseRemoteUrl } from '../../fact/github-remote.js'
 import {
   type InspectPullRequestSnapshot,
   inspectPullRequest,
+  inspectPullRequestMergeQueue,
 } from '../../fact/inspect-pull-request.js'
 import type { DecisionRequest } from '../../generated/managed.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
@@ -141,11 +143,12 @@ type Managed = {
   readonly owner_decisions_truncated?: true
 }
 
-export type PrView = 'state' | 'checks'
+export type PrView = 'state' | 'checks' | 'queue'
 
 type InspectWorkValue =
   | Pick<PrSnapshot, 'number' | 'disposition'>
   | PrSnapshot
+  | PullRequestMergeQueueSnapshot
   | {
       readonly kind: 'ticket' | 'workflow' | 'issue'
       readonly ref: string
@@ -217,6 +220,7 @@ type CheckTarget = {
   readonly remote_url: string
   readonly pr_url: string
   readonly pr_number: number
+  readonly base_branch: string
   readonly head_sha: string
   readonly status: CheckEvidence['status']
   readonly last_observed_at: Date | null
@@ -628,7 +632,7 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
   }
 }
 
-const CHECK_TARGET_COLUMNS = `id,task_id,remote_url,pr_url,pr_number,head_sha,status,
+const CHECK_TARGET_COLUMNS = `id,task_id,remote_url,pr_url,pr_number,base_branch,head_sha,status,
   last_observed_at,evidence_digest,required_checks`
 
 function checkEvidence(target: CheckTarget, includeRef: boolean): CheckEvidence {
@@ -825,7 +829,7 @@ async function lookupPr(
   const ticket =
     !entry || view ? null : await inspectTicket(c, { kind: 'ticket', id: entry[0] }, target)
   const checks =
-    view === 'state'
+    view === 'state' || view === 'queue'
       ? { ok: true as const, value: [] }
       : target === null
         ? await repoRequiredChecks(c, repo.id)
@@ -941,7 +945,7 @@ export async function inspectWork(ref: string, view?: PrView): Promise<InspectWo
       '请输入 ticket:UUID、workflow:UUID 或 GitHub Issue/PR URL。',
     )
   if (view && parsed.kind !== 'pr')
-    return fail('invalid_ref', 'CONFIG_INVALID', 'state 和 checks 视图需要 PR URL。')
+    return fail('invalid_ref', 'CONFIG_INVALID', 'state、checks 和 queue 视图需要 PR URL。')
   let local: InspectWorkResult | PrLookup
   try {
     local = await asRole('keel_control', async (c) => {
@@ -954,6 +958,24 @@ export async function inspectWork(ref: string, view?: PrView): Promise<InspectWo
   if (!('kind' in local)) return local
 
   try {
+    if (view === 'queue') {
+      const queue = await inspectPullRequestMergeQueue({
+        repoId: local.repo.id,
+        remoteUrl: local.repo.remote_url,
+        number: local.number,
+        ...(local.target === null
+          ? {}
+          : { expected: { headSha: local.target.head_sha, baseBranch: local.target.base_branch } }),
+      })
+      return queue.ok
+        ? { version: 1, ok: true, value: queue.value }
+        : fail(
+            'pr_snapshot',
+            queue.error.kind,
+            '无法核对已注册仓库的当前 PR 队列。',
+            queue.error.retryable,
+          )
+    }
     const snapshot = await inspectPullRequest({
       repoId: local.repo.id,
       remoteUrl: local.repo.remote_url,
