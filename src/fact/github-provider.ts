@@ -22,7 +22,7 @@ import {
   type CiWaitInput,
   isTransientCiObservation,
 } from '../contracts/ci-gateway.js'
-import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { err, type GitHubRateLimitFact, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestCloseInput,
@@ -189,18 +189,40 @@ const POLL_TIMEOUT_MS = 30 * 60_000
 const EMPTY_SETTLE_MS = 90_000
 const ISSUE_READ_BACKOFF_MS = 60_000
 
-function issueReadRetryAt(headers: Headers, now: number): number {
+function githubRateLimitFact(
+  status: 403 | 429,
+  headers: Headers,
+  now: number,
+): GitHubRateLimitFact | undefined {
   const after = headers.get('retry-after')
+  const exhausted = headers.get('x-ratelimit-remaining') === '0'
+  if (status === 403 && !exhausted && after === null) return undefined
+
   const reset = headers.get('x-ratelimit-reset')
-  const deadlines: number[] = []
-  if (after !== null) {
-    if (/^\d+$/.test(after)) deadlines.push(now + Number(after) * 1000)
-    else if (after.endsWith(' GMT')) deadlines.push(Date.parse(after))
+  const future = (at: number): number | undefined =>
+    at > now && Number.isFinite(new Date(at).getTime()) ? at : undefined
+  const retryAfter =
+    after === null
+      ? undefined
+      : /^\d+$/.test(after)
+        ? future(now + Number(after) * 1000)
+        : after.endsWith(' GMT')
+          ? future(Date.parse(after))
+          : undefined
+  const quotaReset =
+    exhausted && reset !== null && /^\d+$/.test(reset) ? future(Number(reset) * 1000) : undefined
+  if (quotaReset !== undefined && (retryAfter === undefined || quotaReset > retryAfter)) {
+    return { provider: 'github', status, notBeforeMs: quotaReset, basis: 'quota_reset' }
   }
-  if (headers.get('x-ratelimit-remaining') === '0' && reset !== null && /^\d+$/.test(reset))
-    deadlines.push(Number(reset) * 1000)
-  const valid = deadlines.filter((value) => Number.isFinite(new Date(value).getTime()))
-  return valid.length > 0 ? Math.max(...valid) : now + ISSUE_READ_BACKOFF_MS
+  if (retryAfter !== undefined) {
+    return { provider: 'github', status, notBeforeMs: retryAfter, basis: 'retry_after' }
+  }
+  return {
+    provider: 'github',
+    status,
+    notBeforeMs: now + ISSUE_READ_BACKOFF_MS,
+    basis: 'fallback',
+  }
 }
 
 const CI_PAGE_SIZE = 100
@@ -562,7 +584,7 @@ export class GitHubProvider
   private apiRootEnvBoundHost: string | undefined
   /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
-  private readonly issueReadLimits = new Map<string, number>()
+  private readonly readLimits = new Map<string, GitHubRateLimitFact>()
 
   constructor(opts: GitHubProviderOptions = {}) {
     this.apiRootOverride = opts.apiRoot
@@ -685,15 +707,20 @@ export class GitHubProvider
    * 统一请求入口（含同源重定向保护与受控状态透传）。
    *
    * 错误映射(design.md §7):
-   *   401/403 → AUTH_FAILED(不可重试);404 → NOT_FOUND;
-   *   429/5xx → HARNESS_UNAVAILABLE(可重试);网络层失败 → HARNESS_UNAVAILABLE。
-   *   allowStatuses 命中的状态码（如 GHES 缺失 timeline/blocked_by 时的 404/410/501）
-   *   由调用方自行降级处理，不提前阻断。
+   *   401/非限流 403 → AUTH_FAILED;404 → NOT_FOUND;
+   *   限流 403/429 → HARNESS_UNAVAILABLE，并保留规范化的限流事实;
+   *   5xx 或网络层失败 → HARNESS_UNAVAILABLE，不能据此认定限流。
+   *   确认不是限流后，allowStatuses 命中的状态码由调用方自行处理。
    */
   private async request(
     target: RemoteTarget,
     path: string,
-    init: { method?: string; body?: unknown; allowStatuses?: readonly number[] } = {},
+    init: {
+      method?: string
+      body?: unknown
+      allowStatuses?: readonly number[]
+      reconciliationObservation?: true
+    } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
     const id = targetIdentity(target)
     const token = await this.tokenFor(target)
@@ -711,18 +738,31 @@ export class GitHubProvider
     const method = (init.method ?? 'GET').toUpperCase()
     const baseUrl = new URL(`${root.value}${path}`)
     const rootOrigin = new URL(root.value).origin
-    const issueReadKey =
-      method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/issues(?:[/?]|$)/.test(path)
-        ? createHash('sha256').update(id.tokenKey).update('\0').update(token).digest('hex')
-        : undefined
-    const retryAt = issueReadKey === undefined ? undefined : this.issueReadLimits.get(issueReadKey)
-    if (retryAt !== undefined && retryAt > Date.now())
-      return err(
-        makeError(
+    const readScope =
+      method !== 'GET'
+        ? undefined
+        : init.reconciliationObservation === true
+          ? 'reconcile'
+          : /^\/repos\/[^/]+\/[^/]+\/issues(?:[/?]|$)/.test(path)
+            ? 'issue'
+            : undefined
+    // 局部缓存按实际 API origin、仓库主机和当前凭据隔离；键不进入错误、存储或日志。
+    const readKey =
+      readScope === undefined
+        ? undefined
+        : createHash('sha256')
+            .update(`${readScope}\0${rootOrigin}\0${id.tokenKey}\0`)
+            .update(token)
+            .digest('hex')
+    const readLimit = readKey === undefined ? undefined : this.readLimits.get(readKey)
+    if (readLimit !== undefined && readLimit.notBeforeMs > Date.now())
+      return err({
+        ...makeError(
           'HARNESS_UNAVAILABLE',
-          `GitHub Issue 读取限流，重试时间 ${new Date(retryAt).toISOString()}`,
+          `GitHub ${readScope === 'issue' ? 'Issue 读取' : 'PR 对账观察'}限流，重试时间 ${new Date(readLimit.notBeforeMs).toISOString()}`,
         ),
-      )
+        rateLimit: readLimit,
+      })
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
@@ -794,6 +834,26 @@ export class GitHubProvider
       }
     }
 
+    // 先处理明确限流的响应，不能让临时不可查变成「远端能力不支持」。
+    if (res.status === 403 || res.status === 429) {
+      const now = Date.now()
+      const rateLimit = githubRateLimitFact(res.status, res.headers, now)
+      if (rateLimit !== undefined) {
+        if (readKey !== undefined) {
+          for (const [key, current] of this.readLimits) {
+            if (current.notBeforeMs <= now) this.readLimits.delete(key)
+          }
+          const current = this.readLimits.get(readKey)
+          if (current === undefined || rateLimit.notBeforeMs > current.notBeforeMs)
+            this.readLimits.set(readKey, rateLimit)
+        }
+        return err({
+          ...makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`),
+          rateLimit,
+        })
+      }
+    }
+
     if (init.allowStatuses?.includes(res.status) === true) {
       let allowedText = ''
       try {
@@ -816,25 +876,13 @@ export class GitHubProvider
       })
     }
 
-    const limited =
-      res.status === 403 &&
-      (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after'))
-    if (issueReadKey !== undefined && (limited || res.status === 429)) {
-      const now = Date.now()
-      for (const [key, until] of this.issueReadLimits) {
-        if (until <= now) this.issueReadLimits.delete(key)
-      }
-      const deadline = issueReadRetryAt(res.headers, now)
-      if (deadline > (this.issueReadLimits.get(issueReadKey) ?? now))
-        this.issueReadLimits.set(issueReadKey, deadline)
-    }
-    if ((res.status === 401 || res.status === 403) && !limited) {
+    if (res.status === 401 || res.status === 403) {
       return err(makeError('AUTH_FAILED', `GitHub 认证失败(HTTP ${res.status})`))
     }
     if (res.status === 404) {
       return err(makeError('NOT_FOUND', `GitHub 资源不存在:${path}`))
     }
-    if (limited || res.status >= 500 || res.status === 429) {
+    if (res.status >= 500) {
       return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`))
     }
 
@@ -874,6 +922,7 @@ export class GitHubProvider
   private async findExistingPr(
     target: ParsedRemote,
     input: PullRequestInput,
+    reconciliationObservation?: true,
   ): Promise<Result<PullRequestInfo | null>> {
     const slug = `${target.owner}/${target.repo}`
     const sha = input.expectedHeadSha
@@ -888,7 +937,11 @@ export class GitHubProvider
     let open: Result<PullRequestInfo> | null = null
     for (let page = 1; page <= LIST_MAX_PAGES; page++) {
       query.set('page', String(page))
-      const r = await this.request(target, `/repos/${slug}/pulls?${query}`)
+      const r = await this.request(
+        target,
+        `/repos/${slug}/pulls?${query}`,
+        reconciliationObservation ? { reconciliationObservation } : undefined,
+      )
       if (!r.ok) return r
       if (r.value.status !== 200 || !Array.isArray(r.value.json))
         return err(makeError('PROTOCOL_ERROR', 'GitHub PR 列表响应异常'))
@@ -917,7 +970,12 @@ export class GitHubProvider
               : err(makeError('CONFLICT', `开放 PR #${pr.number} 的 head 与 intent 不一致`))
           continue
         }
-        const delivered = await this.mergedDeliveryOnBase(target, input, pr.number)
+        const delivered = await this.mergedDeliveryOnBase(
+          target,
+          input,
+          pr.number,
+          reconciliationObservation,
+        )
         if (!delivered.ok) return delivered
         if (delivered.value) return ok(existing)
       }
@@ -930,11 +988,13 @@ export class GitHubProvider
     target: ParsedRemote,
     input: PullRequestInput,
     number: number,
+    reconciliationObservation?: true,
   ): Promise<Result<boolean>> {
     const detail = await this.getPullRequest({
       repoId: input.repoId,
       remoteUrl: input.remoteUrl,
       number,
+      ...(reconciliationObservation ? { reconciliationObservation } : {}),
     })
     if (!detail.ok) return detail
     const pr = detail.value
@@ -951,6 +1011,7 @@ export class GitHubProvider
     const comparison = await this.request(
       target,
       `/repos/${target.owner}/${target.repo}/compare/${pr.mergeSha}...${encodeURIComponent(input.baseBranch)}?per_page=1`,
+      reconciliationObservation ? { reconciliationObservation } : undefined,
     )
     if (!comparison.ok) return comparison
     const body = comparison.value.json
@@ -976,7 +1037,7 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    return this.findExistingPr(parsed.value, input)
+    return this.findExistingPr(parsed.value, input, true)
   }
 
   async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
@@ -1256,7 +1317,11 @@ export class GitHubProvider
     const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const r = await this.request(parsed.value, `/repos/${slug}/pulls/${input.number}`)
+    const r = await this.request(
+      parsed.value,
+      `/repos/${slug}/pulls/${input.number}`,
+      input.reconciliationObservation ? { reconciliationObservation: true } : undefined,
+    )
     if (!r.ok) return r
     if (r.value.status !== 200) {
       return err(
@@ -1901,7 +1966,16 @@ export class GitHubProvider
     ])
     if (!checks.ok && !isTransientCiObservation(checks.error)) return checks
     if (!statuses.ok && !isTransientCiObservation(statuses.error)) return statuses
-    if (!checks.ok) return checks
+    if (!checks.ok) {
+      // 保留同批查询较晚的限流下界，不改变现有错误优先级和恢复权限。
+      const statusLimit = statuses.ok ? undefined : statuses.error.rateLimit
+      if (
+        statusLimit !== undefined &&
+        statusLimit.notBeforeMs > (checks.error.rateLimit?.notBeforeMs ?? Number.NEGATIVE_INFINITY)
+      )
+        return err({ ...checks.error, rateLimit: statusLimit })
+      return checks
+    }
     if (!statuses.ok) return statuses
 
     const candidates = checks.value as RawCheckRun[]

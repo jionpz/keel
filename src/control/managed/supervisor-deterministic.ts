@@ -93,15 +93,18 @@ export async function tryDeterministicRecovery(
       })
       if (outboxRow !== null) {
         const reconciled = await reconcileUncertainActions(deps.actionDeps)
-        if (reconciled.ok && reconciled.value.length > 0) {
-          const entry =
-            reconciled.value.find((item) => item.outboxId === outboxRow) ?? reconciled.value[0]
+        const entry = reconciled.ok
+          ? reconciled.value.find(
+              (item) => item.outboxId === outboxRow && item.taskId === candidate.task.id,
+            )
+          : undefined
+        if (entry !== undefined) {
           return {
             kind: 'deterministic_recovery',
-            taskId: candidate.task.id,
-            action: `reconcile_uncertain:${entry?.status ?? 'checked'}`,
-            status: entry?.status ?? candidate.task.status,
-            detail: `对账 UNCERTAIN 外部动作 ${outboxRow} 完成（${entry?.status ?? 'reconciled'}）`,
+            taskId: entry.taskId,
+            action: `reconcile_uncertain:${entry.status}`,
+            status: entry.status,
+            detail: `已回查外部动作 ${entry.outboxId}，结果：${entry.status}`,
           }
         }
       }

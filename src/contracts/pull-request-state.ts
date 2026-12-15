@@ -16,6 +16,8 @@ export interface PullRequestStateInput {
   /** 远程仓库 URL，例如 https://github.com/owner/repo.git */
   readonly remoteUrl: string
   readonly number: number
+  /** UNCERTAIN 只读对账使用独立于普通读取/写入的限流域。 */
+  readonly reconciliationObservation?: true
 }
 
 export interface PullRequestState {

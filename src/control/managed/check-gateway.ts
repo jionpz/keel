@@ -508,11 +508,19 @@ export async function runCheckGatewayOnce(
     observedAt: now,
   })
   const checkedAt = clock(deps)
-  const deferObservation = async (detail: string): Promise<Result<ManagedCheckGatewayResult>> => {
+  const deferObservation = async (
+    detail: string,
+    notBeforeMs: number | undefined,
+  ): Promise<Result<ManagedCheckGatewayResult>> => {
     const nowMs = Date.parse(checkedAt)
     if (nowMs >= deadline) return failClaim(claim, `CHECK_TIMEOUT: ${detail}`, [], checkedAt)
     const delay = pollInterval(deps) * 2 ** Math.min(3, Math.max(claim.target.attempts - 1, 0))
-    const next = new Date(Math.min(nowMs + delay, deadline)).toISOString()
+    // 限流只推迟当前目标的重观测，不能延长截止时间或授权任何动作。
+    const hint = notBeforeMs ?? nowMs
+    const usableHint = Number.isSafeInteger(hint) && Number.isFinite(new Date(hint).getTime())
+    const next = new Date(
+      Math.min(Math.max(nowMs + delay, usableHint ? hint : nowMs), deadline),
+    ).toISOString()
     const deferred = await deferCheck(claim, [], next, detail, checkedAt)
     return deferred.ok ? ok(result(claim, 'CHECKING', { error: detail })) : deferred
   }
@@ -529,7 +537,7 @@ export async function runCheckGatewayOnce(
       })
     }
     return isTransientCiObservation(observationError)
-      ? deferObservation(detail)
+      ? deferObservation(detail, observationError.rateLimit?.notBeforeMs)
       : failClaim(claim, detail, [], checkedAt)
   }
   if (!snapshot.ok) return snapshot

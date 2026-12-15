@@ -1130,13 +1130,16 @@ export async function settleActionFailure(
 }
 
 export async function listUncertainActions(
+  now: string,
   limit = 20,
 ): Promise<readonly ManagedActionOutboxClaim[]> {
   return asRole('keel_control', async (c) => {
     const rows = await c.query<Record<string, unknown>>(
-      `SELECT * FROM managed_action_outbox WHERE status='UNCERTAIN'
-       ORDER BY updated_at,id LIMIT $1`,
-      [limit],
+      `SELECT * FROM managed_action_outbox
+       WHERE status='UNCERTAIN' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+       ORDER BY CASE WHEN next_attempt_at > updated_at THEN next_attempt_at ELSE updated_at END,
+         updated_at,id LIMIT $2`,
+      [now, limit],
     )
     const out: ManagedActionOutboxClaim[] = []
     for (const row of rows.rows) {
@@ -1146,6 +1149,21 @@ export async function listUncertainActions(
     }
     return out
   })
+}
+
+/** 只移动同一未知动作的观察就绪时间，不修改执行代次、许可、原始故障与进展时间。 */
+export async function deferUncertainObservation(
+  claim: ManagedActionOutboxClaim,
+  nextAt: string,
+): Promise<void> {
+  await asRole('keel_control', (c) =>
+    c.query(
+      `UPDATE managed_action_outbox SET next_attempt_at=$1
+       WHERE id=$2 AND status='UNCERTAIN' AND fence=$3 AND attempts=$4
+         AND (next_attempt_at IS NULL OR next_attempt_at < $1)`,
+      [nextAt, claim.outbox.id, claim.outbox.fence, claim.outbox.attempts],
+    ),
+  )
 }
 
 /** 严格按 workflow -> task 顺序加锁，防止 UNCERTAIN 恢复与工作流协调器交叉锁序死锁。 */

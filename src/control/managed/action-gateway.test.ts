@@ -15,7 +15,10 @@ import type {
   GitPushInspectResult,
   GitPushResult,
 } from '../../contracts/git-push.js'
-import type { ManagedActionGatewayResult } from '../../contracts/managed.js'
+import type {
+  ManagedActionGatewayResult,
+  ManagedActionOutboxRecord,
+} from '../../contracts/managed.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
@@ -28,7 +31,7 @@ import {
   reconcileUncertainActions,
   runActionGatewayOnce,
 } from './action-gateway.js'
-import { validateActionIntent } from './action-protocol.js'
+import { actionTargetDigest, validateActionIntent } from './action-protocol.js'
 import {
   claimActionOutbox,
   enqueueActionIntent,
@@ -975,248 +978,384 @@ describe('managed action gateway', () => {
     expect(pullRequests.calls).toBe(0)
   })
 
-  it('外部结果未知时进入 UNCERTAIN，回查远端后完成而不重复推送', async () => {
-    const seeded = await seedAction()
-    const real = new GitCliPushGateway(null)
-    const flaky = new FlakyPush(real)
-    const pullRequests = new FakePullRequests()
-    const create = vi.spyOn(pullRequests, 'createPullRequest')
-    const first = requireResult(await runActionGatewayOnce(deps(flaky, pullRequests)))
-    expect(first.status).toBe('UNCERTAIN')
-    const uncertain = await getActionOutbox(seeded.outboxId)
-    expect(uncertain?.status).toBe('UNCERTAIN')
-    const reconciled = await reconcileAction(seeded.outboxId, deps(real, pullRequests, LATER))
-    expect(reconciled.ok).toBe(true)
-    if (!reconciled.ok) throw new Error(reconciled.error.detail)
-    expect(reconciled.value.status).toBe('SUCCEEDED')
-    expect(reconciled.value.prNumber).toBe(1)
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: seeded.head }))
-    expect(create).toHaveBeenCalledOnce()
-    const task = await getManagedTicket(seeded.taskId)
-    expect(task.ok).toBe(true)
-    if (task.ok) expect(task.value.status).toBe('PR_OPENED')
-  })
-
-  it.each([
-    { arm: 'A 原调度', alternate: false, expectedRound: null },
-    { arm: 'B 仅替代选窗顺序', alternate: true, expectedRound: 2 },
-  ])(
-    '#589 PG/Git 20+1 UNCERTAIN 选窗配对：$arm',
-    async ({ alternate, expectedRound }) => {
-      const unreadable = await seedAction()
-      const roots = [unreadable.root]
+  it.each(['当前许可有效', 'push 后到期', 'push 后撤权'] as const)(
+    '#592 部分推送对账只重排；普通入口用新许可决定是否创建 PR（%s）',
+    async (arm) => {
+      const seeded = await seedAction()
+      const real = new GitCliPushGateway(null)
+      const flaky = new FlakyPush(real)
+      const pullRequests = new FakePullRequests()
+      const absent = vi.fn(async () => ok(null))
+      const create = vi.spyOn(pullRequests, 'createPullRequest')
       try {
-        // 让二十个第一次发出的旧动作通过实际 Gateway/PG；只在本地 Git 和假 provider
-        // 制造回执丢失。不能预写 UNCERTAIN 或绕过实际状态/许可转换。
-        const push = new GitCliPushGateway(null)
-        const unavailable = vi.fn<PullRequestGateway['createPullRequest']>(async () =>
-          err(makeError('HARNESS_UNAVAILABLE', 'synthetic old response lost')),
-        )
-        const enterUncertain = async (outboxId: string) => {
-          const first = requireResult(
-            await runActionGatewayOnce(deps(push, { createPullRequest: unavailable }, NOW)),
-          )
-          expect(first).toMatchObject({ outboxId, status: 'UNCERTAIN' })
+        const first = requireResult(await runActionGatewayOnce(deps(flaky, pullRequests)))
+        expect(first.status).toBe('UNCERTAIN')
+        const uncertain = await getActionOutbox(seeded.outboxId)
+        if (uncertain?.permit_id == null) throw new Error('缺少旧许可')
+        const oldPermitId = uncertain.permit_id
+        const oldFence = uncertain.fence
+        const noWrite = async (): Promise<never> => {
+          throw new Error('回查不可执行远端写入')
         }
-        const baseline = await git(unreadable.root, 'rev-parse', 'HEAD^')
-        const unreadableIds = [unreadable.outboxId]
-        await enterUncertain(unreadable.outboxId)
-        for (let index = 1; index < 20; index++) {
-          await writeFile(
-            join(unreadable.root, 'fixture.txt'),
-            `synthetic round ${index}
-`,
-          )
-          await git(unreadable.root, 'add', '--', 'fixture.txt')
-          await git(unreadable.root, 'commit', '-m', `synthetic historical work ${index}`)
-          const head = await git(unreadable.root, 'rev-parse', 'HEAD')
-          const diff = await diffDigest(unreadable.root, baseline, head)
-          if (!diff.ok) throw new Error(diff.error.detail)
-          const queued = await asRole('keel_control', async (c) => {
-            // Test-only fixture admission; the subsequent action still must obtain real permission.
-            await c.query("UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1", [
-              unreadable.taskId,
-            ])
-            return enqueueActionIntent(c, {
-              task_id: unreadable.taskId,
-              project_id: unreadable.repoId,
-              repo_id: unreadable.repoId,
-              remote_url: unreadable.remote,
-              base_branch: 'main',
-              head_branch: 'ai/ticket-gateway',
-              head_sha: head,
-              diff_digest: diff.value,
-              environment: 'production',
-              reversibility: 'reversible',
-              affected_resources: [unreadable.remote, 'branch:ai/ticket-gateway', 'base:main'],
-              pr_title: 'previous uncertain work',
-              pr_body: 'synthetic historical action before recovery',
-              created_at: NOW,
-            })
-          })
-          unreadableIds.push(queued.outboxId)
-          await enterUncertain(queued.outboxId)
-        }
-        expect(unavailable).toHaveBeenCalledTimes(20)
-
-        const healthy = await seedAction()
-        roots.push(healthy.root)
-        const remotePr = new FakePullRequests()
-        const created = vi.fn<PullRequestGateway['createPullRequest']>(async (input) => {
-          expect(input.remoteUrl).toBe(healthy.remote)
-          expect(input.expectedHeadSha).toBe(healthy.head)
-          await remotePr.createPullRequest(input)
-          return err(makeError('HARNESS_UNAVAILABLE', 'synthetic response lost after recording PR'))
-        })
-        const first = requireResult(
-          await runActionGatewayOnce(
-            deps(new GitCliPushGateway(null), { createPullRequest: created }, LATER),
+        const observed = await reconcileAction(
+          seeded.outboxId,
+          deps(
+            { inspect: (input) => real.inspect(input), push: noWrite },
+            { findExistingPullRequest: absent, createPullRequest: noWrite },
+            LATER,
           ),
         )
-        expect(first).toMatchObject({ outboxId: healthy.outboxId, status: 'UNCERTAIN' })
-        expect(created).toHaveBeenCalledOnce()
-        expect(
-          await git(fileURLToPath(healthy.remote), 'rev-parse', 'refs/heads/ai/ticket-gateway'),
-        ).toBe(healthy.head)
-
-        let round = 0
-        const visits: { repoId: string; round: number }[] = []
-        const forbidden = vi.fn(async (): Promise<never> => {
-          throw new Error('read-only reconciliation must not repeat an external write')
+        expect(observed).toMatchObject({
+          ok: true,
+          value: { outboxId: seeded.outboxId, status: 'PENDING' },
         })
-        const find: NonNullable<PullRequestGateway['findExistingPullRequest']> = async (input) => {
-          visits.push({ repoId: input.repoId, round })
-          if (input.repoId === unreadable.repoId && input.remoteUrl === unreadable.remote) {
-            return err(makeError('HARNESS_UNAVAILABLE', 'synthetic read unavailable'))
-          }
-          expect(input.repoId).toBe(healthy.repoId)
-          expect(input.remoteUrl).toBe(healthy.remote)
-          expect(input.expectedHeadSha).toBe(healthy.head)
-          const matching = remotePr.byBranch.get(input.headBranch)
-          if (matching === undefined) throw new Error('missing bound synthetic PR receipt')
-          return ok({ ...matching, created: false })
-        }
-        const successfulRounds: number[] = []
-        for (round = 1; round <= 3; round++) {
-          const at = `2026-11-11T00:0${round + 1}:00.000Z`
-          const observed = await reconcileUncertainActions(
-            deps(
-              { inspect: forbidden, push: forbidden },
-              {
-                createPullRequest: forbidden,
-                findExistingPullRequest: find,
+        expect(absent).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedHeadSha: seeded.head, remoteUrl: seeded.remote }),
+        )
+        expect(create).not.toHaveBeenCalled()
+        expect((await getExecutionPermit(oldPermitId))?.status).toBe('REVOKED')
+        expect((await getActionOutbox(seeded.outboxId))?.attempts).toBe(uncertain.attempts)
+
+        let at = LATER
+        const resumed = requireResult(
+          await runActionGatewayOnce({
+            ...deps(real, pullRequests, LATER),
+            now: () => at,
+            push: {
+              inspect: (input) => real.inspect(input),
+              async push(input) {
+                const executing = await getActionOutbox(seeded.outboxId)
+                if (executing?.permit_id == null) throw new Error('缺少新许可')
+                const permit = await getExecutionPermit(executing.permit_id)
+                if (permit === null) throw new Error('找不到新许可')
+                const intent = await getActionIntent(executing.action_intent_id)
+                if (intent === null) throw new Error('找不到执行意图')
+                expect(executing.status).toBe('EXECUTING')
+                expect(permit.id).not.toBe(oldPermitId)
+                expect(permit.fencing_token).toBeGreaterThan(oldFence)
+                expect(permit).toMatchObject({
+                  expected_sha: seeded.head,
+                  target_digest: actionTargetDigest(intent),
+                  diff_digest: intent.diff_digest,
+                })
+                expect(await executionPermitAvailable(permit.id, at)).toBe(true)
+                const result = await real.push(input)
+                expect(result).toEqual(ok({ headSha: seeded.head, created: false }))
+                if (arm === 'push 后到期') at = permit.expires_at
+                if (arm === 'push 后撤权')
+                  expect(
+                    await revokeDelegationPolicy(
+                      seeded.policyId,
+                      'owner-test',
+                      'synthetic freeze',
+                      at,
+                    ),
+                  ).toEqual(ok(undefined))
+                return result
               },
-              at,
-            ),
-          )
-          if (!observed.ok) throw new Error(observed.error.detail)
-          const settled = observed.value.filter(({ status }) => status === 'SUCCEEDED')
-          if (settled.length > 0) {
-            expect(settled).toEqual([
-              expect.objectContaining({
-                outboxId: healthy.outboxId,
-                taskId: healthy.taskId,
-                status: 'SUCCEEDED',
-                prNumber: 1,
-              }),
-            ])
-            successfulRounds.push(round)
-          }
-          if (alternate) {
-            const stillUnreadable = observed.value.filter(
-              ({ outboxId, taskId, status }) =>
-                taskId === unreadable.taskId &&
-                status === 'UNCERTAIN' &&
-                unreadableIds.includes(outboxId),
-            )
-            // 独立替代臂只更新隔离输入的比较顺序，不改权限、状态、远端结果或已核销动作。
-            await asOwner((c) =>
-              c.query(
-                "UPDATE managed_action_outbox SET updated_at=$2 WHERE id=ANY($1::uuid[]) AND status='UNCERTAIN'",
-                [stillUnreadable.map(({ outboxId }) => outboxId), at],
-              ),
-            )
-          }
-        }
-        const rounds = expectedRound === null ? [] : [expectedRound]
-        expect(
-          visits.filter(({ repoId }) => repoId === healthy.repoId).map((v) => v.round),
-        ).toEqual(rounds)
-        expect(successfulRounds).toEqual(rounds)
-        expect(visits.filter(({ repoId }) => repoId === unreadable.repoId)).toHaveLength(
-          expectedRound === null ? 60 : 59,
-        )
-        expect(forbidden).not.toHaveBeenCalled()
-        expect(remotePr.calls).toBe(1)
-        const proof = await asRole('keel_control', async (c) => {
-          const state = await c.query<{ status: string }>(
-            'SELECT status FROM managed_ticket_task WHERE id=$1',
-            [healthy.taskId],
-          )
-          const durable = await c.query<{ head_sha: string; pr_number: number }>(
-            'SELECT head_sha,pr_number FROM managed_check_target WHERE task_id=$1',
-            [healthy.taskId],
-          )
-          const events = await c.query(
-            "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedActionReconciledSuccess'",
-            [healthy.taskId],
-          )
-          return {
-            state: state.rows[0]?.status,
-            targets: durable.rows,
-            eventCount: events.rowCount,
-          }
-        })
-        expect((await getActionOutbox(healthy.outboxId))?.status).toBe(
-          expectedRound === null ? 'UNCERTAIN' : 'SUCCEEDED',
-        )
-        if (expectedRound === null) {
-          expect(proof.state).toBe('PAUSED')
-          expect(proof.targets).toEqual([])
-          expect(proof.eventCount).toBe(0)
-
-          // 原选窗的测量结束后，从所选健康任务发起一次真实监督 tick。
-          // 当前基线会借用别的 outbox 的返回值；不把文字回执当作此任务已被读。
-          round = 4
-          const at = '2026-11-11T00:06:00.000Z'
-          const selected = await tickTianwenSupervisor(
-            {
-              now: () => at,
-              actionDeps: deps(
-                { inspect: forbidden, push: forbidden },
-                { createPullRequest: forbidden, findExistingPullRequest: find },
-                at,
-              ),
             },
-            { taskId: healthy.taskId },
+          }),
+        )
+        if (arm === '当前许可有效') {
+          expect(resumed).toMatchObject({ status: 'SUCCEEDED', prNumber: 1 })
+          expect(create).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ expectedHeadSha: seeded.head }),
           )
-          expect(selected).toMatchObject({
+          expect(await getManagedTicket(seeded.taskId)).toMatchObject({
             ok: true,
-            value: {
-              taskId: healthy.taskId,
-              action: 'reconcile_uncertain:UNCERTAIN',
-              status: 'UNCERTAIN',
-              detail: expect.stringContaining(healthy.outboxId),
-            },
+            value: { status: 'PR_OPENED' },
           })
-          expect(visits.filter((entry) => entry.round === 4)).toEqual(
-            Array.from({ length: 20 }, () => ({ repoId: unreadable.repoId, round: 4 })),
-          )
-          expect((await getActionOutbox(healthy.outboxId))?.status).toBe('UNCERTAIN')
-          const unchanged = await getManagedTicket(healthy.taskId)
-          expect(unchanged).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
-          expect(forbidden).not.toHaveBeenCalled()
         } else {
-          expect(proof.state).toBe('PR_OPENED')
-          expect(proof.targets).toEqual([{ head_sha: healthy.head, pr_number: 1 }])
-          expect(proof.eventCount).toBe(1)
+          expect(resumed).toMatchObject({
+            status: 'UNCERTAIN',
+            error: expect.stringContaining('控制或授权变化'),
+          })
+          expect(create).not.toHaveBeenCalled()
+          expect(await getManagedTicket(seeded.taskId)).toMatchObject({
+            ok: true,
+            value: { status: 'PAUSED' },
+          })
         }
       } finally {
-        await Promise.all(roots.map((root) => rm(dirname(root), { recursive: true, force: true })))
+        await rm(dirname(seeded.root), { recursive: true, force: true })
       }
     },
-    30_000,
   )
+
+  it('#592 无法确认对应 PR 是否存在时保留原 UNCERTAIN，不先看分支或重排', async () => {
+    const seed = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const forbidden = vi.fn(async (): Promise<never> => {
+      throw new Error('不完整的 PR 观测不能引发其他操作')
+    })
+    try {
+      const first = requireResult(
+        await runActionGatewayOnce(
+          deps(new FlakyPush(real), {
+            createPullRequest: forbidden,
+          }),
+        ),
+      )
+      expect(first.status).toBe('UNCERTAIN')
+      const original = await getActionOutbox(seed.outboxId)
+      const readers: ReadonlyArray<Pick<PullRequestGateway, 'findExistingPullRequest'>> = [
+        {},
+        {
+          findExistingPullRequest: async () =>
+            err(makeError('HARNESS_UNAVAILABLE', 'synthetic read unavailable')),
+        },
+      ]
+      for (const reads of readers) {
+        const observed = await reconcileAction(
+          seed.outboxId,
+          deps(
+            { inspect: forbidden, push: forbidden },
+            { ...reads, createPullRequest: forbidden },
+            LATER,
+          ),
+        )
+        expect(observed).toMatchObject({ ok: true, value: { status: 'UNCERTAIN' } })
+        expect(await getActionOutbox(seed.outboxId)).toEqual(original)
+      }
+      expect(forbidden).not.toHaveBeenCalled()
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('#592 typed Retry-After 单独推迟 UNCERTAIN 回查；恢复后只核销已存在 PR', async () => {
+    const seed = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const forbidden = vi.fn(async (): Promise<never> => {
+      throw new Error('仅可对账，不得重复推送或创建 PR')
+    })
+    try {
+      const started = requireResult(
+        await runActionGatewayOnce(deps(new FlakyPush(real), { createPullRequest: forbidden })),
+      )
+      expect(started.status).toBe('UNCERTAIN')
+      const before = await getActionOutbox(seed.outboxId)
+      expect(before?.status).toBe('UNCERTAIN')
+      const due = '2026-11-11T00:04:00.000Z'
+      const provider = {
+        createPullRequest: forbidden,
+        findExistingPullRequest: vi
+          .fn<NonNullable<PullRequestGateway['findExistingPullRequest']>>()
+          .mockResolvedValueOnce(
+            err({
+              ...makeError('HARNESS_UNAVAILABLE', 'synthetic structured limit'),
+              rateLimit: {
+                provider: 'github',
+                status: 429,
+                notBeforeMs: Date.parse(due),
+                basis: 'retry_after',
+              },
+            }),
+          )
+          .mockResolvedValueOnce(
+            ok({ number: 45, url: 'https://example.test/pull/45', created: false }),
+          ),
+      }
+      const push = { inspect: forbidden, push: forbidden }
+      expect(await reconcileUncertainActions(deps(push, provider, LATER))).toMatchObject({
+        ok: true,
+        value: [{ outboxId: seed.outboxId, status: 'UNCERTAIN' }],
+      })
+      expect(await getActionOutbox(seed.outboxId)).toEqual({ ...before, next_attempt_at: due })
+      expect(
+        await reconcileUncertainActions(deps(push, provider, '2026-11-11T00:03:59.999Z')),
+      ).toEqual(ok([]))
+      expect(provider.findExistingPullRequest).toHaveBeenCalledOnce()
+      expect(await reconcileUncertainActions(deps(push, provider, due))).toMatchObject({
+        ok: true,
+        value: [{ outboxId: seed.outboxId, status: 'SUCCEEDED', prNumber: 45 }],
+      })
+      expect(provider.findExistingPullRequest).toHaveBeenCalledTimes(2)
+      expect(forbidden).not.toHaveBeenCalled()
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('#592 PG/Git 20+1 UNCERTAIN 选窗配对：真实批量选窗有界轮转', async () => {
+    const unreadable = await seedAction()
+    const roots = [unreadable.root]
+    try {
+      // 让二十个第一次发出的旧动作通过实际 Gateway/PG；只在本地 Git 和假 provider
+      // 制造回执丢失。不能预写 UNCERTAIN 或绕过实际状态/许可转换。
+      const push = new GitCliPushGateway(null)
+      const unavailable = vi.fn<PullRequestGateway['createPullRequest']>(async () =>
+        err(makeError('HARNESS_UNAVAILABLE', 'synthetic old response lost')),
+      )
+      const enterUncertain = async (outboxId: string) => {
+        const first = requireResult(
+          await runActionGatewayOnce(deps(push, { createPullRequest: unavailable }, NOW)),
+        )
+        expect(first).toMatchObject({ outboxId, status: 'UNCERTAIN' })
+      }
+      const baseline = await git(unreadable.root, 'rev-parse', 'HEAD^')
+      const unreadableIds = [unreadable.outboxId]
+      await enterUncertain(unreadable.outboxId)
+      for (let index = 1; index < 20; index++) {
+        await writeFile(
+          join(unreadable.root, 'fixture.txt'),
+          `synthetic round ${index}
+`,
+        )
+        await git(unreadable.root, 'add', '--', 'fixture.txt')
+        await git(unreadable.root, 'commit', '-m', `synthetic historical work ${index}`)
+        const head = await git(unreadable.root, 'rev-parse', 'HEAD')
+        const diff = await diffDigest(unreadable.root, baseline, head)
+        if (!diff.ok) throw new Error(diff.error.detail)
+        const queued = await asRole('keel_control', async (c) => {
+          // Test-only fixture admission; the subsequent action still must obtain real permission.
+          await c.query("UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1", [
+            unreadable.taskId,
+          ])
+          return enqueueActionIntent(c, {
+            task_id: unreadable.taskId,
+            project_id: unreadable.repoId,
+            repo_id: unreadable.repoId,
+            remote_url: unreadable.remote,
+            base_branch: 'main',
+            head_branch: 'ai/ticket-gateway',
+            head_sha: head,
+            diff_digest: diff.value,
+            environment: 'production',
+            reversibility: 'reversible',
+            affected_resources: [unreadable.remote, 'branch:ai/ticket-gateway', 'base:main'],
+            pr_title: 'previous uncertain work',
+            pr_body: 'synthetic historical action before recovery',
+            created_at: NOW,
+          })
+        })
+        unreadableIds.push(queued.outboxId)
+        await enterUncertain(queued.outboxId)
+      }
+      expect(unavailable).toHaveBeenCalledTimes(20)
+
+      const healthy = await seedAction()
+      roots.push(healthy.root)
+      const remotePr = new FakePullRequests()
+      const created = vi.fn<PullRequestGateway['createPullRequest']>(async (input) => {
+        expect(input.remoteUrl).toBe(healthy.remote)
+        expect(input.expectedHeadSha).toBe(healthy.head)
+        await remotePr.createPullRequest(input)
+        return err(makeError('HARNESS_UNAVAILABLE', 'synthetic response lost after recording PR'))
+      })
+      const first = requireResult(
+        await runActionGatewayOnce(
+          deps(new GitCliPushGateway(null), { createPullRequest: created }, LATER),
+        ),
+      )
+      expect(first).toMatchObject({ outboxId: healthy.outboxId, status: 'UNCERTAIN' })
+      expect(created).toHaveBeenCalledOnce()
+      expect(
+        await git(fileURLToPath(healthy.remote), 'rev-parse', 'refs/heads/ai/ticket-gateway'),
+      ).toBe(healthy.head)
+
+      let round = 0
+      const visits: { repoId: string; round: number }[] = []
+      const forbidden = vi.fn(async (): Promise<never> => {
+        throw new Error('read-only reconciliation must not repeat an external write')
+      })
+      const find: NonNullable<PullRequestGateway['findExistingPullRequest']> = async (input) => {
+        visits.push({ repoId: input.repoId, round })
+        if (input.repoId === unreadable.repoId && input.remoteUrl === unreadable.remote) {
+          return err(makeError('HARNESS_UNAVAILABLE', 'synthetic read unavailable'))
+        }
+        expect(input.repoId).toBe(healthy.repoId)
+        expect(input.remoteUrl).toBe(healthy.remote)
+        expect(input.expectedHeadSha).toBe(healthy.head)
+        const matching = remotePr.byBranch.get(input.headBranch)
+        if (matching === undefined) throw new Error('missing bound synthetic PR receipt')
+        return ok({ ...matching, created: false })
+      }
+      const retained = new Map<string, ManagedActionOutboxRecord>()
+      for (const id of unreadableIds) {
+        const before = await getActionOutbox(id)
+        if (before === null) throw new Error('缺少真实 UNKNOWN 动作')
+        retained.set(id, before)
+      }
+      // 第一轮仍遵守 20 条上限；第二轮即使故障仓又到期，健康仓仍先进入窗口。
+      const clocks = [
+        '2026-11-11T00:02:00.000Z',
+        '2026-11-11T00:03:00.000Z',
+        '2026-11-11T00:03:00.001Z',
+        '2026-11-11T00:03:59.999Z',
+      ]
+      const seenByRound: ReadonlyArray<ManagedActionGatewayResult>[] = []
+      for (const at of clocks) {
+        round++
+        const observed = await reconcileUncertainActions(
+          deps(
+            { inspect: forbidden, push: forbidden },
+            { createPullRequest: forbidden, findExistingPullRequest: find },
+            at,
+          ),
+        )
+        if (!observed.ok) throw new Error(observed.error.detail)
+        seenByRound.push(observed.value)
+        if (round === 1) {
+          for (const id of unreadableIds) {
+            expect(await getActionOutbox(id)).toEqual({
+              ...retained.get(id),
+              next_attempt_at: clocks[1],
+            })
+          }
+        }
+      }
+      expect(seenByRound.map((entries) => entries.length)).toEqual([20, 20, 1, 0])
+      expect(seenByRound[1]?.[0]).toMatchObject({
+        outboxId: healthy.outboxId,
+        taskId: healthy.taskId,
+        status: 'SUCCEEDED',
+        prNumber: 1,
+      })
+      const remaining = seenByRound[2]?.[0]
+      expect(remaining?.status).toBe('UNCERTAIN')
+      expect(seenByRound[1]?.some(({ outboxId }) => outboxId === remaining?.outboxId)).toBe(false)
+      expect(visits.filter(({ repoId }) => repoId === healthy.repoId)).toEqual([
+        { repoId: healthy.repoId, round: 2 },
+      ])
+      expect(visits.filter(({ repoId }) => repoId === unreadable.repoId)).toHaveLength(40)
+      expect(forbidden).not.toHaveBeenCalled()
+      expect(remotePr.calls).toBe(1)
+      const proof = await asRole('keel_control', async (c) => {
+        const state = await c.query<{ status: string }>(
+          'SELECT status FROM managed_ticket_task WHERE id=$1',
+          [healthy.taskId],
+        )
+        const durable = await c.query<{ head_sha: string; pr_number: number }>(
+          'SELECT head_sha,pr_number FROM managed_check_target WHERE task_id=$1',
+          [healthy.taskId],
+        )
+        const events = await c.query(
+          "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedActionReconciledSuccess'",
+          [healthy.taskId],
+        )
+        return {
+          state: state.rows[0]?.status,
+          targets: durable.rows,
+          eventCount: events.rowCount,
+        }
+      })
+      expect((await getActionOutbox(healthy.outboxId))?.status).toBe('SUCCEEDED')
+      expect(proof.state).toBe('PR_OPENED')
+      expect(proof.targets).toEqual([{ head_sha: healthy.head, pr_number: 1 }])
+      expect(proof.eventCount).toBe(1)
+      for (const id of unreadableIds) {
+        const after = await getActionOutbox(id)
+        expect(after).toMatchObject({
+          ...retained.get(id),
+          next_attempt_at:
+            id === remaining?.outboxId ? '2026-11-11T00:04:00.001Z' : '2026-11-11T00:04:00.000Z',
+        })
+      }
+    } finally {
+      await Promise.all(roots.map((root) => rm(dirname(root), { recursive: true, force: true })))
+    }
+  }, 30_000)
 
   it('单 ticket 可记录多轮不同 head_sha 的 push_and_pr 与 merge_pr 意图，同 (task,action,sha) 重复被拒绝', async () => {
     const seeded = await seedAction()
@@ -1711,7 +1850,19 @@ describe('managed action gateway', () => {
       await c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [seeded.taskId])
       return enq.outboxId
     })
-    const rec = await reconcileAction(staleOutbox, deps(real, pullRequests, LATER))
+    const rec = await reconcileAction(
+      staleOutbox,
+      deps(
+        real,
+        {
+          findExistingPullRequest: async () => ok(null),
+          createPullRequest: () => {
+            throw new Error('旧头不能创建新 PR')
+          },
+        },
+        LATER,
+      ),
+    )
     expect(rec.ok && rec.value.status).toBe('FAILED')
   })
 

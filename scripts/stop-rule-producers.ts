@@ -1575,8 +1575,8 @@ const gatewayPauseProducers = [
       tsTerm(
         gateway,
         'revalidate',
-        '!(await executionPermitAvailable(permit.id, now))',
-        '9d78ac0b25f641600f66285c33ab3bda3bb956741e8f61f0665926c82196a964',
+        '!(await executionPermitAvailable(permit.id, permitClock()))',
+        'aea13e0fa61dce47d8be92acb3b645c169f08873ff7c684c0a466dff91e29cf3',
       ),
       tsTerm(
         gateway,

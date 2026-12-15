@@ -307,3 +307,19 @@ if (process.env.KEEL_GITHUB_TOKEN === undefined) return err('AUTH_FAILED')
 const token = await requireGitHubToken(host, tokenResolver)
 if (!token.ok) return token
 ```
+
+## REST 限流事实与只读退避
+
+- HTTP 429 或带 `Retry-After`／零剩余额度证据的 HTTP 403 返回
+  `HARNESS_UNAVAILABLE` 与可选的 `KeelError.rateLimit`（来源、状态、后续请求最早时间）。
+  明确限流优先于兼容状态透传，避免把暂时无法探测误认为远端能力不支持。
+- `Retry-After` 支持秒数和 GMT 日期；仅在剩余额度为零时采纳配额重置时间。
+  两项有效时取较晚者，没有有效的未来时间时沿用 60 秒 Issue 观察退避。
+  既有 Issue GET 退避仍仅按主机与凭据隔离；截止前不发请求，不清除其他有效冷却。
+- 同一 SHA 的 check-runs 和 commit statuses 都暂时不可读时，在保留原有错误及其优先级的同时保留同批较晚的限流下界。
+  任何不可重试的观察错误仍优先，不会因同批另一请求限流而转为暂态。
+- 仅 UNCERTAIN 对账的 PR 列表、详情及对应历史交付比对，共享独立于 Issue 与正常执行的只读窗口。
+  窗口按 API origin、包含端口的仓库主机和当前凭据区分；键不对外暴露。
+  这段进程内记忆在重启时消失，已观察动作各自持久化的下次回查时间不消失。
+- 普通 401/403、404、5xx 和网络失败保持各自原有映射；不保证隐藏资源真正不存在。
+  限流事实只调度观察，不改变远端事实、写入授权或执行预算。

@@ -54,7 +54,7 @@ export interface StaticStopRuleGroup extends StaticStopRuleAssessment {
   readonly branch_ids: readonly string[]
 }
 
-/** 归类依据是冻结的 R2 / R3 审计 JSON；原始运行证据不得填进此表。 */
+/** R2 / R3 审计 JSON 保留冻结来源；有变更的现行绑定另行复核，不回写原始运行证据。 */
 export const STOP_REVIEW_SOURCE = {
   base_commit: 'b2d6ed3849722f06f01f51859f566355506a4381',
   audit_sha256: '2590577528600488e895fdca22c94bfd72155452bcdfdf2dee5c966dff831de1',
@@ -1145,18 +1145,19 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'soft',
     owner_ticket: 592,
     rule_id: 'BASE-OUTBOX-01',
-    rationale: '按更新时间取限窗，旧不可读项可能吃满；真实授权与动作幂等是独立保护。',
+    rationale: '选窗只看已到期动作并保留每轮上限；调度为软等待，不产生授权，也不证明远端结算。',
     wake: {
       kind: 'linked',
-      detail: '新一轮调度可观察窗口变化；本地 SQLite A/B 结果不证明生产修复。',
+      detail:
+        '仍未知的已观测动作持久记录 next_attempt_at；到期后的 outbox 对账再选窗，未观测项不变。',
     },
     source_refs: [
-      'src/control/managed/action-store.ts:1132-1147',
-      'src/control/managed/action-gateway.ts:1515-1532',
-      'src/control/managed/action-store.ts:1137',
+      'src/control/managed/action-store.ts:1132-1165',
+      'src/control/managed/action-gateway.ts:1543-1565',
+      'src/control/service/components.ts:407-415',
     ],
     confidence: 'static_traced',
-    branch_ids: ['branch-v1:93fc76311617eceb94a83b052e3af229704785a84bd8d3cc0f9b948857df298f'],
+    branch_ids: ['branch-v1:ca4c4b897a501e862c8d27fcd6869c48f612c659e72ffe7c013a0bb07e721d69'],
   },
   {
     classification: 'hard',

@@ -33,11 +33,11 @@ const groups: readonly RegistrationGroup[] = [
   },
   {
     disposition: 'mapped',
-    rationale: 'UNCERTAIN 按更新时间/ID 固定选前 20 条，不可读结果未移动窗口。',
+    rationale: 'UNCERTAIN 仅取已到期动作；每轮默认最多 20 条，按就绪时间、更新时间与 ID 排序。',
     rule_id: 'BASE-OUTBOX-01',
-    resume_signal: '新一轮有界对账；未观测的健康项不能被推定唤醒。',
+    resume_signal: '已观测仍未知则记录下次时点，到期后可被下轮扫描选中；未读项不退避。',
     fixture: 'src/acceptance/uncertain-window.test.ts',
-    branch_ids: ['branch-v1:93fc76311617eceb94a83b052e3af229704785a84bd8d3cc0f9b948857df298f'],
+    branch_ids: ['branch-v1:ca4c4b897a501e862c8d27fcd6869c48f612c659e72ffe7c013a0bb07e721d69'],
   },
   {
     disposition: 'mapped',

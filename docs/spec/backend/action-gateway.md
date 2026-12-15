@@ -104,9 +104,15 @@ gateway 读取项目内当前有效的 `managed_delegation_policy`，只接受�
 push 或 PR 结果不确定时：
 
 - outbox 进入 `UNCERTAIN`，task `PAUSED`；
-- `action-reconcile` 对 `push_and_pr` 先只读调用 `findExistingPullRequest` 回查远端 PR 状态（即使 PR 合并后 `ai/*` 源分支已被删除也能直接找回并结算 `SUCCEEDED`，零重复推送或重复建 PR）；确认远端无对应 PR 后再查分支：不存在则确认无副作用并重排，同一 SHA 则幂等创建 PR，不同 SHA 则触发 head drift 对账或失败；
+- `action-reconcile` 对 `push_and_pr` 先只读调用 `findExistingPullRequest` 回查远端 PR 状态（即使 PR 合并后 `ai/*` 源分支已被删除也能直接找回并结算 `SUCCEEDED`，零重复推送或重复建 PR）；查不全或没有只读入口时保持 `UNCERTAIN`。明确无对应 PR 后才查分支：不存在、仍为已核实的前序提交、或已是意图的同一 SHA 时，只经现有控制护栏重排，不能在对账中创建 PR。不同 SHA 则触发 head drift 对账或失败；
 - 若任务已人工暂停/取消，或关联 permit / 委托策略已撤销，回查不会把 `UNCERTAIN` 重新排入 `PENDING` 或自动唤醒任务；若远端已确认完成外部动作，仍如实写入 `external_action_completed` 并保持原控制状态；
-- 不盲目重放 push，也不把数据库提交当成 GitHub exactly-once。
+- 普通执行网关重新认领并签发当前 permit；远端同头不会重复 push，创建 PR 前用当前时钟再检查许可、策略代次与 repo/base/HEAD/diff。对账不盲目重放 push，也不把数据库提交当成 GitHub exactly-once。
+
+批量对账每轮最多取 20 条到期项，按本次未知或下一次允许观测的时间从早到晚选择。
+若实际回查后仍是 `UNCERTAIN`，只把这条动作的 `next_attempt_at` 推迟到默认批量对账周期（60 秒）和有效 GitHub 限流时间下界中的较晚值，
+不改原始错误、执行尝试数、许可或 `updated_at`，也不把未知写入当成未发生。
+到期和选窗顺序以数据库为准，进程重启不重置；未观察项与未到期项仍然可见。同一 API 来源、仓库主机及凭据的只读对账共享进程内等待窗口，其他主机或凭据不受影响；命中等待窗口只读出限流提示，不是成功或新授权。
+显式 `action-reconcile --id` 不受批量选窗限制，但仍遵守只读限流。监督器只报告同时匹配选中 task 与 outbox 的回查，不用别的动作替代；未观测的选中项保留等待，由动作网关按到期继续处理。
 
 ### 5.1 人工暂停、取消、覆盖与权限撤销
 
@@ -156,7 +162,7 @@ push 或 PR 结果不确定时：
    - 存在合并冲突：`git merge --abort` 保留现场，退回 `READY / execute` 并附带 `handoff.merge_sync_conflict` 交由执行器解决冲突；
    - 外部受信 `review:v1 verdict=changes`（`pr-review-poller`）与规范补充在 `high_autonomy` 且未显式配置 `KEEL_REVIEW_MAX_ROUNDS` 时，对新提交上的实质新反馈允许超过 `DEFAULT_REVIEW_MAX_ROUNDS=2` 继续返工，仅在重复同意见/`diff_digest` 回滚、预算耗尽或撤权时停 `WAITING_HUMAN`，且**绝不自动批准或合并未解决的 `verdict=changes`**；
 3. 调用 `PullRequestMergeGateway.mergePullRequest`（精确绑定 `expectedHeadSha`、`mergeMethod`，以及根据仓库 `merge_commit_title_template` / `merge_commit_body_template` / `commit_message_check` 渲染并校验后的 `commitTitle` / `commitMessage`，`high_autonomy` 与模板缺省分支均会先对可确定修复的 PR/提交标题做纯格式化规范化再校验；若规则相互矛盾或模板渲染/校验仍失败，网关绝不发起合并，而是阻塞 outbox 并按 `merge_pr.commit_policy` 降级为 `PR_READY + WAITING_HUMAN` 并回写失败原因）；成功且 `delete_branch = true` 时最佳努力调用 `deleteBranch`（硬护栏仅允许 `ai/*` 分支），写入 `handoff.merge_gate` 并将任务置为 `MERGED`（若人工已在执行中暂停/取消，则保持控制态并写 `ManagedActionSucceededWhileControlled`）；
-4. 超时或 5xx 等 `HARNESS_UNAVAILABLE` 使 outbox 进入 `UNCERTAIN`、`task` 进入 `PAUSED`；`reconcileMergeClaim` 通过 `getPullRequest` 确认远端已合并则直接幂等结算 `MERGED`（不重复发起 merge），确认仍未合并则安全重排 `PENDING` + `MERGING`。
+4. 超时或 5xx 等 `HARNESS_UNAVAILABLE` 使 outbox 进入 `UNCERTAIN`、`task` 进入 `PAUSED`；`reconcileMergeClaim` 通过 `getPullRequest` 确认远端已合并则幂等结算已有事实（撤权或人工控制时保留控制态）。对账不重复合并，也不使用旧意图清理远端源分支；`branch_deleted: false` 不代表远端分支一定存在。确认仍未合并且通过现有控制护栏时，安全重排 `PENDING` + `MERGING`。
 
 每次观察写入 `managed_check_observation`，保存 repo、PR 号、实际 PR head SHA、
 head/base branch、PR 状态、check 名称、事实源、结论、外部 id 与观察时间。
