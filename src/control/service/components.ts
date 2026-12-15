@@ -507,7 +507,10 @@ export function createOutboxComponent(options: {
       let writebacks = 0
       if (options.issues !== undefined && !context.stop.requested) {
         try {
-          writebacks = await drainIssueWriteback(options.issues, nowIso, { shouldStop })
+          writebacks = await drainIssueWriteback(options.issues, nowIso, {
+            shouldStop,
+            readNow: () => context.now(),
+          })
         } catch (error) {
           recordPhaseFailure('issue_writeback', error)
         }

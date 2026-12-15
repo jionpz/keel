@@ -61,6 +61,32 @@ export const STOP_REVIEW_SOURCE = {
   continuation_audit_sha256: 'd21fb2c0ea9eb6cd518d3e3d04824058ca055481ab722ee9d603c49870717c23',
   sql_split_audit_sha256: '95844ad0052f95f8f516846bb7eb534420bc049e65f02e70c862217862e72e89',
   producer_input_audit_sha256: '7b39aa3779b137b3b8248b9e298f6eec2414d30df1c80f40345eaddfc3cae293',
+  // 仅保留旧分支的来历，不注册为现行规则，也不豁免以后重新出现的分支。
+  retired_results: [
+    {
+      before_commit: '224a6a082fbf385afaa1e37afb08c32d89ac40b3',
+      owner_ticket: 593,
+      rule_id: 'SR-006',
+      branches: [
+        {
+          branch_id: 'branch-v1:83a16bb22948ab524e6eebb9bbb2cc6b4dffaf375d8f7ee6d62e225ad47c19ba',
+          source_ref: 'src/control/managed/supervisor-actions.ts:535',
+          cause: 'missing_supervision_plan',
+        },
+        {
+          branch_id: 'branch-v1:e05c6a1aff2f618d250cba6e6ff6d0582031b21c67ec8086df8433cd3dc11ebc',
+          source_ref: 'src/control/managed/supervisor-actions.ts:555',
+          cause: 'action_option_mismatch',
+        },
+      ],
+      rationale:
+        '原本把格式问题投影为 WAITING_HUMAN；现由有界格式纠错处理，锁内形状复验失败也只废弃本轮提案。其他权限及业务升级分支仍独立复核。',
+      fixture: {
+        file: 'src/control/managed/tianwen-failover.test.ts',
+        selector: '#593 技术提案格式异常不打扰本人，安全重试后续跑',
+      },
+    },
+  ],
   sql_split_replacements: [
     {
       old_branch_id: 'branch-v1:d67ca001ae052ea8c8385eb59f7d17d69ca4245fc206c4fdaec001aee803c481',
@@ -2136,26 +2162,24 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 593,
     rule_id: 'SR-006',
     rationale:
-      'DENIAL、材料缺失、提案选项不合或模型升级的结果投影。真实拒绝与可重试技术失败都能进入共享帮助器，不证明必须问人。',
+      '提案未获授权、主动升级或控制面前置条件失败的结果投影。真实拒绝与其他可恢复技术失败仍可进入共享帮助器，不证明必须问人。',
     wake: {
       kind: 'not_applicable',
       detail: '真实请求修订与输入需要回放：同授权下错误/已撤销/真实业务择一。',
     },
     source_refs: [
-      'src/control/managed/supervisor-actions.ts:464-675',
-      'src/control/managed/supervisor-actions.ts:901-995',
-      'src/control/managed/supervisor-actions.ts:1265-1285',
-      'src/control/managed/supervisor-actions.ts:511',
-      'src/control/managed/supervisor-actions.ts:535',
-      'src/control/managed/supervisor-actions.ts:555',
-      'src/control/managed/supervisor-actions.ts:595',
-      'src/control/managed/supervisor-actions.ts:674',
+      'src/control/managed/supervisor-actions.ts:509-559',
+      'src/control/managed/supervisor-actions.ts:597-626',
+      'src/control/managed/supervisor-actions.ts:680-709',
+      'src/control/managed/supervisor-actions.ts:997-1049',
+      'src/control/managed/supervisor-actions.ts:1301-1315',
+      'src/control/managed/supervisor-actions.ts:558',
+      'src/control/managed/supervisor-actions.ts:622',
+      'src/control/managed/supervisor-actions.ts:701',
     ],
     confidence: 'static_traced',
     branch_ids: [
       'branch-v1:f22471ae4bf5b483113fa958cb897e2fddf2b7ce901b1e3fbc0eb20e134c5ad8',
-      'branch-v1:83a16bb22948ab524e6eebb9bbb2cc6b4dffaf375d8f7ee6d62e225ad47c19ba',
-      'branch-v1:e05c6a1aff2f618d250cba6e6ff6d0582031b21c67ec8086df8433cd3dc11ebc',
       'branch-v1:7b763236c5cae845c2349229aa9d32a6b066554412d388ae634b67ed310a64da',
       'branch-v1:9e4338862a1f9fcc51118b57d3dc2ffc3f5f341d7ea8308867672a6e2fd45e8f',
     ],

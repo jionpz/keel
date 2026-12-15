@@ -6,7 +6,6 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { z } from 'zod'
 import { err, makeError, ok } from '../../contracts/errors.js'
 import type { IssueComment, IssueGateway } from '../../contracts/issue-gateway.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
@@ -558,42 +557,71 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
       })
     })
 
-    const countBefore = (
+    const enqueued = (
       await asRole('keel_control', (c) =>
-        c.query('SELECT id FROM issue_delivery WHERE managed_workflow_id=$1', [seeded.workflowId]),
+        c.query<{ event_name: string; body: string }>(
+          'SELECT event_name,body FROM issue_delivery WHERE managed_workflow_id=$1 ORDER BY id',
+          [seeded.workflowId],
+        ),
       )
-    ).rowCount
-    expect(countBefore).toBe(8) // accepted + 2*waiting_human + pr_opened + checks_passed + paused + failed + cancelled
+    ).rows
+    expect(enqueued.map(({ event_name }) => event_name)).toEqual([
+      'accepted',
+      'waiting_human',
+      'waiting_human',
+      'pr_opened',
+      'checks_passed',
+      'paused',
+      'failed',
+      'cancelled',
+    ])
+    expect(enqueued[1]?.body).toContain('请确认是否继续合并分支？')
+    expect(enqueued[1]?.body).toContain('1. 批准合并')
+    expect(enqueued[1]?.body).toContain('2. 停止等待')
+    expect(enqueued[1]?.body).toContain(
+      `event=waiting_human workflow=${seeded.workflowId} state=WAITING_HUMAN`,
+    )
+    expect(enqueued[2]?.body).toContain('如何处理并发缓存策略？')
 
+    // 两个请求都在实际投递前被明确取消；仍需保留入队与抑制审计，不能把它们按 2 次触达计数。
     const delivered = await drainIssueWriteback(gw.api, NOW, { workflowId: seeded.workflowId })
-    expect(delivered).toBe(8)
+    expect(delivered).toBe(6)
     expect(gw.close).not.toHaveBeenCalled()
-    expect(gw.create).toHaveBeenCalledTimes(8)
+    expect(gw.create).toHaveBeenCalledTimes(6)
     expect(await drainIssueWriteback(gw.api, NOW, { workflowId: seeded.workflowId })).toBe(0)
+
+    const suppressed = (
+      await asRole('keel_control', (c) =>
+        c.query<{ request_id: string; reason: string }>(
+          `SELECT payload->>'request_id' AS request_id,payload->>'suppression_reason' AS reason
+         FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
+           AND payload->>'suppressed_waiting_notice'='true' ORDER BY seq`,
+          [seeded.workflowId],
+        ),
+      )
+    ).rows
+    expect(suppressed).toEqual([
+      { request_id: processingReq.value.id, reason: 'resolved_or_superseded' },
+      { request_id: req2.value.id, reason: 'resolved_or_superseded' },
+    ])
 
     const bodies = gw.create.mock.calls.map((call) => call[2])
     expect(bodies[0]).toContain(
       `<!-- keel:v1 event=accepted workflow=${seeded.workflowId} state=ROUTING -->`,
     )
-    expect(bodies[1]).toContain('请确认是否继续合并分支？')
-    expect(bodies[1]).toContain('1. 批准合并')
-    expect(bodies[1]).toContain('2. 停止等待')
+    expect(bodies[1]).toContain(prUrl)
     expect(bodies[1]).toContain(
-      `event=waiting_human workflow=${seeded.workflowId} state=WAITING_HUMAN`,
-    )
-    expect(bodies[2]).toContain('如何处理并发缓存策略？')
-    expect(bodies[3]).toContain(prUrl)
-    expect(bodies[3]).toContain(
       `event=pr_opened workflow=${seeded.workflowId} state=WAITING_GATEWAY`,
     )
-    expect(bodies[4]).toContain(sha.slice(0, 7))
-    expect(bodies[4]).toContain(`event=checks_passed workflow=${seeded.workflowId} state=PR_READY`)
-    expect(bodies[5]).toContain('人工介入暂停')
-    expect(bodies[5]).toContain(`event=paused workflow=${seeded.workflowId} state=PAUSED`)
-    expect(bodies[6]).toContain('预算已耗尽')
-    expect(bodies[6]).toContain(`event=failed workflow=${seeded.workflowId} state=FAILED`)
-    expect(bodies[7]).toContain('源 issue 已关闭')
-    expect(bodies[7]).toContain(`event=cancelled workflow=${seeded.workflowId} state=CANCELLED`)
+    expect(bodies[2]).toContain(sha.slice(0, 7))
+    expect(bodies[2]).toContain(`event=checks_passed workflow=${seeded.workflowId} state=PR_READY`)
+    expect(bodies[3]).toContain('人工介入暂停')
+    expect(bodies[3]).toContain(`event=paused workflow=${seeded.workflowId} state=PAUSED`)
+    expect(bodies[4]).toContain('预算已耗尽')
+    expect(bodies[4]).toContain(`event=failed workflow=${seeded.workflowId} state=FAILED`)
+    expect(bodies[5]).toContain('源 issue 已关闭')
+    expect(bodies[5]).toContain(`event=cancelled workflow=${seeded.workflowId} state=CANCELLED`)
   })
 
   it('真实控制面接线集成（create -> tick -> cancel），自动入队并精准投递到 issue 编号', async () => {
@@ -787,75 +815,122 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
   })
 
   let revisionPairIdentity: string | undefined
-  it.each(['当前待答', '隔离精确修订', '投递前已答'] as const)(
-    '#589 基线：真实换版后区分旧通知与当前修订（%s）',
-    async (state) => {
-      const seeded = await seedWorkflow('comment', { commitPlan: true, fixedGitDate: NOW })
-      const baseCommit = await head(seeded.repo)
-      const gateway = makeGateway()
-      await drainIssueWriteback(gateway.api, NOW, { workflowId: seeded.workflowId })
-      const taskId = randomUUID()
-      const oldQuestion = '旧修订：样例报表选择 CSV 或 Parquet？'
-      const currentQuestion = '现修订：样例报表只保留 CSV 还是保留 JSON？'
-      const currentAt = '2026-12-04T09:01:00Z'
-      const { request, initial } = await asOwner(async (c) => {
-        const {
-          rows: [workflow],
-        } = await c.query<{ package_digest: string }>(
-          'SELECT package_digest FROM managed_workflow WHERE id=$1',
-          [seeded.workflowId],
-        )
-        if (workflow === undefined) throw new Error('夹具缺少 workflow 包')
-        await c.query(
-          `INSERT INTO managed_ticket_task(id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status)
-           VALUES($1,$2,$3,'T-589','通知修订夹具',$4,$5,'execute','WAITING_HUMAN')`,
-          [
-            taskId,
-            seeded.repoId,
-            workflow.package_digest,
-            baseCommit,
-            `${seeded.worktreeRoot}/notice-fixture`,
-          ],
-        )
-        await c.query('UPDATE managed_workflow_node SET ticket_task_id=$2 WHERE workflow_id=$1', [
-          seeded.workflowId,
+  it.each([
+    '逻辑最新对照',
+    '当前精确修订',
+    '投递前已答',
+    '判重期间已答',
+    '仅内部处理中',
+    '正好到期',
+    '判重期间到期',
+    '判重后仍有效',
+    '旧修订丢回执',
+  ] as const)('#593：真实换版后区分旧通知与当前修订（%s）', async (state) => {
+    const seeded = await seedWorkflow('comment', { commitPlan: true, fixedGitDate: NOW })
+    const baseCommit = await head(seeded.repo)
+    const gateway = makeGateway()
+    await drainIssueWriteback(gateway.api, NOW, { workflowId: seeded.workflowId })
+    const taskId = randomUUID()
+    const oldQuestion = '旧修订：样例报表选择 CSV 或 Parquet？'
+    const currentAt = '2026-12-04T09:01:00Z'
+    const deadlineAt = '2026-12-04T09:02:00Z'
+    const checkClock = state === '判重期间到期' || state === '判重后仍有效'
+    let observedClock = currentAt
+    const processing = state === '仅内部处理中'
+    const currentQuestion = processing
+      ? '重新读取当前验证结果？'
+      : '现修订：样例报表只保留 CSV 还是保留 JSON？'
+    const initial = await asOwner(async (c) => {
+      const {
+        rows: [workflow],
+      } = await c.query<{ package_digest: string }>(
+        'SELECT package_digest FROM managed_workflow WHERE id=$1',
+        [seeded.workflowId],
+      )
+      if (workflow === undefined) throw new Error('夹具缺少 workflow 包')
+      await c.query(
+        `INSERT INTO managed_ticket_task(id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status)
+           VALUES($1,$2,$3,'T-593','通知修订夹具',$4,$5,'execute','WAITING_HUMAN')`,
+        [
           taskId,
-        ])
-        const initial = await openDecisionRequestForTicket(
-          {
-            task_id: taskId,
-            repo_id: seeded.repoId,
-            stage: 'execute',
-            attempt: 1,
-            decision_key: 'fixture.report.format',
-            kind: 'preference',
-            question: oldQuestion,
-            options: ['CSV', 'Parquet'],
-            action_category: 'business_tradeoff',
-            impact: {
-              environment: 'local',
-              reversibility: 'reversible',
-              affected_resources: ['file:src/report.ts'],
-            },
-            workflow_digest: workflow.package_digest,
-            initial_status: 'WAITING_HUMAN',
+          seeded.repoId,
+          workflow.package_digest,
+          baseCommit,
+          `${seeded.worktreeRoot}/notice-fixture`,
+        ],
+      )
+      await c.query('UPDATE managed_workflow_node SET ticket_task_id=$2 WHERE workflow_id=$1', [
+        seeded.workflowId,
+        taskId,
+      ])
+      const opened = await openDecisionRequestForTicket(
+        {
+          task_id: taskId,
+          repo_id: seeded.repoId,
+          stage: 'execute',
+          attempt: 1,
+          decision_key: 'fixture.report.format',
+          kind: 'preference',
+          question: oldQuestion,
+          options: ['CSV', 'Parquet'],
+          action_category: 'business_tradeoff',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['file:src/report.ts'],
           },
-          NOW,
-          c,
-        )
-        if (!initial.ok) throw initial.error
-        const replacement = await supersedeDecisionRequestForReevalInTx(c, {
-          requestId: initial.value.id,
-          revision: initial.value.revision,
-          now: currentAt,
-          nextStatus: 'PROCESSING',
-          overrides: { question: currentQuestion, options: ['CSV', 'JSON'] },
-        })
-        if (!replacement.ok) throw replacement.error
-        await c.query(
-          'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
-          [taskId, replacement.value.id, replacement.value.revision],
-        )
+          workflow_digest: workflow.package_digest,
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+        c,
+      )
+      if (!opened.ok) throw opened.error
+      await c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+        [taskId, opened.value.id, opened.value.revision],
+      )
+      return opened.value
+    })
+    if (state === '旧修订丢回执') {
+      const lostReceipt: IssueGateway = {
+        ...gateway.api,
+        createIssueComment: async (remote, number, body) => {
+          await gateway.create(remote, number, body)
+          return err(makeError('HARNESS_UNAVAILABLE', '隔离夹具：评论已写入但回执丢失'))
+        },
+      }
+      expect(await drainIssueWriteback(lostReceipt, NOW, { workflowId: seeded.workflowId })).toBe(0)
+      expect(gateway.comments.filter(({ body }) => body.includes(oldQuestion))).toHaveLength(1)
+      await closePool()
+    }
+
+    const request = await asOwner(async (c) => {
+      const replacement = await supersedeDecisionRequestForReevalInTx(c, {
+        requestId: initial.id,
+        revision: initial.revision,
+        now: currentAt,
+        nextStatus: 'PROCESSING',
+        overrides: {
+          question: currentQuestion,
+          ...(processing
+            ? {
+                kind: 'recovery',
+                action_category: 'ticket.verify.environment_recovery',
+                options: ['重新观测', '保留当前结果'],
+              }
+            : { options: ['CSV', 'JSON'] }),
+          ...(state === '正好到期' ? { expires_at: currentAt } : {}),
+          ...(checkClock ? { expires_at: deadlineAt } : {}),
+        },
+      })
+      if (!replacement.ok) throw replacement.error
+      await c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+        [taskId, replacement.value.id, replacement.value.revision],
+      )
+      // 内部重评保留实际 PROCESSING，不生成对外问题。
+      if (!processing) {
         const escalation = await escalateDecisionRequestInTx(
           c,
           replacement.value.id,
@@ -864,188 +939,334 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
           currentAt,
         )
         if (!escalation.ok) throw escalation.error
-        return { request: replacement.value, initial: initial.value }
-      })
-      expect(request.revision).toBe(2)
-      const noticeRows = () =>
-        asOwner(
-          async (c) =>
-            (
-              await c.query<{
-                dedupe_key: string
-                body: string
-                comment_id: string | null
-                sent: boolean
-              }>(
-                `SELECT dedupe_key,body,comment_id,delivered_at IS NOT NULL AS sent FROM issue_delivery
+      }
+      return replacement.value
+    })
+    expect(request.revision).toBe(2)
+    const noticeRows = () =>
+      asOwner(
+        async (c) =>
+          (
+            await c.query<{
+              dedupe_key: string
+              body: string
+              comment_id: string | null
+              attempts: number
+              sent: boolean
+            }>(
+              `SELECT dedupe_key,body,comment_id,attempts,delivered_at IS NOT NULL AS sent FROM issue_delivery
            WHERE managed_workflow_id=$1 AND event_name='waiting_human' ORDER BY id`,
-                [seeded.workflowId],
-              )
-            ).rows,
-        )
-      const before = await noticeRows()
-      expect(before.map(({ body }) => body.match(/revision (\d+)/)?.[1])).toEqual(['1', '2'])
-      expect(before.every(({ sent }) => !sent)).toBe(true)
-      const boundNotices = new Map(
-        before.map(({ dedupe_key }, index) => [
-          dedupe_key,
-          { revision: index + 1, requestId: request.id },
-        ]),
+              [seeded.workflowId],
+            )
+          ).rows,
       )
-      const armIdentity = sha256CanonicalJson({
-        base_commit: baseCommit,
-        route_digest: request.workflow_digest,
-        clock: currentAt,
-        initial: {
-          kind: initial.kind,
-          action_category: initial.action_category,
-          question: initial.question,
-          options: initial.options,
-          impact: initial.impact,
-        },
-        current: {
-          kind: request.kind,
-          action_category: request.action_category,
-          question: request.question,
-          options: request.options,
-          impact: request.impact,
-        },
-        notice_semantics: before.map(({ dedupe_key }) => dedupe_key.split(':').at(-2)),
-      })
+    const before = await noticeRows()
+    expect(before.map(({ body }) => body.match(/revision (\d+)/)?.[1])).toEqual(
+      processing ? ['1'] : ['1', '2'],
+    )
+    expect(before.every(({ sent }) => !sent)).toBe(true)
+    const armIdentity = sha256CanonicalJson({
+      base_commit: baseCommit,
+      route_digest: request.workflow_digest,
+      clock: currentAt,
+      initial: {
+        kind: initial.kind,
+        action_category: initial.action_category,
+        question: initial.question,
+        options: initial.options,
+        impact: initial.impact,
+      },
+      current: {
+        kind: request.kind,
+        action_category: request.action_category,
+        question: request.question,
+        options: request.options,
+        impact: request.impact,
+        expires_at: request.expires_at ?? null,
+      },
+      notice_semantics: before.map(({ dedupe_key }) => dedupe_key.split(':').at(-2)),
+    })
+    if (state === '逻辑最新对照' || state === '当前精确修订') {
       revisionPairIdentity ??= armIdentity
       expect(armIdentity).toBe(revisionPairIdentity)
-      const readRevisions = () =>
-        asOwner(
-          async (c) =>
-            (
-              await c.query<{ revision: number; status: string }>(
-                'SELECT revision,status FROM managed_decision_request WHERE id=$1 ORDER BY revision',
-                [request.id],
-              )
-            ).rows,
-        )
-      expect(await readRevisions()).toEqual([
-        { revision: 1, status: 'SUPERSEDED' },
-        { revision: 2, status: 'WAITING_HUMAN' },
-      ])
-      if (state === '投递前已答') {
-        // 只在真实存储路径结算当前版本；不以手写状态代替用户已回答的记录。
-        await asOwner((c) =>
-          resolveDecisionRequestByHumanInTx(c, {
-            requestId: request.id,
-            revision: request.revision,
-            optionIndex: 0,
-            rationale: '隔离夹具选择当前 CSV',
-            now: currentAt,
-          }),
-        )
-        expect((await readRevisions()).at(-1)?.status).toBe('RESOLVED')
-      }
-      const originalTransaction = db.asRole
-      const selection = z.object({ rows: z.array(z.object({ dedupe_key: z.string() })) })
-      const boundReads: number[] = []
-      // B 只替换隔离夹具投递事务的一次读取：用实际锁定的 outbox 对应精确修订。
-      // PG、锁、抑制回执、当前通知投递与重试全仍走原实现；不会在模拟远端偷偷丢弃消息。
-      const withExactNoticeRevision = <T>(role: db.KeelRole, work: (c: PoolClient) => Promise<T>) =>
-        originalTransaction(role, async (c) => {
-          if (role !== 'keel_control') return work(c)
-          const originalQuery = c.query
-          let bound: { revision: number; requestId: string } | undefined
-          const alternativeQuery = vi.spyOn(c, 'query').mockImplementation((...args) => {
-            const [sql, values] = args
-            if (
-              typeof sql === 'string' &&
-              sql.includes('SELECT d.*, r.issue_writeback') &&
-              Array.isArray(values) &&
-              values[1] === seeded.workflowId
-            ) {
-              const pending: unknown = Reflect.apply(originalQuery, c, args)
-              return Promise.resolve(pending).then((result) => {
-                const selected = selection.parse(result).rows[0]
-                bound = selected === undefined ? undefined : boundNotices.get(selected.dedupe_key)
-                return result
-              })
-            }
-            if (
-              typeof sql === 'string' &&
-              sql.includes('SELECT r.status AS req_status') &&
-              Array.isArray(values) &&
-              values[0] === request.id &&
-              values[1] === seeded.workflowId
-            ) {
-              if (bound?.requestId !== request.id || !sql.includes('WHERE r.id=$1'))
-                throw new Error('隔离替代未绑定实际所选通知与精确修订')
-              boundReads.push(bound.revision)
-              return Reflect.apply(originalQuery, c, [
-                sql.replace(
-                  'WHERE r.id=$1',
-                  'WHERE r.id=$1 AND r.revision=$3 AND r.managed_ticket_task_id=$4',
-                ),
-                [...values, bound.revision, taskId],
-              ])
-            }
-            return Reflect.apply(originalQuery, c, args)
-          })
-          try {
-            return await work(c)
-          } finally {
-            alternativeQuery.mockRestore()
-          }
-        })
-      const alternative =
-        state === '隔离精确修订'
-          ? vi.spyOn(db, 'asRole').mockImplementation(withExactNoticeRevision)
-          : undefined
-      try {
-        await drainIssueWriteback(gateway.api, currentAt, { workflowId: seeded.workflowId })
-        expect(
-          await drainIssueWriteback(gateway.api, currentAt, { workflowId: seeded.workflowId }),
-        ).toBe(0)
-      } finally {
-        alternative?.mockRestore()
-      }
-      const bodies = gateway.comments.map(({ body }) => body)
-      const delivered = [oldQuestion, currentQuestion].map(
-        (question) => bodies.filter((body) => body.includes(question)).length,
+    }
+    const readRevisions = () =>
+      asOwner(
+        async (c) =>
+          (
+            await c.query<{ revision: number; status: string }>(
+              'SELECT revision,status FROM managed_decision_request WHERE id=$1 ORDER BY revision',
+              [request.id],
+            )
+          ).rows,
       )
-      const expected = state === '当前待答' ? [1, 1] : state === '隔离精确修订' ? [0, 1] : [0, 0]
-      expect(delivered).toEqual(expected)
-      expect(boundReads).toEqual(state === '隔离精确修订' ? [1, 2] : [])
-      expect(
-        (await noticeRows()).map(({ sent, comment_id }) => ({ sent, wrote: comment_id !== null })),
-      ).toEqual(expected.map((count) => ({ sent: true, wrote: count === 1 })))
-      expect((await readRevisions()).at(-1)?.status).toBe(
-        state === '投递前已答' ? 'RESOLVED' : 'WAITING_HUMAN',
-      )
-      const suppressed = await asOwner((c) =>
-        c.query<{ dedupe_key: string }>(
-          `SELECT payload->>'dedupe_key' AS dedupe_key FROM managed_workflow_event
-         WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
-           AND payload->>'event_name'='waiting_human' AND payload->>'suppressed_already_resolved'='true'
-         ORDER BY seq`,
-          [seeded.workflowId],
-        ),
-      )
-      expect(
-        suppressed.rows.map(({ dedupe_key }) => boundNotices.get(dedupe_key)?.revision),
-      ).toEqual(expected.flatMap((count, index) => (count === 0 ? [index + 1] : [])))
-      console.info(
-        JSON.stringify({
-          fixture: 'owner-notice-exact-revision-v1',
-          arm: state === '当前待答' ? 'A' : state === '隔离精确修订' ? 'B' : 'answered-control',
-          input_digest: armIdentity,
-          input_head: baseCommit,
-          package_digest: request.workflow_digest,
-          fixed_clock: currentAt,
-          exact_revision_reads: boundReads,
-          actual_fake_transport_touches: delivered,
-          duplicate_touches: 0,
-          still_waiting: state !== '投递前已答',
+    expect(await readRevisions()).toEqual([
+      { revision: 1, status: 'SUPERSEDED' },
+      { revision: 2, status: processing ? 'PROCESSING' : 'WAITING_HUMAN' },
+    ])
+    const answer = () =>
+      asOwner((c) =>
+        resolveDecisionRequestByHumanInTx(c, {
+          requestId: request.id,
+          revision: request.revision,
+          optionIndex: 0,
+          rationale: '隔离夹具选择当前 CSV',
+          now: currentAt,
         }),
       )
-      expect(gateway.close).not.toHaveBeenCalled()
-    },
-  )
+    if (state === '投递前已答') await answer()
+    if (state === '判重期间已答') {
+      gateway.listed.mockImplementationOnce(async () => {
+        await answer()
+        return ok({ comments: [...gateway.comments], truncated: false })
+      })
+    }
+    if (checkClock) {
+      gateway.listed.mockImplementationOnce(async () => {
+        observedClock = state === '判重期间到期' ? deadlineAt : '2026-12-04T09:01:59Z'
+        return ok({ comments: [...gateway.comments], truncated: false })
+      })
+    }
+    const drainOptions = {
+      workflowId: seeded.workflowId,
+      ...(checkClock ? { readNow: () => observedClock } : {}),
+    }
+    const originalTransaction = db.asRole
+    const legacyReads: number[] = []
+    // 单因素对照：在隔离事务把旧 notice 的选中修订替换为该请求最新版本。
+    // 生产组使用原入口与真实 PostgreSQL；两组均观察模拟网关实际写入，不按状态推算触达。
+    const withLatestRevision = <T>(role: db.KeelRole, work: (c: PoolClient) => Promise<T>) =>
+      originalTransaction(role, async (c) => {
+        const originalQuery = c.query
+        const alternativeQuery = vi.spyOn(c, 'query').mockImplementation((...args) => {
+          const [sql, supplied] = args
+          const values: unknown = supplied
+          if (
+            role === 'keel_control' &&
+            typeof sql === 'string' &&
+            sql.includes('SELECT r.status AS req_status') &&
+            Array.isArray(values) &&
+            values[0] === request.id &&
+            values[1] === seeded.workflowId &&
+            values[2] === initial.revision
+          ) {
+            legacyReads.push(initial.revision)
+            return Reflect.apply(originalQuery, c, [
+              sql,
+              [values[0], values[1], request.revision, ...values.slice(3)],
+            ])
+          }
+          return Reflect.apply(originalQuery, c, args)
+        })
+        try {
+          return await work(c)
+        } finally {
+          alternativeQuery.mockRestore()
+        }
+      })
+    const alternative =
+      state === '逻辑最新对照'
+        ? vi.spyOn(db, 'asRole').mockImplementation(withLatestRevision)
+        : undefined
+    try {
+      await drainIssueWriteback(gateway.api, currentAt, drainOptions)
+      expect(await drainIssueWriteback(gateway.api, currentAt, drainOptions)).toBe(0)
+    } finally {
+      alternative?.mockRestore()
+    }
+    if (checkClock) {
+      expect(observedClock).toBe(state === '判重期间到期' ? deadlineAt : '2026-12-04T09:01:59Z')
+    }
+    const bodies = gateway.comments.map(({ body }) => body)
+    const delivered = [oldQuestion, currentQuestion].map(
+      (question) => bodies.filter((body) => body.includes(question)).length,
+    )
+    const expected =
+      state === '逻辑最新对照' || state === '旧修订丢回执'
+        ? [1, 1]
+        : state === '当前精确修订' || state === '判重后仍有效'
+          ? [0, 1]
+          : [0, 0]
+    expect(delivered).toEqual(expected)
+    expect(legacyReads).toEqual(state === '逻辑最新对照' ? [1, 1] : [])
+    expect(
+      (await noticeRows()).map(({ sent, comment_id, attempts }) => ({
+        sent,
+        wrote: comment_id !== null,
+        attempts,
+      })),
+    ).toEqual(
+      expected.slice(0, before.length).map((count, i) => ({
+        sent: true,
+        wrote: count === 1,
+        attempts: i === 0 && state === '旧修订丢回执' ? 2 : 1,
+      })),
+    )
+    const answered = state === '投递前已答' || state === '判重期间已答'
+    expect((await readRevisions()).at(-1)?.status).toBe(
+      answered ? 'RESOLVED' : processing ? 'PROCESSING' : 'WAITING_HUMAN',
+    )
+    const suppressed = await asOwner((c) =>
+      c.query<{ revision: string; reason: string }>(
+        `SELECT payload->>'request_revision' AS revision,payload->>'suppression_reason' AS reason FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
+           AND payload->>'event_name'='waiting_human' AND payload->>'suppressed_waiting_notice'='true'
+         ORDER BY seq`,
+        [seeded.workflowId],
+      ),
+    )
+    expect(suppressed.rows).toEqual(
+      expected.slice(0, before.length).flatMap((count, index) =>
+        count === 0
+          ? [
+              {
+                revision: String(index + 1),
+                reason:
+                  index === 1 && (state === '正好到期' || state === '判重期间到期')
+                    ? 'expired'
+                    : 'resolved_or_superseded',
+              },
+            ]
+          : [],
+      ),
+    )
+    if (state === '当前精确修订') {
+      const actualAnswer = await answerManagedTicketDecision(
+        request.id,
+        request.revision,
+        'option-1',
+        currentAt,
+      )
+      expect(actualAnswer.ok).toBe(true)
+      expect((await readRevisions()).at(-1)?.status).toBe('RESOLVED')
+      expect(
+        await drainIssueWriteback(gateway.api, currentAt, { workflowId: seeded.workflowId }),
+      ).toBe(0)
+      expect(gateway.comments.filter(({ body }) => body.includes(currentQuestion))).toHaveLength(1)
+    }
+    console.info(
+      JSON.stringify({
+        fixture: 'owner-notice-exact-revision-v2',
+        case: state,
+        input_digest: armIdentity,
+        input_head: baseCommit,
+        package_digest: request.workflow_digest,
+        fixed_clock: currentAt,
+        actual_fake_transport_touches: delivered,
+        duplicate_touches: 0,
+      }),
+    )
+    expect(gateway.close).not.toHaveBeenCalled()
+  })
+
+  it('#593：超过 20 条正常待发时复用最旧的同义通知，只发送当前修订', async () => {
+    const seeded = await seedWorkflow('comment', { commitPlan: true, fixedGitDate: NOW })
+    const gateway = makeGateway()
+    await drainIssueWriteback(gateway.api, NOW, { workflowId: seeded.workflowId })
+    const taskId = randomUUID()
+    const title = '原选择：日报导出 CSV 还是 Parquet？'
+    const current = await asOwner(async (c) => {
+      const task = (
+        await c.query<{ package_digest: string }>(
+          `INSERT INTO managed_ticket_task(
+           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status)
+         SELECT $2,repo_id,package_digest,'T-593-RECENT','同义队列夹具',baseline_commit,$3,'execute','WAITING_HUMAN'
+         FROM managed_workflow WHERE id=$1 RETURNING package_digest`,
+          [seeded.workflowId, taskId, `${seeded.worktreeRoot}/material-depth`],
+        )
+      ).rows[0]
+      if (task === undefined) throw new Error('夹具未绑定当前工作流')
+      await c.query('UPDATE managed_workflow_node SET ticket_task_id=$2 WHERE workflow_id=$1', [
+        seeded.workflowId,
+        taskId,
+      ])
+      const first = await openDecisionRequestForTicket(
+        {
+          task_id: taskId,
+          repo_id: seeded.repoId,
+          stage: 'execute',
+          attempt: 1,
+          decision_key: 'fixture.report.depth',
+          kind: 'preference',
+          question: title,
+          options: ['CSV', 'Parquet'],
+          action_category: 'business_tradeoff',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['file:src/report.ts'],
+          },
+          workflow_digest: task.package_digest,
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+        c,
+      )
+      if (!first.ok) throw first.error
+      await c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+        [taskId, first.value.id, first.value.revision],
+      )
+      const firstNotice = (
+        await c.query<{ dedupe_key: string }>(
+          "SELECT dedupe_key FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+          [seeded.workflowId],
+        )
+      ).rows[0]
+      if (firstNotice === undefined) throw new Error('最旧通知未真实入队')
+      let request = first.value
+      for (let index = 0; index < 22; index++) {
+        const restoreOriginal = index === 21
+        const at = new Date(Date.parse(NOW) + (index + 1) * 1000).toISOString()
+        const next = await supersedeDecisionRequestForReevalInTx(c, {
+          requestId: request.id,
+          revision: request.revision,
+          now: at,
+          nextStatus: 'PROCESSING',
+          overrides: {
+            question: restoreOriginal ? title : `调整方案 ${index + 1}`,
+            options: restoreOriginal ? ['CSV', 'Parquet'] : [`CSV 版本 ${index + 1}`, 'Parquet'],
+          },
+        })
+        if (!next.ok) throw next.error
+        await c.query('UPDATE managed_ticket_task SET pending_decision_revision=$2 WHERE id=$1', [
+          taskId,
+          next.value.revision,
+        ])
+        const escalated = await escalateDecisionRequestInTx(
+          c,
+          next.value.id,
+          next.value.revision,
+          '真实当前选择',
+          at,
+        )
+        if (!escalated.ok) throw escalated.error
+        request = next.value
+      }
+      return { revision: request.revision, expectedKey: firstNotice.dedupe_key }
+    })
+    expect(current.revision).toBe(23)
+    const before = await asOwner((c) =>
+      c.query<{ dedupe_key: string; body: string; attempts: number }>(
+        "SELECT dedupe_key,body,attempts FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human' ORDER BY id",
+        [seeded.workflowId],
+      ),
+    )
+    expect(before.rows).toHaveLength(22)
+    expect(before.rows[0]).toMatchObject({ dedupe_key: current.expectedKey, attempts: 0 })
+    expect(before.rows[0]?.body).toContain('（revision 23）')
+    expect(
+      before.rows.slice(-20).some(({ dedupe_key }) => dedupe_key === current.expectedKey),
+    ).toBe(false)
+    const drain = () =>
+      drainIssueWriteback(gateway.api, '2026-12-04T09:01:00Z', { workflowId: seeded.workflowId })
+    expect(await drain()).toBe(1)
+    expect(await drain()).toBe(0)
+    const notices = gateway.comments.filter(({ body }) => body.includes('event=waiting_human'))
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.body).toContain(title)
+    expect(notices[0]?.body).toContain('（revision 23）')
+  })
 
   it('#560：同义换版/回执丢失/3次重试/重启/同原单兄弟请求仅打扰1次且不连累其他仓，实质变更与预答复抑制准确，并对齐 #555 共享触达审计', async () => {
     // A 仓（主验证仓）：2 个关联同一原单 acme/widget#88 的兄弟任务 + 有效 writeback
@@ -1281,6 +1502,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
     const waitingComments = commentsA.slice(acceptedComments)
     expect(waitingComments).toHaveLength(1)
     expect(waitingComments[0]?.body).toContain('导出默认用 CSV 还是 Parquet？')
+    expect(waitingComments[0]?.body).toContain('（revision 2）')
 
     // 核对 suppressed_duplicate_logical_decision 审计事件已落库，且 #555 审计将兄弟请求共享视为已触达（0 未知）
     const suppressedEv = await asRole('keel_control', (c) =>
@@ -1324,24 +1546,31 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
 
     // 实质变化（如选项集合新增第 3 项 Arrow）生成新的 materialDigest，允许发出带“实质变更”说明的重授权通知
     await asRole('keel_control', async (c) => {
-      await enqueueManagedWorkflowWriteback(c, {
-        workflowId: seededA.workflowId,
-        event: 'waiting_human',
-        state: 'WAITING_HUMAN',
-        now: '2026-12-04T09:10:00Z',
+      const now = '2026-12-04T09:10:00Z'
+      const changed = await supersedeDecisionRequestForReevalInTx(c, {
         requestId: reqA.value.id,
-        revision: 3,
-        decisionKey: 'export.format.shared',
-        kind: 'preference',
-        actionCategory: 'write_file',
-        impact: {
-          environment: 'local',
-          reversibility: 'reversible',
-          affected_resources: ['src/export.ts'],
+        revision: 2,
+        now,
+        nextStatus: 'PROCESSING',
+        overrides: {
+          question: '导出默认用 CSV、Parquet 还是 Arrow？',
+          options: ['CSV', 'Parquet', 'Arrow'],
         },
-        question: '导出默认用 CSV、Parquet 还是 Arrow？',
-        options: ['CSV', 'Parquet', 'Arrow'],
       })
+      if (!changed.ok) throw changed.error
+      expect(changed.value.revision).toBe(3)
+      await c.query('UPDATE managed_ticket_task SET pending_decision_revision=$2 WHERE id=$1', [
+        taskAId,
+        changed.value.revision,
+      ])
+      const escalated = await escalateDecisionRequestInTx(
+        c,
+        reqA.value.id,
+        changed.value.revision,
+        '实际选项改变',
+        now,
+      )
+      if (!escalated.ok) throw escalated.error
     })
     await drainIssueWriteback(gwA, '2026-12-04T09:11:00Z', { workflowId: seededA.workflowId })
     expect(commentsA.slice(acceptedComments)).toHaveLength(2)

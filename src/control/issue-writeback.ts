@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg'
 import { err, makeError, type Result } from '../contracts/errors.js'
-import type { IssueGateway } from '../contracts/issue-gateway.js'
+import {
+  ISSUE_COMMENT_DEADLINE_PASSED,
+  type IssueCommentSendDeadline,
+  type IssueGateway,
+} from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import { asRole } from '../fact/db.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
@@ -187,6 +191,117 @@ export type ManagedTicketWritebackInput =
 
 const EXTERNAL_ISSUE_REF = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
 
+interface WaitingHumanNoticeBinding {
+  readonly requestId: string
+  readonly revision: number
+}
+
+/** m-key 故意不带修订；只从系统生成的末尾行动行取号，不信任问题/说明中的任意内容。 */
+function waitingHumanNoticeBinding(
+  workflowId: string,
+  dedupeKey: string,
+  body: string,
+): WaitingHumanNoticeBinding | null {
+  const prefix = `managed-issue:${workflowId}:waiting_human:`
+  if (!dedupeKey.startsWith(prefix)) return null
+  const key =
+    /^(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::[A-Za-z0-9._-]+)?):(?:r([1-9]\d*)|m-[0-9a-f]{16}):/i.exec(
+      dedupeKey.slice(prefix.length),
+    )
+  if (key?.[2] === undefined) return null
+  const [instruction, space, delivery, event] = body.trimEnd().split('\n').slice(-4)
+  const callToAction =
+    space === '' &&
+    delivery === `<!-- keel:delivery=${dedupeKey} -->` &&
+    event?.startsWith(`<!-- keel:v1 event=waiting_human workflow=${workflowId} state=`)
+      ? /^请前往控制台或通过自动化 API 处理决策请求 `([^`]+)`（revision ([1-9]\d*)）。$/.exec(
+          instruction ?? '',
+        )
+      : null
+  if (callToAction !== null && callToAction[1] !== key[1] && callToAction[1] !== key[2]) {
+    return null
+  }
+  if (key[3] !== undefined && callToAction !== null && callToAction[2] !== key[3]) return null
+  const revision = Number(callToAction?.[2] ?? key[3])
+  return Number.isInteger(revision) && revision > 0 && revision <= 2_147_483_647
+    ? { requestId: key[2], revision }
+    : null
+}
+
+type NoticeRejectionReason =
+  | 'resolved_or_superseded'
+  | 'expired'
+  | 'not_current_owner_wait'
+  | 'unbound_notice_revision'
+
+interface WaitingHumanNoticeState {
+  readonly req_status: string
+  readonly expires_at_ms: number | null
+  readonly has_solved: boolean
+  readonly is_current: boolean
+}
+
+async function readWaitingHumanNoticeState(
+  c: PoolClient,
+  workflowId: string,
+  repoId: string,
+  binding: WaitingHumanNoticeBinding | null,
+): Promise<WaitingHumanNoticeState | undefined> {
+  if (binding === null) return undefined
+  return (
+    await c.query<WaitingHumanNoticeState>(
+      `SELECT r.status AS req_status,
+              (EXTRACT(EPOCH FROM r.expires_at) * 1000)::double precision AS expires_at_ms,
+              EXISTS (
+                SELECT 1 FROM managed_decision_resolution res
+                WHERE res.request_id=r.id AND res.request_revision=r.revision
+                  AND res.disposition IN ('human_confirmed','delegated')
+              ) AS has_solved,
+              EXISTS (
+                SELECT 1 FROM managed_ticket_task t
+                JOIN managed_workflow_node n ON n.ticket_task_id=t.id
+                JOIN managed_workflow w ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
+                WHERE t.id=r.managed_ticket_task_id AND t.repo_id=r.repo_id
+                  AND t.status='WAITING_HUMAN'
+                  AND t.pending_decision_id=r.id AND t.pending_decision_revision=r.revision
+                  AND w.id=$2 AND w.repo_id=$4
+                  AND w.status NOT IN ('DONE','CANCELLED','FAILED')
+              ) AS is_current
+       FROM managed_decision_request r
+       WHERE r.id=$1 AND r.revision=$3`,
+      [binding.requestId, workflowId, binding.revision, repoId],
+    )
+  ).rows[0]
+}
+
+function waitingHumanNoticeRejection(
+  binding: WaitingHumanNoticeBinding | null,
+  state: WaitingHumanNoticeState | undefined,
+  nowMs: number,
+): NoticeRejectionReason | null {
+  if (binding === null) return 'unbound_notice_revision'
+  if (
+    state?.has_solved ||
+    ['RESOLVED', 'SUPERSEDED', 'CANCELLED'].includes(state?.req_status ?? '')
+  ) {
+    return 'resolved_or_superseded'
+  }
+  if (state?.expires_at_ms != null && (!Number.isFinite(nowMs) || nowMs >= state.expires_at_ms))
+    return 'expired'
+  return state?.req_status === 'WAITING_HUMAN' && state.is_current ? null : 'not_current_owner_wait'
+}
+
+function managedIssueBody(
+  workflowId: string,
+  event: ManagedWorkflowWritebackEvent,
+  detail: ReturnType<typeof managedWritebackDetails>,
+): string {
+  return (
+    `${detail.message}\n\n<!-- keel:delivery=${detail.dedupeKey} -->\n` +
+    `<!-- keel:v1 event=${event} workflow=${workflowId} state=${detail.state} -->`
+  )
+}
+
 /** 查询 Keel 已在该 PR 发出的评论 ID 集合，用于同账号下可靠排除自评。 */
 export async function loadKeelPrCommentIds(
   repoId: string,
@@ -286,7 +401,7 @@ function managedWritebackDetails(
         ...govLines,
         ...input.options.map((opt, index) => `${index + 1}. ${opt}`),
         ...(rationale ? [`说明：${rationale}`] : []),
-        `请前往控制台或通过自动化 API 处理决策请求 \`${input.requestId}\`（revision ${input.revision}）。`,
+        `请前往控制台或通过自动化 API 处理决策请求 \`${input.requestId.split(':', 1)[0]}\`（revision ${input.revision}）。`,
       ].join('\n\n')
       return {
         state: input.state ?? 'WAITING_HUMAN',
@@ -389,23 +504,60 @@ export async function enqueueManagedWorkflowWriteback(
         ? {}
         : { governanceContext: input.governanceContext }),
     })
-    const existingRows = await client.query<{ dedupe_key: string }>(
-      `SELECT dedupe_key
-       FROM issue_delivery
-       WHERE managed_workflow_id = $1
-         AND target_kind = 'issue'
-         AND event_name = 'waiting_human'
-       ORDER BY id DESC
-       LIMIT 20`,
-      [input.workflowId],
-    )
     const digestSuffix = `:m-${materialDigest}:${row.external_issue}`
     const reqPrefix = `managed-issue:${input.workflowId}:waiting_human:${input.requestId}:`
-    const sameReqRows = existingRows.rows.filter((r) => r.dedupe_key.startsWith(reqPrefix))
-    if (sameReqRows.some((r) => r.dedupe_key.endsWith(digestSuffix))) {
+    const sameMaterial = (
+      await client.query<{
+        id: string
+        dedupe_key: string
+        body: string
+        comment_id: string | null
+      }>(
+        `SELECT id,dedupe_key,body,comment_id FROM issue_delivery
+         WHERE dedupe_key=$1 AND managed_workflow_id=$2
+           AND target_kind='issue' AND event_name='waiting_human'`,
+        [`${reqPrefix}m-${materialDigest}:${row.external_issue}`, input.workflowId],
+      )
+    ).rows[0]
+    if (sameMaterial !== undefined) {
+      const previous = waitingHumanNoticeBinding(
+        input.workflowId,
+        sameMaterial.dedupe_key,
+        sameMaterial.body,
+      )
+      if (
+        sameMaterial.comment_id === null &&
+        previous !== null &&
+        previous.revision < input.revision
+      ) {
+        // 尚无真实触达的同义换版只更新原 outbox 版本，保留远端查重键。已发或重连找回的评论不再重发。
+        const updated = managedWritebackDetails(input.workflowId, row.external_issue, input, {
+          isMaterialUpdate: sameMaterial.body.startsWith(
+            `Keel 工作流 \`${input.workflowId}\` 决策事项发生实质变更`,
+          ),
+        })
+        await client.query(
+          `UPDATE issue_delivery
+           SET body=$2,
+               attempts=CASE WHEN delivered_at IS NULL THEN attempts ELSE 0 END,
+               delivered_at=NULL
+           WHERE id=$1 AND body=$3 AND comment_id IS NULL`,
+          [
+            sameMaterial.id,
+            managedIssueBody(input.workflowId, input.event, updated),
+            sameMaterial.body,
+          ],
+        )
+      }
       return
     }
-    if (sameReqRows.length > 0) {
+    const existingRows = await client.query<{ dedupe_key: string }>(
+      `SELECT dedupe_key FROM issue_delivery
+       WHERE managed_workflow_id=$1 AND target_kind='issue' AND event_name='waiting_human'
+       ORDER BY id DESC LIMIT 20`,
+      [input.workflowId],
+    )
+    if (existingRows.rows.some((r) => r.dedupe_key.startsWith(reqPrefix))) {
       isMaterialUpdate = true
     } else {
       const siblingRow = existingRows.rows.find((r) => r.dedupe_key.endsWith(digestSuffix))
@@ -445,15 +597,11 @@ export async function enqueueManagedWorkflowWriteback(
     }
   }
 
-  const { state, dedupeKey, message } = managedWritebackDetails(
-    input.workflowId,
-    row.external_issue,
-    input,
-    { isMaterialUpdate },
-  )
-  const body =
-    `${message}\n\n<!-- keel:delivery=${dedupeKey} -->\n` +
-    `<!-- keel:v1 event=${input.event} workflow=${input.workflowId} state=${state} -->`
+  const detail = managedWritebackDetails(input.workflowId, row.external_issue, input, {
+    isMaterialUpdate,
+  })
+  const dedupeKey = detail.dedupeKey
+  const body = managedIssueBody(input.workflowId, input.event, detail)
   const closeReason =
     row.issue_writeback === 'comment_and_close' && input.event === 'merged' ? 'completed' : null
 
@@ -507,8 +655,11 @@ export async function drainIssueWriteback(
     readonly maxAttempts?: number
     readonly shouldStop?: () => boolean
     readonly workflowId?: string
+    readonly readNow?: () => string
   } = {},
 ): Promise<number> {
+  const readNow = () => options.readNow?.() ?? now
+  const readNowMs = () => Date.parse(readNow())
   let delivered = 0
   const limit = options.limit ?? 20
   const maxAttempts = options.maxAttempts ?? 5
@@ -533,6 +684,7 @@ export async function drainIssueWriteback(
           body: string
           close_reason: 'completed' | 'not_planned' | null
           issue_writeback: string
+          attempts: number
           comment_id: string | null
         }>(
           `SELECT d.*, r.issue_writeback
@@ -559,65 +711,55 @@ export async function drainIssueWriteback(
           return 'failed'
         }
 
-        // 投递前二次核验：若 waiting_human 对应的逻辑决策已在投递前被解决、替代、完成或所属任务/工作流已退出等待，抑制过期通知不再外推
-        if (row.event_name === 'waiting_human') {
-          const waitingMatch =
-            /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::[A-Za-z0-9._-]+)?:(?:r(\d+)|m-([0-9a-f]+)):/i.exec(
-              row.dedupe_key,
-            )
-          if (waitingMatch?.[1] !== undefined) {
-            const decisionCheck = await client.query<{
-              req_status: string
-              has_solved: boolean
-              wf_status: string | null
-              task_status: string | null
-            }>(
-              `SELECT r.status AS req_status,
-                      EXISTS(
-                        SELECT 1 FROM managed_decision_resolution res
-                        WHERE res.request_id = r.id
-                          AND res.disposition IN ('human_confirmed', 'delegated')
-                      ) AS has_solved,
-                      w.status AS wf_status,
-                      t.status AS task_status
-               FROM managed_decision_request r
-               LEFT JOIN managed_workflow w ON w.id = $2
-               LEFT JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
-               WHERE r.id=$1
-               ORDER BY r.revision DESC
-               LIMIT 1`,
-              [waitingMatch[1], row.managed_workflow_id],
-            )
-            const state = decisionCheck.rows[0]
-            const staleOrResolved =
-              state !== undefined &&
-              (state.has_solved ||
-                state.req_status === 'RESOLVED' ||
-                state.req_status === 'SUPERSEDED' ||
-                ['DONE', 'CANCELLED', 'FAILED'].includes(state.wf_status ?? '') ||
-                ['DONE', 'CANCELLED', 'FAILED'].includes(state.task_status ?? ''))
-            if (staleOrResolved) {
-              await client.query(
-                `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
-                [row.id, now],
+        const waitingNotice =
+          row.event_name === 'waiting_human'
+            ? waitingHumanNoticeBinding(row.managed_workflow_id, row.dedupe_key, row.body)
+            : null
+        const suppressNotice = async (reason: NoticeRejectionReason) => {
+          const checkedAt = readNow()
+          await client.query(
+            `UPDATE issue_delivery SET attempts=attempts+1,delivered_at=$2::timestamptz WHERE id=$1`,
+            [row.id, Number.isFinite(Date.parse(checkedAt)) ? checkedAt : now],
+          )
+          await client.query(
+            `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+            [
+              row.managed_workflow_id,
+              'ManagedWorkflowWritebackApplied',
+              JSON.stringify({
+                kind: 'IssueWriteback',
+                event_name: row.event_name,
+                dedupe_key: row.dedupe_key,
+                comment_id: null,
+                ...(waitingNotice === null
+                  ? {}
+                  : {
+                      request_id: waitingNotice.requestId,
+                      request_revision: waitingNotice.revision,
+                    }),
+                suppressed_waiting_notice: true,
+                ...(reason === 'resolved_or_superseded'
+                  ? { suppressed_already_resolved: true }
+                  : {}),
+                suppression_reason: reason,
+              }),
+            ],
+          )
+          return 'delivered' as const
+        }
+        const readWaitingNoticeState = () =>
+          readWaitingHumanNoticeState(client, row.managed_workflow_id, row.repo_id, waitingNotice)
+        const initialRejection =
+          row.event_name === 'waiting_human'
+            ? waitingHumanNoticeRejection(
+                waitingNotice,
+                await readWaitingNoticeState(),
+                readNowMs(),
               )
-              await client.query(
-                `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
-                [
-                  row.managed_workflow_id,
-                  'ManagedWorkflowWritebackApplied',
-                  JSON.stringify({
-                    kind: 'IssueWriteback',
-                    event_name: row.event_name,
-                    dedupe_key: row.dedupe_key,
-                    comment_id: null,
-                    suppressed_already_resolved: true,
-                  }),
-                ],
-              )
-              return 'delivered'
-            }
-          }
+            : null
+        // 先前尝试可能已写入但丢失回执：即使等待失效，也只读对账，不误报未触达或重写。
+        if (initialRejection !== null && row.attempts === 0 && row.comment_id === null) {
+          return suppressNotice(initialRejection)
         }
 
         // 投递前二次核验：若 merged / 完成关单在投递时尚未达到权威 DONE 结算（或账本修订已领先于最近 PASSED 结论），抑制提前外写/关单
@@ -691,7 +833,6 @@ export async function drainIssueWriteback(
           }
         }
 
-        await client.query('UPDATE issue_delivery SET attempts=attempts+1 WHERE id=$1', [row.id])
         let commentId = row.comment_id === null ? null : Number(row.comment_id)
         let result: Result<unknown>
         try {
@@ -710,11 +851,38 @@ export async function drainIssueWriteback(
                     comment.body.includes(`<!-- keel:delivery=${row.dedupe_key} -->`),
                 )?.id ?? null
               if (commentId === null) {
-                const created = await gateway.createIssueComment(
-                  row.remote_url,
-                  row.issue_number,
-                  row.body,
-                )
+                // 判重读取有网络等待；发出新评论前再读一次当前等待，不把旧快照当作仍需本人回答。
+                let deadline: IssueCommentSendDeadline | undefined
+                if (row.event_name === 'waiting_human') {
+                  if (initialRejection !== null) return suppressNotice(initialRejection)
+                  const current = await readWaitingNoticeState()
+                  const monotonicMs = performance.now()
+                  const wallMs = readNowMs()
+                  const rejected = waitingHumanNoticeRejection(waitingNotice, current, wallMs)
+                  if (rejected !== null) return suppressNotice(rejected)
+                  if (current?.expires_at_ms != null) {
+                    deadline = {
+                      sendBeforeMonotonicMs: monotonicMs + (current.expires_at_ms - wallMs),
+                    }
+                  }
+                }
+                const created =
+                  deadline === undefined
+                    ? await gateway.createIssueComment(row.remote_url, row.issue_number, row.body)
+                    : await gateway.createIssueComment(
+                        row.remote_url,
+                        row.issue_number,
+                        row.body,
+                        deadline,
+                      )
+                if (
+                  deadline !== undefined &&
+                  !created.ok &&
+                  created.error.kind === 'STALE_EVIDENCE' &&
+                  created.error.detail === ISSUE_COMMENT_DEADLINE_PASSED
+                ) {
+                  return suppressNotice('expired')
+                }
                 result = created
                 if (created.ok) commentId = created.value.id
               } else result = { ok: true, value: undefined }
@@ -741,7 +909,7 @@ export async function drainIssueWriteback(
           result = err(makeError('HARNESS_UNAVAILABLE', 'Issue 网关调用异常'))
         }
         await client.query(
-          `UPDATE issue_delivery SET comment_id=$2,
+          `UPDATE issue_delivery SET attempts=attempts+1, comment_id=$2,
          delivered_at=CASE WHEN $3 THEN $4::timestamptz ELSE NULL END WHERE id=$1`,
           [row.id, commentId, result.ok, now],
         )

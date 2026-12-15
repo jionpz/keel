@@ -481,6 +481,53 @@ describe('IssueGateway', () => {
     })
   })
 
+  it.each([true, false])('#593 评论在凭据等待后的实际写出期限（到期=%s）', async (expired) => {
+    let monotonic = 10
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic)
+    const fetchFn = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            id: 12,
+            body: '只问真实待答',
+            created_at: '2026-12-04T09:00:00Z',
+            user: { login: 'keel-bot' },
+          }),
+          { status: 201 },
+        ),
+    )
+    const github = new GitHubProvider({
+      apiRoot: 'https://example.test',
+      fetchFn,
+      tokenResolver: async () => {
+        await Promise.resolve()
+        monotonic = expired ? 20 : 19
+        return 'fixture-token'
+      },
+    })
+    try {
+      const result = await github.createIssueComment(REMOTE, 7, '只问真实待答', {
+        sendBeforeMonotonicMs: 20,
+      })
+      if (expired) {
+        expect(result).toMatchObject({ ok: false, error: { kind: 'STALE_EVIDENCE' } })
+        expect(fetchFn).not.toHaveBeenCalled()
+      } else {
+        expect(result).toMatchObject({ ok: true, value: { id: 12 } })
+        expect(fetchFn).toHaveBeenCalledOnce()
+        expect(fetchFn).toHaveBeenCalledWith(
+          'https://example.test/repos/acme/widget/issues/7/comments',
+          expect.objectContaining({
+            method: 'POST',
+            body: JSON.stringify({ body: '只问真实待答' }),
+          }),
+        )
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('写失败保留 HTTP 错误，形状损坏不冒充成功', async () => {
     routes.set(routeKey('POST', '/repos/acme/widget/issues/7/comments'), () => ({
       status: 503,

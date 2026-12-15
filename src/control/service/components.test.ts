@@ -3,6 +3,7 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { createStopToken } from '../../ingress/poller.js'
+import type { drainIssueWriteback } from '../issue-writeback.js'
 import type { ManagedActionGatewayDeps } from '../managed/action-gateway.js'
 import type { ManagedWorkflowWorker } from '../managed/workflow-runtime.js'
 import {
@@ -20,7 +21,7 @@ const ticks = vi.hoisted(() => ({
   workflow: vi.fn<() => Promise<Result<unknown>>>(),
   reconcileActions: vi.fn<() => Promise<Result<readonly unknown[]>>>(),
   runActionOnce: vi.fn<() => Promise<Result<unknown>>>(),
-  drainWriteback: vi.fn<() => Promise<number>>(),
+  drainWriteback: vi.fn<typeof drainIssueWriteback>(),
   evaluateMerge: vi.fn<() => Promise<Result<readonly { outcome: string; taskId: string }[]>>>(),
 }))
 vi.mock('../managed/ticket-tianwen.js', () => ({ tickPendingTicketTianwen: ticks.decision }))
@@ -123,14 +124,23 @@ describe('outbox 回写投递', () => {
       closeIssue: vi.fn(),
     } as unknown as IssueGateway
     const deps = {} as ManagedActionGatewayDeps
-    ticks.drainWriteback.mockResolvedValueOnce(2)
+    let clock = context.now()
+    const dispatchTime = '2026-12-04T10:00:01.000Z'
+    let sampledAtDispatch: string | undefined
+    ticks.drainWriteback.mockImplementationOnce(async (_gateway, _batchTime, options) => {
+      clock = dispatchTime
+      sampledAtDispatch = options?.readNow?.()
+      return 2
+    })
 
     const outbox = createOutboxComponent({ deps, issues })
-    const res = await outbox.tick?.(context)
+    const res = await outbox.tick?.({ ...context, now: () => clock })
 
     expect(ticks.drainWriteback).toHaveBeenCalledWith(issues, '2026-12-04T10:00:00.000Z', {
       shouldStop: expect.any(Function),
+      readNow: expect.any(Function),
     })
+    expect(sampledAtDispatch).toBe(dispatchTime)
     expect(res).toMatchObject({
       worked: true,
       checkpoint: {
