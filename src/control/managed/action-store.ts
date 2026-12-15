@@ -29,6 +29,12 @@ import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
+import {
+  type ActionDispatchMode,
+  canStartLegacyDirectMerge,
+  isKnownDirectMergeAttempt,
+  legacyDirectAttempt,
+} from './merge-attempt-mode.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
@@ -964,7 +970,17 @@ export async function markActionExecuting(
   claim: ManagedActionOutboxClaim,
   permit: ManagedExecutionPermit,
   now: string,
+  dispatchMode: ActionDispatchMode,
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const action = dispatchMode === 'legacy_direct' ? 'merge_pr' : 'push_and_pr'
+  if (claim.intent.action !== action || permit.action_intent_id !== claim.intent.id) {
+    return err(makeError('PROTOCOL_ERROR', '执行通道、意图与许可不匹配'))
+  }
+  if (dispatchMode === 'legacy_direct' && !canStartLegacyDirectMerge(claim, permit)) {
+    return err(makeError('PROTOCOL_ERROR', '同步直合必须保留已知尝试模式并取得新的执行许可'))
+  }
+  const attempt =
+    dispatchMode === 'legacy_direct' ? JSON.stringify(legacyDirectAttempt(permit)) : null
   return asRole('keel_control', async (c) => {
     const available = await c.query<{ available: boolean }>(
       `SELECT managed_execution_permit_available($1,$2::timestamptz) AS available`,
@@ -975,10 +991,19 @@ export async function markActionExecuting(
     const leaseUntil = new Date(Date.parse(now) + 300_000).toISOString()
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='EXECUTING',permit_id=$2,fence=$3,
-         lease_until=$4,updated_at=$1
+         lease_until=$4,updated_at=$1,
+         result = CASE WHEN $7::jsonb IS NULL THEN result ELSE COALESCE(result, '{}'::jsonb) || $7::jsonb END
        WHERE id=$5 AND status='LEASED' AND lease_token=$6 AND fence <= $3
        RETURNING *`,
-      [now, permit.id, permit.fencing_token, leaseUntil, claim.outbox.id, claim.outbox.lease_token],
+      [
+        now,
+        permit.id,
+        permit.fencing_token,
+        leaseUntil,
+        claim.outbox.id,
+        claim.outbox.lease_token,
+        attempt,
+      ],
     )
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox lease 已过期或被其他 gateway 替代'))
@@ -1276,6 +1301,27 @@ export async function markReconciledRetry(
   reason: string,
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const merge = claim.intent.action === 'merge_pr'
+  if (merge && !isKnownDirectMergeAttempt(claim))
+    return err(makeError('CONFLICT', '合并回查未绑定当前同步直合尝试'))
+  // 同一个 outbox 可经历多个远端尝试；远端读结束后只能重新排队观察过的那一次。
+  const attemptPredicate = merge
+    ? ` AND action_intent_id=$4 AND attempts=$5 AND fence=$6
+        AND permit_id IS NOT DISTINCT FROM $7::uuid
+        AND result IS NOT DISTINCT FROM $8::jsonb`
+    : ''
+  const observedAttempt = merge
+    ? [
+        claim.intent.id,
+        claim.outbox.attempts,
+        claim.outbox.fence,
+        claim.outbox.permit_id,
+        claim.outbox.result === null ? null : JSON.stringify(claim.outbox.result),
+      ]
+    : []
+  const changedAttempt = merge
+    ? '合并回查选择的尝试已变化，保留新尝试原状态'
+    : 'action outbox 已不在 UNCERTAIN 状态'
   return asRole('keel_control', async (c) => {
     await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const taskRow = (
@@ -1299,12 +1345,11 @@ export async function markReconciledRetry(
         const halted = await c.query<Record<string, unknown>>(
           `UPDATE managed_action_outbox SET status='FAILED',last_error=$2,lease_token=NULL,
              lease_until=NULL,updated_at=$1
-           WHERE id=$3 AND status='UNCERTAIN'
+           WHERE id=$3 AND status='UNCERTAIN'${attemptPredicate}
            RETURNING *`,
-          [now, stopReason, claim.outbox.id],
+          [now, stopReason, claim.outbox.id, ...observedAttempt],
         )
-        if (halted.rows[0] === undefined)
-          return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+        if (halted.rows[0] === undefined) return err(makeError('CONFLICT', changedAttempt))
         if (claim.outbox.permit_id !== null) {
           await c.query(
             `UPDATE managed_execution_permit SET status='REVOKED'
@@ -1334,12 +1379,11 @@ export async function markReconciledRetry(
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='PENDING',last_error=$2,lease_token=NULL,
          lease_until=NULL,next_attempt_at=$1,updated_at=$1
-       WHERE id=$3 AND status='UNCERTAIN'
+       WHERE id=$3 AND status='UNCERTAIN'${attemptPredicate}
        RETURNING *`,
-      [now, reason, claim.outbox.id],
+      [now, reason, claim.outbox.id, ...observedAttempt],
     )
-    if (updated.rows[0] === undefined)
-      return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+    if (updated.rows[0] === undefined) return err(makeError('CONFLICT', changedAttempt))
     if (claim.outbox.permit_id !== null) {
       await c.query(
         `UPDATE managed_execution_permit SET status='REVOKED'
