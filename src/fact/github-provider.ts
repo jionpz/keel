@@ -60,6 +60,7 @@ import type {
   RequiredCheckObservationInput,
   RequiredCheckSnapshot,
 } from '../contracts/required-checks.js'
+import { canonicalJson, sha256CanonicalJson } from '../shared/canonical-json.js'
 import { type CiFailureEvidence, sanitizeCiDiagnosticText } from '../shared/ci.js'
 import {
   collectConfiguredGitHubSecrets,
@@ -3018,6 +3019,123 @@ export class GitHubProvider
       ...(author === undefined ? {} : { author }),
       ...(authorAssociation === undefined ? {} : { authorAssociation }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
+    })
+  }
+
+  /**
+   * 只读采集指定验收分支的有效规则。能力探测可降级，战役证据不能把不可读当无规则。
+   * 仅输出规范化摘要，不保存 GitHub 原始配置、凭据、分支尖端或时间。
+   */
+  async readEffectiveRepositoryRules(
+    remoteUrl: string,
+    targetBranch: string,
+  ): Promise<Result<{ readonly digest: string }>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const branch = targetBranch.trim()
+    if (!branch || branch !== targetBranch) {
+      return err(makeError('SCHEMA_VIOLATION', '读取验收仓库规则需要准确的 targetBranch'))
+    }
+    const slug = `${parsed.value.owner}/${parsed.value.repo}`
+    const repoPath = `/repos/${slug}`
+    const branchPath = `${repoPath}/branches/${encodeURIComponent(branch)}`
+    const [repository, branchInfo, rules] = await Promise.all([
+      this.request(parsed.value, repoPath),
+      this.request(parsed.value, branchPath),
+      this.request(
+        parsed.value,
+        `${repoPath}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
+      ),
+    ])
+    if (!repository.ok) return repository
+    if (!branchInfo.ok) return branchInfo
+    if (!rules.ok) return rules
+    const isRecord = (raw: unknown): raw is Record<string, unknown> =>
+      raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    const record = (raw: unknown) => (isRecord(raw) ? raw : null)
+    const repo = record(repository.value.json)
+    const ref = record(branchInfo.value.json)
+    const protectionSummary = record(ref?.protection)
+    if (
+      repository.value.status !== 200 ||
+      branchInfo.value.status !== 200 ||
+      rules.value.status !== 200 ||
+      rules.value.hasNextPage ||
+      repo === null ||
+      typeof repo.id !== 'number' ||
+      !Number.isSafeInteger(repo.id) ||
+      repo.id <= 0 ||
+      typeof repo.full_name !== 'string' ||
+      repo.full_name.toLowerCase() !== slug.toLowerCase() ||
+      typeof repo.allow_merge_commit !== 'boolean' ||
+      typeof repo.allow_squash_merge !== 'boolean' ||
+      typeof repo.allow_rebase_merge !== 'boolean' ||
+      ref?.name !== branch ||
+      typeof ref.protected !== 'boolean' ||
+      typeof protectionSummary?.enabled !== 'boolean' ||
+      !Array.isArray(rules.value.json)
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', '验收仓库、分支或有效规则响应不完整'))
+    }
+    const activeRules: string[] = []
+    for (const raw of rules.value.json) {
+      const rule = record(raw)
+      const parameters = record(rule?.parameters)
+      if (
+        typeof rule?.type !== 'string' ||
+        !rule.type.trim() ||
+        (rule.parameters !== undefined && rule.parameters !== null && parameters === null) ||
+        (rule.type === 'pull_request' &&
+          (typeof parameters?.required_approving_review_count !== 'number' ||
+            !Number.isSafeInteger(parameters.required_approving_review_count) ||
+            parameters.required_approving_review_count < 0)) ||
+        (rule.type === 'merge_queue' && typeof parameters?.merge_method !== 'string') ||
+        (rule.type === 'required_status_checks' &&
+          !Array.isArray(parameters?.required_status_checks))
+      ) {
+        return err(makeError('SCHEMA_VIOLATION', '验收仓库有效规则包含无法核验的条目'))
+      }
+      activeRules.push(
+        canonicalJson({
+          type: rule.type,
+          parameters: rule.parameters ?? null,
+          ruleset_id: rule.ruleset_id ?? null,
+        }),
+      )
+    }
+    let legacyProtection: Record<string, unknown> | null = null
+    if (protectionSummary.enabled) {
+      const protection = await this.request(parsed.value, `${branchPath}/protection`)
+      if (!protection.ok) return protection
+      legacyProtection = record(protection.value.json)
+      if (
+        protection.value.status !== 200 ||
+        legacyProtection === null ||
+        !(
+          'required_status_checks' in legacyProtection ||
+          'required_pull_request_reviews' in legacyProtection ||
+          'enforce_admins' in legacyProtection
+        )
+      ) {
+        return err(makeError('SCHEMA_VIOLATION', '验收仓库经典分支保护无法核验'))
+      }
+    } else if (ref.protected && activeRules.length === 0) {
+      return err(makeError('SCHEMA_VIOLATION', '验收仓库已保护分支缺少有效规则证据'))
+    }
+    return ok({
+      digest: `sha256:${sha256CanonicalJson({
+        version: 1,
+        repository: `${parsed.value.authority ?? parsed.value.host}/${slug}`.toLowerCase(),
+        repository_id: repo.id,
+        target_branch: branch,
+        allow_merge_commit: repo.allow_merge_commit,
+        allow_squash_merge: repo.allow_squash_merge,
+        allow_rebase_merge: repo.allow_rebase_merge,
+        allow_auto_merge: repo.allow_auto_merge ?? null,
+        delete_branch_on_merge: repo.delete_branch_on_merge ?? null,
+        legacy_protection: legacyProtection,
+        active_rules: activeRules.sort(),
+      })}`,
     })
   }
 
