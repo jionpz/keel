@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
@@ -15,6 +16,7 @@ import type {
   GitPushResult,
 } from '../../contracts/git-push.js'
 import type { ManagedActionGatewayResult } from '../../contracts/managed.js'
+import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
@@ -23,26 +25,32 @@ import { type ActionAuthorization, authorizeAction } from './action-authorizatio
 import {
   type ManagedActionGatewayDeps,
   reconcileAction,
+  reconcileUncertainActions,
   runActionGatewayOnce,
 } from './action-gateway.js'
 import { validateActionIntent } from './action-protocol.js'
 import {
   claimActionOutbox,
   enqueueActionIntent,
+  executionPermitAvailable,
   getActionIntent,
   getActionOutbox,
+  getExecutionPermit,
   issuePermit,
   markActionExecuting,
   settleActionSuccess,
 } from './action-store.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
 import {
   answerManagedTicketDecision,
   listDelegationPolicies,
   openDecisionRequestForTicket,
   overrideManagedTicketDecision,
   recordDelegationPolicy,
+  recordProjectDecision,
   revokeDelegationPolicy,
 } from './decision-store.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask, getManagedTicket } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
@@ -356,6 +364,73 @@ describe('managed action gateway', () => {
     expect(create).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    { mode: 'unsafe-stale', outbox: 'BLOCKED', calls: 0, actualHead: false },
+    { mode: 'technical-dirty', outbox: 'BLOCKED', calls: 0, actualHead: false },
+    { mode: 'authority-revoked', outbox: 'BLOCKED', calls: 0, actualHead: false },
+    { mode: 'remote-definite-rejection', outbox: 'FAILED', calls: 1, actualHead: false },
+    { mode: 'remote-lost-ack', outbox: 'UNCERTAIN', calls: 1, actualHead: true },
+  ])('#589 共用 PAUSED 不等同许可拒绝、已拒外部动作或未知结果（$mode）', async (scenario) => {
+    const seeded = await seedAction({ stale: scenario.mode === 'unsafe-stale' })
+    if (scenario.mode === 'technical-dirty')
+      await writeFile(join(seeded.root, 'note.txt'), 'keep local uncommitted work\n')
+    if (scenario.mode === 'authority-revoked') {
+      const revoked = await revokeDelegationPolicy(
+        seeded.policyId,
+        'owner',
+        'synthetic withdrawn authority',
+        LATER,
+      )
+      if (!revoked.ok) throw new Error(revoked.error.detail)
+    }
+    const gitPush = new GitCliPushGateway(null)
+    const pullRequests = new FakePullRequests()
+    const push = vi.fn<GitPushGateway['push']>(async (input) => {
+      if (scenario.mode === 'remote-definite-rejection')
+        return err(makeError('PERMISSION_DENIED', 'synthetic remote explicitly declined'))
+      if (scenario.mode === 'remote-lost-ack') return new FlakyPush(gitPush).push(input)
+      throw new Error('action observed an unsafe pre-permit provider call')
+    })
+    const adapter = { push, inspect: gitPush.inspect.bind(gitPush) }
+    const gateway = deps(adapter, pullRequests, LATER)
+    const result = requireResult(await runActionGatewayOnce(gateway))
+    expect(result).toMatchObject({ outboxId: seeded.outboxId, status: scenario.outbox })
+    const outbox = await getActionOutbox(seeded.outboxId)
+    expect(outbox?.status).toBe(scenario.outbox)
+    expect(outbox?.permit_id === null).toBe(scenario.outbox === 'BLOCKED')
+    if (scenario.outbox === 'FAILED') {
+      const permit = await asOwner((c) =>
+        c.query('SELECT status FROM managed_execution_permit WHERE id=$1', [outbox?.permit_id]),
+      )
+      expect(permit.rows).toEqual([{ status: 'REVOKED' }])
+    }
+    expect(await getManagedTicket(seeded.taskId)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'PAUSED',
+        last_error: expect.stringContaining(`ACTION_${scenario.outbox}`),
+        pending_decision_id: null,
+      },
+    })
+    expect(await runActionGatewayOnce(gateway)).toEqual({ ok: true, value: null })
+    const remote = await gitPush.inspect({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remote,
+      headBranch: 'ai/ticket-gateway',
+    })
+    expect(remote).toMatchObject({
+      ok: true,
+      value: scenario.actualHead
+        ? {
+            state: 'present',
+            headSha: seeded.head,
+          }
+        : { state: 'absent' },
+    })
+    expect(push).toHaveBeenCalledTimes(scenario.calls)
+    expect(pullRequests.calls).toBe(0)
+  })
+
   it('授权撤销后阻止动作，不推送', async () => {
     const seeded = await seedAction()
     const revoked = await revokeDelegationPolicy(seeded.policyId, 'owner', 'fixture revoke', LATER)
@@ -423,6 +498,382 @@ describe('managed action gateway', () => {
     expect(result.ok).toBe(true)
     if (result.ok) expect(result.value).toBeNull()
     expect(pullRequests.calls).toBe(0)
+  })
+
+  it('#589 项目 epoch 独立作废当前任务和策略都未变的已签发许可', async () => {
+    const seeded = await seedAction()
+    const claim = await claimActionOutbox(NOW)
+    if (claim === null) throw new Error('缺少待执行动作')
+    const initialPolicies = await listDelegationPolicies(seeded.repoId)
+    const authorization = authorizeAction(actionRequestFor(seeded), initialPolicies)
+    if (!authorization.ok) throw new Error(authorization.reason)
+    const permit = await issuePermit(claim, authorization, NOW)
+    expect(await executionPermitAvailable(permit.id, LATER)).toBe(true)
+    const readFence = async () =>
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{
+            project_epoch: number
+            permit_epoch: number
+            permit_state: string
+            task_generation: number
+            task_state: string
+            action_state: string
+            has_same_lease: boolean
+          }>(
+            `SELECT r.authorization_epoch::int AS project_epoch,
+                p.authorization_epoch::int AS permit_epoch,p.status AS permit_state,
+                t.control_generation::int AS task_generation,t.status AS task_state,
+                o.status AS action_state,(o.lease_token=$2) AS has_same_lease
+          FROM managed_execution_permit p JOIN repo r ON r.id=p.repo_id
+          JOIN managed_action_intent i ON i.id=p.action_intent_id
+          JOIN managed_ticket_task t ON t.id=i.task_id
+          JOIN managed_action_outbox o ON o.action_intent_id=i.id
+          WHERE p.id=$1`,
+            [permit.id, claim.outbox.lease_token],
+          ),
+        )
+      ).rows[0]
+    const before = await readFence()
+    if (before === undefined) throw new Error('缺少精确旧许可绑定')
+    expect(before).toMatchObject({
+      project_epoch: before.permit_epoch,
+      permit_state: 'VALID',
+      task_state: 'WAITING_GATEWAY',
+      action_state: 'LEASED',
+      has_same_lease: true,
+    })
+    // 只经正常写入口加入同项目、不参与本动作授权的本地报告偏好。
+    expect(
+      await recordProjectDecision({
+        schema_version: '1.0',
+        id: randomUUID(),
+        project_id: seeded.repoId,
+        decision_key: 'fixture.report.language',
+        version: 1,
+        statement: '隔离报表用中文',
+        selected_option_id: 'option-zh',
+        options: [
+          { id: 'option-zh', text: '中文' },
+          { id: 'option-en', text: '英文' },
+        ],
+        scope: {
+          decision_kinds: ['preference'],
+          actions: ['write_file'],
+          resource_selectors: ['docs/report.md'],
+          environments: ['local'],
+          reversibilities: ['reversible'],
+        },
+        source_type: 'owner_confirmed',
+        source_ref: 'owner-message:fixture',
+        created_by: 'fixture-owner',
+        valid_from: LATER,
+        created_at: LATER,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(await listDelegationPolicies(seeded.repoId)).toEqual(initialPolicies)
+    expect(await readFence()).toEqual({ ...before, project_epoch: before.project_epoch + 1 })
+    expect(await executionPermitAvailable(permit.id, LATER)).toBe(false)
+    expect(await markActionExecuting(claim, permit, LATER)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(await readFence()).toEqual({ ...before, project_epoch: before.project_epoch + 1 })
+    const fresh = await issuePermit(claim, authorization, LATER)
+    expect(fresh.authorization_epoch).toBe(before.project_epoch + 1)
+    expect(await executionPermitAvailable(fresh.id, LATER)).toBe(true)
+    // 到许可核对为止，不执行 provider 动作；新当前许可只是同绑定正向对照。
+    console.info(
+      JSON.stringify({
+        fixture: 'same-permit-authorization-epoch-only-v1',
+        epoch_before: before.project_epoch,
+        epoch_after: fresh.authorization_epoch,
+        old_available_before: true,
+        old_available_after: false,
+        new_available: true,
+        same_task_generation: true,
+        same_policy: true,
+        same_lease: true,
+        repository_adapter_calls: 0,
+      }),
+    )
+  })
+
+  it.each(['remote', 'default-branch'] as const)(
+    '#589 仓库绑定单项变化时旧 intent 不可改写也不能到达写入适配器：%s',
+    async (change) => {
+      const seeded = await seedAction()
+      const outbox = await getActionOutbox(seeded.outboxId)
+      if (outbox === null) throw new Error('缺少动作 outbox')
+      const original = await getActionIntent(outbox.action_intent_id)
+      if (original === null) throw new Error('缺少不可变动作绑定')
+      const replacementRemote = `file://${join(dirname(fileURLToPath(seeded.remote)), 'different.git')}`
+      const replacementBase = 'different-main'
+      // 属主也不能在已排队的 intent 上改历史绑定；真正的配置变化用隔离 repo 当前行模拟。
+      await expect(
+        asOwner((c) =>
+          change === 'remote'
+            ? c.query('UPDATE managed_action_intent SET remote_url=$2 WHERE id=$1', [
+                original.id,
+                replacementRemote,
+              ])
+            : c.query('UPDATE managed_action_intent SET base_branch=$2 WHERE id=$1', [
+                original.id,
+                replacementBase,
+              ]),
+        ),
+      ).rejects.toThrow('managed action intent is immutable')
+      const refs = await git(
+        fileURLToPath(seeded.remote),
+        'for-each-ref',
+        '--format=%(refname) %(objectname)',
+      )
+      await asOwner((c) =>
+        change === 'remote'
+          ? c.query('UPDATE repo SET remote_url=$2 WHERE id=$1', [seeded.repoId, replacementRemote])
+          : c.query('UPDATE repo SET default_branch=$2 WHERE id=$1', [
+              seeded.repoId,
+              replacementBase,
+            ]),
+      )
+      const push = new GitCliPushGateway(null)
+      const blockedPush = vi.spyOn(push, 'push').mockImplementation(async () => {
+        throw new Error('旧绑定禁止触达写入')
+      })
+      const pullRequests = new FakePullRequests()
+      expect(
+        requireResult(await runActionGatewayOnce(deps(push, pullRequests, NOW))),
+      ).toMatchObject({
+        status: 'BLOCKED',
+        error:
+          change === 'remote'
+            ? 'repo remote 已变化，拒绝使用旧 action intent'
+            : 'repo base branch 已变化，拒绝使用旧 action intent',
+      })
+      expect(blockedPush).not.toHaveBeenCalled()
+      expect(pullRequests.calls).toBe(0)
+      expect(await getActionIntent(original.id)).toEqual(original)
+      expect(await getActionOutbox(seeded.outboxId)).toMatchObject({
+        status: 'BLOCKED',
+        permit_id: null,
+      })
+      expect(
+        await git(
+          fileURLToPath(seeded.remote),
+          'for-each-ref',
+          '--format=%(refname) %(objectname)',
+        ),
+      ).toBe(refs)
+      console.info(
+        JSON.stringify({
+          fixture: 'immutable-delivery-repository-binding-v1',
+          change,
+          intent_update_rejected: true,
+          outbox: 'BLOCKED',
+          permit_issued: false,
+          writes: 0,
+          bare_refs_changed: false,
+        }),
+      )
+    },
+  )
+
+  it.each(['期限边界', '任务控制代次', '绑定决定已非当前'] as const)(
+    '#589 同一已签发许可在期限前可用，代次和决定各自围栏（%s）',
+    async (cause) => {
+      const seeded = await seedAction({ bindDecision: true })
+      const claim = await claimActionOutbox(NOW)
+      if (claim === null || claim.intent.decision === undefined)
+        throw new Error('隔离夹具需要当前任务和真实决定绑定')
+      const auth = authorizeAction(
+        actionRequestFor(seeded),
+        await listDelegationPolicies(seeded.repoId),
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claim, auth, NOW)
+      const beforeBoundary = new Date(Date.parse(permit.expires_at) - 1).toISOString()
+
+      // outbox 由正常领取路径维持有效，不能把动作租约也过期归到许可期限。
+      const held = await claimActionOutbox(beforeBoundary)
+      if (held === null) throw new Error('隔离夹具需要同一动作重新合法领取')
+      expect(held.intent).toEqual(claim.intent)
+      expect(held.outbox).toMatchObject({ id: seeded.outboxId, status: 'LEASED' })
+      expect(Date.parse(held.outbox.lease_until ?? '')).toBeGreaterThan(
+        Date.parse(permit.expires_at),
+      )
+
+      const snapshot = () =>
+        asRole('keel_control', async (c) => ({
+          permit: await getExecutionPermit(permit.id, c),
+          outbox: await getActionOutbox(held.outbox.id, c),
+          binding: (
+            await c.query<{
+              generation: number
+              epoch: number
+              request_status: string
+              policy_revoked: boolean
+            }>(
+              `SELECT t.control_generation::int AS generation,r.authorization_epoch::int AS epoch,
+                    d.status AS request_status,p.revoked_at IS NOT NULL AS policy_revoked
+             FROM managed_execution_permit x
+             JOIN managed_action_intent i ON i.id=x.action_intent_id
+             JOIN managed_ticket_task t ON t.id=i.task_id
+             JOIN repo r ON r.id=x.project_id
+             JOIN managed_delegation_policy p ON p.id=x.authorization_id
+             JOIN managed_decision_request d ON d.id=x.decision_request_id AND d.revision=x.decision_request_revision
+             WHERE x.id=$1`,
+              [permit.id],
+            )
+          ).rows[0],
+        }))
+      const before = await snapshot()
+      expect(before).toMatchObject({
+        permit: {
+          id: permit.id,
+          status: 'VALID',
+          expires_at: permit.expires_at,
+          decision: permit.decision,
+        },
+        outbox: { id: held.outbox.id, status: 'LEASED', result: null },
+        binding: {
+          generation: permit.task_control_generation,
+          epoch: permit.authorization_epoch,
+          request_status: 'RESOLVED',
+          policy_revoked: false,
+        },
+      })
+      expect(await executionPermitAvailable(permit.id, beforeBoundary)).toBe(true)
+      const bound = before.binding
+      if (bound === undefined) throw new Error('缺少确切许可对应的持久绑定')
+      if (cause === '期限边界') {
+        expect(await executionPermitAvailable(permit.id, permit.expires_at)).toBe(false)
+        expect(await snapshot()).toEqual(before)
+      } else {
+        const decision = claim.intent.decision
+        // 隔离重建不同步的当前事实，保留既发许可、任务状态、策略、epoch 和 outbox。
+        const updated = await asRole('keel_control', (c) =>
+          cause === '任务控制代次'
+            ? c.query(
+                `UPDATE managed_ticket_task SET control_generation=control_generation+1
+               WHERE id=$1 AND status='WAITING_GATEWAY' AND control_generation=$2`,
+                [seeded.taskId, bound.generation],
+              )
+            : c.query(
+                `UPDATE managed_decision_request SET status='SUPERSEDED'
+               WHERE id=$1 AND revision=$2 AND status='RESOLVED'`,
+                [decision.request_id, decision.request_revision],
+              ),
+        )
+        expect(updated.rowCount).toBe(1)
+        expect(await executionPermitAvailable(permit.id, beforeBoundary)).toBe(false)
+        expect(await snapshot()).toEqual({
+          ...before,
+          binding: {
+            ...bound,
+            ...(cause === '任务控制代次'
+              ? { generation: bound.generation + 1 }
+              : { request_status: 'SUPERSEDED' }),
+          },
+        })
+      }
+      expect(await git(fileURLToPath(seeded.remote), 'for-each-ref')).toBe('')
+    },
+  )
+
+  it('#589 同一已绑定许可的完整元组与缺字段、错引用分开由数据库拒绝', async () => {
+    const seeded = await seedAction({ bindDecision: true })
+    const claim = await claimActionOutbox(NOW)
+    if (claim === null || claim.intent.decision === undefined)
+      throw new Error('必须使用真实当前决定绑定')
+    const auth = authorizeAction(
+      actionRequestFor(seeded),
+      await listDelegationPolicies(seeded.repoId),
+    )
+    if (!auth.ok) throw new Error(auth.reason)
+    const complete = await issuePermit(claim, auth, NOW)
+    expect(complete.decision).toEqual(claim.intent.decision)
+    expect(await executionPermitAvailable(complete.id, NOW)).toBe(true)
+
+    // 项目/请求/裁决各引用有独立保护；克隆现有有效形状，只改一个逻辑维度避免互相遮挡。
+    const otherRepo = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        "INSERT INTO repo(id,provider,remote_url,default_branch) VALUES($1,'local',$2,'main')",
+        [otherRepo, `file:///fixture/keel-589-${otherRepo}`],
+      ),
+    )
+    const intentId = randomUUID()
+    const insertIntent = (overrides: object) =>
+      asRole('keel_control', (c) =>
+        c.query(
+          `INSERT INTO managed_action_intent
+       SELECT (jsonb_populate_record(NULL::managed_action_intent, to_jsonb(i) ||
+         jsonb_build_object('id',$2::uuid,'idempotency_key',$3::text,'head_sha',$4::text) ||
+         $5::jsonb)).*
+       FROM managed_action_intent i WHERE i.id=$1 RETURNING id`,
+          [
+            claim.intent.id,
+            intentId,
+            `fixture-intent:${intentId}`,
+            'e'.repeat(40),
+            JSON.stringify(overrides),
+          ],
+        ),
+      )
+    for (const [change, constraint] of [
+      [
+        { project_id: otherRepo, repo_id: otherRepo },
+        'managed_action_intent_task_id_project_id_fkey',
+      ],
+      [
+        { decision_request_revision: claim.intent.decision.request_revision + 1 },
+        'managed_action_intent_decision_request_fk',
+      ],
+      [{ decision_resolution_id: randomUUID() }, 'managed_action_intent_decision_resolution_fk'],
+    ] as const) {
+      await expect(insertIntent(change)).rejects.toMatchObject({ code: '23503', constraint })
+    }
+
+    const permitId = randomUUID()
+    const insertPermit = (overrides: object) =>
+      asRole('keel_control', (c) =>
+        c.query(
+          `INSERT INTO managed_execution_permit
+       SELECT (jsonb_populate_record(NULL::managed_execution_permit, to_jsonb(p) ||
+         jsonb_build_object('id',$2::uuid,'idempotency_key',$3::text,
+          'fencing_token',nextval('managed_execution_permit_fence_seq')) || $4::jsonb)).*
+       FROM managed_execution_permit p WHERE p.id=$1 RETURNING id`,
+          [complete.id, permitId, `fixture-permit:${permitId}`, JSON.stringify(overrides)],
+        ),
+      )
+    await expect(insertPermit({ decision_digest: null })).rejects.toMatchObject({
+      code: '23514',
+      constraint: 'managed_execution_permit_decision_shape',
+    })
+    await expect(insertPermit({ budget: { fixture_unknown: 1 } })).rejects.toMatchObject({
+      code: '23514',
+      constraint: 'managed_execution_permit_budget_shape',
+    })
+    const residue = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT
+        EXISTS (SELECT id FROM managed_action_intent WHERE id=$1) AS intent,
+        EXISTS (SELECT id FROM managed_execution_permit WHERE id=$2) AS permit`,
+        [intentId, permitId],
+      ),
+    )
+    expect(residue.rows).toEqual([{ intent: false, permit: false }])
+    expect(await executionPermitAvailable(complete.id, NOW)).toBe(true)
+    console.info(
+      JSON.stringify({
+        fixture: 'action-binding-and-permit-shape-direct-db-v1',
+        valid_complete_permit: true,
+        independent_foreign_key_rejections: 3,
+        independent_check_rejections: 2,
+        rejected_rows_persisted: 0,
+        repository_adapter_calls: 0,
+      }),
+    )
   })
 
   it('已签发许可后人工暂停，迟到 gateway 不能开始动作', async () => {
@@ -545,6 +996,227 @@ describe('managed action gateway', () => {
     expect(task.ok).toBe(true)
     if (task.ok) expect(task.value.status).toBe('PR_OPENED')
   })
+
+  it.each([
+    { arm: 'A 原调度', alternate: false, expectedRound: null },
+    { arm: 'B 仅替代选窗顺序', alternate: true, expectedRound: 2 },
+  ])(
+    '#589 PG/Git 20+1 UNCERTAIN 选窗配对：$arm',
+    async ({ alternate, expectedRound }) => {
+      const unreadable = await seedAction()
+      const roots = [unreadable.root]
+      try {
+        // 让二十个第一次发出的旧动作通过实际 Gateway/PG；只在本地 Git 和假 provider
+        // 制造回执丢失。不能预写 UNCERTAIN 或绕过实际状态/许可转换。
+        const push = new GitCliPushGateway(null)
+        const unavailable = vi.fn<PullRequestGateway['createPullRequest']>(async () =>
+          err(makeError('HARNESS_UNAVAILABLE', 'synthetic old response lost')),
+        )
+        const enterUncertain = async (outboxId: string) => {
+          const first = requireResult(
+            await runActionGatewayOnce(deps(push, { createPullRequest: unavailable }, NOW)),
+          )
+          expect(first).toMatchObject({ outboxId, status: 'UNCERTAIN' })
+        }
+        const baseline = await git(unreadable.root, 'rev-parse', 'HEAD^')
+        const unreadableIds = [unreadable.outboxId]
+        await enterUncertain(unreadable.outboxId)
+        for (let index = 1; index < 20; index++) {
+          await writeFile(
+            join(unreadable.root, 'fixture.txt'),
+            `synthetic round ${index}
+`,
+          )
+          await git(unreadable.root, 'add', '--', 'fixture.txt')
+          await git(unreadable.root, 'commit', '-m', `synthetic historical work ${index}`)
+          const head = await git(unreadable.root, 'rev-parse', 'HEAD')
+          const diff = await diffDigest(unreadable.root, baseline, head)
+          if (!diff.ok) throw new Error(diff.error.detail)
+          const queued = await asRole('keel_control', async (c) => {
+            // Test-only fixture admission; the subsequent action still must obtain real permission.
+            await c.query("UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1", [
+              unreadable.taskId,
+            ])
+            return enqueueActionIntent(c, {
+              task_id: unreadable.taskId,
+              project_id: unreadable.repoId,
+              repo_id: unreadable.repoId,
+              remote_url: unreadable.remote,
+              base_branch: 'main',
+              head_branch: 'ai/ticket-gateway',
+              head_sha: head,
+              diff_digest: diff.value,
+              environment: 'production',
+              reversibility: 'reversible',
+              affected_resources: [unreadable.remote, 'branch:ai/ticket-gateway', 'base:main'],
+              pr_title: 'previous uncertain work',
+              pr_body: 'synthetic historical action before recovery',
+              created_at: NOW,
+            })
+          })
+          unreadableIds.push(queued.outboxId)
+          await enterUncertain(queued.outboxId)
+        }
+        expect(unavailable).toHaveBeenCalledTimes(20)
+
+        const healthy = await seedAction()
+        roots.push(healthy.root)
+        const remotePr = new FakePullRequests()
+        const created = vi.fn<PullRequestGateway['createPullRequest']>(async (input) => {
+          expect(input.remoteUrl).toBe(healthy.remote)
+          expect(input.expectedHeadSha).toBe(healthy.head)
+          await remotePr.createPullRequest(input)
+          return err(makeError('HARNESS_UNAVAILABLE', 'synthetic response lost after recording PR'))
+        })
+        const first = requireResult(
+          await runActionGatewayOnce(
+            deps(new GitCliPushGateway(null), { createPullRequest: created }, LATER),
+          ),
+        )
+        expect(first).toMatchObject({ outboxId: healthy.outboxId, status: 'UNCERTAIN' })
+        expect(created).toHaveBeenCalledOnce()
+        expect(
+          await git(fileURLToPath(healthy.remote), 'rev-parse', 'refs/heads/ai/ticket-gateway'),
+        ).toBe(healthy.head)
+
+        let round = 0
+        const visits: { repoId: string; round: number }[] = []
+        const forbidden = vi.fn(async (): Promise<never> => {
+          throw new Error('read-only reconciliation must not repeat an external write')
+        })
+        const find: NonNullable<PullRequestGateway['findExistingPullRequest']> = async (input) => {
+          visits.push({ repoId: input.repoId, round })
+          if (input.repoId === unreadable.repoId && input.remoteUrl === unreadable.remote) {
+            return err(makeError('HARNESS_UNAVAILABLE', 'synthetic read unavailable'))
+          }
+          expect(input.repoId).toBe(healthy.repoId)
+          expect(input.remoteUrl).toBe(healthy.remote)
+          expect(input.expectedHeadSha).toBe(healthy.head)
+          const matching = remotePr.byBranch.get(input.headBranch)
+          if (matching === undefined) throw new Error('missing bound synthetic PR receipt')
+          return ok({ ...matching, created: false })
+        }
+        const successfulRounds: number[] = []
+        for (round = 1; round <= 3; round++) {
+          const at = `2026-11-11T00:0${round + 1}:00.000Z`
+          const observed = await reconcileUncertainActions(
+            deps(
+              { inspect: forbidden, push: forbidden },
+              {
+                createPullRequest: forbidden,
+                findExistingPullRequest: find,
+              },
+              at,
+            ),
+          )
+          if (!observed.ok) throw new Error(observed.error.detail)
+          const settled = observed.value.filter(({ status }) => status === 'SUCCEEDED')
+          if (settled.length > 0) {
+            expect(settled).toEqual([
+              expect.objectContaining({
+                outboxId: healthy.outboxId,
+                taskId: healthy.taskId,
+                status: 'SUCCEEDED',
+                prNumber: 1,
+              }),
+            ])
+            successfulRounds.push(round)
+          }
+          if (alternate) {
+            const stillUnreadable = observed.value.filter(
+              ({ outboxId, taskId, status }) =>
+                taskId === unreadable.taskId &&
+                status === 'UNCERTAIN' &&
+                unreadableIds.includes(outboxId),
+            )
+            // 独立替代臂只更新隔离输入的比较顺序，不改权限、状态、远端结果或已核销动作。
+            await asOwner((c) =>
+              c.query(
+                "UPDATE managed_action_outbox SET updated_at=$2 WHERE id=ANY($1::uuid[]) AND status='UNCERTAIN'",
+                [stillUnreadable.map(({ outboxId }) => outboxId), at],
+              ),
+            )
+          }
+        }
+        const rounds = expectedRound === null ? [] : [expectedRound]
+        expect(
+          visits.filter(({ repoId }) => repoId === healthy.repoId).map((v) => v.round),
+        ).toEqual(rounds)
+        expect(successfulRounds).toEqual(rounds)
+        expect(visits.filter(({ repoId }) => repoId === unreadable.repoId)).toHaveLength(
+          expectedRound === null ? 60 : 59,
+        )
+        expect(forbidden).not.toHaveBeenCalled()
+        expect(remotePr.calls).toBe(1)
+        const proof = await asRole('keel_control', async (c) => {
+          const state = await c.query<{ status: string }>(
+            'SELECT status FROM managed_ticket_task WHERE id=$1',
+            [healthy.taskId],
+          )
+          const durable = await c.query<{ head_sha: string; pr_number: number }>(
+            'SELECT head_sha,pr_number FROM managed_check_target WHERE task_id=$1',
+            [healthy.taskId],
+          )
+          const events = await c.query(
+            "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedActionReconciledSuccess'",
+            [healthy.taskId],
+          )
+          return {
+            state: state.rows[0]?.status,
+            targets: durable.rows,
+            eventCount: events.rowCount,
+          }
+        })
+        expect((await getActionOutbox(healthy.outboxId))?.status).toBe(
+          expectedRound === null ? 'UNCERTAIN' : 'SUCCEEDED',
+        )
+        if (expectedRound === null) {
+          expect(proof.state).toBe('PAUSED')
+          expect(proof.targets).toEqual([])
+          expect(proof.eventCount).toBe(0)
+
+          // 原选窗的测量结束后，从所选健康任务发起一次真实监督 tick。
+          // 当前基线会借用别的 outbox 的返回值；不把文字回执当作此任务已被读。
+          round = 4
+          const at = '2026-11-11T00:06:00.000Z'
+          const selected = await tickTianwenSupervisor(
+            {
+              now: () => at,
+              actionDeps: deps(
+                { inspect: forbidden, push: forbidden },
+                { createPullRequest: forbidden, findExistingPullRequest: find },
+                at,
+              ),
+            },
+            { taskId: healthy.taskId },
+          )
+          expect(selected).toMatchObject({
+            ok: true,
+            value: {
+              taskId: healthy.taskId,
+              action: 'reconcile_uncertain:UNCERTAIN',
+              status: 'UNCERTAIN',
+              detail: expect.stringContaining(healthy.outboxId),
+            },
+          })
+          expect(visits.filter((entry) => entry.round === 4)).toEqual(
+            Array.from({ length: 20 }, () => ({ repoId: unreadable.repoId, round: 4 })),
+          )
+          expect((await getActionOutbox(healthy.outboxId))?.status).toBe('UNCERTAIN')
+          const unchanged = await getManagedTicket(healthy.taskId)
+          expect(unchanged).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+          expect(forbidden).not.toHaveBeenCalled()
+        } else {
+          expect(proof.state).toBe('PR_OPENED')
+          expect(proof.targets).toEqual([{ head_sha: healthy.head, pr_number: 1 }])
+          expect(proof.eventCount).toBe(1)
+        }
+      } finally {
+        await Promise.all(roots.map((root) => rm(dirname(root), { recursive: true, force: true })))
+      }
+    },
+    30_000,
+  )
 
   it('单 ticket 可记录多轮不同 head_sha 的 push_and_pr 与 merge_pr 意图，同 (task,action,sha) 重复被拒绝', async () => {
     const seeded = await seedAction()
@@ -737,6 +1409,231 @@ describe('managed action gateway', () => {
     })
     expect(remoteAtH3.ok && remoteAtH3.value.headSha).toBe(h3)
   })
+
+  it.each(['真实同头', '执行中人工暂停'] as const)(
+    '#589 push 冲突后当前远端同头只暂停对应任务，不误写或压住健康仓（%s）',
+    async (state) => {
+      const seed = await seedAction()
+      const paths = [dirname(seed.root)]
+      try {
+        const branch = 'ai/ticket-gateway'
+        await git(seed.root, 'push', seed.remote, 'main')
+        await git(seed.root, 'push', seed.remote, `HEAD:refs/heads/${branch}`)
+        await asOwner((c) =>
+          c.query(
+            "UPDATE managed_ticket_task SET handoff=handoff || jsonb_build_object('head_sha',$2::text) WHERE id=$1",
+            [seed.taskId, seed.head],
+          ),
+        )
+        const provider = new FakePullRequests()
+        const real = new GitCliPushGateway(null)
+        const transport = vi.fn(async (): Promise<Result<GitPushResult>> => {
+          if (state === '执行中人工暂停') {
+            const paused = await pauseManagedTicket(seed.taskId, '夹具当前人工暂停', NOW)
+            if (!paused.ok) throw paused.error
+          }
+          return err(makeError('CONFLICT', '夹具报告确定的推送冲突，未产生写入'))
+        })
+        const injected: GitPushGateway = {
+          push: transport,
+          inspect: (input) => real.inspect(input),
+        }
+        const failed = requireResult(await runActionGatewayOnce(deps(injected, provider)))
+        expect(failed).toMatchObject({
+          taskId: seed.taskId,
+          outboxId: seed.outboxId,
+          status: 'FAILED',
+        })
+        expect(transport).toHaveBeenCalledTimes(1)
+        const task = await getManagedTicket(seed.taskId)
+        if (!task.ok) throw task.error
+        expect(task.value.status).toBe('PAUSED')
+        expect(task.value.last_error).toEqual(
+          expect.stringContaining(
+            state === '真实同头' ? 'ACTION_FAILED: 夹具报告确定的推送冲突' : '夹具当前人工暂停',
+          ),
+        )
+        expect(provider.calls).toBe(0)
+        const remote = await real.inspect({
+          worktreePath: seed.root,
+          remoteUrl: seed.remote,
+          headBranch: branch,
+        })
+        expect(remote).toMatchObject({ ok: true, value: { headSha: seed.head } })
+        const after = await reconcileUncertainActions(deps(injected, provider, LATER))
+        expect(after).toMatchObject({ ok: true, value: [] })
+        expect(transport).toHaveBeenCalledTimes(1)
+        expect((await getActionOutbox(seed.outboxId))?.status).toBe('FAILED')
+        const sibling = await seedAction()
+        paths.push(dirname(sibling.root))
+        const delivered = requireResult(await runActionGatewayOnce(deps(real, provider, LATER)))
+        expect(delivered).toMatchObject({
+          taskId: sibling.taskId,
+          outboxId: sibling.outboxId,
+          status: 'SUCCEEDED',
+        })
+        expect(provider.calls).toBe(1)
+        expect((await getActionOutbox(seed.outboxId))?.status).toBe('FAILED')
+      } finally {
+        for (const path of paths) await rm(path, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.each(['无成功回执', '同头回执', '仅历史目标'] as const)(
+    '#589 基线：孤立网关按真实回执结算，但历史检查不等于当前绑定（%s）',
+    async (evidence) => {
+      const seed = await seedAction()
+      try {
+        const gitPush = new GitCliPushGateway(null)
+        const pullRequests = new FakePullRequests()
+        const now = '2026-11-11T00:12:00.000Z'
+        const tick = async () => {
+          const result = await tickTianwenSupervisor({ now: () => now }, { taskId: seed.taskId })
+          if (!result.ok) throw result.error
+          return result.value
+        }
+        const initialChecks = () =>
+          asOwner(async (c) =>
+            (
+              await c.query<{ head_sha: string }>(
+                'SELECT head_sha FROM managed_check_target WHERE task_id=$1 ORDER BY created_at',
+                [seed.taskId],
+              )
+            ).rows.map(({ head_sha }) => head_sha),
+          )
+        let currentHead = seed.head
+        if (evidence === '无成功回执') {
+          const definite: GitPushGateway = {
+            push: async () => err(makeError('SCHEMA_VIOLATION', '夹具明确拒绝，无外部写')),
+            inspect: (input) => gitPush.inspect(input),
+          }
+          expect(
+            requireResult(await runActionGatewayOnce(deps(definite, pullRequests))).status,
+          ).toBe('FAILED')
+          expect(await initialChecks()).toEqual([])
+        } else {
+          expect(
+            requireResult(await runActionGatewayOnce(deps(gitPush, pullRequests))).status,
+          ).toBe('SUCCEEDED')
+          expect(await initialChecks()).toContain(seed.head)
+          if (evidence === '仅历史目标') {
+            await writeFile(join(seed.root, 'feature.txt'), 'fixture second accepted head\n')
+            await git(seed.root, 'add', '-A')
+            await git(seed.root, 'commit', '-m', 'second head')
+            currentHead = await git(seed.root, 'rev-parse', 'HEAD')
+            const intent = await getActionOutbox(seed.outboxId)
+            if (intent === null) throw new Error('夹具缺少前次动作')
+            const original = await getActionIntent(intent.action_intent_id)
+            if (original === null) throw new Error('夹具缺少前次意图')
+            const base = await git(seed.root, 'rev-parse', `${seed.head}~1`)
+            const diff = await diffDigest(seed.root, base, currentHead)
+            if (!diff.ok) throw diff.error
+            const second = await asRole('keel_control', async (c) => {
+              await c.query("UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1", [
+                seed.taskId,
+              ])
+              return enqueueActionIntent(c, {
+                task_id: seed.taskId,
+                project_id: seed.repoId,
+                repo_id: seed.repoId,
+                action: 'push_and_pr',
+                remote_url: seed.remote,
+                base_branch: 'main',
+                head_branch: original.head_branch,
+                head_sha: currentHead,
+                diff_digest: diff.value,
+                environment: 'production',
+                reversibility: 'reversible',
+                affected_resources: [seed.remote, `branch:${original.head_branch}`, 'base:main'],
+                pr_title: 'real second receipt',
+                pr_body: 'temporary fixture',
+                created_at: LATER,
+              })
+            })
+            expect(
+              requireResult(await runActionGatewayOnce(deps(gitPush, pullRequests, LATER))),
+            ).toMatchObject({ outboxId: second.outboxId, status: 'SUCCEEDED' })
+            expect(await initialChecks()).toContain(currentHead)
+            // 仅模拟导入/投影不一致：正常网关同事务结算，不把删掉自己的模拟当前目标当作真实崩溃复现。
+            const removed = await asOwner((c) =>
+              c.query('DELETE FROM managed_check_target WHERE task_id=$1 AND head_sha=$2', [
+                seed.taskId,
+                currentHead,
+              ]),
+            )
+            expect(removed.rowCount).toBe(1)
+            expect(await initialChecks()).toEqual([seed.head])
+          }
+        }
+        const providerCalls = pullRequests.calls
+        // 当前已存在的 store 事实不动，只制造待结算任务投影来触发监督器的真实消费者。
+        await asOwner((c) =>
+          c.query(
+            "UPDATE managed_ticket_task SET status='WAITING_GATEWAY',updated_at=$2 WHERE id=$1",
+            [seed.taskId, NOW],
+          ),
+        )
+        expect(await tick()).toMatchObject(
+          evidence === '无成功回执'
+            ? { action: 'pause_orphaned_gateway', status: 'PAUSED' }
+            : { action: 'sync_orphaned_gateway_pr_opened', status: 'PR_OPENED' },
+        )
+        expect(pullRequests.calls).toBe(providerCalls)
+        const current = await getManagedTicket(seed.taskId)
+        if (!current.ok) throw current.error
+        if (evidence === '无成功回执') {
+          expect(current.value.last_error).toContain('ORPHANED_GATEWAY_WAIT:')
+          expect(await tick()).toBeNull()
+        } else {
+          const remoteFact = await gitPush.inspect({
+            worktreePath: seed.root,
+            remoteUrl: seed.remote,
+            headBranch: 'ai/ticket-gateway',
+          })
+          expect(remoteFact).toMatchObject({ ok: true, value: { headSha: currentHead } })
+          const checks = vi.fn<RequiredCheckGateway['observeRequiredChecks']>(async () =>
+            err(makeError('PROTOCOL_ERROR', '夹具禁止真实外部检查')),
+          )
+          const check = await runCheckGatewayOnce({
+            checks: { observeRequiredChecks: checks },
+            now: () => now,
+          })
+          expect(check.ok).toBe(true)
+          if (evidence === '同头回执') {
+            expect(check).toMatchObject({
+              ok: true,
+              value: {
+                taskId: seed.taskId,
+                headSha: currentHead,
+                status: 'FAILED',
+                error: '授权策略已撤销、替代或过期',
+              },
+            })
+            const generations = await asOwner(
+              async (c) =>
+                (
+                  await c.query<{ permit: number; current: number; policy_active: boolean }>(
+                    `SELECT p.task_control_generation::int AS permit,t.control_generation AS current,
+                        managed_action_policy_available(p.authorization_id,p.project_id,p.authorization_version,$2) AS policy_active
+                   FROM managed_check_target ct JOIN managed_execution_permit p ON p.id=ct.permit_id
+                   JOIN managed_ticket_task t ON t.id=ct.task_id WHERE t.id=$1`,
+                    [seed.taskId, now],
+                  )
+                ).rows,
+            )
+            expect(generations).toEqual([{ permit: 0, current: 1, policy_active: true }])
+          }
+          expect(checks).not.toHaveBeenCalled()
+          const after = await getManagedTicket(seed.taskId)
+          if (!after.ok) throw after.error
+          expect(after.value.status).not.toBe('PR_READY')
+        }
+      } finally {
+        await rm(dirname(seed.root), { recursive: true, force: true })
+      }
+    },
+  )
 
   it('reconcile 发现远端已在前序新提交 H2 而当前 intent 为旧提交 H1 时，标记 FAILED 不回退也不重排 (#442)', async () => {
     const seeded = await seedAction()

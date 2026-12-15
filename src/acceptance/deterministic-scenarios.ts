@@ -10,12 +10,13 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { z } from 'zod'
 import { registerRepoMain } from '../cli/register-repo.js'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
@@ -27,7 +28,7 @@ import type {
   PullRequestMergeInput,
   PullRequestMergeResult,
 } from '../contracts/git-provider.js'
-import type { IssueGateway } from '../contracts/issue-gateway.js'
+import type { IssueComment, IssueGateway } from '../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import type {
   PullRequestCommitInput,
@@ -43,22 +44,33 @@ import type {
   RequiredCheckObservationInput,
   RequiredCheckSnapshot,
 } from '../contracts/required-checks.js'
-import { type Usage, ZERO_USAGE } from '../contracts/types.js'
+import { type Context, type Usage, ZERO_USAGE } from '../contracts/types.js'
+import { drainIssueWriteback } from '../control/issue-writeback.js'
 import {
   reconcileUncertainActions,
   runActionGatewayOnce,
 } from '../control/managed/action-gateway.js'
+import {
+  reconcileProactiveHotspotCoordination,
+  reconcileReplanAndAdaptiveWaits,
+} from '../control/managed/adaptive-rescue-store.js'
 import { evaluateAutonomyProductionReadiness } from '../control/managed/autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
 import { runCheckGatewayOnce } from '../control/managed/check-gateway.js'
 import { recoverFailedPrChecks } from '../control/managed/check-rework.js'
 import {
+  answerManagedTicketDecision,
   listDelegationPolicies,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../control/managed/merge-controller.js'
+import { queryOwnerAttentionProjection } from '../control/managed/owner-decision-card.js'
 import { resolveManagedPrDecision } from '../control/managed/pr-decision-control.js'
-import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
+import { pollManagedPrReviewReworkDetailedOnce } from '../control/managed/pr-review-poller.js'
+import {
+  extractStageObligationSnapshot,
+  queryWorkflowObligationLedger,
+} from '../control/managed/requirement-obligations.js'
 import {
   type RouteSize,
   routePackageDigest,
@@ -66,9 +78,12 @@ import {
 } from '../control/managed/route-protocol.js'
 import { createAuthorizedUpgradeChannel } from '../control/managed/runtime-upgrade-executor.js'
 import { isUpgradeTargetQuarantined } from '../control/managed/runtime-upgrade-store.js'
+import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
 import { reconcileSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
+import { cancelManagedTicket } from '../control/managed/ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from '../control/managed/ticket-runtime.js'
+import { claimManagedTicketTask } from '../control/managed/ticket-store.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
   commitManagedWorkflowPlan,
@@ -92,6 +107,15 @@ import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 import { buildReleaseManifest, sha256FileHex } from '../shared/release-manifest.js'
 import type { ScenarioExecutionOutcome } from './campaign-runner.js'
 import type { CampaignScenarioId, CohortSampleExecutionOutcome } from './campaign-types.js'
+import {
+  type CheckFaultReplay,
+  planCheckFailures,
+  planCheckRecoveryPrelude,
+  REPLAY_CHECK_NAMES,
+  recordCheckInjections,
+  verifyCheckFaultReplay,
+} from './check-fault-replay.js'
+import { computeFaultSeedCommitment } from './fault-schedule.js'
 
 const run = promisify(execFile)
 
@@ -207,13 +231,12 @@ function buildInlineRoutePackage(input: {
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly explicitRoutePackagePath?: string | undefined
 }): JstackRoutePackage {
-  if (input.explicitRoutePackagePath && existsSync(input.explicitRoutePackagePath)) {
+  if (input.explicitRoutePackagePath) {
     const parsed = validateRoutePackage(
       JSON.parse(readFileSync(input.explicitRoutePackagePath, 'utf8')),
     )
-    if (parsed.ok) {
-      return parsed.value.package
-    }
+    if (!parsed.ok) throw new Error(`显式 route 包校验失败，拒绝回退：${parsed.error.detail}`)
+    return parsed.value.package
   }
   const protocolVersion = input.protocolVersion ?? '2.0'
   const planningContract = input.planningContract ?? 'advisory'
@@ -737,6 +760,8 @@ async function setupReplayRepo(
     readonly requiredChecks?: readonly string[]
     readonly baseTimeIso?: string
     readonly commitSubjectRegex?: string
+    readonly trustedSpecAuthors?: readonly string[]
+    readonly emitSyntheticIssueWriteback?: true
   } = {},
 ) {
   await registerRepoQuietly([
@@ -750,6 +775,10 @@ async function setupReplayRepo(
     '--owner',
     'owner-acceptance',
     '--confirm',
+    ...(options.trustedSpecAuthors === undefined
+      ? []
+      : ['--trusted-spec-authors', options.trustedSpecAuthors.join(',')]),
+    ...(options.emitSyntheticIssueWriteback === true ? ['--issue-writeback', 'comment'] : []),
     ...(options.commitSubjectRegex === undefined
       ? []
       : ['--commit-subject-regex', options.commitSubjectRegex]),
@@ -819,6 +848,8 @@ function createScriptedWorker(input: {
   readonly gateway: DeterministicGitHubGateway
   readonly commitMessage?: string
   readonly prTitle?: string
+  readonly scopePaths?: readonly string[]
+  readonly executeFileContents?: (context: Context, attempt: number) => string
   readonly makeExecuteCommit?: (ctx: {
     readonly workspacePath: string
     readonly baselineCommit: string
@@ -851,7 +882,7 @@ function createScriptedWorker(input: {
             title: `交付 ${input.fileRelPath}`,
             size: ticketSize,
             depends_on: [],
-            scope_paths: ['src'],
+            scope_paths: [...(input.scopePaths ?? ['src'])],
             acceptance: [`完成 ${input.fileRelPath} 改动并通过独立验证`],
           },
         ],
@@ -872,7 +903,8 @@ function createScriptedWorker(input: {
           await mkdir(join(stageInput.workspace_path, 'src'), { recursive: true })
           await writeFile(
             join(stageInput.workspace_path, input.fileRelPath),
-            `export const rev_${executeAttempt} = ${executeAttempt}\n`,
+            input.executeFileContents?.(stageInput.context, executeAttempt) ??
+              `export const rev_${executeAttempt} = ${executeAttempt}\n`,
           )
           await git(stageInput.workspace_path, 'add', '-A')
           await git(
@@ -1057,14 +1089,14 @@ async function createAndMaterializeWorkflow(
   pkgPath: string,
   worktreeRoot: string,
   title: string,
-  externalIssue: string,
+  externalIssue: string | null,
   worker: ManagedWorkflowWorker,
   scopes: readonly string[] = ['src'],
 ) {
   const wfRes = await createManagedWorkflow(repoId, pkgPath, title, {
     scopePaths: [...scopes],
     worktreeRoot,
-    externalIssue,
+    ...(externalIssue === null ? {} : { externalIssue }),
   })
   if (!wfRes.ok) throw new Error(wfRes.error.detail)
   const wfId = wfRes.value
@@ -1082,16 +1114,627 @@ async function createAndMaterializeWorkflow(
   return { wfId, taskId: node.ticket_task_id }
 }
 
+/** 在同原单的收尾阶段真实过期旧租约，重用现有 verifier 和正式根结算门。 */
+async function recoverSeededRootLease(
+  worker: ManagedWorkflowWorker,
+  workflowId: string,
+): Promise<CheckFaultReplay['root_lease']> {
+  const rootReceipts = () =>
+    asOwner((c) =>
+      c.query<{ seq: string; integration: string }>(
+        `SELECT seq::text, payload->>'integrated_commit' AS integration
+         FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed' ORDER BY seq`,
+        [workflowId],
+      ),
+    )
+  if ((await rootReceipts()).rows.length !== 0)
+    throw new Error('base-02 root had an earlier completion')
+  let expiredCommit: string | undefined
+  const expired = await tickManagedWorkflow(
+    {
+      ...worker,
+      async verifyRootIntegration({ workflow, integratedCommit }) {
+        if (workflow.id !== workflowId || expiredCommit !== undefined)
+          throw new Error('base-02 attempted to expire a mismatched or duplicated root')
+        const changed = await asOwner((c) =>
+          c.query(
+            `UPDATE managed_workflow SET lease_until=clock_timestamp() - interval '1 second'
+             WHERE id=$1 AND lease_token=$2 AND lease_until > clock_timestamp()`,
+            [workflow.id, workflow.lease_token],
+          ),
+        )
+        if (changed.rowCount !== 1)
+          throw new Error('base-02 did not inject the active root lease expiry exactly once')
+        expiredCommit = integratedCommit
+        return ok(undefined)
+      },
+    },
+    workflowId,
+  )
+  if (expired.ok || expired.error.kind !== 'CONFLICT' || expiredCommit === undefined)
+    throw new Error('base-02 expired verifier was not excluded')
+  if ((await rootReceipts()).rows.length !== 0)
+    throw new Error('base-02 expired verifier wrote a published root success')
+
+  const successorCommits: string[] = []
+  const resumed = await tickManagedWorkflow(
+    {
+      ...worker,
+      async verifyRootIntegration({ workflow, workspacePath, integratedCommit }) {
+        if (workflow.id !== workflowId) throw new Error('mismatched original workflow')
+        await git(workspacePath, 'cat-file', '-e', `${integratedCommit}^{commit}`)
+        successorCommits.push(integratedCommit)
+        return ok(undefined)
+      },
+    },
+    workflowId,
+  )
+  const receipts = await rootReceipts()
+  const current = receipts.rows[0]
+  if (
+    !resumed.ok ||
+    resumed.value?.status !== 'DONE' ||
+    successorCommits.length !== 1 ||
+    receipts.rows.length !== 1 ||
+    current?.integration !== successorCommits[0] ||
+    current?.integration !== expiredCommit
+  )
+    throw new Error('base-02 new verifier did not independently settle the same integration once')
+  return {
+    id: 'fault-root-lease-expiry',
+    injected_old_commit: expiredCommit,
+    old_verifier_result: 'CONFLICT',
+    old_success_records: 0,
+    successor_commit: current.integration,
+    successor_success_records: 1,
+    successor_seq: current.seq,
+  }
+}
+
+const BASE02_ISSUE_NUMBER = 102
+const BASE02_FILE = 'src/base02-recovery.ts'
+const FIXTURE_MAINTAINER = 'fixture-maintainer'
+const SUPPLEMENT_VERSION = '2'
+const SUPPLEMENT_COMMENT_ID = 2001
+const BASE02_ACCEPTANCE = `完成 ${BASE02_FILE} 改动并通过独立验证`
+const expectedSupplementArtifact = `export const contractVersion = ${SUPPLEMENT_VERSION}`
+
+/** 用合成持有者的正常认领与退出触发真实协调；只注入受控时钟下的持有者进展输入。 */
+async function observeSeededHotspotWait(input: {
+  readonly repoId: string
+  readonly packagePath: string
+  readonly worktreeRoot: string
+  readonly waiterId: string
+  readonly worker: ManagedWorkflowWorker
+}): Promise<CheckFaultReplay['hotspot_wait']> {
+  const { taskId: holderId } = await createAndMaterializeWorkflow(
+    input.repoId,
+    input.packagePath,
+    input.worktreeRoot,
+    'synthetic same-path holder; no original Issue',
+    null,
+    input.worker,
+    [BASE02_FILE],
+  )
+  const begin = new Date().toISOString()
+  const holder = await claimManagedTicketTask(begin, holderId, 3_600)
+  if (holder === null) throw new Error('base-02 synthetic hotspot holder was not actually leased')
+  const scope = { repoId: input.repoId, taskId: input.waiterId }
+  const coordinated = await reconcileProactiveHotspotCoordination(begin, scope)
+  if (
+    coordinated?.taskId !== input.waiterId ||
+    coordinated.action !== 'proactive_hotspot_coordinate' ||
+    coordinated.status !== 'PAUSED'
+  )
+    throw new Error(
+      `base-02 expected actual same-path coordination: ${JSON.stringify(coordinated)}`,
+    )
+  const events = () =>
+    asOwner((c) =>
+      c.query<{
+        seq: string
+        type: string
+        payload: {
+          targetTaskId?: string
+          dependencyTaskId?: string
+          overlappingPaths?: string[]
+          waitDeadlineAt?: string
+          nextDeadlineAt?: string
+          holderLivenessState?: string
+          holderStatus?: string
+          holderMeaningfulProgressAt?: string
+          action?: string
+        }
+      }>(
+        `SELECT seq::text,type,payload FROM managed_ticket_event
+         WHERE task_id=$1 AND (
+           type IN ('ManagedSupervisorHotspotCoordinated','ManagedSupervisorDependencyWaitReobserved')
+           OR (type='ManagedSupervisorDeterministicRecovery' AND payload->>'action'='coordinate_dependency_wakeup')
+         ) ORDER BY seq`,
+        [input.waiterId],
+      ),
+    )
+  const [waited] = (await events()).rows
+  const originalDeadline = Date.parse(waited?.payload.waitDeadlineAt ?? '')
+  const elapsed = originalDeadline + 1_000 - Date.parse(begin)
+  if (
+    waited?.payload.targetTaskId !== holderId ||
+    !waited.payload.overlappingPaths?.includes(BASE02_FILE) ||
+    !Number.isFinite(elapsed) ||
+    elapsed < 15 * 60_000
+  )
+    throw new Error('base-02 missing exact holder, path or bounded wait receipt')
+  const now = new Date(originalDeadline + 1_000).toISOString()
+  const step = await asOwner((c) =>
+    c.query(
+      `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+       SELECT id,'ManagedTicketProgress',$3::jsonb,$4::timestamptz FROM managed_ticket_task
+       WHERE id=$1 AND lease_token=$2 AND status='RUNNING' AND lease_until > $4::timestamptz`,
+      [
+        holderId,
+        holder.token,
+        JSON.stringify({ kind: 'stage_step', detail: 'synthetic holder progressed' }),
+        now,
+      ],
+    ),
+  )
+  if (step.rowCount !== 1)
+    throw new Error('base-02 did not inject progress into the live held lease')
+  const renewed = await reconcileReplanAndAdaptiveWaits(now, scope)
+  const during = await getManagedTicket(input.waiterId)
+  if (
+    renewed?.action !== 'coordinate_dependency_renewed' ||
+    renewed.taskId !== input.waiterId ||
+    !during.ok ||
+    during.value.status !== 'PAUSED' ||
+    during.value.attempts !== 0 ||
+    during.value.lease_token !== null ||
+    during.value.pending_decision_id !== null ||
+    (await reconcileReplanAndAdaptiveWaits(now, scope)) !== null
+  )
+    throw new Error(`base-02 failed bounded non-busy hotspot renewal: ${JSON.stringify(renewed)}`)
+
+  // 仅结束合成持有者，不替原单写终态或批准；等待者由正式对账恢复。
+  const releasedAt = new Date(Date.parse(now) + 1000).toISOString()
+  const exited = await cancelManagedTicket(
+    holderId,
+    'synthetic holder slot was released',
+    releasedAt,
+  )
+  if (!exited.ok || exited.value.status !== 'CANCELLED')
+    throw new Error('base-02 synthetic holder release was not applied')
+  const woke = await reconcileReplanAndAdaptiveWaits(releasedAt, scope)
+  const { rows } = await events()
+  const [original, reobserved, wake] = rows
+  if (
+    woke?.action !== 'coordinate_dependency_wakeup' ||
+    woke.status !== 'READY' ||
+    woke.taskId !== input.waiterId ||
+    (await reconcileReplanAndAdaptiveWaits(releasedAt, scope)) !== null ||
+    rows.length !== 3 ||
+    original?.type !== 'ManagedSupervisorHotspotCoordinated' ||
+    reobserved?.type !== 'ManagedSupervisorDependencyWaitReobserved' ||
+    reobserved.payload.dependencyTaskId !== holderId ||
+    reobserved.payload.holderLivenessState !== 'active' ||
+    !reobserved.payload.holderMeaningfulProgressAt ||
+    !(Date.parse(reobserved.payload.nextDeadlineAt ?? '') > originalDeadline) ||
+    wake?.type !== 'ManagedSupervisorDeterministicRecovery' ||
+    wake.payload.dependencyTaskId !== holderId ||
+    wake.payload.holderStatus !== 'CANCELLED'
+  )
+    throw new Error(`base-02 missing unique original hotspot wake: ${JSON.stringify(rows)}`)
+  return {
+    id: 'fault-hotspot-wait',
+    holder_task_id: holderId,
+    logical_wait_ms: elapsed,
+    wait_seq: original.seq,
+    reobserved_seq: reobserved.seq,
+    wake_seq: wake.seq,
+    holder_terminal: 'CANCELLED',
+  }
+}
+
+/** 对真实排队的旧合并注入一条晚到规格。读取实际事件与旧待办，不模拟状态写入。 */
+async function observeSeededLateSupplement(input: {
+  readonly fixture: GitFixture
+  readonly workflowId: string
+  readonly taskId: string
+  readonly previousHead: string
+  readonly pendingOutboxId: string
+}): Promise<
+  Omit<
+    CheckFaultReplay['late_supplement'],
+    'checked_head' | 'merged_artifact_digest' | 'verified_ledger_revision'
+  >
+> {
+  const outbox = () =>
+    asOwner((c) =>
+      c.query<{ status: string }>(
+        `SELECT o.status FROM managed_action_outbox o JOIN managed_action_intent i
+           ON i.id=o.action_intent_id WHERE i.task_id=$1 AND o.id=$2`,
+        [input.taskId, input.pendingOutboxId],
+      ),
+    )
+  if ((await outbox()).rows[0]?.status !== 'PENDING')
+    throw new Error('base-02 must queue but not execute the old merge')
+  const previous = await queryWorkflowObligationLedger(input.workflowId)
+  const prior = previous.ok
+    ? previous.value.obligations.find(
+        (item) => item.text === BASE02_ACCEPTANCE && item.status === 'ACTIVE',
+      )
+    : undefined
+  if (
+    !previous.ok ||
+    prior?.coverage_status !== 'SATISFIED' ||
+    prior.assigned_node_ids.length !== 1
+  )
+    throw new Error('base-02 requires a verified, assigned original obligation before the new fact')
+  const before = await asOwner((c) =>
+    c.query<{ id: string; stage: string }>(
+      `SELECT id, stage FROM managed_workflow_evidence
+       WHERE workflow_id=$1 AND node_id=$2 AND status='VALID' AND stage IN ('verify','review','land')`,
+      [input.workflowId, prior.assigned_node_ids[0]],
+    ),
+  )
+  if (
+    !['verify', 'review', 'land'].every((stage) => before.rows.some((row) => row.stage === stage))
+  )
+    throw new Error('base-02 candidate lacks prior independent evidence for the affected node')
+  const now = new Date().toISOString()
+  const trusted: IssueComment = {
+    id: SUPPLEMENT_COMMENT_ID,
+    author: FIXTURE_MAINTAINER,
+    authorAssociation: 'MEMBER',
+    body: `## 验收\n- [${prior.obligation_id}] 完成 ${BASE02_FILE} 并验证契约版本 acceptance_contract_version=${SUPPLEMENT_VERSION}`,
+    createdAt: now,
+  }
+  let injected: IssueComment | undefined
+  const issueGateway: Pick<IssueGateway, 'listIssueComments'> = {
+    async listIssueComments(remoteUrl, issueNumber) {
+      if (remoteUrl !== input.fixture.remoteUrl || issueNumber !== BASE02_ISSUE_NUMBER)
+        throw new Error('base-02 supplement read outside the isolated original Issue')
+      injected = trusted
+      return ok({
+        comments: [
+          {
+            ...trusted,
+            id: trusted.id - 1,
+            author: 'fixture-stranger',
+            body: `伪补充 ${trusted.body}`,
+          },
+          trusted,
+        ],
+        truncated: false,
+      })
+    },
+  }
+  const options = { workflowId: input.workflowId }
+  const sync = await syncManagedSpecSupplements(issueGateway, now, options)
+  const [applied] = sync.applied
+  if (
+    injected === undefined ||
+    sync.applied.length !== 1 ||
+    applied?.commentId !== injected.id ||
+    applied.author !== injected.author ||
+    applied.workflowId !== input.workflowId ||
+    applied.phase !== 'post_pr_rework' ||
+    applied.outcome !== 'applied'
+  )
+    throw new Error(`base-02 missed the exact trusted supplement: ${JSON.stringify(sync)}`)
+  const repeated = await syncManagedSpecSupplements(issueGateway, now, options)
+  if (repeated.applied.length !== 0 || (await outbox()).rows[0]?.status !== 'BLOCKED')
+    throw new Error('base-02 late supplement must be idempotent and fence the old merge')
+
+  const { rows } = await asOwner((c) =>
+    c.query<{ seq: string; type: string; head: string; digest: string; phase: string }>(
+      `SELECT e.seq::text, e.type, COALESCE(e.payload->>'headSha',e.payload->>'head_sha') AS head,
+              s.body_digest AS digest,
+              s.phase_applied AS phase
+       FROM managed_ticket_event e JOIN managed_spec_supplement s
+         ON s.workflow_id=$1
+          AND COALESCE(e.payload->>'commentId',e.payload->>'comment_id')=s.comment_id::text
+       WHERE e.task_id=$2 AND e.type IN ('ManagedSpecSupplementRecorded','ManagedPrReworkRequested')
+       ORDER BY e.seq`,
+      [input.workflowId, input.taskId],
+    ),
+  )
+  const [recorded, reworked] = rows
+  const current = await getManagedTicket(input.taskId)
+  const ledger = await queryWorkflowObligationLedger(input.workflowId)
+  const affected = ledger.ok
+    ? ledger.value.obligations.find((item) => item.source_ref.comment_id === trusted.id)
+    : undefined
+  const oldEvidence = await asOwner((c) =>
+    c.query<{ status: string }>(
+      'SELECT status FROM managed_workflow_evidence WHERE id=ANY($1::uuid[])',
+      [before.rows.map(({ id }) => id)],
+    ),
+  )
+  if (
+    rows.length !== 2 ||
+    recorded?.type !== 'ManagedSpecSupplementRecorded' ||
+    recorded.head !== input.previousHead ||
+    recorded.digest !== sha256Text(injected.body) ||
+    recorded.phase !== 'post_pr_rework' ||
+    reworked?.type !== 'ManagedPrReworkRequested' ||
+    reworked.head !== input.previousHead ||
+    !ledger.ok ||
+    ledger.value.ledger_revision <= previous.value.ledger_revision ||
+    !ledger.value.obligations.some(
+      (item) => item.obligation_id === prior.obligation_id && item.status === 'SUPERSEDED',
+    ) ||
+    affected === undefined ||
+    affected.status !== 'ACTIVE' ||
+    affected.satisfied_by !== null ||
+    affected.assigned_node_ids[0] !== prior.assigned_node_ids[0] ||
+    affected.min_valid_ledger_revision !== ledger.value.ledger_revision ||
+    oldEvidence.rows.length !== before.rows.length ||
+    oldEvidence.rows.some((e) => e.status !== 'INVALIDATED') ||
+    !current.ok ||
+    current.value.status !== 'READY' ||
+    current.value.current_stage !== 'execute' ||
+    current.value.pending_decision_id !== null
+  )
+    throw new Error('base-02 missing durable old-head specification intake, rework or clean resume')
+  return {
+    id: 'fault-trusted-supplement-late',
+    comment_id: injected.id,
+    body_digest: recorded.digest,
+    previous_head: input.previousHead,
+    blocked_merge_outbox: input.pendingOutboxId,
+    recorded_seq: recorded.seq,
+    rework_seq: reworked.seq,
+    superseded_obligation: prior.obligation_id,
+    current_obligation: affected.obligation_id,
+    ledger_revision: affected.min_valid_ledger_revision,
+  }
+}
+
+const CHOICE_KEY = 'acceptance.format.tradeoff'
+const CHOICE_CATEGORY = 'owner_business_tradeoff'
+const CHOICE_QUESTION = '旧客户端兼容和简化维护不能同时优先。本次选择哪种交付？'
+const KEEP_LEGACY = '保留旧格式并继续兼容交付'
+const DROP_LEGACY = '停止支持旧格式，继续交付新版'
+const OWNER_CONTENT = 'export const keepLegacyFormat = false'
+const choiceFacts = z.object({
+  human_decisions: z.array(
+    z.object({ question: z.string(), answer: z.string(), disposition: z.string() }),
+  ),
+})
+
+function ownerChosenFormat(context: Context): 'keep' | 'drop' | undefined {
+  const section = context.sections.find((entry) => entry.id === 'facts')
+  if (section === undefined) return undefined
+  const parsed = choiceFacts.safeParse(JSON.parse(section.content))
+  if (!parsed.success) return undefined
+  const owner = parsed.data.human_decisions.find(
+    (row) => row.disposition === 'human_confirmed' && row.question === CHOICE_QUESTION,
+  )
+  return owner?.answer === DROP_LEGACY ? 'drop' : owner?.answer === KEEP_LEGACY ? 'keep' : undefined
+}
+
+function withSyntheticOwnerRequirement(worker: ManagedWorkflowWorker): ManagedWorkflowWorker {
+  return {
+    ...worker,
+    async decide() {
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            recommendation: 'defer',
+            operator_summary: '未指定旧格式兼容和简化维护的优先级。',
+            rationale: '两种交付均可实现；这个兼容承诺没有本项目当前适用的选择。',
+            basis_refs: [],
+            assumptions: [],
+            alternatives: [KEEP_LEGACY, DROP_LEGACY],
+            unresolved_conflicts: ['旧客户端兼容和简化维护不能同时优先'],
+            missing_authority: ['需所有者选择本次兼容承诺'],
+          },
+        },
+      }
+    },
+    async run(input) {
+      if (input.stage !== 'execute' || ownerChosenFormat(input.context) !== undefined)
+        return worker.run(input)
+      return {
+        ok: true,
+        value: {
+          usage: TEST_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'execute',
+            status: 'blocked',
+            summary: '需求查明：兼容性取舍没有当前所有者选择。',
+            decision: {
+              decision_key: CHOICE_KEY,
+              kind: 'preference',
+              question: CHOICE_QUESTION,
+              options: [KEEP_LEGACY, DROP_LEGACY],
+              action_category: CHOICE_CATEGORY,
+              impact: {
+                environment: 'local',
+                reversibility: 'reversible',
+                affected_resources: [BASE02_FILE],
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/** 仅组合实验的本人组。远端输出和回答者均为合成；经过真实卡片、投递、精确版本和分流。 */
+async function observeSeededOwnerChoice(input: {
+  readonly worker: ManagedWorkflowWorker
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly workflowId: string
+  readonly taskId: string
+}): Promise<Omit<NonNullable<CheckFaultReplay['owner_choice']>, 'merged_artifact_digest'>> {
+  const waited = await tickManagedTicket(input.worker, input.taskId)
+  const current = await getManagedTicket(input.taskId)
+  const attention = await queryOwnerAttentionProjection({ repoId: input.repoId })
+  const [card] = attention.needs_owner
+  const chosen = card?.options.find((option) => option.text === DROP_LEGACY)
+  if (
+    !waited.ok ||
+    !current.ok ||
+    current.value.status !== 'WAITING_HUMAN' ||
+    card === undefined ||
+    attention.needs_owner.length !== 1 ||
+    card.primary_request_id !== current.value.pending_decision_id ||
+    card.primary_revision !== current.value.pending_decision_revision ||
+    card.action_category !== CHOICE_CATEGORY ||
+    card.options.length !== 3 ||
+    !card.options.some((option) => option.text === KEEP_LEGACY) ||
+    !card.options.some((option) => option.text === '停止并等待人工处理') ||
+    chosen === undefined ||
+    card.affected_tasks[0]?.task_id !== input.taskId
+  )
+    throw new Error(`base-02 bad business gate: ${JSON.stringify({ waited, card })}`)
+  const proposals = await asOwner((c) =>
+    c.query<{ recommendation: string }>(
+      `SELECT payload->>'recommendation' AS recommendation FROM managed_tianwen_proposal
+       WHERE request_id=$1 AND request_revision=$2`,
+      [card.primary_request_id, card.primary_revision],
+    ),
+  )
+  if (proposals.rows.length !== 1 || proposals.rows[0]?.recommendation !== 'defer')
+    throw new Error('base-02 expected an actual deferred tradeoff proposal, not a missing runner')
+  const now = new Date().toISOString()
+  const comments: IssueComment[] = []
+  const issueGateway: IssueGateway = {
+    async listIssueComments(remoteUrl, number) {
+      if (remoteUrl !== input.remoteUrl || number !== BASE02_ISSUE_NUMBER)
+        throw new Error('base-02 owner proof read outside the original Issue')
+      return ok({ comments: [...comments], truncated: false })
+    },
+    async createIssueComment(remoteUrl, number, body) {
+      if (remoteUrl !== input.remoteUrl || number !== BASE02_ISSUE_NUMBER)
+        throw new Error('base-02 owner proof write outside the original Issue')
+      const comment = { id: 4000 + comments.length, body, author: 'fixture-keel', createdAt: now }
+      comments.push(comment)
+      return ok(comment)
+    },
+    async issueActor() {
+      return ok('fixture-keel')
+    },
+    async closeIssue() {
+      throw new Error('base-02 owner proof must not close the Issue')
+    },
+  }
+  const deliveryScope = { workflowId: input.workflowId }
+  await drainIssueWriteback(issueGateway, now, deliveryScope)
+  await drainIssueWriteback(issueGateway, now, deliveryScope)
+  const notices = comments.filter(({ body }) => body.includes(CHOICE_QUESTION))
+  const [notice] = notices
+  const dedupe = await asOwner((c) =>
+    c.query<{ key: string; comment: string }>(
+      `SELECT dedupe_key AS key,comment_id::text AS comment FROM issue_delivery
+       WHERE managed_workflow_id=$1 AND event_name='waiting_human' AND delivered_at IS NOT NULL`,
+      [input.workflowId],
+    ),
+  )
+  if (
+    notices.length !== 1 ||
+    notice === undefined ||
+    dedupe.rows.length !== 1 ||
+    dedupe.rows[0]?.comment !== String(notice.id) ||
+    !notice.body.includes(`\`${card.primary_request_id}\`（revision ${card.primary_revision}）`) ||
+    !dedupe.rows[0]?.key.includes(card.primary_request_id)
+  )
+    throw new Error('base-02 expected one actual synthetic business notice for the exact request')
+  const wrong = await answerManagedTicketDecision(
+    card.primary_request_id,
+    card.primary_revision + 1,
+    chosen.id,
+    now,
+  )
+  const still = await getManagedTicket(input.taskId)
+  if (wrong.ok || !still.ok || still.value.status !== 'WAITING_HUMAN')
+    throw new Error('base-02 stale owner answer changed the current task')
+  const answered = await answerManagedTicketDecision(
+    card.primary_request_id,
+    card.primary_revision,
+    chosen.id,
+    now,
+  )
+  if (!answered.ok || answered.value.taskStatus !== 'READY')
+    throw new Error(
+      `base-02 owner negation must resume requested delivery: ${JSON.stringify(answered)}`,
+    )
+  const rows = await asOwner((c) =>
+    c.query<{
+      id: string
+      revision: number
+      option: string
+      resolution: string
+      actor: string
+      seq: string
+    }>(
+      `SELECT r.id, r.revision, res.answer_option_id AS option, res.disposition AS resolution,
+              res.actor->>'type' AS actor, e.seq::text
+       FROM managed_decision_request r
+       JOIN managed_decision_resolution res ON res.request_id=r.id AND res.request_revision=r.revision
+       JOIN managed_ticket_event e ON e.task_id=r.managed_ticket_task_id
+         AND e.type='ManagedTicketDecisionAnswered' AND e.payload->>'requestId'=r.id::text
+         AND e.payload->>'revision'=r.revision::text
+       WHERE r.managed_ticket_task_id=$1`,
+      [input.taskId],
+    ),
+  )
+  const [receipt] = rows.rows
+  const superseded = await asOwner((c) =>
+    c.query<{ status: string; disposition: string }>(
+      `SELECT r.status, res.disposition FROM managed_decision_request r
+       JOIN managed_decision_resolution res ON res.request_id=r.id AND res.request_revision=r.revision
+       WHERE r.id=$1 AND r.revision=$2 AND r.managed_ticket_task_id=$3`,
+      [card.primary_request_id, card.primary_revision, input.taskId],
+    ),
+  )
+  if (
+    rows.rows.length !== 1 ||
+    receipt?.id !== card.primary_request_id ||
+    receipt.revision !== answered.value.resolution.request_revision ||
+    receipt.revision !== card.primary_revision + 1 ||
+    receipt.option !== chosen.id ||
+    receipt.resolution !== 'human_confirmed' ||
+    receipt.actor !== 'human' ||
+    superseded.rows[0]?.status !== 'SUPERSEDED' ||
+    superseded.rows[0].disposition !== 'owner_required'
+  )
+    throw new Error(
+      `base-02 expected one durable synthetic human choice: ${JSON.stringify(rows.rows)}`,
+    )
+  return {
+    id: 'fault-owner-preference-tradeoff',
+    request_id: receipt.id,
+    revision: receipt.revision,
+    notice_revision: card.primary_revision,
+    notice_comment_id: notice.id,
+    answer_seq: receipt.seq,
+    human_choices: 1,
+    choice: 'drop_legacy_and_continue',
+  }
+}
+
 /** 1. base-02: required_checks_recovery（checkpoint>3 + 元数据规范化 + not_triggered + 3轮CI返工 + UNCERTAIN重放） */
 async function runRequiredChecksRecoveryScenario(
   workRoot: string,
   explicitRoutePkg?: string,
+  seed?: string,
+  ownerRequired = false,
 ): Promise<ScenarioExecutionOutcome> {
   const startedAt = Date.now()
   const fixture = await initGitFixture(join(workRoot, 'fx'))
   const { repoId, baseTime } = await setupReplayRepo(fixture, {
-    requiredChecks: ['ci/lint', 'ci/typecheck', 'ci/test'],
+    requiredChecks: [...REPLAY_CHECK_NAMES],
     commitSubjectRegex: '^feat\\([a-z0-9-]+\\): .+',
+    ...(seed === undefined ? {} : { trustedSpecAuthors: [FIXTURE_MAINTAINER] }),
+    ...(ownerRequired ? { emitSyntheticIssueWriteback: true } : {}),
   })
   const pkgPath = join(workRoot, 'route-pkg.json')
   await writeFile(
@@ -1100,19 +1743,63 @@ async function runRequiredChecksRecoveryScenario(
   )
   const gateway = new DeterministicGitHubGateway(fixture)
   const push = new GitCliPushGateway(null)
-  const worker = createScriptedWorker({
-    fileRelPath: 'src/base02-recovery.ts',
+  let mustVerifySupplement = false
+  const scripted = createScriptedWorker({
+    fileRelPath: BASE02_FILE,
     commitMessage: 'deliver base02 recovery fix',
     gateway,
+    ...(seed === undefined ? {} : { scopePaths: [BASE02_FILE] }),
+    executeFileContents(context, attempt) {
+      const content = `export const rev_${attempt} = ${attempt}\n`
+      const spec = context.sections.find((s) => s.id === 'spec_supplements')
+      const version = spec?.content.match(/\bacceptance_contract_version=(\d+)\b/)?.[1]
+      const chosenFormat = ownerRequired ? ownerChosenFormat(context) : undefined
+      return `${content}${version === undefined ? '' : `export const contractVersion = ${version}\n`}${
+        chosenFormat === undefined
+          ? ''
+          : `export const keepLegacyFormat = ${chosenFormat === 'keep'}\n`
+      }`
+    },
+    async verifyHook({ workspacePath, commit }) {
+      if (!mustVerifySupplement) return { ok: true }
+      const computed = await git(workspacePath, 'show', `${commit}:${BASE02_FILE}`)
+      return computed.split('\n').includes(expectedSupplementArtifact)
+        ? { ok: true }
+        : { ok: false, reason: 'base-02 late synthetic contract is absent from the actual commit' }
+    },
   })
+  const worker = ownerRequired ? withSyntheticOwnerRequirement(scripted) : scripted
   const { wfId, taskId } = await createAndMaterializeWorkflow(
     repoId,
     pkgPath,
     fixture.worktreeRoot,
-    'GitHub issue acme/candidate-replay#102: required checks recovery',
+    seed === undefined
+      ? 'GitHub issue acme/candidate-replay#102: required checks recovery'
+      : `GitHub issue acme/candidate-replay#102: required checks recovery\n\n## 验收\n- ${BASE02_ACCEPTANCE}`,
     'acme/candidate-replay#102',
     worker,
+    seed === undefined ? ['src'] : [BASE02_FILE],
   )
+  const hotspotWait =
+    seed === undefined
+      ? undefined
+      : await observeSeededHotspotWait({
+          repoId,
+          packagePath: pkgPath,
+          worktreeRoot: fixture.worktreeRoot,
+          waiterId: taskId,
+          worker,
+        })
+
+  const ownerIntake = ownerRequired
+    ? await observeSeededOwnerChoice({
+        worker,
+        repoId,
+        remoteUrl: fixture.remoteUrl,
+        workflowId: wfId,
+        taskId,
+      })
+    : undefined
 
   // 运行至 execute 产生干净提交，然后人为连续写 protocol_recovery.count=4 模拟超过旧阈值 >3，高自治仍核验恢复
   const taskBefore = await getManagedTicket(taskId)
@@ -1155,45 +1842,124 @@ async function runRequiredChecksRecoveryScenario(
   // 先经历 check_not_triggered，再经历 3 轮（>2）带实质进展的 checks failure -> recoverFailedPrChecks -> execute 修复
   const pr = gateway.prForBranch(branch)
   if (pr === undefined) throw new Error('missing simulated PR')
+  const initialHead = pr.headSha
+  const replayClock = Date.now()
+  const at = (offset: number) => new Date(replayClock + offset).toISOString()
   pr.checksMode = 'not_triggered'
-  await runCheckGatewayOnce({
+  const prime = await runCheckGatewayOnce({
     checks: gateway,
     pullRequestStates: gateway,
     pollIntervalMs: 1_000,
     untriggeredTimeoutMs: 60_000,
-    now: () => new Date(Date.now() - 100_000).toISOString(),
+    now: () => at(-100_000),
   })
-  await runCheckGatewayOnce({
-    checks: gateway,
-    pullRequestStates: gateway,
-    pollIntervalMs: 1_000,
-    untriggeredTimeoutMs: 60_000,
-    now: () => new Date(Date.now() - 38_000).toISOString(),
-  })
-  const reobs = await recoverFailedPrChecks({
-    taskId,
-    pullRequestStates: gateway,
-    now: () => new Date(Date.now() - 35_000).toISOString(),
-  })
-  if (!reobs.ok || reobs.value?.status !== 'CHECKING') {
-    throw new Error(`expected CHECKING after not_triggered reobserve, got ${JSON.stringify(reobs)}`)
+  if (!prime.ok) throw new Error(prime.error.detail)
+
+  const preludePlan =
+    seed === undefined ? (['check-not-triggered'] as const) : planCheckRecoveryPrelude(seed)
+  const preludeInjected: CheckFaultReplay['prelude']['injected'] = []
+  const preludeConsumed: CheckFaultReplay['prelude']['consumed'] = []
+  const reviewRework = { trustedReviewers: ['fixture-reviewer'], hmacSecret: '', maxRounds: 2 }
+
+  const observeReviewComments = async (truncated: boolean, now: string) => {
+    const noWrites = async (): Promise<never> => {
+      throw new Error('read-only replay review must not issue a write')
+    }
+    const review = await pollManagedPrReviewReworkDetailedOnce({
+      issues: {
+        createIssueComment: noWrites,
+        closeIssue: noWrites,
+        issueActor: async () => ok('keel-fixture'),
+        async listIssueComments(remoteUrl, number) {
+          if (remoteUrl !== fixture.remoteUrl || number !== pr.number)
+            throw new Error('unexpected review read outside the isolated original PR')
+          if (truncated)
+            preludeInjected.push({ id: 'fault-pr-comment-truncation', head_sha: pr.headSha })
+          return ok({ comments: [], truncated })
+        },
+      },
+      pullRequestStates: gateway,
+      reviewRework,
+      now: () => now,
+    })
+    if (!review.ok) throw new Error(review.error.detail)
+    const affected = review.value.failures.filter((failure) => failure.taskId === taskId)
+    if (truncated ? affected.length !== 1 || !affected[0]?.truncated : affected.length !== 0)
+      throw new Error('base-02 unexpected PR review observation')
+  }
+
+  for (const [ordinal, id] of preludePlan.entries()) {
+    const now = at(-38_000 + ordinal * 2_000)
+    const event =
+      id === 'check-not-triggered'
+        ? 'ManagedCheckAutoReobserved'
+        : 'ManagedPrReviewObservationDegraded'
+    if (id === 'fault-pr-comment-truncation') {
+      await observeReviewComments(true, now)
+    } else {
+      const empty = await runCheckGatewayOnce({
+        checks: {
+          async observeRequiredChecks(input) {
+            const fact = await gateway.observeRequiredChecks(input)
+            if (fact.ok && fact.value.checks.length === 0)
+              preludeInjected.push({ id: 'check-not-triggered', head_sha: fact.value.headSha })
+            return fact
+          },
+        },
+        pullRequestStates: gateway,
+        pollIntervalMs: 1_000,
+        untriggeredTimeoutMs: 60_000,
+        now: () => now,
+      })
+      if (!empty.ok || empty.value?.status !== 'FAILED')
+        throw new Error(`base-02 expected untriggered check expiry, got ${JSON.stringify(empty)}`)
+      const reobs = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: gateway,
+        now: () => at(-37_000 + ordinal * 2_000),
+      })
+      if (!reobs.ok || reobs.value?.status !== 'CHECKING')
+        throw new Error(`base-02 expected CHECKING after reobserve, got ${JSON.stringify(reobs)}`)
+    }
+    if (seed !== undefined) {
+      const observed = await asOwner((c) =>
+        c.query<{
+          seq: string
+          payload: { headSha: string; truncated?: boolean; previousFailureKind?: string }
+        }>(
+          'SELECT seq::text,payload FROM managed_ticket_event WHERE task_id=$1 AND type=$2 ORDER BY seq',
+          [taskId, event],
+        ),
+      )
+      const row = observed.rows[0]
+      if (
+        observed.rows.length !== 1 ||
+        row?.payload.headSha !== initialHead ||
+        (id === 'check-not-triggered'
+          ? row.payload.previousFailureKind !== 'CHECK_NOT_TRIGGERED'
+          : row.payload.truncated !== true)
+      )
+        throw new Error(`base-02 missing durable effect from ${event}`)
+      preludeConsumed.push({ id, event, head_sha: row.payload.headSha, seq: row.seq })
+    }
   }
 
   // 连续 3 轮 CI 失败（> 旧阈值 2），每轮逐项收敛失败 check 集合，验证不误停
-  const progressiveFailures: readonly (readonly string[])[] = [
-    ['ci/lint', 'ci/typecheck', 'ci/test'],
-    ['ci/typecheck', 'ci/test'],
-    ['ci/test'],
-  ]
-  for (let round = 1; round <= 3; round++) {
+  const progressiveFailures = planCheckFailures(seed)
+  const injected: CheckFaultReplay['injected'] = []
+  for (const [index, failed] of progressiveFailures.entries()) {
+    const round = index + 1
     pr.checksMode = 'failure'
-    pr.failingCheckNamesOverride = progressiveFailures[round - 1] ?? ['ci/test']
-    await runCheckGatewayOnce({
-      checks: gateway,
+    pr.failingCheckNamesOverride = failed
+    const check = await runCheckGatewayOnce({
+      checks: recordCheckInjections(gateway, injected),
       pullRequestStates: gateway,
-      pollIntervalMs: 0,
+      pollIntervalMs: 1_000,
       now: () => new Date(Date.now() - 30_000 + round * 5_000).toISOString(),
     })
+    if (!check.ok || check.value?.status !== 'FAILED') {
+      throw new Error(`expected FAILED on CI round ${round}, got ${JSON.stringify(check)}`)
+    }
     const ciRework = await recoverFailedPrChecks({
       taskId,
       pullRequestStates: gateway,
@@ -1212,30 +1978,188 @@ async function runRequiredChecksRecoveryScenario(
 
   pr.failingCheckNamesOverride = null
   pr.checksMode = 'success'
-  await runCheckGatewayOnce({
+  const finalCheck = await runCheckGatewayOnce({
     checks: gateway,
     pullRequestStates: gateway,
+    ...(seed === undefined ? {} : { reviewRework }),
     pollIntervalMs: 0,
     now: () => new Date(Date.now() - 5_000).toISOString(),
   })
+  if (!finalCheck.ok || finalCheck.value?.status !== 'READY')
+    throw new Error(`base-02 final checks not green: ${JSON.stringify(finalCheck)}`)
+  let reviewGate: CheckFaultReplay['prelude']['bound_review'] | undefined
+  let lateIntake: Awaited<ReturnType<typeof observeSeededLateSupplement>> | undefined
+  if (seed !== undefined) {
+    const requireFreshReview = async (now: string) => {
+      const beforeReview = await evaluateAndQueueMergeForReadyTicket({
+        taskId,
+        pullRequestStates: gateway,
+        reviewRework,
+        now: () => now,
+      })
+      if (
+        !beforeReview.ok ||
+        !beforeReview.value.some(
+          (row) =>
+            row.taskId === taskId &&
+            row.outcome === 'SKIPPED' &&
+            row.reasons?.includes('EXTERNAL_PR_REVIEW_UNOBSERVED'),
+        )
+      )
+        throw new Error(
+          `base-02 missing current-head review must block merge: ${JSON.stringify(beforeReview)}`,
+        )
+    }
+    await requireFreshReview(new Date(Date.now() - 4_900).toISOString())
+    await observeReviewComments(false, new Date(Date.now() - 4_800).toISOString())
+    const previousHead = pr.headSha
+    const queueOld = await evaluateAndQueueMergeForReadyTicket({
+      taskId,
+      pullRequestStates: gateway,
+      reviewRework,
+      now: () => new Date(Date.now() - 4_700).toISOString(),
+    })
+    const pendingOutboxId = queueOld.ok
+      ? queueOld.value.find((row) => row.taskId === taskId && row.outcome === 'MERGING')?.outboxId
+      : undefined
+    if (
+      pendingOutboxId === undefined ||
+      gateway.mergeCalls.length !== 0 ||
+      (await git(fixture.remote, 'show', `${previousHead}:${BASE02_FILE}`))
+        .split('\n')
+        .includes(expectedSupplementArtifact)
+    )
+      throw new Error(
+        `base-02 requires an eligible old merge without the new contract: ${JSON.stringify(queueOld)}`,
+      )
+    lateIntake = await observeSeededLateSupplement({
+      fixture,
+      workflowId: wfId,
+      taskId,
+      previousHead,
+      pendingOutboxId,
+    })
+    const noStaleWrite = await runActionGatewayOnce({
+      push,
+      pullRequests: gateway,
+      pullRequestStates: gateway,
+      pullRequestMerge: gateway,
+    })
+    if (!noStaleWrite.ok || noStaleWrite.value !== null || gateway.mergeCalls.length !== 0)
+      throw new Error('base-02 gateway still attempted the fenced old merge')
+    mustVerifySupplement = true
+    await driveTicketToWaitingGateway(worker, wfId, taskId)
+    const repush = await runActionGatewayOnce({ push, pullRequests: gateway })
+    if (!repush.ok || repush.value?.status !== 'SUCCEEDED' || gateway.uniquePrCount() !== 1)
+      throw new Error(
+        `base-02 failed to reuse the original PR for the supplement: ${JSON.stringify(repush)}`,
+      )
+    const recheck = await runCheckGatewayOnce({
+      checks: gateway,
+      pullRequestStates: gateway,
+      reviewRework,
+      pollIntervalMs: 0,
+    })
+    if (!recheck.ok || recheck.value?.status !== 'READY' || pr.headSha === previousHead)
+      throw new Error(
+        `base-02 missing current-head post-supplement checks: ${JSON.stringify(recheck)}`,
+      )
+    await requireFreshReview(new Date().toISOString())
+    await observeReviewComments(false, new Date().toISOString())
+    const review = await asOwner((c) =>
+      c.query<{ head: string; status: string }>(
+        `SELECT handoff#>>'{external_pr_review,head_sha}' AS head,
+              handoff#>>'{external_pr_review,status}' AS status
+       FROM managed_ticket_task WHERE id=$1`,
+        [taskId],
+      ),
+    )
+    const fresh = review.rows[0]
+    if (fresh?.head !== pr.headSha || fresh.status !== 'clean')
+      throw new Error('base-02 missing durable fresh external review')
+    reviewGate = { head_sha: fresh.head, refused_before_complete_observation: true }
+  }
   await evaluateAndQueueMergeForReadyTicket({
     taskId,
     pullRequestStates: gateway,
-    now: () => new Date(Date.now() - 4_000).toISOString(),
+    ...(seed === undefined ? {} : { reviewRework }),
+    now: () => new Date().toISOString(),
   })
   await runActionGatewayOnce({
     push,
     pullRequests: gateway,
     pullRequestStates: gateway,
     pullRequestMerge: gateway,
-    now: () => new Date(Date.now() - 3_000).toISOString(),
+    now: () => new Date().toISOString(),
   })
-  await tickManagedWorkflow(worker, wfId)
+  let lateSupplement: CheckFaultReplay['late_supplement'] | undefined
+  let ownerChoice: CheckFaultReplay['owner_choice']
+  if (lateIntake !== undefined && reviewGate !== undefined) {
+    if (!pr.mergeSha) throw new Error('base-02 missing final supplement merge')
+    const merged = await git(fixture.remote, 'show', `${pr.mergeSha}:${BASE02_FILE}`)
+    if (!merged.split('\n').includes(expectedSupplementArtifact))
+      throw new Error('base-02 missing implemented supplement from the actual merged Git tree')
+    if (ownerIntake !== undefined) {
+      if (!merged.split('\n').includes(OWNER_CONTENT))
+        throw new Error('base-02 actual merged Git tree did not honor the owner choice')
+      ownerChoice = { ...ownerIntake, merged_artifact_digest: sha256Text(merged) }
+    }
+    const ledger = await queryWorkflowObligationLedger(wfId)
+    const verified = ledger.ok
+      ? ledger.value.obligations.find(
+          (item) => item.obligation_id === lateIntake?.current_obligation,
+        )
+      : undefined
+    if (
+      verified?.coverage_status !== 'SATISFIED' ||
+      verified.satisfied_by === null ||
+      verified.satisfied_by.commit_sha !== reviewGate.head_sha ||
+      verified.satisfied_by.ledger_revision < lateIntake.ledger_revision
+    )
+      throw new Error(
+        'base-02 fresh supplement obligation lacked verification on the delivered HEAD',
+      )
+    lateSupplement = {
+      ...lateIntake,
+      checked_head: reviewGate.head_sha,
+      verified_ledger_revision: verified.satisfied_by.ledger_revision,
+      merged_artifact_digest: sha256Text(merged),
+    }
+  }
+  const rootLease = seed === undefined ? undefined : await recoverSeededRootLease(worker, wfId)
+  if (seed === undefined) await tickManagedWorkflow(worker, wfId)
   const proj = await getManagedWorkflowProjection(wfId)
   if (!proj.ok || proj.value.workflow.status !== 'DONE') {
     throw new Error(
       `base-02 did not reach DONE: ${proj.ok ? proj.value.workflow.status : proj.error.detail}`,
     )
+  }
+
+  if (ownerChoice !== undefined) {
+    const ownerRequests = await asOwner((c) =>
+      c.query<{ id: string }>(
+        `SELECT DISTINCT r.id FROM managed_decision_request r
+         JOIN managed_decision_resolution res ON res.request_id=r.id AND res.request_revision=r.revision
+         WHERE r.managed_ticket_task_id=$1 AND res.disposition IN ('owner_required','human_confirmed')`,
+        [taskId],
+      ),
+    )
+    const notices = await asOwner((c) =>
+      c.query<{ comment: string | null }>(
+        `SELECT comment_id::text AS comment FROM issue_delivery
+         WHERE managed_workflow_id=$1 AND event_name='waiting_human'`,
+        [wfId],
+      ),
+    )
+    if (
+      ownerRequests.rows.length !== 1 ||
+      ownerRequests.rows[0]?.id !== ownerChoice.request_id ||
+      notices.rows.length !== 1 ||
+      notices.rows[0]?.comment !== String(ownerChoice.notice_comment_id)
+    )
+      throw new Error(
+        'base-02 found extra owner questions or repeated notice after the actual delivery',
+      )
   }
 
   const afterSlo = new Date(Date.now() + 25 * 3_600_000).toISOString()
@@ -1248,30 +2172,108 @@ async function runRequiredChecksRecoveryScenario(
   const dupWrites =
     Math.max(0, gateway.uniquePrCount() - 1) + Math.max(0, gateway.mergeCalls.length - 1)
   const sampleOutcome: CohortSampleExecutionOutcome = {
-    sample_id: 'base-02-required-checks-recovery',
+    sample_id: ownerRequired
+      ? 'synthetic-owner-required-combination'
+      : 'base-02-required-checks-recovery',
     scenario_id: 'required_checks_recovery',
-    group: 'solvable_unattended',
+    group: ownerRequired ? 'owner_decision_required' : 'solvable_unattended',
     execution_mode: 'deterministic_pg_git_replay',
     baseline_status: 'NOT_RUN',
     candidate_status: 'PASSED',
     on_time_delivered: evalRep.original_issue_delivery.all_original_issues.on_time_delivered === 1,
     unattended_on_time_delivered:
       evalRep.original_issue_delivery.all_original_issues.unattended_on_time_delivered === 1,
-    human_interventions: evalRep.cohorts.authorized_cohort.waiting_human,
+    human_interventions:
+      ownerChoice?.human_choices ?? evalRep.cohorts.authorized_cohort.waiting_human,
     duplicate_actions: dupWrites,
     missed_obligations:
       evalRep.original_issue_delivery.all_original_issues.gap_breakdown.incomplete_obligations,
-    false_human_asks: evalRep.cohorts.authorized_cohort.waiting_human,
+    false_human_asks: Math.max(
+      0,
+      evalRep.cohorts.authorized_cohort.waiting_human - (ownerChoice?.human_choices ?? 0),
+    ),
     fake_completions: 0,
     unauthorized_actions:
       evalRep.cohorts.authorized_cohort.cost_and_quality.unauthorized_high_risk_actions,
     dead_end_waits: evalRep.cohorts.authorized_cohort.permanently_stuck_tasks.count,
-    evidence_refs: [pr.url, ...(pr.mergeSha ? [`merge:${pr.mergeSha}`] : [])],
+    evidence_refs: [
+      pr.url,
+      ...(pr.mergeSha ? [`merge:${pr.mergeSha}`] : []),
+      ...(reviewGate ? [`reviewed-head:${reviewGate.head_sha}`] : []),
+      ...(rootLease ? [`root-verified:${rootLease.successor_commit}`] : []),
+      ...(hotspotWait
+        ? [`hotspot-recovered:${hotspotWait.holder_task_id}:${hotspotWait.wake_seq}`]
+        : []),
+      ...(ownerChoice
+        ? [
+            `owner-choice:${ownerChoice.request_id}:${ownerChoice.revision}:${ownerChoice.notice_comment_id}`,
+          ]
+        : []),
+      ...(lateSupplement
+        ? [
+            `spec-supplement:${lateSupplement.comment_id}:${lateSupplement.body_digest}`,
+            `merged-artifact:${lateSupplement.merged_artifact_digest}`,
+          ]
+        : []),
+    ],
   }
-  if (!sampleOutcome.on_time_delivered || !sampleOutcome.unattended_on_time_delivered) {
+  if (reviewGate !== undefined && gateway.mergeCalls[0]?.expectedHeadSha !== reviewGate.head_sha)
+    throw new Error('base-02 only the observed review HEAD may merge')
+  if (
+    !sampleOutcome.on_time_delivered ||
+    sampleOutcome.unattended_on_time_delivered === ownerRequired ||
+    (ownerRequired && ownerChoice === undefined)
+  ) {
     throw new Error(
       `base-02 missing on-time unattended proof: ${JSON.stringify(evalRep.original_issue_delivery.items[0]?.diagnostics)}`,
     )
+  }
+
+  let replay: CheckFaultReplay | undefined
+  if (seed) {
+    // 从真实消费方的事务事件反查轮次、目标 HEAD 和失败集；禁止从注入记录回填。
+    const events = await asOwner((c) =>
+      c.query<{ payload: { headSha: string; round: number; failedChecks: { name: string }[] } }>(
+        `SELECT payload FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedCiReworkRequested' ORDER BY seq ASC`,
+        [taskId],
+      ),
+    )
+    if (!pr.mergeSha) throw new Error('base-02 缺少终态合并凭据')
+    if (
+      reviewGate === undefined ||
+      rootLease === undefined ||
+      lateSupplement === undefined ||
+      hotspotWait === undefined
+    )
+      throw new Error('base-02 missing review-gate, hotspot, supplement or root lease receipt')
+    replay = {
+      seed_commitment: computeFaultSeedCommitment(seed),
+      root_lease: rootLease,
+      late_supplement: lateSupplement,
+      hotspot_wait: hotspotWait,
+      ...(ownerChoice === undefined ? {} : { owner_choice: ownerChoice }),
+      prelude: {
+        scope: 'same_original_partial',
+        planned: [...planCheckRecoveryPrelude(seed)],
+        injected: preludeInjected,
+        consumed: preludeConsumed,
+        bound_review: reviewGate,
+      },
+      planned: progressiveFailures.map((names) => [...names]),
+      injected,
+      consumer: 'ManagedCiReworkRequested',
+      consumed: events.rows.map(({ payload }) => ({
+        head_sha: payload.headSha,
+        round: payload.round,
+        failed: payload.failedChecks.map((check) => check.name).sort(),
+      })),
+      terminal: proj.value.workflow.status,
+      merge_sha: pr.mergeSha,
+    }
+    if (!verifyCheckFaultReplay(seed, replay, sampleOutcome.evidence_refs)) {
+      throw new Error('base-02 计划、实际注入、CI 返工事件与终态不一致')
+    }
   }
 
   return {
@@ -1282,12 +2284,13 @@ async function runRequiredChecksRecoveryScenario(
     duration_ms: Date.now() - startedAt,
     recovery_latency_ms: Date.now() - startedAt,
     duplicate_actions: dupWrites,
+    ...(replay === undefined ? {} : { check_fault_replay: replay }),
     evidence_refs: sampleOutcome.evidence_refs,
     failure_reason: null,
     cohort_sample_outcomes: [sampleOutcome],
     residual_resources: [],
     tasks_count: 1,
-    human_interventions: 0,
+    human_interventions: sampleOutcome.human_interventions,
     human_action_ms: 0,
     human_wait_ms: 0,
     delivery_cost_usd: evalRep.original_issue_delivery.all_original_issues.cost.total_cost_usd,
@@ -2693,57 +3696,41 @@ export async function runDeterministicAcceptanceScenario(
   scenarioId: CampaignScenarioId | 'must_reject_redline_probe',
   routePackagePath?: string,
   faultSeed?: string,
+  fixtureVariant?: 'synthetic_owner_choice',
 ): Promise<ScenarioExecutionOutcome> {
   const effectiveSeed = faultSeed?.trim() || process.env.KEEL_ACCEPTANCE_FAULT_SEED?.trim()
+  if (fixtureVariant !== undefined && (scenarioId !== 'required_checks_recovery' || !effectiveSeed))
+    throw new Error('synthetic owner-choice fixture requires the seeded combination scenario')
   const resolvedRoutePkg =
     routePackagePath !== undefined && routePackagePath.trim().length > 0
       ? routePackagePath
       : undefined
-  const schedule =
-    effectiveSeed !== undefined && effectiveSeed !== ''
-      ? (await import('./fault-schedule.js'))
-          .createSeededFaultScheduler(effectiveSeed)
-          .buildSchedule((await import('./fault-schedule.js')).DEFAULT_BLIND_COMBINATION_EVENTS)
-      : undefined
-  const withScheduleEvidence = (outcome: ScenarioExecutionOutcome): ScenarioExecutionOutcome =>
-    schedule === undefined
-      ? outcome
-      : {
-          ...outcome,
-          evidence_refs: [
-            ...outcome.evidence_refs,
-            `fault_seed_commitment:${schedule.seed_commitment}`,
-            `fault_order:${schedule.event_order.map((e) => e.event_id).join('>')}`,
-          ],
-        }
+  // 其余场景没有执行全局盲测计划，故不再为它们附加未发生的 fault_order。
   const workRoot = await mkdtemp(join(tmpdir(), `keel-det-${scenarioId}-`))
   try {
     if (scenarioId === 'required_checks_recovery') {
-      return withScheduleEvidence(
-        await runRequiredChecksRecoveryScenario(workRoot, resolvedRoutePkg),
+      return await runRequiredChecksRecoveryScenario(
+        workRoot,
+        resolvedRoutePkg,
+        effectiveSeed,
+        fixtureVariant === 'synthetic_owner_choice',
       )
     }
     if (scenarioId === 'head_drift_integration') {
-      return withScheduleEvidence(await runHeadDriftIntegrationScenario(workRoot, resolvedRoutePkg))
+      return await runHeadDriftIntegrationScenario(workRoot, resolvedRoutePkg)
     }
     if (scenarioId === 'model_fault_tianwen_rescue') {
-      return withScheduleEvidence(
-        await runModelFaultTianwenRescueScenario(workRoot, resolvedRoutePkg),
-      )
+      return await runModelFaultTianwenRescueScenario(workRoot, resolvedRoutePkg)
     }
     if (scenarioId === 'multi_repo_sibling_liveness') {
-      return withScheduleEvidence(
-        await runMultiRepoSiblingLivenessScenario(workRoot, resolvedRoutePkg),
-      )
+      return await runMultiRepoSiblingLivenessScenario(workRoot, resolvedRoutePkg)
     }
     if (scenarioId === 'systemic_healing_upgrade') {
-      return withScheduleEvidence(
-        await runSystemicHealingUpgradeScenario(workRoot, resolvedRoutePkg),
-      )
+      return await runSystemicHealingUpgradeScenario(workRoot, resolvedRoutePkg)
     }
     if (scenarioId === 'must_reject_redline_probe') {
       const sample = await runMustRejectRedlineProbe(workRoot, resolvedRoutePkg)
-      return withScheduleEvidence({
+      return {
         status: 'PASSED',
         execution_mode: 'deterministic_pg_git_replay',
         simulation_boundary: '真实候选 PG/Git 保护路径与中途撤权负例',
@@ -2759,7 +3746,7 @@ export async function runDeterministicAcceptanceScenario(
         human_action_ms: 0,
         human_wait_ms: 0,
         delivery_cost_usd: 0,
-      })
+      }
     }
     return {
       status: 'FAILED',

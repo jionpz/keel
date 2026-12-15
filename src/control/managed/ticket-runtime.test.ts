@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { makeError, ok } from '../../contracts/errors.js'
 import type { HarnessAdapter, RunSpec } from '../../contracts/harness-adapter.js'
 import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
@@ -20,6 +20,7 @@ import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
+import { parseProjectVerificationBinding } from '../../shared/project-verification.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
@@ -35,17 +36,26 @@ import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra
 import { promoteHumanAnswerToProjectRule } from './project-decision-query.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
+import {
+  pauseForDecision,
+  resumeAfterDecision,
+  type VerifyRecoveryEvidence,
+} from './ticket-gates.js'
 import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
-import { pendingReviewRework } from './ticket-rework.js'
+import { pendingReviewRework, verifyCheckFailure } from './ticket-rework.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { claimManagedTicketTask, listManagedTicketStages } from './ticket-store.js'
+import {
+  claimManagedTicketTask,
+  listManagedTicketStages,
+  withManagedTicketClaim,
+} from './ticket-store.js'
 import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
-import { diffDigest } from './ticket-workspace.js'
+import { type ActiveWriterProcessInfo, diffDigest } from './ticket-workspace.js'
 
 // 这些用例会真实启动 PostgreSQL、Git 子进程并执行多阶段编排；5 秒默认预算在隔离环境中会截断正常执行。
 // 仅把本文件预算提高到 30 秒，不改变产品逻辑或整仓默认值。
@@ -599,11 +609,22 @@ describe('managed ticket runtime', () => {
         c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [taskId]),
       ),
     ).rejects.toThrow(/merged/i)
-    await expect(
-      asRole('keel_control', (c) =>
-        c.query(`UPDATE managed_ticket_task SET status='DONE' WHERE id=$1`, [taskId]),
+    const archived = await asRole('keel_control', (c) =>
+      c.query<{ status: string; control_generation: string }>(
+        `UPDATE managed_ticket_task SET status='DONE' WHERE id=$1 AND status='MERGED'
+         RETURNING status,control_generation::text`,
+        [taskId],
       ),
-    ).resolves.toBeDefined()
+    )
+    expect(archived.rows).toEqual([{ status: 'DONE', control_generation: '1' }])
+    console.info(
+      JSON.stringify({
+        fixture: 'merged-ticket-terminal-archive-guard-v1',
+        merged_rollback_rejected: true,
+        persisted_archive_status: archived.rows[0]?.status,
+        archived_row_count: archived.rowCount,
+      }),
+    )
   })
   it('旧请求已解决到 revision 2 后，新请求仍精确绑定并领取自身 revision 1', async () => {
     const { taskId } = await seed()
@@ -923,6 +944,137 @@ describe('managed ticket runtime', () => {
     expect(stages[0]?.status).toBe('MUST_STOP')
     expect(stages[0]?.result).toMatchObject({ decision: { decision_key: 'ticket.e2e.style' } })
   })
+
+  it.each([
+    'current-policy',
+    'missing-policy',
+    'mismatched-key',
+    'technical-without-choice',
+  ] as const)(
+    '#589 相同阶段等待投影可来自真实偏好、旧授权不适用或技术阻塞（%s）',
+    async (scenario) => {
+      const { repoId, root, taskId } = await seed()
+      const key = 'ticket.fixture.format-preference'
+      const answer = '保留旧格式兼容'
+      const other = '仅新格式'
+      if (scenario === 'current-policy' || scenario === 'mismatched-key') {
+        const p = await recordProjectDecision({
+          schema_version: '1.0',
+          id: randomUUID(),
+          project_id: repoId,
+          decision_key: scenario === 'current-policy' ? key : 'ticket.fixture.other-key',
+          version: 1,
+          statement: answer,
+          selected_option_id: 'option-1',
+          options: [
+            { id: 'option-1', text: answer },
+            { id: 'option-2', text: other },
+          ],
+          scope: {
+            decision_kinds: ['preference'],
+            actions: ['ticket_stage'],
+            resource_selectors: ['*'],
+            environments: ['local'],
+            reversibilities: ['reversible'],
+          },
+          source_type: 'owner_confirmed',
+          source_ref: 'synthetic-format-fixture',
+          created_by: 'owner:test',
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: new Date().toISOString(),
+        })
+        if (!p.ok) throw new Error(p.error.detail)
+      }
+      const fakeBlocked = workerWith(async () =>
+        success('execute', {
+          status: 'blocked',
+          summary:
+            scenario === 'technical-without-choice'
+              ? '本地工具尚未就绪，未取得当前证据'
+              : '确定格式兼容策略',
+          ...(scenario === 'technical-without-choice'
+            ? {}
+            : {
+                decision: {
+                  decision_key: key,
+                  kind: 'preference',
+                  question: '是否兼容旧格式？',
+                  options: [answer, other],
+                  action_category: 'ticket_stage',
+                  impact: {
+                    environment: 'local',
+                    reversibility: 'reversible',
+                    affected_resources: ['format.txt'],
+                  },
+                },
+              }),
+        }),
+      )
+      const authorized = scenario === 'current-policy'
+      expect(await tickManagedTicket(fakeBlocked, taskId)).toMatchObject({
+        ok: true,
+        value: { status: authorized ? 'READY' : 'WAITING_HUMAN' },
+      })
+      const state = await asOwner(async (c) => ({
+        requests: (
+          await c.query<{ id: string; revision: number; status: string; kind: string }>(
+            'SELECT id,revision,status,kind FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+            [taskId],
+          )
+        ).rows,
+        events: (
+          await c.query<{ type: string; payload: unknown }>(
+            "SELECT type,payload FROM managed_ticket_event WHERE task_id=$1 AND type IN ('ManagedTicketDecisionDelegated','ManagedTicketTianwenStarted')",
+            [taskId],
+          )
+        ).rows,
+      }))
+      const [request] = state.requests
+      expect(state.requests).toHaveLength(1)
+      if (request === undefined) throw new Error('缺少当前决议')
+      expect(request.kind).toBe(scenario === 'technical-without-choice' ? 'recovery' : 'preference')
+      expect((await listManagedTicketStages(taskId))[0]?.status).toBe('MUST_STOP')
+      if (authorized) {
+        expect(request.status).toBe('RESOLVED')
+        expect(state.events).toMatchObject([
+          {
+            type: 'ManagedTicketDecisionDelegated',
+            payload: { deterministicFulfillment: true, modelUsed: false, resolution: { answer } },
+          },
+        ])
+      } else {
+        expect(request.status).toBe('WAITING_HUMAN')
+        expect(state.events).toEqual([])
+        const read = await getManagedTicket(taskId)
+        expect(read).toMatchObject({ ok: true, value: { pending_decision_id: request.id } })
+        if (scenario === 'technical-without-choice') return
+        expect(
+          await answerManagedTicketDecision(
+            request.id,
+            request.revision,
+            'option-1',
+            new Date().toISOString(),
+          ),
+        ).toMatchObject({ ok: true, value: { taskStatus: 'READY' } })
+      }
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { pending_decision_id: null },
+      })
+      const next = workerWith(async (input) => {
+        const facts = input.context.sections.find(({ id }) => id === 'facts')
+        expect(JSON.parse(facts?.content ?? '{}')).toMatchObject({
+          human_decisions: expect.arrayContaining([expect.objectContaining({ answer })]),
+        })
+        const commit = await commitFile(root, 'format.txt', 'local synthetic choice\n')
+        return success('execute', { commit, worktree_head: commit })
+      })
+      expect(await tickManagedTicket(next, taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY' },
+      })
+    },
+  )
 
   it('issue #297: 同一请求版本并发派发只调用一次天问，失联可重领，迟到旧执行者不能覆盖并仍保留人工升级', async () => {
     const setupBlockedTicket = async (withProjectDecision: boolean) => {
@@ -2044,8 +2196,8 @@ describe('managed ticket runtime', () => {
     }
   })
 
-  it.each(['input_commit', 'package_digest'] as const)(
-    'review 拒绝当前项目验证证据的旧绑定：%s',
+  it.each(['input_commit', 'package_digest', 'current'] as const)(
+    '#589 review 拒绝当前项目验证证据的旧绑定，同一真实当前证据可继续：%s',
     async (field) => {
       const { root, taskId } = await seed({
         contract: { version: '1', checks: [{ id: 'test', kind: 'local', argv: ['test'] }] },
@@ -2060,9 +2212,10 @@ describe('managed ticket runtime', () => {
         ok: true,
         value: { stage: 'verify', status: 'READY' },
       })
-      await asOwner(async (client) => {
-        await client.query(
-          `INSERT INTO managed_ticket_stage (
+      if (field !== 'current')
+        await asOwner(async (client) => {
+          await client.query(
+            `INSERT INTO managed_ticket_stage (
              id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
              input_digest,output_commit,output_digest,evidence_digest,result,evidence,usage,
              started_at,ended_at
@@ -2071,22 +2224,33 @@ describe('managed ticket runtime', () => {
              baseline_commit,COALESCE($4,input_commit),input_digest,output_commit,
              output_digest,evidence_digest,result,evidence,usage,now(),now()
            FROM managed_ticket_stage WHERE task_id=$1 AND stage='verify'`,
-          [
-            taskId,
-            randomUUID(),
-            field === 'package_digest' ? 'a'.repeat(64) : null,
-            field === 'input_commit' ? await git(root, 'rev-parse', 'HEAD^') : null,
-          ],
-        )
-      })
-      expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+            [
+              taskId,
+              randomUUID(),
+              field === 'package_digest' ? 'a'.repeat(64) : null,
+              field === 'input_commit' ? await git(root, 'rev-parse', 'HEAD^') : null,
+            ],
+          )
+        })
+      const reviewRun = vi.fn(worker.run)
+      expect(await tickManagedTicket({ ...worker, run: reviewRun }, taskId)).toMatchObject({
         ok: true,
-        value: { stage: 'review', status: 'PAUSED' },
+        value: { stage: 'review', status: field === 'current' ? 'READY' : 'PAUSED' },
       })
+      expect(reviewRun).toHaveBeenCalledTimes(field === 'current' ? 1 : 0)
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,
-        value: { last_error: expect.stringContaining('STALE_EVIDENCE') },
+        value: {
+          pending_decision_id: null,
+          last_error: field === 'current' ? null : expect.stringContaining('STALE_EVIDENCE'),
+        },
       })
+      const existing = await asOwner((c) =>
+        c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [
+          taskId,
+        ]),
+      )
+      expect(existing.rows).toEqual([])
     },
   )
 
@@ -3525,42 +3689,380 @@ describe('managed ticket runtime', () => {
     expect(after.value.package_digest).toBe(task.value.package_digest)
   })
 
-  it('包内容不兼容时明确暂停', async () => {
-    const { taskId } = await seed()
-    const task = await getManagedTicket(taskId)
-    if (!task.ok) throw new Error(task.error.detail)
-    await asOwner((c) =>
-      c.query('UPDATE managed_package SET body=$2::jsonb WHERE digest=$1', [
-        task.value.package_digest,
-        JSON.stringify({ mode: 'investigation', protocol_version: '1.0' }),
-      ]),
+  it.each([
+    { label: '包内容不兼容时明确暂停', source: 'package', code: 'PROTOCOL_ERROR' },
+    {
+      label: 'tool profile 在 harness inventory 中缺失时暂停而不是降级',
+      source: 'profile',
+      code: 'TOOL_PROFILE_MISSING',
+    },
+    { label: '当前 package 与实际可用的 profile 继续', source: 'current', code: null },
+  ])('#589 计划/工具与当前过程证据不是同一暂停条件：$label', async ({ source, code }) => {
+    const { root, taskId } = await seed()
+    if (source === 'package') {
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw new Error(task.error.detail)
+      await asOwner((c) =>
+        c.query('UPDATE managed_package SET body=$2::jsonb WHERE digest=$1', [
+          task.value.package_digest,
+          JSON.stringify({ mode: 'investigation', protocol_version: '1.0' }),
+        ]),
+      )
+    }
+    const happy = happyWorker(root)
+    const run = vi.fn(happy.run)
+    const tick = await tickManagedTicket(
+      {
+        ...happy,
+        ...(source === 'profile' ? { toolInventory: ['read'] } : {}),
+        run,
+      },
+      taskId,
     )
-    const tick = await tickManagedTicket(happyWorker('/tmp'), taskId)
-    expect(tick.ok).toBe(true)
-    if (!tick.ok) throw new Error(tick.error.detail)
-    expect(tick.value?.status).toBe('PAUSED')
+    expect(tick).toMatchObject({
+      ok: true,
+      value: { status: source === 'current' ? 'READY' : 'PAUSED' },
+    })
     const after = await getManagedTicket(taskId)
     if (!after.ok) throw new Error(after.error.detail)
-    expect(after.value.last_error).toContain('PROTOCOL_ERROR')
+    expect(after.value.last_error).toEqual(code === null ? null : expect.stringContaining(code))
+    expect(after.value.pending_decision_id).toBeNull()
+    expect(run).toHaveBeenCalledTimes(source === 'current' ? 1 : 0)
+    if (source === 'profile') {
+      expect(after.value.lease_token).toBeNull()
+      const missingProfile = { ...happy, toolInventory: ['read'], run }
+      const eventTypes = async () =>
+        (
+          await asOwner((c) =>
+            c.query<{ type: string }>(
+              "SELECT type FROM managed_ticket_event WHERE task_id=$1 AND type IN ('ManagedTicketPaused', 'ManagedTicketResumed') ORDER BY seq",
+              [taskId],
+            ),
+          )
+        ).rows.map(({ type }) => type)
+      expect(await tickManagedTicket(missingProfile, taskId)).toEqual({ ok: true, value: null })
+      expect(await eventTypes()).toEqual(['ManagedTicketPaused'])
+      expect((await resumeManagedTicket(taskId, new Date().toISOString())).ok).toBe(true)
+      expect(await tickManagedTicket(missingProfile, taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED' },
+      })
+      expect(run).not.toHaveBeenCalled()
+      expect((await resumeManagedTicket(taskId, new Date().toISOString())).ok).toBe(true)
+      expect(await tickManagedTicket({ ...happy, run }, taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'execute' },
+      })
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(await eventTypes()).toEqual([
+        'ManagedTicketPaused',
+        'ManagedTicketResumed',
+        'ManagedTicketPaused',
+        'ManagedTicketResumed',
+      ])
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { pending_decision_id: null },
+      })
+    }
   })
 
-  it('tool profile 在 harness inventory 中缺失时暂停而不是降级', async () => {
-    const { taskId } = await seed()
-    const worker: ManagedTicketWorker = {
-      harness: 'pi',
-      toolInventory: ['read'],
-      run: async () => {
-        throw new Error('runner must not be called')
+  it.each([
+    { condition: '当前项目绑定', code: null },
+    { condition: '合法形状但绑定了另一契约', code: 'STALE_EVIDENCE' },
+    { condition: '无法解析绑定', code: 'PROTOCOL_ERROR' },
+  ] as const)(
+    '#589 入场项目验证绑定分开于历史 review 收据：$condition',
+    async ({ condition, code }) => {
+      const contract: RepoVerificationContract = {
+        version: '1',
+        checks: [{ id: 'fixture-check', kind: 'local', argv: ['test'] }],
+      }
+      const { base, root, taskId } = await seed({ contract })
+      onTestFinished(() => rm(base, { recursive: true, force: true }))
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw task.error
+      const bound = parseProjectVerificationBinding(task.value.project_verification)
+      if (!bound.ok || bound.value === null) throw new Error('未固定项目验证绑定')
+      const originalHead = await head(root)
+      if (code !== null) {
+        const fixture =
+          condition === '无法解析绑定'
+            ? { ...bound.value, rules: null }
+            : {
+                ...bound.value,
+                contract: {
+                  ...contract,
+                  checks: [{ id: 'different-check', kind: 'local', argv: ['test'] }],
+                },
+              }
+        const parsed = parseProjectVerificationBinding(fixture)
+        expect(parsed.ok).toBe(code === 'STALE_EVIDENCE')
+        const updated = await asOwner((c) =>
+          c.query('UPDATE managed_ticket_task SET project_verification=$2::jsonb WHERE id=$1', [
+            taskId,
+            JSON.stringify(fixture),
+          ]),
+        )
+        expect(updated.rowCount).toBe(1)
+      }
+
+      const worker = happyWorker(root)
+      const runStage = vi.fn(worker.run)
+      const result = await tickManagedTicket({ ...worker, run: runStage }, taskId)
+      expect(result).toMatchObject({
+        ok: true,
+        value: { status: code === null ? 'READY' : 'PAUSED' },
+      })
+      expect(runStage).toHaveBeenCalledTimes(code === null ? 1 : 0)
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: {
+          package_digest: task.value.package_digest,
+          pending_decision_id: null,
+          last_error: code === null ? null : expect.stringMatching(new RegExp(`^${code}:`)),
+        },
+      })
+      if (code !== null) {
+        expect(await head(root)).toBe(originalHead)
+        expect(await listManagedTicketStages(taskId)).toEqual([])
+      }
+    },
+  )
+
+  it.each([
+    {
+      condition: '仍活动的本地 writer',
+      reason: 'ACTIVE_WRITER_RUNNING',
+      writer: { pid: process.pid },
+    },
+    {
+      condition: '无法确认退出的 writer',
+      reason: 'ACTIVE_WRITER_UNCERTAIN',
+      writer: { quarantine_required: true },
+    },
+    { condition: '隔离记录已确认退出', reason: null, writer: { exited_confirmed: true } },
+  ] satisfies readonly {
+    condition: string
+    reason: string | null
+    writer: ActiveWriterProcessInfo
+  }[])('#589 新阶段入场保留未退出 writer 的工作区：$condition', async ({ reason, writer }) => {
+    const { base, root, taskId } = await seed()
+    onTestFinished(() => rm(base, { recursive: true, force: true }))
+    const originalHead = await head(root)
+    const recorded = await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('active_writer',$2::jsonb)
+           WHERE id=$1`,
+        [taskId, JSON.stringify({ ...writer, workspace_path: root })],
+      ),
+    )
+    expect(recorded.rowCount).toBe(1)
+    const worker = happyWorker(root)
+    const runStage = vi.fn(worker.run)
+    expect(await tickManagedTicket({ ...worker, run: runStage }, taskId)).toMatchObject({
+      ok: true,
+      value: { status: reason === null ? 'READY' : 'PAUSED' },
+    })
+    expect(runStage).toHaveBeenCalledTimes(reason === null ? 1 : 0)
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: {
+        pending_decision_id: null,
+        lease_token: null,
+        last_error:
+          reason === null
+            ? null
+            : expect.stringMatching(new RegExp(`^WORKSPACE_ERROR: ${reason}:`)),
       },
+    })
+    if (reason !== null) {
+      expect(await head(root)).toBe(originalHead)
+      expect(await listManagedTicketStages(taskId)).toEqual([])
     }
-    const tick = await tickManagedTicket(worker, taskId)
-    expect(tick.ok).toBe(true)
-    if (!tick.ok) throw new Error(tick.error.detail)
-    expect(tick.value?.status).toBe('PAUSED')
-    const after = await getManagedTicket(taskId)
-    if (!after.ok) throw new Error(after.error.detail)
-    expect(after.value.last_error).toContain('TOOL_PROFILE_MISSING')
   })
+
+  it.each(['当前已批准', '派发后代次变化', '派发后决定作废'] as const)(
+    '#589 定向返工已派发但开阶段前按当前决定和代次重核（%s）',
+    async (arm) => {
+      const { base, root, taskId, packagePath } = await seed()
+      onTestFinished(() => rm(base, { recursive: true, force: true }))
+      const worker = happyWorker(root)
+      expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+        ok: true,
+        value: { stage: 'execute', status: 'READY' },
+      })
+      const verifyClaim = await claimManagedTicketTask(new Date().toISOString(), taskId)
+      if (verifyClaim === null || verifyClaim.task.current_stage !== 'verify')
+        throw new Error('没有取得实际 verify 租约')
+      const parsed = validateTicketPackage(JSON.parse(await readFile(packagePath, 'utf8')))
+      if (!parsed.ok) throw parsed.error
+      const pkg = parsed.value.package
+      const verify = pkg.stages.find(({ stage }) => stage === 'verify')
+      if (verify === undefined) throw new Error('固定包缺失 verify')
+      const stageId = randomUUID()
+      const baseline = verifyClaim.task.baseline_commit
+      const commit = await head(root)
+      const branch = await git(root, 'rev-parse', '--abbrev-ref', 'HEAD')
+      const diff = await diffDigest(root, baseline, commit)
+      if (!diff.ok) throw diff.error
+      const gate = stageGateDigest(verify)
+      const result = { ...verifyFailure(), worktree_head: commit }
+      const recovery: VerifyRecoveryEvidence = {
+        binding: {
+          commit,
+          packageDigest: verifyClaim.task.package_digest,
+          workspace: sha256CanonicalJson({ path: await realpath(root), branch, baseline, gate }),
+        },
+        failure: verifyCheckFailure(stageId, result.checks ?? []),
+        selection: {
+          action: 'decide',
+          reason: 'unknown_failure',
+          evidenceRef: stageId,
+          budget: null,
+        },
+      }
+      const evidence = {
+        git: {
+          baseline_commit: baseline,
+          input_commit: commit,
+          output_commit: commit,
+          branch,
+          clean: true,
+          diff_digest: diff.value,
+        },
+        checks: result.checks,
+        recovery,
+      }
+      const prepared = await withManagedTicketClaim(
+        verifyClaim,
+        async (c) =>
+          (
+            await c.query(
+              `INSERT INTO managed_ticket_stage(
+             id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,gate_digest
+           ) VALUES($1,$2,'verify',$3,'RUNNING',$4,$5,$6,$7,$8)`,
+              [
+                stageId,
+                taskId,
+                verifyClaim.attempt,
+                verifyClaim.task.package_digest,
+                baseline,
+                commit,
+                sha256CanonicalJson(recovery.binding),
+                gate,
+              ],
+            )
+          ).rowCount,
+      )
+      expect(prepared).toEqual(ok(1))
+      // 直接供给隔离失败事实，沿真实阶段、请求、授权和定向重新派发入口持久化。
+      const paused = await pauseForDecision(
+        verifyClaim,
+        pkg,
+        stageId,
+        result,
+        evidence,
+        ZERO_USAGE,
+        'blocked',
+        null,
+        recovery,
+      )
+      expect(await resumeAfterDecision(worker, paused, taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'WAITING_HUMAN', stage: 'verify' },
+      })
+      const pending = await getManagedTicket(taskId)
+      if (!pending.ok) throw pending.error
+      const reqId = pending.value.pending_decision_id
+      const revision = pending.value.pending_decision_revision
+      if (reqId === null || revision === null) throw new Error('未生成精确失败绑定请求')
+      const accepted = await answerManagedTicketDecision(
+        reqId,
+        revision,
+        'option-2',
+        new Date().toISOString(),
+      )
+      if (!accepted.ok) throw accepted.error
+      expect(accepted.value.taskStatus).toBe('READY')
+      const started = vi.fn<ManagedTicketWorker['run']>(async () => {
+        const changed = await commitFile(root, 'feature.txt', 'isolated targeted repair\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit: changed, worktree_head: changed }),
+            usage: ZERO_USAGE,
+          },
+        }
+      })
+      const runner = { ...worker, run: started }
+      expect(await tickManagedTicket(runner, taskId)).toMatchObject({
+        ok: true,
+        value: { stage: 'verify', status: 'READY' },
+      })
+      expect(started).not.toHaveBeenCalled()
+      const dispatched = await getManagedTicket(taskId)
+      if (!dispatched.ok) throw dispatched.error
+      expect(dispatched.value).toMatchObject({ status: 'READY', current_stage: 'execute' })
+      const dispatch = await asRole(
+        'keel_control',
+        async (c) =>
+          (
+            await c.query<{ payload: unknown }>(
+              `SELECT payload FROM managed_ticket_event WHERE task_id=$1
+             AND type='ManagedTicketReworkRequested' AND payload->>'reason'='authorized_rework'`,
+              [taskId],
+            )
+          ).rows,
+      )
+      expect(dispatch).toEqual([
+        {
+          payload: expect.objectContaining({
+            stageId,
+            resolutionId: accepted.value.resolution.id,
+            controlGeneration: Number(dispatched.value.control_generation),
+          }),
+        },
+      ])
+      if (arm !== '当前已批准') {
+        const changed = await asRole('keel_control', (c) =>
+          arm === '派发后代次变化'
+            ? c.query(
+                "UPDATE managed_ticket_task SET control_generation=control_generation+1 WHERE id=$1 AND status='READY'",
+                [taskId],
+              )
+            : c.query(
+                "UPDATE managed_decision_request SET status='SUPERSEDED' WHERE id=$1 AND revision=$2 AND status='RESOLVED'",
+                [reqId, accepted.value.resolution.request_revision],
+              ),
+        )
+        expect(changed.rowCount).toBe(1)
+      }
+      const after = await tickManagedTicket(runner, taskId)
+      expect(after).toMatchObject({
+        ok: true,
+        value: { stage: 'execute', status: arm === '当前已批准' ? 'READY' : 'PAUSED' },
+      })
+      expect(started).toHaveBeenCalledTimes(arm === '当前已批准' ? 1 : 0)
+      if (arm !== '当前已批准') {
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            last_error: 'PERMISSION_DENIED: 定向返工决定的控制代次或授权已失效',
+            pending_decision_id: null,
+            lease_token: null,
+          },
+        })
+        expect(await head(root)).toBe(commit)
+        expect(
+          (await listManagedTicketStages(taskId)).filter(({ stage }) => stage === 'execute'),
+        ).toHaveLength(1)
+      } else {
+        expect(await head(root)).not.toBe(commit)
+      }
+    },
+  )
 
   it.each(['RUN_TIMEOUT', 'RUN_TURN_LIMIT'] as const)(
     'execute %s 后保留用量并从同一工作区继续',

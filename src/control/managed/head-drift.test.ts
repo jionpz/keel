@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -31,13 +31,19 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway, inspectLocalBranchDrift } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
+import { checkAuthorizationAvailable, listCheckEvidence } from './check-store.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
+import { readNonBusinessExitState } from './escalation-policy.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import { recordDelegationPolicy } from './policy-store.js'
-import { getManagedTicket } from './ticket-runtime.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
+import { getManagedTicket, listManagedTicketStages, tickManagedTicket } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
   commitManagedWorkflowPlan,
@@ -580,6 +586,255 @@ beforeEach(async () => {
 afterAll(closePool)
 
 describe('head-drift deterministic re-verification (#361)', () => {
+  it('#589 基线：同一时限到期，监督代次栅栏阻住仍有效授权的自动重观测', async () => {
+    const observeAt = '2026-11-11T00:06:00.000Z'
+    const inspect = async (taskId: string, now: string) => {
+      const row = await asOwner(
+        async (c) =>
+          (
+            await c.query<{
+              task_status: string
+              check_status: string
+              failure_kind: string | null
+              deadline_at: Date
+              reobserve_deadline_at: Date | null
+              generation: string | number
+              permit_generation: string | number
+              permit_status: string
+              authorization_id: string
+              policy_active: boolean
+              request_status: string | null
+              last_error: string | null
+              head_sha: string
+            }>(
+              `SELECT t.status AS task_status, ct.status AS check_status, ct.failure_kind,
+           ct.deadline_at, ct.reobserve_deadline_at, t.control_generation AS generation,
+           p.task_control_generation AS permit_generation, p.status AS permit_status, p.authorization_id,
+           managed_action_policy_available(p.authorization_id,p.project_id,p.authorization_version,$2) AS policy_active,
+           d.status AS request_status, t.last_error, ct.head_sha
+         FROM managed_ticket_task t JOIN managed_check_target ct ON ct.task_id=t.id
+         JOIN managed_execution_permit p ON p.id=ct.permit_id
+         LEFT JOIN managed_decision_request d ON (d.id,d.revision)=(t.pending_decision_id,t.pending_decision_revision)
+         WHERE t.id=$1 ORDER BY ct.created_at DESC LIMIT 1`,
+              [taskId, now],
+            )
+          ).rows[0],
+      )
+      if (!row) throw new Error('缺少当前任务、检查与许可绑定')
+      return row
+    }
+    const prepare = async (poll = true) => {
+      const env = await setupWorkflowRepo({ completionTarget: 'pr_ready' })
+      const taskId = await advanceUntil(
+        env.workflowId,
+        makeWorkflowWorker(env.controller),
+        (s) => s === 'WAITING_GATEWAY',
+        10,
+      )
+      expect(await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')).toMatchObject({
+        ok: true,
+        value: { status: 'SUCCEEDED' },
+      })
+      if (poll) {
+        expect(await runCheckPass(env.controller, observeAt)).toMatchObject({ status: 'CHECKING' })
+      }
+      const before = await inspect(taskId, observeAt)
+      expect(before).toMatchObject({
+        task_status: poll ? 'CHECKING' : 'PR_OPENED',
+        check_status: poll ? 'CHECKING' : 'PENDING',
+        permit_status: 'CONSUMED',
+        policy_active: true,
+        reobserve_deadline_at: null,
+        request_status: null,
+      })
+      expect(Number(before.generation)).toBe(Number(before.permit_generation))
+      const due = new Date(before.deadline_at.valueOf() + 5 * 60_000 + 1000).toISOString()
+      return { env, taskId, before, due }
+    }
+
+    const gateway = await prepare()
+    expect(await runCheckPass(gateway.env.controller, gateway.due)).toMatchObject({
+      status: 'FAILED',
+    })
+    const gatewayTimeout = await inspect(gateway.taskId, gateway.due)
+    expect(gatewayTimeout).toMatchObject({
+      task_status: 'PR_CHECKS_FAILED',
+      check_status: 'FAILED',
+      failure_kind: 'CHECK_TIMEOUT',
+      policy_active: true,
+    })
+    expect(Number(gatewayTimeout.generation)).toBe(Number(gatewayTimeout.permit_generation))
+    expect(
+      await recoverFailedPrChecks({
+        taskId: gateway.taskId,
+        now: () => gateway.due,
+        pullRequestStates: gateway.env.controller,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'CHECKING' },
+    })
+    expect(await inspect(gateway.taskId, gateway.due)).toMatchObject({
+      task_status: 'CHECKING',
+      reobserve_deadline_at: expect.any(Date),
+      request_status: null,
+    })
+    gateway.env.controller.greenShas.add(gateway.before.head_sha)
+    expect(await runCheckPass(gateway.env.controller, gateway.due)).toMatchObject({
+      status: 'READY',
+    })
+
+    const supervisor = await prepare()
+    expect(supervisor.due).toBe(gateway.due)
+    expect(
+      await tickTianwenSupervisor(
+        { now: () => supervisor.due, pullRequestStates: supervisor.env.controller },
+        { taskId: supervisor.taskId },
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { action: 'timeout_stale_check_target', status: 'PR_CHECKS_FAILED' },
+    })
+    const fenced = await inspect(supervisor.taskId, supervisor.due)
+    expect(fenced).toMatchObject({
+      task_status: 'PR_CHECKS_FAILED',
+      check_status: 'FAILED',
+      failure_kind: 'CHECK_TIMEOUT',
+      policy_active: true,
+      permit_status: 'CONSUMED',
+      head_sha: supervisor.before.head_sha,
+    })
+    expect(Number(fenced.generation)).toBe(Number(fenced.permit_generation) + 1)
+    expect(
+      await recoverFailedPrChecks({
+        taskId: supervisor.taskId,
+        now: () => supervisor.due,
+        pullRequestStates: supervisor.env.controller,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN' },
+    })
+    expect(await inspect(supervisor.taskId, supervisor.due)).toMatchObject({
+      task_status: 'WAITING_HUMAN',
+      policy_active: true,
+      reobserve_deadline_at: null,
+      request_status: 'WAITING_HUMAN',
+      last_error: expect.stringContaining('AUTHORIZATION_UNAVAILABLE'),
+    })
+    expect(supervisor.env.controller.mergeCalls).toHaveLength(0)
+
+    // 只有委托撤销，不改变检查或任务代次。这不是上一组的许可代次错配。
+    const revoked = await prepare()
+    expect(await runCheckPass(revoked.env.controller, revoked.due)).toMatchObject({
+      status: 'FAILED',
+    })
+    expect(
+      await revokeDelegationPolicy(
+        revoked.before.authorization_id,
+        'fixture-owner',
+        '撤回合成样本委托',
+        revoked.due,
+      ),
+    ).toMatchObject({ ok: true })
+    const beforeRevokedRecovery = await inspect(revoked.taskId, revoked.due)
+    expect(beforeRevokedRecovery.policy_active).toBe(false)
+    expect(Number(beforeRevokedRecovery.generation)).toBe(
+      Number(beforeRevokedRecovery.permit_generation),
+    )
+    expect(
+      await recoverFailedPrChecks({
+        taskId: revoked.taskId,
+        now: () => revoked.due,
+        pullRequestStates: revoked.env.controller,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN' },
+    })
+    expect(await inspect(revoked.taskId, revoked.due)).toMatchObject({
+      policy_active: false,
+      reobserve_deadline_at: null,
+      request_status: 'WAITING_HUMAN',
+      last_error: expect.stringContaining('AUTHORIZATION_UNAVAILABLE'),
+    })
+    expect(revoked.env.controller.mergeCalls).toHaveLength(0)
+
+    // 未观察过检查的 PR_OPENED 到期走另一条路，不能假设留在 CHECKING 的恢复可消费它。
+    const unopenedChecks = await prepare(false)
+    expect(unopenedChecks.due).toBe(gateway.due)
+    const unopenedRead = vi.spyOn(unopenedChecks.env.controller, 'observeRequiredChecks')
+    expect(
+      await tickTianwenSupervisor(
+        { now: () => unopenedChecks.due, pullRequestStates: unopenedChecks.env.controller },
+        { taskId: unopenedChecks.taskId },
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { action: 'timeout_stale_check_target', status: 'PAUSED' },
+    })
+    const unopened = await inspect(unopenedChecks.taskId, unopenedChecks.due)
+    expect(unopened).toMatchObject({
+      task_status: 'PAUSED',
+      check_status: 'FAILED',
+      failure_kind: 'CHECK_TIMEOUT',
+      policy_active: true,
+      reobserve_deadline_at: null,
+      request_status: null,
+    })
+    expect(Number(unopened.generation)).toBe(Number(unopened.permit_generation) + 1)
+    unopenedChecks.env.controller.greenShas.add(unopened.head_sha)
+    expect(
+      await recoverFailedPrChecks({
+        taskId: unopenedChecks.taskId,
+        now: () => unopenedChecks.due,
+        pullRequestStates: unopenedChecks.env.controller,
+      }),
+    ).toEqual({ ok: true, value: null })
+    expect(unopenedRead).not.toHaveBeenCalled()
+
+    // 同一可信 SHA 的重观测机会自然耗尽，真实授权与代次仍可用；区分技术策略和硬拒绝。
+    const exhausted = await prepare()
+    expect(await runCheckPass(exhausted.env.controller, exhausted.due)).toMatchObject({
+      status: 'FAILED',
+    })
+    expect(
+      await recoverFailedPrChecks({
+        taskId: exhausted.taskId,
+        now: () => exhausted.due,
+        pullRequestStates: exhausted.env.controller,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'CHECKING' },
+    })
+    const reobserveAt = (await inspect(exhausted.taskId, exhausted.due)).reobserve_deadline_at
+    if (reobserveAt === null) throw new Error('必须先取得实际重观测截止')
+    const expiredAgain = new Date(reobserveAt.valueOf() + 1000).toISOString()
+    expect(await runCheckPass(exhausted.env.controller, expiredAgain)).toMatchObject({
+      status: 'FAILED',
+    })
+    expect(
+      await recoverFailedPrChecks({
+        taskId: exhausted.taskId,
+        now: () => expiredAgain,
+        pullRequestStates: exhausted.env.controller,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN' },
+    })
+    const allowanceUsed = await inspect(exhausted.taskId, expiredAgain)
+    expect(Number(allowanceUsed.generation)).toBe(Number(allowanceUsed.permit_generation))
+    expect(allowanceUsed).toMatchObject({
+      policy_active: true,
+      reobserve_deadline_at: reobserveAt,
+      request_status: 'WAITING_HUMAN',
+      last_error: expect.stringContaining('CHECK_REOBSERVE_EXHAUSTED'),
+    })
+    expect(exhausted.env.controller.mergeCalls).toHaveLength(0)
+  })
+
   it('review 后至 merge_pr 前多次远端分支头漂移（连续 update-branch + 可信外部同范围提交）全部自动重验并归档 DONE', async () => {
     const env = await setupWorkflowRepo({ completionTarget: 'merged' })
     const worker = makeWorkflowWorker(env.controller)
@@ -802,6 +1057,276 @@ describe('head-drift deterministic re-verification (#361)', () => {
     expect(checkGreen?.status).toBe('READY')
   })
 
+  it('#589 基线：合法 PR 换头禁止旧归档，稳定后冷却仍不读取 PR', async () => {
+    async function prepare() {
+      const env = await setupWorkflowRepo({ completionTarget: 'pr_ready' })
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
+      const pushed = await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+      expect(pushed.ok && pushed.value?.status).toBe('SUCCEEDED')
+      const initial = await getManagedTicket(taskId)
+      if (!initial.ok) throw new Error(initial.error.detail)
+      const a = await git(initial.value.worktree_path, 'rev-parse', 'HEAD')
+      env.controller.greenShas.add(a)
+      expect((await runCheckPass(env.controller, '2026-11-11T00:06:00.000Z'))?.status).toBe('READY')
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PR_READY' },
+      })
+      const b = await simulateTrustedExternalCommit({
+        baseDir: env.base,
+        bareRemote: env.remote,
+        headBranch: env.controller.headBranch,
+        filePath: 'src/from-trusted-reviewer.ts',
+        content: 'export const verifiedScope = true\n',
+      })
+      env.controller.provenance.set(b, {
+        sha: b,
+        authorLogin: 'fixture-collaborator',
+        committerLogin: 'fixture-collaborator',
+        authorName: 'Trusted Reviewer',
+        authorEmail: 'trusted@example.test',
+        authorAssociation: 'COLLABORATOR',
+        permission: 'write',
+        parentShas: [a],
+      })
+      return { env, worker, taskId, a, b }
+    }
+    const left = await prepare()
+    const archived = await tickManagedWorkflow(left.worker, left.env.workflowId)
+    expect(archived.ok && archived.value?.status).not.toBe('DONE')
+    const failures = await asOwner((c) =>
+      c.query<{ reason: string }>(
+        `SELECT payload->>'reason' AS reason FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowArchiveFailed'`,
+        [left.env.workflowId],
+      ),
+    )
+    expect(failures.rows).toEqual([{ reason: expect.stringContaining('head 已变化或无法核实') }])
+    expect(await getManagedTicket(left.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PR_READY' },
+    })
+    expect(left.env.controller.mergeCalls).toHaveLength(0)
+
+    const right = await prepare()
+    const outcome = await reconcileTicketHeadDrift({
+      taskId: right.taskId,
+      remoteUrl: right.env.remoteUrl,
+      baseBranch: 'main',
+      headBranch: right.env.controller.headBranch,
+      prNumber: right.env.controller.prNumber,
+      trigger: 'archive_pr_ready',
+      pullRequestStates: right.env.controller,
+      now: '2026-11-11T00:07:00.000Z',
+    })
+    expect(outcome).toMatchObject({ ok: true, value: { outcome: 'adopted_reverify' } })
+    expect(await getManagedTicket(right.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', current_stage: 'verify' },
+    })
+    expect(right.env.controller.mergeCalls).toHaveLength(0)
+    // 不调低任何阈值，用合法同树后继触发默认高自治的无进展冷却。
+    await asOwner((c) =>
+      c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [right.env.repoId]),
+    )
+    await advanceUntil(right.env.workflowId, right.worker, (s) => s === 'WAITING_GATEWAY', 10)
+    expect((await runGatewayStep(right.env.controller, '2026-11-11T00:08:00.000Z')).ok).toBe(true)
+    const observer = join(right.env.base, 'external-same-tree-observer')
+    await run('git', ['clone', right.env.remote, observer])
+    const branch = right.env.controller.headBranch
+    await git(observer, 'checkout', '-b', branch, `origin/${branch}`)
+    await git(
+      observer,
+      '-c',
+      'user.name=Trusted Reviewer',
+      '-c',
+      'user.email=trusted@example.test',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'synthetic no-progress descendant',
+    )
+    const sameTreeHead = await git(observer, 'rev-parse', 'HEAD')
+    expect(await git(observer, 'rev-parse', `${right.b}^{tree}`)).toBe(
+      await git(observer, 'rev-parse', `${sameTreeHead}^{tree}`),
+    )
+    await git(observer, 'push', 'origin', branch)
+    right.env.controller.provenance.set(sameTreeHead, {
+      sha: sameTreeHead,
+      authorLogin: 'fixture-collaborator',
+      committerLogin: 'fixture-collaborator',
+      authorName: 'Trusted Reviewer',
+      authorEmail: 'trusted@example.test',
+      authorAssociation: 'COLLABORATOR',
+      permission: 'write',
+      parentShas: [right.b],
+    })
+    const paused = await reconcileTicketHeadDrift({
+      taskId: right.taskId,
+      remoteUrl: right.env.remoteUrl,
+      baseBranch: 'main',
+      headBranch: branch,
+      prNumber: right.env.controller.prNumber,
+      trigger: 'archive_pr_ready',
+      pullRequestStates: right.env.controller,
+      now: '2026-11-11T00:09:00.000Z',
+    })
+    expect(paused).toMatchObject({
+      ok: true,
+      value: { outcome: 'paused_cooldown', reason: 'HEAD_DRIFT_LIMIT' },
+    })
+    const afterTruePause = await getManagedTicket(right.taskId)
+    if (!afterTruePause.ok) throw new Error(afterTruePause.error.detail)
+    const cooldown = readNonBusinessExitState(afterTruePause.value.handoff)
+    expect(cooldown).toMatchObject({
+      code: 'HEAD_DRIFT_LIMIT',
+      retry_condition: 'remote_branch_stabilized_after_cooldown',
+      cooldown_attempts: 1,
+    })
+    const retryAt = cooldown?.next_retry_at
+    if (!retryAt) throw new Error('必须写入冷却截止')
+    const stableHead = await simulateTrustedExternalCommit({
+      baseDir: right.env.base,
+      bareRemote: right.env.remote,
+      headBranch: branch,
+      filePath: 'src/final-stabilized-component.ts',
+      content: 'export const fixtureStable = true\n',
+    })
+    right.env.controller.provenance.set(stableHead, {
+      sha: stableHead,
+      authorLogin: 'fixture-collaborator',
+      committerLogin: 'fixture-collaborator',
+      authorName: 'Trusted Reviewer',
+      authorEmail: 'trusted@example.test',
+      authorAssociation: 'COLLABORATOR',
+      permission: 'write',
+      parentShas: [sameTreeHead],
+    })
+    expect(await right.env.controller.remoteHeadSha()).toBe(stableHead)
+    const due = new Date(Date.parse(retryAt) + 1000).toISOString()
+    const bareRefs = await git(right.env.seed, 'ls-remote', 'origin')
+    const originalLocalHead = await git(afterTruePause.value.worktree_path, 'rev-parse', 'HEAD')
+    const oldTarget = (await listCheckEvidence({ taskId: right.taskId })).find(
+      ({ target }) => target.head_branch === branch && target.head_sha === right.b,
+    )?.target
+    if (oldTarget === undefined) throw new Error('必须保留原 PR 绑定作为不可复用的对照')
+    expect(
+      await asRole('keel_control', (c) =>
+        checkAuthorizationAvailable(c, oldTarget, afterTruePause.value.control_generation, due),
+      ),
+    ).toBe(false)
+    const readOnDueTime = vi.spyOn(right.env.controller, 'getPullRequest')
+    try {
+      // A 在真实控制事务观测后还原；该夹具没有并发竞争，生产终态原样另有已冻结回归。
+      await rollbackControlProbe(async () => {
+        const next = await tickTianwenSupervisor(
+          { pullRequestStates: right.env.controller, now: () => due },
+          { taskId: right.taskId },
+        )
+        expect(next).toMatchObject({
+          ok: true,
+          value: { action: 'non_business_exit_failed', status: 'FAILED' },
+        })
+        expect(await getManagedTicket(right.taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'FAILED' },
+        })
+      })
+      expect(readOnDueTime).not.toHaveBeenCalled()
+      expect(await getManagedTicket(right.taskId)).toEqual(afterTruePause)
+      expect(await git(afterTruePause.value.worktree_path, 'rev-parse', 'HEAD')).toBe(
+        originalLocalHead,
+      )
+      expect(await git(right.env.seed, 'ls-remote', 'origin')).toBe(bareRefs)
+
+      // B 在同一到期快照用真实只读 PR 入口取得当前 tuple，再走归档现有的受控移头重验入口。
+      // 仅重新授权本地重验，绝不使用旧检查或上次许可执行交付。
+      const observed = await right.env.controller.getPullRequest({
+        repoId: oldTarget.repo_id,
+        remoteUrl: oldTarget.remote_url,
+        number: oldTarget.pr_number,
+      })
+      expect(observed).toMatchObject({
+        ok: true,
+        value: {
+          number: oldTarget.pr_number,
+          url: oldTarget.pr_url,
+          state: 'open',
+          merged: false,
+          baseBranch: oldTarget.base_branch,
+          headBranch: oldTarget.head_branch,
+          headSha: stableHead,
+        },
+      })
+      expect(readOnDueTime).toHaveBeenCalledOnce()
+      const restored = await reconcileTicketHeadDrift({
+        taskId: right.taskId,
+        remoteUrl: oldTarget.remote_url,
+        baseBranch: oldTarget.base_branch,
+        headBranch: oldTarget.head_branch,
+        prNumber: oldTarget.pr_number,
+        trigger: 'archive_pr_ready',
+        pullRequestStates: right.env.controller,
+        now: due,
+      })
+      expect(restored).toMatchObject({
+        ok: true,
+        value: { outcome: 'adopted_reverify', headSha: stableHead, nextStage: 'verify' },
+      })
+      const current = await getManagedTicket(right.taskId)
+      if (!current.ok) throw current.error
+      expect(current.value).toMatchObject({ status: 'READY', current_stage: 'verify' })
+      expect(current.value.handoff).not.toHaveProperty('check_gate')
+      expect(await git(current.value.worktree_path, 'rev-parse', 'HEAD')).toBe(stableHead)
+      expect(
+        (await listCheckEvidence({ taskId: right.taskId })).some(
+          ({ target }) => target.head_sha === stableHead && target.status === 'READY',
+        ),
+      ).toBe(false)
+      const verifiedInputs: string[] = []
+      const ticked = await tickManagedTicket(
+        {
+          ...right.worker,
+          async run(input) {
+            expect(input.stage).toBe('verify')
+            verifiedInputs.push(input.input_commit)
+            return right.worker.run(input)
+          },
+        },
+        right.taskId,
+        { respectInfraBackoff: true },
+      )
+      expect(ticked.ok).toBe(true)
+      expect(verifiedInputs).toEqual([stableHead])
+      expect(await listManagedTicketStages(right.taskId)).toContainEqual(
+        expect.objectContaining({ stage: 'verify', status: 'SUCCEEDED', input_commit: stableHead }),
+      )
+
+      expect(await git(right.env.seed, 'ls-remote', 'origin')).toBe(bareRefs)
+      expect(right.env.controller.mergeCalls).toHaveLength(0)
+      console.info(
+        JSON.stringify({
+          fixture: 'head-drift-due-current-bound-read-v1',
+          fixed_due_clock: due,
+          package_digest: current.value.package_digest,
+          input_generation: afterTruePause.value.control_generation,
+          input_head: originalLocalHead,
+          bound_pr: oldTarget.pr_number,
+          current_head_observed_and_verified: stableHead,
+          baseline_pr_reads: 0,
+          baseline_terminal: 'FAILED',
+          isolated_pr_reads: 1,
+          old_delivery_permit_reused: false,
+          remote_refs_changed: false,
+          merge_calls: 0,
+        }),
+      )
+    } finally {
+      readOnDueTime.mockRestore()
+    }
+  })
+
   it('不可信作者、越界路径、evil merge 与非快进强推均 fail-closed 保留本地 HEAD 并升 WAITING_HUMAN', async () => {
     // 1. 不可信作者
     {
@@ -977,6 +1502,141 @@ describe('head-drift deterministic re-verification (#361)', () => {
       expect(await git(tBefore.value.worktree_path, 'rev-parse', 'HEAD')).toBe(localHead)
     }
   })
+
+  it.each([
+    { mode: 'authorized-current', reason: null },
+    { mode: 'dirty-local', reason: 'WORKTREE_DIRTY' },
+    { mode: 'withdrawn-authority', reason: 'AUTHORIZATION_CHANGED' },
+    { mode: 'configured-zero-rounds', reason: 'HEAD_DRIFT_LIMIT' },
+    { mode: 'owner-root-attempt-limit', reason: 'HEAD_DRIFT_LIMIT' },
+  ])(
+    '#589 同一合法新远端 HEAD，脏现场、撤权和技术轮次分别举证（$mode）',
+    async ({ mode, reason }) => {
+      const env = await setupWorkflowRepo({ completionTarget: 'merged' })
+      if (mode === 'owner-root-attempt-limit') {
+        await asOwner((c) =>
+          c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [env.repoId]),
+        )
+        const p = await publishHighAutonomyPolicy({
+          projectId: env.repoId,
+          owner: 'owner-test',
+          now: '2026-11-11T00:00:00.000Z',
+          maxAttempts: 10,
+        })
+        if (!p.ok) throw new Error(p.error.detail)
+      }
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(
+        env.workflowId,
+        worker,
+        (status) => status === 'WAITING_GATEWAY',
+        10,
+      )
+      await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw new Error(task.error.detail)
+      const local = await realpath(task.value.worktree_path)
+      if (!local.startsWith(`${await realpath(env.base)}/`)) throw new Error('非独立工作树')
+      const lastHead = await git(local, 'rev-parse', 'HEAD')
+      const { newHeadSha } = await simulateRemoteUpdateBranch({
+        baseDir: env.base,
+        bareRemote: env.remote,
+        headBranch: env.controller.headBranch,
+        outOfScopeFile: 'docs/clean-bound-head.md',
+        content: 'benign updated base document\n',
+      })
+      await runCheckPass(env.controller, '2026-11-11T00:06:00.000Z')
+      await runCheckPass(env.controller, '2026-11-11T00:06:20.000Z')
+      const pending = await getManagedTicket(taskId)
+      expect(pending).toMatchObject({ ok: true, value: { status: 'PR_CHECKS_FAILED' } })
+
+      if (mode === 'dirty-local')
+        await writeFile(join(local, 'local-note.txt'), 'preserve user WIP\n')
+      if (mode === 'withdrawn-authority') {
+        const [policy] = await listDelegationPolicies(env.repoId)
+        if (policy === undefined) throw new Error('missing fixture policy')
+        const revoked = await revokeDelegationPolicy(
+          policy.id,
+          'owner-test',
+          'fixture withdrawn',
+          '2026-11-11T00:06:30.000Z',
+        )
+        if (!revoked.ok) throw new Error(revoked.error.detail)
+      }
+      if (mode === 'owner-root-attempt-limit') {
+        await asOwner((c) =>
+          c.query('UPDATE managed_ticket_task SET attempts=10,max_attempts=16 WHERE id=$1', [
+            taskId,
+          ]),
+        )
+      }
+      const result = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: env.controller,
+        now: () => '2026-11-11T00:07:00.000Z',
+        ...(mode === 'configured-zero-rounds' ? { headDriftLimit: 0 } : {}),
+      })
+      expect(result).toMatchObject({
+        ok: true,
+        value: {
+          status:
+            reason === null
+              ? 'READY'
+              : mode === 'owner-root-attempt-limit'
+                ? 'PAUSED'
+                : 'WAITING_HUMAN',
+        },
+      })
+      const decisions = await asOwner((c) =>
+        c.query<{ action_category: string; expires: string | null }>(
+          'SELECT action_category,expires_at::text AS expires FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [taskId],
+        ),
+      )
+      if (reason === null) {
+        expect(await git(local, 'rev-parse', 'HEAD')).toBe(newHeadSha)
+        expect(decisions.rows).toEqual([])
+      } else if (mode === 'owner-root-attempt-limit') {
+        expect(await git(local, 'rev-parse', 'HEAD')).toBe(lastHead)
+        expect(decisions.rows).toEqual([])
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED'),
+            pending_decision_id: null,
+            handoff: {
+              supervision: {
+                non_business_exit: {
+                  code: 'HEAD_DRIFT_LIMIT',
+                  next_retry_at: expect.any(String),
+                },
+              },
+            },
+          },
+        })
+      } else {
+        expect(await git(local, 'rev-parse', 'HEAD')).toBe(lastHead)
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            handoff: { head_drift_rejection: { reason } },
+            pending_decision_id: expect.any(String),
+          },
+        })
+        expect(decisions.rows).toEqual([
+          {
+            action_category:
+              reason === 'HEAD_DRIFT_LIMIT'
+                ? 'ticket.delivery.head-drift-limit'
+                : 'ticket.delivery.head-drift-rejected',
+            expires: reason === 'AUTHORIZATION_CHANGED' ? null : expect.any(String),
+          },
+        ])
+        if (mode === 'dirty-local')
+          expect(await readFile(join(local, 'local-note.txt'), 'utf8')).toBe('preserve user WIP\n')
+      }
+    },
+  )
 
   it('策略撤销时停止自动重验并升 WAITING_HUMAN；独立预算在第 4 次超限退出且记录 15s/60s 退避', async () => {
     // 1. 策略撤销（check-gateway 已写入 PR_HEAD_DRIFT 后再撤策略 -> recoverFailedPrChecks 拒绝自动重验并升 WAITING_HUMAN）

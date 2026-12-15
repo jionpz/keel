@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
-import type { IssueList, ListedIssue } from '../fact/github-provider.js'
+import { GitHubProvider, type IssueList, type ListedIssue } from '../fact/github-provider.js'
 import {
   createDriveScheduler,
   createStopToken,
@@ -285,6 +285,113 @@ describe('pollOnce · managed 仓库扫描与驱动判定', () => {
     expect(res.stats.blocked).toBe(1)
     expect(res.stats.driven).toBe(0)
     expect(h.runCalls).toHaveLength(0)
+  })
+
+  it('#589 原生前置未满足不接单，解除后只驱动一次，再扫复用已登记的原单', async () => {
+    let blockers = 2
+    const accepted = new Set<string>()
+    const sentNativeBlockers: number[] = []
+    const provider = new GitHubProvider({
+      apiRoot: 'https://synthetic.invalid',
+      token: 'fixture-not-a-credential',
+      fetchFn: async (target, init) => {
+        const url = new URL(String(target))
+        expect(url.origin).toBe('https://synthetic.invalid')
+        expect(url.pathname).toBe('/repos/acme/alpha/issues')
+        expect(init?.method ?? 'GET').toBe('GET')
+        sentNativeBlockers.push(blockers)
+        return Response.json([
+          {
+            number: 7,
+            title: 'wait for actual blocker result',
+            state: 'open',
+            labels: [{ name: 'keel' }],
+            issue_dependencies_summary: { blocked_by: blockers },
+          },
+        ])
+      },
+    })
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async (repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label),
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/tmp/route.json', scopePaths: ['*'] }),
+        workflowStatus: async (_repoId, ref) => (accepted.has(ref) ? 'READY' : undefined),
+      },
+      runIssue: async (input) => {
+        h.runCalls.push(input)
+        accepted.add(input.managed.externalRef)
+        return ok<PollIssueOutcome>({ created: true })
+      },
+    })
+    expect((await pollOnce(h.deps)).stats.blocked).toBe(1)
+    blockers = 1
+    expect((await pollOnce(h.deps)).stats.blocked).toBe(1)
+    expect(h.runCalls).toHaveLength(0)
+    blockers = 0
+    expect((await pollOnce(h.deps)).stats.driven).toBe(1)
+    expect((await pollOnce(h.deps)).stats.skipped).toBe(1)
+    expect(h.runCalls.map((call) => call.managed.externalRef)).toEqual(['acme/alpha#7'])
+    expect(sentNativeBlockers).toEqual([2, 1, 0, 0])
+    expect(
+      h.logs
+        .filter(({ event }) => event === 'issue_blocked')
+        .map(({ ref, openBlockers }) => ({
+          ref,
+          openBlockers,
+        })),
+    ).toEqual([
+      { ref: 'acme/alpha#7', openBlockers: 2 },
+      { ref: 'acme/alpha#7', openBlockers: 1 },
+    ])
+  })
+
+  it('#589 BASE-INGRESS-01 A/B：只更改合成仓库的依赖检查，记录条件、停止与恢复', async () => {
+    const trace = async (check: 'on' | 'off') => {
+      let blockers = 1
+      const accepted = new Set<string>()
+      const h = harness({
+        listRepos: async () => [{ ...REPO_A, issue_dependency_check: check }],
+        listIssues: async () => issueList([listed(7, blockers)]),
+        managed: {
+          preflight: async () => ok({ routePackagePath: '/tmp/route.json', scopePaths: ['*'] }),
+          workflowStatus: async (_id, ref) => (accepted.has(ref) ? 'READY' : undefined),
+        },
+        runIssue: async (input) => {
+          h.runCalls.push(input)
+          accepted.add(input.managed.externalRef)
+          return ok<PollIssueOutcome>({ created: true })
+        },
+      })
+      const results = []
+      for (const input of [1, 0, 0]) {
+        blockers = input
+        const { stats } = await pollOnce(h.deps)
+        results.push({
+          open_blockers: input,
+          blocked: stats.blocked,
+          dispatched: stats.driven,
+          skipped: stats.skipped,
+        })
+      }
+      return {
+        events: h.logs
+          .filter((line) => line.event === 'issue_blocked')
+          .map((line) => ({ ref: line.ref, open_blockers: line.openBlockers })),
+        results,
+        dispatched: h.runCalls.map((call) => call.managed.externalRef),
+      }
+    }
+    const baseline = await trace('on')
+    // 仅测试夹具已有选项，不改任何仓库配置；对照证明该门能挡住同事实的过早接单。
+    const variant = await trace('off')
+    expect(baseline).toEqual(await trace('on'))
+    expect(baseline.events).toEqual([{ ref: 'acme/alpha#7', open_blockers: 1 }])
+    expect(variant.events).toEqual([])
+    expect(baseline.results.map((step) => step.dispatched)).toEqual([0, 1, 0])
+    expect(variant.results.map((step) => step.dispatched)).toEqual([1, 0, 0])
+    expect(baseline.dispatched).toEqual(['acme/alpha#7'])
+    expect(variant.dispatched).toEqual(baseline.dispatched)
   })
 
   it('repo.issue_dependency_check = off 时放行阻塞前置', async () => {

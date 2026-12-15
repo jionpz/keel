@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
+import { asOwner, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { type ActionAuthorizationRequest, authorizeAction } from './action-authorization.js'
+
+import { evaluateRequiredChecks } from './check-gateway.js'
+
+afterAll(closePool)
 
 const PROJECT = '11111111-1111-4111-8111-111111111111'
 const POLICY = '22222222-2222-4222-8222-222222222222'
@@ -398,5 +403,85 @@ describe('managed action authorization', () => {
       },
     )
     expect(authorizeAction(localReq, [ownerLimitedRule]).ok).toBe(false)
+  })
+  it('#589 基线：required checks 的数组契约和并集上限可分别验证', async () => {
+    const names = Array.from(
+      { length: 17 },
+      (_, index) => `check-${String(index).padStart(2, '0')}`,
+    )
+    const policyChecks = names.slice(0, 10)
+    const projectAt16 = names.slice(8, 16)
+    const projectAt17 = names.slice(9, 17)
+    const policies = [policy({}, { required_checks: policyChecks })]
+    expect(
+      authorizeAction(request({ project_required_checks: projectAt16 }), policies),
+    ).toMatchObject({
+      ok: true,
+      required_checks: names.slice(0, 16),
+    })
+    expect(
+      authorizeAction(request({ project_required_checks: projectAt17 }), policies),
+    ).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('17'),
+    })
+
+    const results = await asOwner(async (c) => {
+      const current = await c.query<{ predicate: string }>(
+        `SELECT pg_get_constraintdef(oid) AS predicate FROM pg_constraint
+         WHERE conrelid='managed_execution_permit'::regclass
+           AND conname='managed_execution_permit_required_checks_shape' AND convalidated`,
+      )
+      // 验证迁移后的现行谓词；临时表只用于对照，不修改实际许可表。
+      expect(current.rows[0]?.predicate.replace(/[\s()]/g, '')).toBe(
+        "CHECKjsonb_typeofrequired_checks='array'::textANDjsonb_array_lengthrequired_checks<=16",
+      )
+      await c.query('BEGIN')
+      try {
+        await c.query(
+          `CREATE TEMP TABLE check_contract_a(
+            required_checks jsonb NOT NULL
+            CHECK (jsonb_typeof(required_checks)='array' AND jsonb_array_length(required_checks)<=16)
+         ) ON COMMIT DROP;
+         CREATE TEMP TABLE check_contract_b(
+            required_checks jsonb NOT NULL CHECK (jsonb_typeof(required_checks)='array')
+         ) ON COMMIT DROP`,
+        )
+        const accept = async (table: 'check_contract_a' | 'check_contract_b', input: unknown) => {
+          await c.query('SAVEPOINT fixture_guard')
+          try {
+            await c.query(`INSERT INTO ${table}(required_checks) VALUES($1::jsonb)`, [
+              JSON.stringify(input),
+            ])
+            return true
+          } catch (error) {
+            const code = error instanceof Error && 'code' in error ? error.code : undefined
+            if (code !== '23514' && code !== '22023') throw error
+            return false
+          } finally {
+            await c.query('ROLLBACK TO SAVEPOINT fixture_guard')
+            await c.query('RELEASE SAVEPOINT fixture_guard')
+          }
+        }
+        return {
+          a16: await accept('check_contract_a', names.slice(0, 16)),
+          a17: await accept('check_contract_a', names),
+          b17: await accept('check_contract_b', names),
+          aShape: await accept('check_contract_a', { checks: names }),
+          bShape: await accept('check_contract_b', { checks: names }),
+        }
+      } finally {
+        await c.query('ROLLBACK')
+      }
+    })
+    expect(results).toEqual({ a16: true, a17: false, b17: true, aShape: false, bShape: false })
+    const missingCheck = names.at(-1)
+    if (missingCheck === undefined) throw new Error('需要第 17 条检查')
+    const read = (checkName: string) => ({ checkName, conclusion: 'success' as const })
+    expect(evaluateRequiredChecks(names, names.slice(0, 16).map(read))).toMatchObject({
+      status: 'PENDING',
+      detail: expect.stringContaining(missingCheck),
+    })
+    expect(evaluateRequiredChecks(names, names.map(read))).toMatchObject({ status: 'READY' })
   })
 })

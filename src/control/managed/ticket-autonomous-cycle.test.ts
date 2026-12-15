@@ -9,13 +9,13 @@ import { makeError, ok } from '../../contracts/errors.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
-import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import type { DelegationPolicyVersion, ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { listCheckEvidence } from './check-store.js'
-import { recordDelegationPolicy } from './decision-store.js'
+import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { getManagedTicket, listManagedTicketStages, tickManagedTicket } from './ticket-runtime.js'
@@ -412,6 +412,221 @@ describe('protocol 2.0 default autonomous cycle', () => {
     if (!archived.ok || archived.value === null) throw new Error('expected archived workflow')
     expect(archived.value.status).toBe('DONE')
   })
+
+  it.each(['普通当前技术核验', '真正的格式取舍'] as const)(
+    '#589 并行 verify 的真实取舍等待保留同头 review（%s）',
+    async (arm) => {
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '2.0',
+        completionTarget: 'branch_ready',
+      })
+      const decisionKey = 'ticket.fixture.parallel-format-preference'
+      const ownerAnswer = '保留旧格式兼容'
+      const source = 'src/compat.ts'
+      let needOwner = arm === '真正的格式取舍'
+      let selectedCommit = ''
+      const verifyHeads: string[] = []
+      const reviewHeads: string[] = []
+      let currentReviewDigest = ''
+      const worker: ManagedWorkflowWorker = withObligationVerifications({
+        harness: 'pi',
+        toolInventory: workerTools,
+        run: async (input) => {
+          let output: ManagedTicketStageResult
+          if (input.stage === 'execute') {
+            selectedCommit = await commitFile(
+              input.workspace_path,
+              source,
+              'export const version = 2\n',
+            )
+            output = {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: '隔离格式支持',
+              commit: selectedCommit,
+              worktree_head: selectedCommit,
+            }
+          } else if (input.stage === 'verify') {
+            const current = await head(input.workspace_path)
+            verifyHeads.push(current)
+            if (!needOwner && arm === '真正的格式取舍') {
+              const facts = input.context.sections.find(({ id }) => id === 'facts')
+              expect(JSON.parse(facts?.content ?? '{}')).toMatchObject({
+                human_decisions: expect.arrayContaining([
+                  expect.objectContaining({ answer: ownerAnswer }),
+                ]),
+              })
+            }
+            output = {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: needOwner ? 'blocked' : 'completed',
+              summary: needOwner ? '格式兼容性无法从工程事实推出' : '当前本地核验完成',
+              worktree_head: current,
+              ...(needOwner
+                ? {
+                    decision: {
+                      decision_key: decisionKey,
+                      kind: 'preference',
+                      question: '保留旧输出格式，还是仅支持新格式？',
+                      options: [ownerAnswer, '仅支持新格式'],
+                      action_category: 'ticket_stage',
+                      impact: {
+                        environment: 'local',
+                        reversibility: 'reversible',
+                        affected_resources: [source],
+                      },
+                    },
+                  }
+                : {
+                    checks: [
+                      {
+                        command: 'npm test',
+                        exit_code: 0,
+                        passed: true,
+                        output_digest: sha256Text('fixture-ok'),
+                        output_excerpt: 'ok',
+                      },
+                    ],
+                  }),
+            }
+          } else if (input.stage === 'review') {
+            const current = await head(input.workspace_path)
+            reviewHeads.push(current)
+            const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+            if (!digest.ok) throw digest.error
+            currentReviewDigest = digest.value
+            output = {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: '当前并行评审通过',
+              review: { reviewed_commit: current, diff_digest: currentReviewDigest, findings: [] },
+            }
+          } else {
+            throw new Error('branch_ready 不应调用外部动作或模型 land')
+          }
+          return okUsage({ usage: ZERO_USAGE, output })
+        },
+      })
+
+      expect(
+        await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false }),
+      ).toMatchObject({ ok: true, value: { action: 'materialized' } })
+      const proj = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!proj.ok) throw proj.error
+      const taskId = proj.value.nodes[0]?.ticket_task_id
+      if (!taskId) throw new Error('没有并行任务')
+      expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+        ok: true,
+        value: { status: needOwner ? 'WAITING_HUMAN' : 'DONE' },
+      })
+      expect(verifyHeads).toEqual([selectedCommit])
+      expect(reviewHeads).toEqual([selectedCommit])
+
+      const saved = (await listManagedTicketStages(taskId)).find(({ stage }) => stage === 'review')
+      expect(saved).toMatchObject({
+        status: 'SUCCEEDED',
+        output_commit: selectedCommit,
+        result: {
+          review: {
+            reviewed_commit: selectedCommit,
+            diff_digest: currentReviewDigest,
+            findings: [],
+          },
+        },
+      })
+      const requests = await asOwner(
+        async (c) =>
+          (
+            await c.query<{
+              id: string
+              revision: number
+              status: string
+              decision_key: string
+              kind: string
+            }>(
+              `SELECT id,revision,status,decision_key,kind
+           FROM managed_decision_request WHERE managed_ticket_task_id=$1`,
+              [taskId],
+            )
+          ).rows,
+      )
+      if (!needOwner) {
+        expect(requests).toEqual([])
+        return
+      }
+      const [request] = requests
+      expect(requests).toHaveLength(1)
+      if (request === undefined) throw new Error('当前并行任务没有实际请求')
+      expect(request).toMatchObject({
+        status: 'WAITING_HUMAN',
+        kind: 'preference',
+        decision_key: decisionKey,
+      })
+      const now = new Date().toISOString()
+      expect(
+        await answerManagedTicketDecision(request.id, request.revision + 1, 'option-1', now),
+      ).toMatchObject({ ok: false, error: { kind: 'NOT_FOUND' } })
+      expect(await tickManagedTicket(worker, taskId)).toEqual(ok(null))
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: {
+          status: 'WAITING_HUMAN',
+          pending_decision_id: request.id,
+          pending_decision_revision: request.revision,
+        },
+      })
+      expect(
+        await answerManagedTicketDecision(request.id, request.revision, 'option-1', now),
+      ).toMatchObject({
+        ok: true,
+        value: {
+          taskStatus: 'READY',
+          resolution: {
+            request_revision: request.revision + 1,
+            disposition: 'human_confirmed',
+            answer: ownerAnswer,
+          },
+        },
+      })
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: {
+          pending_decision_id: null,
+          handoff: {
+            last_decision: { request_id: request.id, request_revision: request.revision + 1 },
+          },
+        },
+      })
+      needOwner = false
+      expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+        ok: true,
+        value: { stage: 'verify', status: 'READY' },
+      })
+      expect(verifyHeads).toEqual([selectedCommit, selectedCommit])
+      expect(
+        (await listManagedTicketStages(taskId)).find(({ stage }) => stage === 'review'),
+      ).toEqual(saved)
+      let finished = false
+      for (let index = 0; index < 3; index += 1) {
+        const step = await tickManagedTicket(worker, taskId)
+        if (!step.ok || step.value === null) throw new Error('未取得本地继续进度')
+        if (step.value.status === 'DONE') {
+          finished = true
+          break
+        }
+        expect(step.value.status).toBe('READY')
+      }
+      expect(finished).toBe(true)
+      expect(verifyHeads).toEqual([selectedCommit, selectedCommit])
+      expect(reviewHeads).toEqual([selectedCommit])
+      expect(
+        (await listManagedTicketStages(taskId)).find(({ stage }) => stage === 'review'),
+      ).toEqual(saved)
+    },
+  )
 
   it('delivers pr_ready and merged completion targets through action & check gateways without planner or land LLM calls', async () => {
     for (const target of ['pr_ready', 'merged'] as const) {
