@@ -87,6 +87,7 @@ export interface MergeIntegrationCapability {
 }
 
 export interface PullRequestStateGateway {
+  /** 返回绑定请求仓库与 PR 编号的外部事实；身份无法核实时返回错误。 */
   getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>>
   listPullRequestFiles?(input: PullRequestStateInput): Promise<Result<readonly PullRequestFile[]>>
   inspectCommit?(input: PullRequestCommitInput): Promise<Result<PullRequestCommitProvenance>>

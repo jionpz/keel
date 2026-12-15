@@ -22,6 +22,7 @@ import type {
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
+import { GitHubProvider } from '../../fact/github-provider.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
@@ -52,6 +53,7 @@ import {
   recordDelegationPolicy,
   recordProjectDecision,
   revokeDelegationPolicy,
+  tryFulfillDecisionDeterministically,
 } from './decision-store.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
@@ -116,6 +118,7 @@ interface Seeded {
   readonly outboxId: string
   readonly root: string
   readonly remote: string
+  readonly localRemote: string
   readonly head: string
   readonly policyId: string
   readonly decisionRequestId?: string
@@ -128,10 +131,18 @@ beforeEach(async () => {
 afterAll(closePool)
 
 async function seedAction(
-  options: { readonly stale?: boolean; readonly bindDecision?: boolean } = {},
+  options: {
+    readonly stale?: boolean
+    readonly bindDecision?: boolean
+    readonly mockRemoteUrl?: string
+    readonly policyDeadline?: string
+    readonly projectDecisionDeadline?: string
+  } = {},
 ): Promise<Seeded> {
   const base = await mkdtemp(join(tmpdir(), 'keel-action-'))
   const remote = join(base, 'remote.git')
+  const localRemote = `file://${remote}`
+  const remoteUrl = options.mockRemoteUrl ?? localRemote
   const root = join(base, 'repo')
   await run('git', ['init', '--bare', remote])
   await run('git', ['init', '-b', 'main', root])
@@ -146,7 +157,7 @@ async function seedAction(
     c.query(
       `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
        VALUES($1,'local',$2,'main',$3)`,
-      [repoId, `file://${remote}`, root],
+      [repoId, remoteUrl, root],
     ),
   )
   const packagePath = join(base, 'ticket-package.json')
@@ -160,7 +171,10 @@ async function seedAction(
   const head = await git(root, 'rev-parse', 'HEAD')
   const diff = await diffDigest(root, baseline, head)
   if (!diff.ok) throw new Error(diff.error.detail)
-  const policy = policyFor(repoId)
+  const policy = {
+    ...policyFor(repoId),
+    ...(options.policyDeadline === undefined ? {} : { valid_until: options.policyDeadline }),
+  }
   const recorded = await recordDelegationPolicy(policy)
   if (!recorded.ok) throw new Error(recorded.error.detail)
   let decision:
@@ -171,8 +185,40 @@ async function seedAction(
         digest: string
       }
     | undefined
-  if (options.bindDecision === true) {
+  if (options.bindDecision === true || options.projectDecisionDeadline !== undefined) {
+    const projectDeadline = options.projectDecisionDeadline
+    const decisionOptions = ['停止并等待人工处理（推荐）', '批准本次继续（仅一次）']
+    const resources = [remoteUrl, 'branch:ai/ticket-gateway', 'base:main']
+    const decisionKey = 'ticket.action.push'
     const ticket = await getManagedTicket(created.value)
+    let projectDecisionId: string | undefined
+    if (projectDeadline !== undefined) {
+      projectDecisionId = randomUUID()
+      const saved = await recordProjectDecision({
+        schema_version: '1.0',
+        id: projectDecisionId,
+        project_id: repoId,
+        decision_key: decisionKey,
+        version: 1,
+        statement: '隔离夹具：只允许当前已绑定的交付',
+        selected_option_id: 'option-2',
+        options: decisionOptions.map((text, index) => ({ id: `option-${index + 1}`, text })),
+        scope: {
+          decision_kinds: ['preference'],
+          actions: ['push_and_pr'],
+          resource_selectors: resources,
+          environments: ['production'],
+          reversibilities: ['reversible'],
+        },
+        source_type: 'owner_confirmed',
+        source_ref: 'owner-message:permit-deadline-fixture',
+        created_by: 'fixture-owner',
+        valid_from: NOW,
+        valid_until: projectDeadline,
+        created_at: NOW,
+      })
+      if (!saved.ok) throw new Error(saved.error.detail)
+    }
     if (!ticket.ok) throw new Error(ticket.error.detail)
     const request = await openDecisionRequestForTicket(
       {
@@ -180,18 +226,18 @@ async function seedAction(
         repo_id: repoId,
         stage: 'execute',
         attempt: 1,
-        decision_key: 'ticket.action.push',
-        kind: 'approval',
+        decision_key: decisionKey,
+        kind: projectDeadline === undefined ? 'approval' : 'preference',
         question: '允许 push_and_pr 吗？',
-        options: ['停止并等待人工处理（推荐）', '批准本次继续（仅一次）'],
+        options: decisionOptions,
         action_category: 'push_and_pr',
         impact: {
           environment: 'production',
           reversibility: 'reversible',
-          affected_resources: [`file://${remote}`, 'branch:ai/ticket-gateway', 'base:main'],
+          affected_resources: resources,
         },
         workflow_digest: ticket.value.package_digest,
-        initial_status: 'WAITING_HUMAN',
+        initial_status: projectDeadline === undefined ? 'WAITING_HUMAN' : 'PROCESSING',
       },
       NOW,
     )
@@ -204,13 +250,23 @@ async function seedAction(
         [created.value, request.value.id, request.value.revision],
       ),
     )
-    const answer = await answerManagedTicketDecision(
-      request.value.id,
-      request.value.revision,
-      'option-2',
-      NOW,
-    )
+    const answer =
+      projectDeadline === undefined
+        ? await answerManagedTicketDecision(
+            request.value.id,
+            request.value.revision,
+            'option-2',
+            NOW,
+          )
+        : await tryFulfillDecisionDeterministically(request.value.id, request.value.revision, NOW)
     if (!answer.ok) throw new Error(answer.error.detail)
+    if (answer.value === null) throw new Error('未兑现隔离夹具的项目决定')
+    if (projectDecisionId !== undefined)
+      expect(answer.value.resolution.authority_refs).toContainEqual({
+        kind: 'project_decision',
+        id: projectDecisionId,
+        version: 1,
+      })
     decision = {
       request_id: answer.value.resolution.request_id,
       request_revision: answer.value.resolution.request_revision,
@@ -224,14 +280,14 @@ async function seedAction(
       task_id: created.value,
       project_id: repoId,
       repo_id: repoId,
-      remote_url: `file://${remote}`,
+      remote_url: remoteUrl,
       base_branch: 'main',
       head_branch: 'ai/ticket-gateway',
       head_sha: options.stale ? baseline : head,
       diff_digest: diff.value,
       environment: 'production',
       reversibility: 'reversible',
-      affected_resources: [`file://${remote}`, 'branch:ai/ticket-gateway', 'base:main'],
+      affected_resources: [remoteUrl, 'branch:ai/ticket-gateway', 'base:main'],
       pr_title: 'JT-02D fixture',
       pr_body: 'fixture body',
       ...(decision === undefined ? {} : { decision }),
@@ -249,7 +305,8 @@ async function seedAction(
     taskId: created.value,
     outboxId: enqueued.outboxId,
     root,
-    remote: `file://${remote}`,
+    remote: remoteUrl,
+    localRemote,
     head,
     policyId: policy.id,
     ...(decision === undefined ? {} : { decisionRequestId: decision.request_id }),
@@ -363,8 +420,120 @@ describe('managed action gateway', () => {
     const second = await runActionGatewayOnce(deps(push, pullRequests, LATER))
     expect(second.ok).toBe(true)
     if (second.ok) expect(second.value).toBeNull()
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: seeded.head }))
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedHeadSha: seeded.head }),
+      expect.objectContaining({ checkCurrentAuthority: expect.any(Function) }),
+    )
     expect(create).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    'current',
+    'revoked during PR read',
+    'expired during PR read',
+    'expired during final permit read',
+    'governing policy expires during final authority read',
+    'referenced project decision expires during final authority read',
+  ] as const)('#592 真实 Provider 发送创建 PR 请求之前复核当前许可（%s）', async (arm) => {
+    const mockRemoteUrl = 'https://github.com/example/fixture.git'
+    const policyDeadline = '2026-11-11T00:02:00.000Z'
+    const projectDecisionDeadline = '2026-11-11T00:01:30.000Z'
+    const governed =
+      arm === 'governing policy expires during final authority read' ||
+      arm === 'referenced project decision expires during final authority read'
+    const seeded = await seedAction({
+      mockRemoteUrl,
+      ...(governed ? { policyDeadline } : {}),
+      ...(arm === 'referenced project decision expires during final authority read'
+        ? { projectDecisionDeadline }
+        : {}),
+    })
+    let at = NOW
+    let expireAfterClockSample: string | undefined
+    const now = () => {
+      const sampled = at
+      if (expireAfterClockSample !== undefined) {
+        at = expireAfterClockSample
+        expireAfterClockSample = undefined
+      }
+      return sampled
+    }
+    const methods: string[] = []
+    const fetchFn: typeof fetch = async (resource, init) => {
+      expect(new URL(String(resource)).origin).toBe('https://github-api.fixture.invalid')
+      const method = init?.method ?? 'GET'
+      methods.push(method)
+      if (method === 'GET') {
+        const outbox = await getActionOutbox(seeded.outboxId)
+        if (outbox?.permit_id == null) throw new Error('缺少本次 push 的真实许可')
+        const permit = await getExecutionPermit(outbox.permit_id)
+        if (permit === null) throw new Error('许可未落库')
+        expect(await executionPermitAvailable(permit.id, at)).toBe(true)
+        if (arm === 'expired during PR read') at = permit.expires_at
+        if (arm === 'expired during final permit read') expireAfterClockSample = permit.expires_at
+        if (governed) {
+          const bound =
+            arm === 'governing policy expires during final authority read'
+              ? policyDeadline
+              : projectDecisionDeadline
+          expect(Date.parse(bound)).toBeLessThan(Date.parse(permit.expires_at))
+          expect(await executionPermitAvailable(permit.id, bound)).toBe(false)
+          expireAfterClockSample = bound
+        }
+        if (arm === 'revoked during PR read') {
+          at = LATER
+          expect(
+            await revokeDelegationPolicy(seeded.policyId, 'owner-fixture', '本地夹具撤权', at),
+          ).toEqual(ok(undefined))
+        }
+        return Response.json([])
+      }
+      expect(method).toBe('POST')
+      return Response.json(
+        { number: 5, html_url: 'https://github.com/example/fixture/pull/5' },
+        { status: 201 },
+      )
+    }
+    const provider = new GitHubProvider({
+      apiRoot: 'https://github-api.fixture.invalid',
+      token: 'fixture-token',
+      fetchFn,
+    })
+    const gitPush = new GitCliPushGateway(null)
+    const safeInput = <T extends { readonly remoteUrl: string }>(input: T): T => {
+      expect(input.remoteUrl).toBe(mockRemoteUrl)
+      return { ...input, remoteUrl: seeded.localRemote }
+    }
+    const outcome = requireResult(
+      await runActionGatewayOnce({
+        now,
+        push: {
+          push: (input) => gitPush.push(safeInput(input)),
+          inspect: (input) => gitPush.inspect(safeInput(input)),
+        },
+        pullRequests: provider,
+      }),
+    )
+    if (arm === 'current') {
+      expect(methods).toEqual(['GET', 'POST'])
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', prNumber: 5 })
+    } else {
+      expect(methods).toEqual(['GET'])
+      expect(outcome).toMatchObject({
+        status: 'UNCERTAIN',
+        error: expect.stringContaining('不允许发送创建 PR 请求'),
+      })
+      expect(await getActionOutbox(seeded.outboxId)).toMatchObject({ status: 'UNCERTAIN' })
+    }
+    const pushed = await gitPush.inspect({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.localRemote,
+      headBranch: 'ai/ticket-gateway',
+    })
+    expect(pushed).toMatchObject({
+      ok: true,
+      value: { state: 'present', headSha: seeded.head },
+    })
   })
 
   it.each([
@@ -1060,6 +1229,7 @@ describe('managed action gateway', () => {
           expect(resumed).toMatchObject({ status: 'SUCCEEDED', prNumber: 1 })
           expect(create).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ expectedHeadSha: seeded.head }),
+            expect.objectContaining({ checkCurrentAuthority: expect.any(Function) }),
           )
           expect(await getManagedTicket(seeded.taskId)).toMatchObject({
             ok: true,

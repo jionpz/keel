@@ -73,9 +73,23 @@ export interface DeleteBranchInput {
  * `findExistingPullRequest` 为可选只读回查接口。缺失、暂时不可用或证据不全时保持 UNCERTAIN，
  * 只有完整查询确认没有对应 PR 才返回 null；新动作仍由执行网关签发当前许可。
  */
+/** 仅进程内执行方持有；不能由 PullRequestInput 或外部回执提供。 */
+interface PullRequestDispatchControl {
+  readonly checkCurrentAuthority: (
+    target: Pick<
+      PullRequestInput,
+      'repoId' | 'remoteUrl' | 'baseBranch' | 'headBranch' | 'expectedHeadSha'
+    >,
+  ) => Promise<Result<void>>
+}
+
 export interface PullRequestGateway {
   findExistingPullRequest?(input: PullRequestInput): Promise<Result<PullRequestInfo | null>>
-  createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>>
+  /** 只在准备发送新建 PR 请求时检查；复用已存在的 PR 是只读观察。 */
+  createPullRequest(
+    input: PullRequestInput,
+    dispatch: PullRequestDispatchControl,
+  ): Promise<Result<PullRequestInfo>>
 }
 
 export interface PullRequestCloseInput {
