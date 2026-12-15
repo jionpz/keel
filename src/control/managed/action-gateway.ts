@@ -61,6 +61,7 @@ import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './bu
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import { type ActionDispatchMode, isKnownDirectMergeAttempt } from './merge-attempt-mode.js'
 import {
   downgradeMergeClaimOnRedline,
   evaluateTaskGovernanceForHead,
@@ -726,6 +727,7 @@ async function handleMergeBranchBehind(
 async function acquireExecutingPermit(
   claim: ManagedActionOutboxClaim,
   now: string,
+  dispatchMode: ActionDispatchMode,
   stateGw?: PullRequestStateGateway,
 ): Promise<
   | {
@@ -828,7 +830,7 @@ async function acquireExecutingPermit(
       ),
     }
   }
-  const executing = await markActionExecuting(claim, permit, now)
+  const executing = await markActionExecuting(claim, permit, now, dispatchMode)
   if (!executing.ok) {
     const blocked = await blockAction(claim, executing.error.detail, now)
     if (!blocked.ok) return { ok: false, response: blocked }
@@ -929,7 +931,7 @@ async function executeMergeClaim(
   }
 
   const stateGw = stateGatewayFor(deps)
-  const acquired = await acquireExecutingPermit(claim, now, stateGw)
+  const acquired = await acquireExecutingPermit(claim, now, 'legacy_direct', stateGw)
   if (!acquired.ok) return acquired.response
   const { permit, worktreePath } = acquired
 
@@ -1136,7 +1138,7 @@ async function executeClaim(
   if (claim.intent.action === 'merge_pr') {
     return executeMergeClaim(claim, deps, now)
   }
-  const acquired = await acquireExecutingPermit(claim, now)
+  const acquired = await acquireExecutingPermit(claim, now, 'push_and_pr')
   if (!acquired.ok) return acquired.response
   const { permit, worktreePath } = acquired
 
@@ -1368,6 +1370,13 @@ async function reconcileMergeClaim(
     )
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
+  }
+  if (!isKnownDirectMergeAttempt(claim)) {
+    return unknownObservation(
+      claim,
+      makeError('PROTOCOL_ERROR', '无法证明原合并尝试是同步直合；保留只读回查'),
+      recordHint,
+    )
   }
   if (pr.value.state === 'open' && pr.value.headSha === claim.intent.head_sha) {
     const retried = await markReconciledRetry(

@@ -440,20 +440,20 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 594,
     rule_id: 'SR-016',
     rationale:
-      '撤销、暂停与旧 generation 不得自动重派；共用 fence 也用于受信重验，不独属 owner 决策。',
+      '撤销、暂停与旧 generation 不得自动重派；合并回查失败结果只能写入仍匹配的尝试。共用 fence 也用于受信重验，不独属 owner 决策。',
     wake: {
       kind: 'linked',
       detail: '新一代意图，按当前许可验证后。',
     },
     source_refs: [
-      'src/control/managed/action-store.ts:1228-1249',
+      'src/control/managed/action-store.ts:1304-1353',
       'src/control/managed/action-control.ts:57-77',
-      'src/control/managed/action-store.ts:1236',
+      'src/control/managed/action-store.ts:1346',
       'src/control/managed/action-control.ts:66',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:dc1e50e3f3c9eab74f61fbc3d4045bb6f3fbebe01d48c9a86c9c53f4f76c60ee',
+      'branch-v1:d474844b6a5e30dab7b277e3ece02f47c509e42f95595976a1eb4166c8e8630a',
       'branch-v1:ea8d8130fb8707ab92bb310e1a986e8598446a060c047642a34d65a98e11f8a7',
     ],
   },

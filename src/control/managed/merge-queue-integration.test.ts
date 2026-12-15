@@ -1185,7 +1185,7 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
       )
       if (!auth.ok) throw new Error(auth.reason)
       const permit = await issuePermit(claim, auth, stepNow)
-      const exec = await markActionExecuting(claim, permit, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow, 'legacy_direct')
       if (!exec.ok) throw new Error(exec.error.detail)
       return { claim, permit }
     }
@@ -1363,7 +1363,7 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
       )
       if (!auth.ok) throw new Error(auth.reason)
       const permit = await issuePermit(claim, auth, stepNow)
-      const exec = await markActionExecuting(claim, permit, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow, 'legacy_direct')
       if (!exec.ok) throw new Error(exec.error.detail)
       return { claim, permit }
     }

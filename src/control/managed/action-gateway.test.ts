@@ -642,7 +642,7 @@ describe('managed action gateway', () => {
       LATER,
     )
     expect(revoked.ok).toBe(true)
-    const mark = await markActionExecuting(claim, permit, LATER)
+    const mark = await markActionExecuting(claim, permit, LATER, 'push_and_pr')
     expect(mark.ok).toBe(false)
     const outbox = await getActionOutbox(seeded.outboxId)
     expect(outbox?.status).toBe('BLOCKED')
@@ -746,7 +746,7 @@ describe('managed action gateway', () => {
     expect(await listDelegationPolicies(seeded.repoId)).toEqual(initialPolicies)
     expect(await readFence()).toEqual({ ...before, project_epoch: before.project_epoch + 1 })
     expect(await executionPermitAvailable(permit.id, LATER)).toBe(false)
-    expect(await markActionExecuting(claim, permit, LATER)).toMatchObject({
+    expect(await markActionExecuting(claim, permit, LATER, 'push_and_pr')).toMatchObject({
       ok: false,
       error: { kind: 'CONFLICT' },
     })
@@ -1062,7 +1062,7 @@ describe('managed action gateway', () => {
     )
     const paused = await pauseManagedTicket(seeded.taskId, 'owner pause after permit', LATER)
     expect(paused.ok).toBe(true)
-    const mark = await markActionExecuting(claim, permit, LATER)
+    const mark = await markActionExecuting(claim, permit, LATER, 'push_and_pr')
     expect(mark.ok).toBe(false)
     const outbox = await getActionOutbox(seeded.outboxId)
     expect(outbox?.status).toBe('BLOCKED')
@@ -1080,7 +1080,7 @@ describe('managed action gateway', () => {
       authorization as Extract<ActionAuthorization, { ok: true }>,
       NOW,
     )
-    const executing = await markActionExecuting(claim, permit, NOW)
+    const executing = await markActionExecuting(claim, permit, NOW, 'push_and_pr')
     expect(executing.ok).toBe(true)
     const paused = await pauseManagedTicket(seeded.taskId, 'owner pause during execute', LATER)
     expect(paused.ok).toBe(true)
@@ -1131,7 +1131,7 @@ describe('managed action gateway', () => {
       LATER,
     )
     expect(overridden.ok).toBe(true)
-    const mark = await markActionExecuting(claim, permit, LATER)
+    const mark = await markActionExecuting(claim, permit, LATER, 'push_and_pr')
     expect(mark.ok).toBe(false)
     const outbox = await getActionOutbox(seeded.outboxId)
     expect(outbox?.status).toBe('BLOCKED')
@@ -2108,7 +2108,7 @@ describe('managed action gateway', () => {
       authorization as Extract<ActionAuthorization, { ok: true }>,
       NOW,
     )
-    expect((await markActionExecuting(claim, permit, NOW)).ok).toBe(true)
+    expect((await markActionExecuting(claim, permit, NOW, 'push_and_pr')).ok).toBe(true)
     await asRole('keel_control', async (c) => {
       await c.query(
         `UPDATE managed_action_outbox SET status='UNCERTAIN', last_error='lost receipt after remote merge' WHERE id=$1`,
@@ -2154,7 +2154,7 @@ describe('managed action gateway', () => {
     const auth1 = authorizeAction(actionRequestFor(manualSeed), pols1)
     if (!auth1.ok) throw new Error(auth1.reason)
     const p1 = await issuePermit(c1, auth1 as Extract<ActionAuthorization, { ok: true }>, NOW)
-    expect((await markActionExecuting(c1, p1, NOW)).ok).toBe(true)
+    expect((await markActionExecuting(c1, p1, NOW, 'push_and_pr')).ok).toBe(true)
     await pauseManagedTicket(manualSeed.taskId, 'owner explicit pause before reconcile', LATER)
     await asRole('keel_control', (c) =>
       c.query(
@@ -2184,7 +2184,7 @@ describe('managed action gateway', () => {
     const auth2 = authorizeAction(actionRequestFor(revokedSeed), pols2)
     if (!auth2.ok) throw new Error(auth2.reason)
     const p2 = await issuePermit(c2, auth2 as Extract<ActionAuthorization, { ok: true }>, NOW)
-    expect((await markActionExecuting(c2, p2, NOW)).ok).toBe(true)
+    expect((await markActionExecuting(c2, p2, NOW, 'push_and_pr')).ok).toBe(true)
     expect(
       (await revokeDelegationPolicy(revokedSeed.policyId, 'owner-alice', 'revoke for audit', LATER))
         .ok,

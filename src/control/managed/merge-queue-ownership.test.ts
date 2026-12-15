@@ -816,7 +816,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     )
     if (!auth.ok) throw new Error(auth.reason)
     const permit1 = await issuePermit(claimed, auth, '2026-11-11T00:14:10.000Z')
-    await markActionExecuting(claimed, permit1, '2026-11-11T00:14:10.000Z')
+    await markActionExecuting(claimed, permit1, '2026-11-11T00:14:10.000Z', 'legacy_direct')
     const dupBase = repo.initialBaseSha
     const s1 = await resetTaskForMergeBranchSync(
       claimed,
@@ -853,7 +853,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     )
     if (!auth2.ok) throw new Error(auth2.reason)
     const permit2 = await issuePermit(claimed2, auth2, '2026-11-11T00:15:00.000Z')
-    await markActionExecuting(claimed2, permit2, '2026-11-11T00:15:00.000Z')
+    await markActionExecuting(claimed2, permit2, '2026-11-11T00:15:00.000Z', 'legacy_direct')
     const s2 = await resetTaskForMergeBranchSync(
       claimed2,
       permit2,
@@ -914,6 +914,17 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => NOW,
     })
     expect(firstExec.ok && firstExec.value?.status).toBe('UNCERTAIN')
+    if (!firstExec.ok || firstExec.value === null) throw new Error('缺少合并尝试回执')
+    const firstOutbox = await getActionOutbox(firstExec.value.outboxId)
+    expect(firstOutbox?.result).toMatchObject({
+      merge_attempt: {
+        version: 1,
+        mode: 'legacy_direct',
+        intent_id: firstOutbox?.action_intent_id,
+        permit_id: firstOutbox?.permit_id,
+        fence: firstOutbox?.fence,
+      },
+    })
     expect((await getManagedTicketTask(tA.taskId))?.status).toBe('PAUSED')
 
     // 即使超过 300s 租约边界，A 仍处于 UNCERTAIN 时 B 绝不能抢占槽位
@@ -949,6 +960,9 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => '2026-11-11T00:07:20.000Z',
     })
     expect(retryExec.ok && retryExec.value?.status).toBe('SUCCEEDED')
+    const retriedOutbox = await getActionOutbox(firstExec.value.outboxId)
+    expect(retriedOutbox?.attempts).toBe(2)
+    expect(retriedOutbox?.permit_id).not.toBe(firstOutbox?.permit_id)
     expect((await getManagedTicketTask(tA.taskId))?.status).toBe('MERGED')
     expect(
       await getActiveMergeQueueSlot(repo.repoId, 'main', '2026-11-11T00:07:20.000Z'),
