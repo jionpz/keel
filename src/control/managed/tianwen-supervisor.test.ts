@@ -8,7 +8,7 @@ import type { PoolClient } from 'pg'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { registerRepoMain } from '../../cli/register-repo.js'
-import { makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestGateway,
@@ -41,7 +41,6 @@ import type {
 } from '../../contracts/required-checks.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
-import * as db from '../../fact/db.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type {
@@ -64,12 +63,15 @@ import {
   submitTianwenProposalInTx,
 } from './decision-store.js'
 import { queryOwnerAttentionProjection } from './owner-decision-card.js'
+import * as projectDecisionQuery from './project-decision-query.js'
 import * as supervisorActions from './supervisor-actions.js'
+import type { ActiveRescueSnapshot } from './supervisor-handoff.js'
 import {
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
   tickTianwenSupervisor,
 } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
+import * as ticketProtocol from './ticket-protocol.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, ticketEvent } from './ticket-store.js'
 import {
@@ -484,241 +486,185 @@ describe('天问主动自治监督者 (#364)', () => {
       }
     | undefined
 
-  it.each(['提交原样', '隔离原子退出'] as const)(
-    '#589 监督准备同超限错误的提交原样与原子退出（%s）',
-    async (mode) => {
-      // 只共享固定 bare 输入；每臂重新注册真实策略并使用独立 clone、工作树及清空后的测试事实库。
-      pairedPreflightRepo ??= await initGitFixture(
-        await mkdtemp(join(tmpdir(), 'keel-sup-preflight-source-')),
-        NOW,
-      )
-      const seed = pairedPreflightRepo
-      const dir = await mkdtemp(join(tmpdir(), 'keel-sup-preflight-arm-'))
-      const root = join(dir, 'repo')
-      const worktreeRoot = join(dir, 'worktrees')
-      await mkdir(worktreeRoot)
-      await git(dir, 'clone', '--quiet', '--no-hardlinks', '--branch', 'main', seed.remoteUrl, root)
-      expect(await git(root, 'remote', 'get-url', 'origin')).toBe(seed.remoteUrl)
-      await git(root, 'config', 'user.name', 'Keel Test')
-      await git(root, 'config', 'user.email', 'keel@example.test')
-      const { repoId, policy } = await setupHighAutonomyRepo({ ...seed, root, worktreeRoot })
-      const input = {
-        baseDir: dir,
-        repoId,
-        root,
-        worktreeRoot,
-      }
-      const { taskId } = await createSingleNodeTask(input)
-      const { taskId: healthyId } = await createSingleNodeTask({ ...input, title: '独立健康对照' })
-      const { taskId: manuallyHeldId } = await createSingleNodeTask({
-        ...input,
-        title: '本人停放负例',
-      })
-      const now = pairedPreflightClock
-      const held = await pauseManagedTicket(manuallyHeldId, '夹具的明确本人停放', now)
-      if (!held.ok) throw new Error(held.error.detail)
-      const heldBefore = await getManagedTicket(manuallyHeldId)
-      if (!heldBefore.ok) throw new Error(heldBefore.error.detail)
-      const before = await getManagedTicket(taskId)
-      if (!before.ok) throw new Error(before.error.detail)
-      const identity = {
-        input_head: await git(root, 'rev-parse', 'HEAD'),
-        package_digest: before.value.package_digest,
-        policy_terms_digest: sha256Text(JSON.stringify(policy.rules)),
-        remote_binding_digest: sha256Text(seed.remoteUrl),
-        policy_version: policy.version,
-      }
-      preflightIdentity ??= identity
-      expect(identity).toEqual(preflightIdentity)
+  it.each([
+    { mode: '上下文超限', kind: 'CONTEXT_BUDGET_EXCEEDED', previous: false },
+    { mode: '已有救援结果时上下文超限', kind: 'CONTEXT_BUDGET_EXCEEDED', previous: true },
+    { mode: '包解析失败', kind: 'SCHEMA_VIOLATION', previous: false },
+    { mode: '项目记忆错误', kind: 'WORKSPACE_ERROR', previous: false },
+  ] as const)('#594 监督准备失败不留下新诊断认领（$mode）', async ({ mode, kind, previous }) => {
+    // 只共享固定 bare 输入；每臂重新注册真实策略并使用独立 clone、工作树及清空后的测试事实库。
+    pairedPreflightRepo ??= await initGitFixture(
+      await mkdtemp(join(tmpdir(), 'keel-sup-preflight-source-')),
+      NOW,
+    )
+    const seed = pairedPreflightRepo
+    const dir = await mkdtemp(join(tmpdir(), 'keel-sup-preflight-arm-'))
+    const root = join(dir, 'repo')
+    const worktreeRoot = join(dir, 'worktrees')
+    await mkdir(worktreeRoot)
+    await git(dir, 'clone', '--quiet', '--no-hardlinks', '--branch', 'main', seed.remoteUrl, root)
+    expect(await git(root, 'remote', 'get-url', 'origin')).toBe(seed.remoteUrl)
+    await git(root, 'config', 'user.name', 'Keel Test')
+    await git(root, 'config', 'user.email', 'keel@example.test')
+    const { repoId, policy } = await setupHighAutonomyRepo({ ...seed, root, worktreeRoot })
+    const input = {
+      baseDir: dir,
+      repoId,
+      root,
+      worktreeRoot,
+    }
+    const { taskId } = await createSingleNodeTask(input)
+    const { taskId: healthyId } = await createSingleNodeTask({ ...input, title: '独立健康对照' })
+    const { taskId: manuallyHeldId } = await createSingleNodeTask({
+      ...input,
+      title: '本人停放负例',
+    })
+    const now = pairedPreflightClock
+    const held = await pauseManagedTicket(manuallyHeldId, '夹具的明确本人停放', now)
+    if (!held.ok) throw new Error(held.error.detail)
+    const heldBefore = await getManagedTicket(manuallyHeldId)
+    if (!heldBefore.ok) throw new Error(heldBefore.error.detail)
+    const before = await getManagedTicket(taskId)
+    if (!before.ok) throw new Error(before.error.detail)
+    const identity = {
+      input_head: await git(root, 'rev-parse', 'HEAD'),
+      package_digest: before.value.package_digest,
+      policy_terms_digest: sha256Text(JSON.stringify(policy.rules)),
+      remote_binding_digest: sha256Text(seed.remoteUrl),
+      policy_version: policy.version,
+    }
+    preflightIdentity ??= identity
+    expect(identity).toEqual(preflightIdentity)
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET status='PAUSED', last_error='PROTOCOL_ERROR: test input' WHERE id=$1",
+        [taskId],
+      ),
+    )
+    if (previous) {
+      const prior = {
+        request_id: 'synthetic-previous-rescue',
+        fault_fingerprint: 'previous-different-cause',
+        progress_fingerprint: 'snapshot-before-previous-action',
+        stage: 'execute',
+        output_commit: identity.input_head,
+        stage_run_count: 0,
+        check_attempts: 0,
+        action: 'rework',
+        started_at: now,
+      } satisfies ActiveRescueSnapshot
       await asOwner((c) =>
         c.query(
-          "UPDATE managed_ticket_task SET status='PAUSED', last_error='PROTOCOL_ERROR: test input' WHERE id=$1",
-          [taskId],
+          `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object(
+             'supervision', jsonb_build_object('active_rescue',$2::jsonb))
+           WHERE id=$1`,
+          [taskId, JSON.stringify(prior)],
         ),
       )
-      const snapshot = () =>
-        asOwner(async (c) => {
-          const read = await c.query<{
-            status: string
-            last_error: string | null
-            control_generation: number
-            pending_decision_id: string | null
-            pending_decision_revision: number | null
-            lease_until: Date | null
-            lease_token: string | null
-            request_state: string | null
-            durable_requests: number
-            started_events: number
-          }>(
-            `SELECT t.status,t.last_error,t.control_generation,t.pending_decision_id,
+    }
+    const snapshot = () =>
+      asOwner(async (c) => {
+        const read = await c.query<{
+          status: string
+          last_error: string | null
+          control_generation: number
+          pending_decision_id: string | null
+          pending_decision_revision: number | null
+          lease_until: Date | null
+          lease_token: string | null
+          request_state: string | null
+          durable_requests: number
+          started_events: number
+          prior_outcomes: number
+          prior_active: boolean
+        }>(
+          `SELECT t.status,t.last_error,t.control_generation,t.pending_decision_id,
                   t.pending_decision_revision,t.lease_until,t.lease_token,d.status AS request_state,
                   (SELECT count(*)::int FROM managed_decision_request d2 WHERE d2.managed_ticket_task_id=t.id) AS durable_requests,
-                  (SELECT count(*)::int FROM managed_ticket_event e WHERE task_id=t.id AND type='ManagedSupervisorStarted') AS started_events
+                  (SELECT count(*)::int FROM managed_ticket_event e WHERE task_id=t.id AND type='ManagedSupervisorStarted') AS started_events,
+                  (SELECT count(*)::int FROM managed_ticket_event e WHERE task_id=t.id AND type='ManagedSupervisorOutcomeTracked') AS prior_outcomes,
+                  (t.handoff->'supervision'->'active_rescue' IS NOT NULL) AS prior_active
            FROM managed_ticket_task t LEFT JOIN managed_decision_request d
            ON (d.id,d.revision)=(t.pending_decision_id,t.pending_decision_revision) WHERE t.id=$1`,
-            [taskId],
-          )
-          const row = read.rows[0]
-          if (row === undefined) throw new Error('缺少监督准备夹具 task')
-          return row
-        })
-      const baseline = await snapshot()
-      expect(baseline).toMatchObject({
-        status: 'PAUSED',
-        pending_decision_id: null,
-        pending_decision_revision: null,
-        lease_token: null,
-        durable_requests: 0,
-        started_events: 0,
+          [taskId],
+        )
+        const row = read.rows[0]
+        if (row === undefined) throw new Error('缺少监督准备夹具 task')
+        return row
       })
+    const baseline = await snapshot()
+    expect(baseline).toMatchObject({
+      status: 'PAUSED',
+      pending_decision_id: null,
+      pending_decision_revision: null,
+      lease_token: null,
+      durable_requests: 0,
+      started_events: 0,
+      prior_outcomes: 0,
+      prior_active: previous,
+    })
 
-      const ordinary = supervisorActions.buildSanitizedDiagnosisContext
-      const oversized = vi
-        .spyOn(supervisorActions, 'buildSanitizedDiagnosisContext')
-        .mockImplementation((input) => {
-          const real = ordinary(input)
-          return input.task.id === taskId ? { ...real, total_tokens: 60_001 } : real
-        })
-      const decide = vi.fn<ManagedTicketDecisionRunner>(async () => {
-        throw new Error('准备失败不得调用诊断模型')
-      })
-      const originalTransaction = db.asRole
-      const abortFixture = new Error('隔离对照：准备超预算原子退出')
-      let aborted = 0
-      let stagedRequestObserved = false
-      const abortExactPreflight = async <T>(
-        role: db.KeelRole,
-        work: (client: PoolClient) => Promise<T>,
-      ): Promise<T> => {
-        let boundary: { value: T } | undefined
-        try {
-          return await originalTransaction(role, async (client) => {
-            const result = await work(client)
-            if (
-              role !== 'keel_control' ||
-              typeof result !== 'object' ||
-              result === null ||
-              !('kind' in result) ||
-              result.kind !== 'error' ||
-              !('error' in result) ||
-              typeof result.error !== 'object' ||
-              result.error === null ||
-              !('kind' in result.error) ||
-              result.error.kind !== 'CONTEXT_BUDGET_EXCEEDED' ||
-              !('detail' in result.error) ||
-              result.error.detail !== '天问监督上下文超预算'
-            )
-              return result
+    const ordinaryContext = supervisorActions.buildSanitizedDiagnosisContext
+    const ordinaryPackage = ticketProtocol.validateTicketPackage
+    const fault =
+      kind === 'CONTEXT_BUDGET_EXCEEDED'
+        ? vi
+            .spyOn(supervisorActions, 'buildSanitizedDiagnosisContext')
+            .mockImplementation((input) => {
+              expect(input.task.id).toBe(taskId)
+              return { ...ordinaryContext(input), total_tokens: 60_001 }
+            })
+        : mode === '包解析失败'
+          ? vi
+              .spyOn(ticketProtocol, 'validateTicketPackage')
+              .mockImplementation(() => ordinaryPackage(null))
+          : vi
+              .spyOn(projectDecisionQuery, 'retrieveActiveProjectDecisionsInTx')
+              .mockResolvedValue(err(makeError('WORKSPACE_ERROR', '夹具：项目记忆读取暂不可用')))
+    const decide = vi.fn<ManagedTicketDecisionRunner>(async () => {
+      throw new Error('准备失败不得调用诊断模型')
+    })
+    try {
+      const failed = await tickTianwenSupervisor({ decide, now: () => now }, { taskId })
+      expect(failed).toMatchObject({ ok: false, error: { kind } })
+      expect(fault).toHaveBeenCalledOnce()
+      expect(
+        await tickTianwenSupervisor({ decide, now: () => now }, { taskId: manuallyHeldId }),
+      ).toEqual({ ok: true, value: null })
+      expect(fault).toHaveBeenCalledOnce()
+      expect(decide).not.toHaveBeenCalled()
+    } finally {
+      fault.mockRestore()
+    }
 
-            // B 不预写或删除任何状态：确认同一真实事务确实创建了自己的内部请求，再让数据库回滚。
-            const staged = await client.query<{
-              kind: string
-              generation: number
-              leased: boolean
-            }>(
-              `SELECT d.status AS kind,t.control_generation::int AS generation,(t.lease_token IS NOT NULL) AS leased
-               FROM managed_ticket_task t JOIN managed_decision_request d
-                 ON (d.id,d.revision)=(t.pending_decision_id,t.pending_decision_revision)
-               WHERE t.id=$1 AND t.status='WAITING_HUMAN' AND d.managed_ticket_task_id=t.id`,
-              [taskId],
-            )
-            expect(staged.rows).toEqual([
-              {
-                kind: 'PROCESSING',
-                generation: Number(baseline.control_generation) + 1,
-                leased: true,
-              },
-            ])
-            stagedRequestObserved = true
-            boundary = { value: result }
-            aborted += 1
-            throw abortFixture
-          })
-        } catch (error) {
-          if (error !== abortFixture || boundary === undefined) throw error
-          return boundary.value
-        }
-      }
-      const alternative =
-        mode === '隔离原子退出'
-          ? vi.spyOn(db, 'asRole').mockImplementation(abortExactPreflight)
-          : undefined
-      try {
-        const failed = await tickTianwenSupervisor({ decide, now: () => now }, { taskId })
-        expect(failed).toMatchObject({ ok: false, error: { kind: 'CONTEXT_BUDGET_EXCEEDED' } })
-        expect(
-          await tickTianwenSupervisor({ decide, now: () => now }, { taskId: manuallyHeldId }),
-        ).toEqual({
-          ok: true,
-          value: null,
-        })
-        expect(oversized).toHaveBeenCalledOnce()
-        expect(decide).not.toHaveBeenCalled()
-      } finally {
-        alternative?.mockRestore()
-        oversized.mockRestore()
-      }
-
-      const after = await snapshot()
-      if (mode === '隔离原子退出') {
-        expect(aborted).toBe(1)
-        expect(stagedRequestObserved).toBe(true)
-        expect(after).toEqual(baseline)
-      } else {
-        expect(after).toMatchObject({
-          status: 'WAITING_HUMAN',
-          request_state: 'PROCESSING',
-          lease_token: expect.any(String),
-          durable_requests: 1,
-          started_events: 0,
-        })
-        expect(Number(after.control_generation)).toBe(Number(baseline.control_generation) + 1)
-        if (!after.lease_until) throw new Error('必须观测到新写入的内部租约')
-        const expiredAt = new Date(after.lease_until.valueOf() + 300_000).toISOString()
-        expect(await tickTianwenSupervisor({ now: () => expiredAt }, { taskId })).toMatchObject({
-          ok: true,
-          value: {
-            kind: 'deterministic_recovery',
-            action: 'recover_expired_supervisor_decision',
-            status: 'PAUSED',
-          },
-        })
-        const reclaimed = await snapshot()
-        expect(reclaimed.pending_decision_id).toBeNull()
-        expect(reclaimed.lease_token).toBeNull()
-        expect(reclaimed.last_error).toContain('SUPERVISOR_LEASE_EXPIRED')
-      }
-      expect(await getManagedTicket(manuallyHeldId)).toEqual(heldBefore)
-      expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
-      const healthy = await claimManagedTicketTask(now, healthyId)
-      expect(healthy).toMatchObject({ task: { id: healthyId, status: 'RUNNING' } })
-      expect(await git(seed.remote, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(
-        `refs/heads/main ${identity.input_head}`,
-      )
-      console.info(
-        JSON.stringify({
-          fixture: 'supervisor-prep-atomic-exit-v1',
-          pair_id: 'BASE-SUPERVISOR-CLAIM/oversize-60001',
-          arm: mode === '提交原样' ? 'A' : 'B',
-          bounded_clock: now,
-          ...identity,
-          mode,
-          input_tokens: 60_001,
-          context_budget_exceeded: true,
-          actual_pg_rollback: aborted === 1,
-          tentative_process_request_seen: stagedRequestObserved,
-          stored_request_count: after.durable_requests,
-          lease_after_return: after.lease_token !== null,
-          control_generation_delta:
-            Number(after.control_generation) - Number(baseline.control_generation),
-          model_called: false,
-          real_owner_card_projected: false,
-          sibling_claimed: true,
-          manual_hold_preserved: true,
-        }),
-      )
-    },
-  )
+    const after = await snapshot()
+    expect(after).toEqual({ ...baseline, prior_outcomes: previous ? 1 : 0, prior_active: false })
+    expect(await getManagedTicket(manuallyHeldId)).toEqual(heldBefore)
+    expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+    const healthy = await claimManagedTicketTask(now, healthyId)
+    expect(healthy).toMatchObject({ task: { id: healthyId, status: 'RUNNING' } })
+    expect(await git(seed.remote, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(
+      `refs/heads/main ${identity.input_head}`,
+    )
+    console.info(
+      JSON.stringify({
+        fixture: 'supervisor-prep-no-orphan-v1',
+        mode,
+        failure: kind,
+        ...identity,
+        stored_request_count: after.durable_requests,
+        lease_after_return: after.lease_token !== null,
+        control_generation_delta:
+          Number(after.control_generation) - Number(baseline.control_generation),
+        prior_outcome_count: after.prior_outcomes,
+        model_called: false,
+        real_owner_card_projected: false,
+        sibling_claimed: true,
+        manual_hold_preserved: true,
+      }),
+    )
+  })
 
   it.each([
     {

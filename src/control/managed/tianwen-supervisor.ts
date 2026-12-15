@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
@@ -50,7 +50,11 @@ import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
 } from './decision-store.js'
-import { type NonBusinessExitMetadata, readNonBusinessExitState } from './escalation-policy.js'
+import {
+  hasFutureNonBusinessRetry,
+  type NonBusinessExitMetadata,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
@@ -217,7 +221,7 @@ export async function tickTianwenSupervisor(
         decide: deps.decide,
         ...(deps.allowedProfiles === undefined ? {} : { allowedProfiles: deps.allowedProfiles }),
       },
-      nowFn(),
+      nowFn,
       {
         ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
       },
@@ -307,6 +311,9 @@ export async function tickTianwenSupervisor(
         return { kind: 'skip' as const }
       }
       if (task.status === 'PAUSED' && (await hasManualPauseEventInTx(c, task.id))) {
+        return { kind: 'skip' as const }
+      }
+      if (task.status === 'PAUSED' && hasFutureNonBusinessRetry(task.handoff, nowFn())) {
         return { kind: 'skip' as const }
       }
       if (
@@ -737,6 +744,14 @@ export async function tickTianwenSupervisor(
         }
       }
 
+      // 已结算的旧救援事实应保留；尚未开始的本轮诊断不可遗留请求、代次和租约。
+      await c.query('SAVEPOINT keel_supervisor_prepare_diagnosis')
+      const rejectPreparation = async (error: KeelError) => {
+        await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_prepare_diagnosis')
+        await c.query('RELEASE SAVEPOINT keel_supervisor_prepare_diagnosis')
+        return { kind: 'error' as const, error }
+      }
+
       let currentStatus = task.status
       if (currentStatus === 'RUNNING') {
         assertManagedTicketStatusTransition(currentStatus, 'PAUSED', 'PauseTicket')
@@ -795,7 +810,7 @@ export async function tickTianwenSupervisor(
         prepTime,
         c,
       )
-      if (!opened.ok) return { kind: 'error' as const, error: opened.error }
+      if (!opened.ok) return rejectPreparation(opened.error)
 
       if (currentStatus !== 'WAITING_HUMAN') {
         assertManagedTicketStatusTransition(
@@ -824,7 +839,7 @@ export async function tickTianwenSupervisor(
         ])
       ).rows[0]
       const pkgParsed = validateTicketPackage(pkgRow?.body)
-      if (!pkgParsed.ok) return { kind: 'error' as const, error: pkgParsed.error }
+      if (!pkgParsed.ok) return rejectPreparation(pkgParsed.error)
 
       const stages = await listManagedTicketStagesInTx(c, task.id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
@@ -844,7 +859,7 @@ export async function tickTianwenSupervisor(
         budget_entries: 8,
         budget_tokens: 4000,
       })
-      if (!memory.ok) return { kind: 'error' as const, error: memory.error }
+      if (!memory.ok) return rejectPreparation(memory.error)
 
       const taskForContext: ManagedTicketTask = {
         ...task,
@@ -872,11 +887,9 @@ export async function tickTianwenSupervisor(
         request: opened.value,
       })
       if (context.total_tokens > 60000) {
-        return {
-          kind: 'error' as const,
-          error: makeError('CONTEXT_BUDGET_EXCEEDED', '天问监督上下文超预算'),
-        }
+        return rejectPreparation(makeError('CONTEXT_BUDGET_EXCEEDED', '天问监督上下文超预算'))
       }
+      await c.query('RELEASE SAVEPOINT keel_supervisor_prepare_diagnosis')
 
       await ticketEvent(c, task.id, 'ManagedSupervisorStarted', {
         anomaly: candidate.anomaly,

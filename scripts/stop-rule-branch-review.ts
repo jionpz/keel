@@ -103,7 +103,7 @@ const headDriftFixture = {
 
 const supervisorPreflightFixture = {
   file: 'src/control/managed/tianwen-supervisor.test.ts',
-  selector: '监督准备同超限错误的提交原样与原子退出',
+  selector: '监督准备失败不留下新诊断认领',
   coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
@@ -2022,18 +2022,18 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'result',
     owner_ticket: 594,
     rule_id: 'BASE-ROOT-COOLDOWN',
-    rationale: '诊断失败只返回 kind=cooldown，未写 deadline 或 backoff；PAUSED 回执不等于定时器。',
+    rationale: 'kind=cooldown 返回值是结果；真正的退避来自当前暂停的持久事件及下次重试时刻。',
     wake: {
       kind: 'not_applicable',
-      detail: '同一老根可能重新进入监督并占用本轮，是否抑制兄弟须运行；保留独立待验证策略。',
+      detail: '消费端按持久截止重新排队；不能以 cooldown 状态回执代替此处的因果证据。',
     },
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:3089-3110',
-      'src/control/managed/workflow-root-verification.ts:2942-2965',
+      'src/control/managed/workflow-root-verification.ts:3166-3204',
+      'src/control/managed/workflow-root-verification.ts:2995-3022',
       'src/control/managed/tianwen-supervisor.ts:213-233',
       'src/control/service/components.ts:76-98',
       'src/control/service/components.ts:254-298',
-      'src/control/managed/workflow-root-verification.ts:3107',
+      'src/control/managed/workflow-root-verification.ts:3196',
     ],
     confidence: 'static_traced',
     branch_ids: ['branch-v1:a7a7455238f46cdbe9d4e36e545c8773534ac81d30f76f2fe3fe65eca2bb6559'],
@@ -2050,17 +2050,17 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
         '全 ARCHIVED 入选条件下没有 WAITING_HUMAN 子结点，实际工作流 claim 可在无回答时再进根 gate；保留真实授权。',
     },
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:2942-2965',
-      'src/control/managed/workflow-root-verification.ts:3165-3196',
+      'src/control/managed/workflow-root-verification.ts:2995-3022',
+      'src/control/managed/workflow-root-verification.ts:3257-3289',
       'src/control/managed/workflow-store.ts:395-407',
       'src/control/managed/workflow-runtime.ts:1532-1596',
-      'src/control/managed/workflow-root-verification.ts:3171',
-      'src/control/managed/workflow-root-verification.ts:3173',
+      'src/control/managed/workflow-root-verification.ts:3264',
+      'src/control/managed/workflow-root-verification.ts:3266',
     ],
     confidence: 'static_traced',
     branch_ids: [
       'branch-v1:13c8ab15748def3ae1ec15371046cff51ed7b5a7d08f9684433bbacb30a88c65',
-      'branch-v1:5b8afa795fbd0b96b7dd8540213768327e281573082fc652c1cb110ccbabdcef',
+      'branch-v1:03fb6f14f8c0e15170a9617d86db19b928e9de386d787e338b4651ebe0c9ee42',
     ],
   },
   {
@@ -2075,17 +2075,17 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
         '常规 retry 不重开终态；现有 fixture 只证明明确无路，仍需可恢复或新事实不同方案的对照。',
     },
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:3118-3163',
-      'src/control/managed/workflow-root-verification.ts:3199-3237',
+      'src/control/managed/workflow-root-verification.ts:3209-3255',
+      'src/control/managed/workflow-root-verification.ts:3290-3330',
       'src/control/managed/workflow-runtime.ts:1814-1816',
       'src/control/managed/workflow-runtime.test.ts:7115-7187',
-      'src/control/managed/workflow-root-verification.ts:3205',
-      'src/control/managed/workflow-root-verification.ts:3207',
+      'src/control/managed/workflow-root-verification.ts:3298',
+      'src/control/managed/workflow-root-verification.ts:3300',
     ],
     confidence: 'static_traced',
     branch_ids: [
       'branch-v1:814d54f15c6006aec46dd3572448bf470c9cfd0f43224f12163cb0eefd3f092d',
-      'branch-v1:a006e73ae6ac2e40a623004d71570a9c1155caa2903024b0e29da31f0836a3ed',
+      'branch-v1:760e79403bc8eb71ff5ecaaf01ce67b150bd2264a1d5466c2995a52005c2c503',
     ],
   },
   {
@@ -2393,7 +2393,7 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 594,
     rule_id: 'BASE-SUPERVISOR-CLAIM',
     rationale:
-      '内部认领持久化 WAITING_HUMAN、PROCESSING 与新租约，不是新的外部询问规则。准备错误值仍提交的因果保持单独追踪。',
+      '内部认领持久化 WAITING_HUMAN、PROCESSING 与新租约，不是新的外部询问规则。新诊断的准备失败在同一事务内回滚临时认领。',
     wake: {
       kind: 'not_applicable',
       detail: '该写入统一供正常诊断或过期回收；不把过期回收视为任务已修复。',
@@ -3259,7 +3259,7 @@ interface ManualStopRuleGap {
 /** 独立于代码扫描签名。已归为 result 的字面锚点，不能把对应未观测的行为证据带成通过。 */
 const rootStopEvidenceFixture = {
   file: 'src/control/managed/workflow-runtime.test.ts',
-  selector: '根诊断伪冷却重复阻塞独立根',
+  selector: '根诊断冷却到期不饿死独立根',
   coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
@@ -3305,23 +3305,23 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     owner_ticket: 594,
     rule_id: 'BASE-ROOT-COOLDOWN',
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:2942-2965',
-      'src/control/managed/workflow-root-verification.ts:3089-3110',
+      'src/control/managed/workflow-root-verification.ts:2995-3022',
+      'src/control/managed/workflow-root-verification.ts:3166-3204',
       'src/control/managed/tianwen-supervisor.ts:213-239',
       'src/control/service/components.ts:76-98',
     ],
     rationale:
-      'cooldown 回执不持久化截止或退避；未改变候选仍可被早退路径重选，未验证兄弟能得到推进。',
+      '冻结基线存在无持久退避的早退；当前夹具隔离验证当前暂停的持久退避、重启后读取及独立根先推进，不代表剩余调度规则都已消融。',
     fixture: rootStopEvidenceFixture,
     next_fixture:
-      '同一逻辑时钟，诊断暂态失败两次并加入健康兄弟；观测持久 wake、额外调用、兄弟是否被及时选择。',
+      '保留冻结基线对照；待绑定同一受控运行矩阵及独立复跑，复核不同根型的持久 wake、诊断次数、预算拒绝和同队列兄弟的进展。',
   },
   {
     id: 'root-escalation-without-owner-request',
     owner_ticket: 593,
     rule_id: 'BASE-ROOT-ESCALATION',
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:3165-3196',
+      'src/control/managed/workflow-root-verification.ts:3257-3289',
       'src/control/managed/workflow-store.ts:395-407',
       'src/control/managed/workflow-runtime.ts:1532-1596',
     ],
@@ -3342,10 +3342,10 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       'src/control/managed/supervisor-deterministic.ts:948-1016',
     ],
     rationale:
-      '准备错误值可在未调用诊断模型前留存内部 PROCESSING/租约，直至过期回收；不等于真正向所有者询问。',
+      '冻结基线在准备失败时留存内部 PROCESSING/租约。当前夹具测试新准备原子退出，不等于验证了全部异常类别和公平性。',
     fixture: supervisorPreflightFixture,
     next_fixture:
-      '同一超预算错误已有测试局部事务回滚对照；下游验证真正原子准备或可证立即恢复，并独立保留包/记忆错误及授权拦截。',
+      '对照冻结基线与原子准备；独立复跑包/记忆错误、正常提交与过期权属，不能以未产出卡片替代权限和公平性验证。',
   },
   {
     id: 'archive-moved-head-reverify',

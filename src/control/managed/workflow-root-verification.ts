@@ -2907,6 +2907,59 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
   return null
 }
 
+const ROOT_DIAGNOSIS_DEFERRED_EVENT = 'ManagedWorkflowRootDiagnosisDeferred'
+
+interface StalledRootPause {
+  readonly pause_epoch: string
+  readonly pause_seq: string | null
+  readonly cooling: boolean
+}
+
+// 根验证再次暂停会在同一事务写入事件；时钟相同也不是同一次暂停。
+function latestRootPauseSql(): string {
+  return `SELECT seq FROM managed_workflow_event
+    WHERE workflow_id = w.id AND type = 'ManagedWorkflowStatusChanged' AND payload->>'to' = 'PAUSED'
+    ORDER BY seq DESC LIMIT 1`
+}
+
+// 旧图或上一次暂停的回执不改变这一次的候选顺序。
+function rootDiagnosisRetryAtSql(): string {
+  return `SELECT (e.payload->>'next_retry_at')::timestamptz AS retry_at
+    FROM managed_workflow_event e
+    WHERE e.workflow_id = w.id
+      AND e.type = '${ROOT_DIAGNOSIS_DEFERRED_EVENT}'
+      AND e.payload->>'graphVersion' = w.current_graph_version::text
+      AND e.payload->>'pause_epoch' = EXTRACT(EPOCH FROM w.updated_at)::text
+      AND e.seq > COALESCE(current_pause.seq, 0)
+    ORDER BY e.seq DESC LIMIT 1`
+}
+
+async function readStalledRootPauseInTx(c: PoolClient, workflowId: string, now: string) {
+  const row = await c.query<StalledRootPause>(
+    `SELECT EXTRACT(EPOCH FROM w.updated_at)::text AS pause_epoch,
+            current_pause.seq::text AS pause_seq,
+            (diagnosis.retry_at > $2::timestamptz) IS TRUE AS cooling
+     FROM managed_workflow w
+     LEFT JOIN LATERAL (${latestRootPauseSql()}) current_pause ON true
+     LEFT JOIN LATERAL (${rootDiagnosisRetryAtSql()}) diagnosis ON true
+     WHERE w.id=$1`,
+    [workflowId, now],
+  )
+  return row.rows[0]
+}
+
+function isSameStalledRootPause(current: StalledRootPause | undefined, before: StalledRootPause) {
+  return current?.pause_epoch === before.pause_epoch && current.pause_seq === before.pause_seq
+}
+
+async function lockStalledRootForDiagnosis(c: PoolClient, workflowId: string) {
+  const row = await c.query<ManagedWorkflow>(
+    'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
+    [workflowId],
+  )
+  return row.rows[0]
+}
+
 export interface StalledRootSupervisorResult {
   readonly kind: 'rescued' | 'escalated' | 'cooldown'
   readonly workflowId: string
@@ -2923,11 +2976,12 @@ export async function reconcileStalledRootVerificationWithTianwen(
     readonly decide?: ManagedTicketDecisionRunner
     readonly allowedProfiles?: readonly string[]
   },
-  now: string,
+  nowFn: () => string,
   options: { readonly repoId?: string } = {},
 ): Promise<StalledRootSupervisorResult | null> {
   if (deps.decide === undefined) return null
   const decideFn = deps.decide
+  const now = nowFn()
 
   const candidate = await asRole('keel_control', async (c) => {
     const rows = (
@@ -2942,6 +2996,8 @@ export async function reconcileStalledRootVerificationWithTianwen(
         `SELECT w.id, w.repo_id, w.current_graph_version, w.last_error, w.request, r.local_path
          FROM managed_workflow w
          JOIN repo r ON r.id = w.repo_id
+         LEFT JOIN LATERAL (${latestRootPauseSql()}) current_pause ON true
+         LEFT JOIN LATERAL (${rootDiagnosisRetryAtSql()}) diagnosis ON true
          WHERE w.status='PAUSED'
            AND w.lease_token IS NULL
            AND w.current_graph_version > 0
@@ -2961,27 +3017,33 @@ export async function reconcileStalledRootVerificationWithTianwen(
              WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
                AND n.status <> 'ARCHIVED'
            )
-         ORDER BY w.updated_at ASC
+           AND (diagnosis.retry_at IS NULL OR diagnosis.retry_at <= $5::timestamptz)
+         ORDER BY GREATEST(w.updated_at, COALESCE(diagnosis.retry_at, w.updated_at)) ASC, w.id ASC
          LIMIT 8`,
         [
           options.repoId ?? null,
           ROOT_VERIFY_NO_PROGRESS_PREFIX,
           'INTEGRATION_CONFLICT_NO_PROGRESS:',
           ROOT_VERIFY_INFRA_EXHAUSTED_PREFIX,
+          now,
         ],
       )
     ).rows
 
     for (const row of rows) {
       if (row.last_error === null || isManualPauseError(row.last_error)) continue
-      const locked = (
-        await c.query<ManagedWorkflow>(
-          'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
-          [row.id],
-        )
-      ).rows[0]
-      if (locked === undefined || locked.status !== 'PAUSED' || locked.lease_token !== null)
+      const locked = await lockStalledRootForDiagnosis(c, row.id)
+      if (
+        locked === undefined ||
+        locked.status !== 'PAUSED' ||
+        locked.lease_token !== null ||
+        locked.current_graph_version !== row.current_graph_version ||
+        locked.last_error !== row.last_error
+      ) {
         continue
+      }
+      const pause = await readStalledRootPauseInTx(c, locked.id, now)
+      if (pause === undefined || pause.cooling) continue
 
       const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
       const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: locked.id, now })
@@ -3042,6 +3104,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
       return {
         kind: 'ready_for_decide' as const,
         workflow: locked,
+        pause,
         localPath: row.local_path ?? '',
         recentEvents,
       }
@@ -3101,6 +3164,34 @@ export async function reconcileStalledRootVerificationWithTianwen(
   })
 
   if (!runResult.outcome.ok || runResult.decision === null) {
+    // 失败后开始计时，而不是让耗时的诊断吃掉整个冷却。用现有退避基数，不创建新配置。
+    const failedAt = nowFn()
+    const nextRetryAt = new Date(
+      Date.parse(failedAt) + DEFAULT_TIANWEN_FAILOVER_POLICY.baseBackoffMs,
+    ).toISOString()
+    const errorKind = runResult.outcome.ok ? 'SCHEMA_VIOLATION' : runResult.outcome.error.kind
+    const deferred = await asRole('keel_control', async (c) => {
+      const locked = await lockStalledRootForDiagnosis(c, wf.id)
+      if (
+        locked === undefined ||
+        locked.status !== 'PAUSED' ||
+        locked.lease_token !== null ||
+        locked.current_graph_version !== wf.current_graph_version ||
+        locked.last_error !== wf.last_error
+      ) {
+        return false
+      }
+      const pause = await readStalledRootPauseInTx(c, locked.id, failedAt)
+      if (!isSameStalledRootPause(pause, candidate.pause) || pause?.cooling === true) return false
+      await workflowEvent(c, locked.id, ROOT_DIAGNOSIS_DEFERRED_EVENT, {
+        graphVersion: locked.current_graph_version,
+        pause_epoch: candidate.pause.pause_epoch,
+        error_kind: errorKind,
+        next_retry_at: nextRetryAt,
+      })
+      return true
+    })
+    if (!deferred) return null
     return {
       kind: 'cooldown',
       workflowId: wf.id,
@@ -3126,11 +3217,12 @@ export async function reconcileStalledRootVerificationWithTianwen(
       locked.status !== 'PAUSED' ||
       locked.lease_token !== null ||
       locked.current_graph_version !== wf.current_graph_version ||
-      locked.last_error !== wf.last_error ||
-      new Date(locked.updated_at).toISOString() !== new Date(wf.updated_at).toISOString()
+      locked.last_error !== wf.last_error
     ) {
       return null
     }
+    const pause = await readStalledRootPauseInTx(c, locked.id, nowFn())
+    if (!isSameStalledRootPause(pause, candidate.pause)) return null
     const repoCheck = (
       await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
         locked.repo_id,
@@ -3140,17 +3232,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
       return null
     }
     const policies2 = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
-    const usage2 = await readRootWorkflowBudgetUsageInTx(c, { workflowId: locked.id, now })
-    const caps2 = deriveRepoOwnerBudgetCaps(policies2, now, {
-      hardDeadlineAt: usage2.ownerHardDeadlineAt,
-    })
-    if (
-      caps2.budgetedPolicyRevokedWithoutActive === true ||
-      caps2.policyRevokedWithoutActive === true ||
-      evaluateOwnerBudgetGate(caps2, usage2, now).exhausted
-    ) {
-      return null
-    }
+    const usage2 = await readRootWorkflowBudgetUsageInTx(c, { workflowId: locked.id, now: nowFn() })
     const switchCount2 = (
       await c.query<{ cnt: number }>(
         `SELECT count(*)::int AS cnt FROM managed_workflow_event
@@ -3158,7 +3240,17 @@ export async function reconcileStalledRootVerificationWithTianwen(
         [locked.id],
       )
     ).rows[0]?.cnt
-    if ((switchCount2 ?? 0) >= MAX_ROOT_STRATEGY_SWITCHES) {
+    // 诊断与重新获锁都可能跨过所有者截止；写入使用最终接纳时刻，而非派发时刻。
+    const acceptedAt = nowFn()
+    const caps2 = deriveRepoOwnerBudgetCaps(policies2, acceptedAt, {
+      hardDeadlineAt: usage2.ownerHardDeadlineAt,
+    })
+    if (
+      caps2.budgetedPolicyRevokedWithoutActive === true ||
+      caps2.policyRevokedWithoutActive === true ||
+      evaluateOwnerBudgetGate(caps2, usage2, acceptedAt).exhausted ||
+      (switchCount2 ?? 0) >= MAX_ROOT_STRATEGY_SWITCHES
+    ) {
       return null
     }
 
@@ -3173,7 +3265,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
         `UPDATE managed_workflow
          SET status='WAITING_HUMAN', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
          WHERE id=$1`,
-        [locked.id, reason, now],
+        [locked.id, reason, acceptedAt],
       )
       await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
         graphVersion: locked.current_graph_version,
@@ -3207,7 +3299,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
         `UPDATE managed_workflow
          SET status='FAILED', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
          WHERE id=$1`,
-        [locked.id, reason, now],
+        [locked.id, reason, acceptedAt],
       )
       await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
         graphVersion: locked.current_graph_version,
@@ -3225,7 +3317,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
         workflowId: locked.id,
         event: 'failed',
         state: 'FAILED',
-        now,
+        now: acceptedAt,
         reason,
       })
       return {
@@ -3249,7 +3341,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
       `UPDATE managed_workflow
        SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
        WHERE id=$1`,
-      [locked.id, now],
+      [locked.id, acceptedAt],
     )
     await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
       graphVersion: locked.current_graph_version,

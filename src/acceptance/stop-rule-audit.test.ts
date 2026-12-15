@@ -555,7 +555,7 @@ it('#589 独立重放入口已可用，仍不把技术停止和当前权限当�
     report.manual_pending.find((gap) => gap.id === 'supervisor-preparation-returned-error'),
   ).toMatchObject({
     fixture: { coverage: 'paired_inputs' },
-    fixture_argv: expect.arrayContaining(['监督准备同超限错误的提交原样与原子退出']),
+    fixture_argv: expect.arrayContaining(['监督准备失败不留下新诊断认领']),
     evidence: 'unobserved',
   })
 })
