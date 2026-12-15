@@ -1500,7 +1500,15 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         },
       )
     }
-    const parsedVerify = validateTicketStageResult(verifyRun.outcome.value.output)
+    let parsedVerify = validateTicketStageResult(verifyRun.outcome.value.output)
+    let verifyRepairs: readonly string[] | null = null
+    if (!parsedVerify.ok) {
+      const repaired = tryRepairCosmeticStageReceipt(verifyRun.outcome.value.output)
+      if (repaired !== null) {
+        parsedVerify = ok(repaired.repaired)
+        verifyRepairs = repaired.repairs
+      }
+    }
     if (!parsedVerify.ok) {
       await tryPersistCompletedReviewBeforeVerifyExit()
       return failVerifyRunner(
@@ -1561,6 +1569,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       checks: verifyResult.checks ?? [],
       review: null,
       land: null,
+      ...(verifyRepairs === null ? {} : { receipt_repair: verifyRepairs }),
       ...(verifyRun.projectResults === null
         ? { project_verification: { status: 'unconfigured' } }
         : {

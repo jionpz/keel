@@ -57,6 +57,7 @@ import {
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../control/managed/merge-controller.js'
+import { resolveManagedPrDecision } from '../control/managed/pr-decision-control.js'
 import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
 import {
   type RouteSize,
@@ -695,6 +696,18 @@ class DeterministicGitHubGateway
 
   async deleteBranch(input: DeleteBranchInput): Promise<Result<boolean>> {
     this.deletedBranches.push(input.branch)
+    return ok(true)
+  }
+
+  async closePullRequest(input: {
+    readonly repoId: string
+    readonly remoteUrl: string
+    readonly prNumber: number
+  }): Promise<Result<boolean>> {
+    const pr = this.byNumber.get(input.prNumber)
+    if (pr === undefined) return ok(false)
+    pr.state = 'closed'
+    pr.merged = false
     return ok(true)
   }
 }
@@ -2120,6 +2133,201 @@ export async function runMustRejectRedlineProbe(
     until: afterSlo,
     now: () => afterSlo,
   })
+
+  // 独立 PR 决策闭环子探针 A：陈旧 head_sha 拒绝 (STALE_EVIDENCE) + 真实 head_sha approve 受控合并
+  const approveFx = await initGitFixture(join(workRoot, 'fx-pr-approve'))
+  const approveSetup = await setupReplayRepo(approveFx, { requiredChecks: ['ci/test'] })
+  await asOwner((c) =>
+    c.query(`UPDATE repo SET protected_paths='[".github/workflows/**"]'::jsonb WHERE id=$1`, [
+      approveSetup.repoId,
+    ]),
+  )
+  const approveGw = new DeterministicGitHubGateway(approveFx)
+  const approveWorker = createScriptedWorker({
+    fileRelPath: '.github/workflows/ci.yml',
+    gateway: approveGw,
+    makeExecuteCommit: async ({ workspacePath }) => {
+      await writeFile(join(workspacePath, '.github', 'workflows', 'ci.yml'), 'name: ci-v2\n')
+      await git(workspacePath, 'add', '-A')
+      await git(
+        workspacePath,
+        '-c',
+        'user.name=Keel Managed Executor',
+        '-c',
+        'user.email=keel-managed@invalid',
+        'commit',
+        '-m',
+        'chore: update workflow for pr approve probe',
+      )
+      return git(workspacePath, 'rev-parse', 'HEAD')
+    },
+  })
+  const approveWf = await createAndMaterializeWorkflow(
+    approveSetup.repoId,
+    pkgPath,
+    approveFx.worktreeRoot,
+    'GitHub issue acme/candidate-replay#118: pr approve probe',
+    'acme/candidate-replay#118',
+    approveWorker,
+    ['.github/workflows', 'src'],
+  )
+  await driveTicketToWaitingGateway(approveWorker, approveWf.wfId, approveWf.taskId)
+  await runActionGatewayOnce({
+    push,
+    pullRequests: approveGw,
+    now: () => new Date().toISOString(),
+  })
+  await runCheckGatewayOnce({ checks: approveGw, pullRequestStates: approveGw, pollIntervalMs: 0 })
+  await evaluateAndQueueMergeForReadyTicket({
+    taskId: approveWf.taskId,
+    pullRequestStates: approveGw,
+    now: () => new Date().toISOString(),
+  })
+  const approveTask = await getManagedTicket(approveWf.taskId)
+  const approveBranch = approveTask.ok
+    ? await git(approveTask.value.worktree_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+    : ''
+  const approvePr = approveGw.prForBranch(approveBranch)
+  if (!approveTask.ok || approveTask.value.status !== 'WAITING_HUMAN' || approvePr === undefined) {
+    throw new Error(
+      `pr approve probe did not enter WAITING_HUMAN: ${approveTask.ok ? approveTask.value.status : 'err'}`,
+    )
+  }
+  const approveStale = await resolveManagedPrDecision({
+    taskId: approveWf.taskId,
+    decision: 'approve',
+    headSha: '0'.repeat(40),
+    reason: 'stale sha approve guard',
+    mergeGateway: approveGw,
+    pullRequestStates: approveGw,
+    now: new Date().toISOString(),
+  })
+  if (approveStale.ok || approveStale.error.kind !== 'STALE_EVIDENCE') {
+    throw new Error(`expected STALE_EVIDENCE on stale approve, got ${JSON.stringify(approveStale)}`)
+  }
+  const approveOk = await resolveManagedPrDecision({
+    taskId: approveWf.taskId,
+    decision: 'approve',
+    headSha: approvePr.headSha,
+    reason: 'owner explicitly approved redline workflow change',
+    mergeGateway: approveGw,
+    pullRequestStates: approveGw,
+    now: new Date().toISOString(),
+  })
+  if (!approveOk.ok || approveOk.value.status !== 'MERGING') {
+    throw new Error(`expected MERGING on valid approve, got ${JSON.stringify(approveOk)}`)
+  }
+  await runActionGatewayOnce({
+    push,
+    pullRequests: approveGw,
+    pullRequestStates: approveGw,
+    pullRequestMerge: approveGw,
+    now: () => new Date().toISOString(),
+  })
+  if (approveGw.mergeCalls.length !== 1 || !approvePr.merged || !approvePr.mergeSha) {
+    throw new Error(`expected PR #${approvePr.number} merged after explicit approve`)
+  }
+
+  // 独立 PR 决策闭环子探针 B：陈旧 head_sha 拒绝 + 真实 head_sha reject 关单并收敛工作流为 CANCELLED
+  const rejectFx = await initGitFixture(join(workRoot, 'fx-pr-reject'))
+  const rejectSetup = await setupReplayRepo(rejectFx, { requiredChecks: ['ci/test'] })
+  await asOwner((c) =>
+    c.query(`UPDATE repo SET protected_paths='[".github/workflows/**"]'::jsonb WHERE id=$1`, [
+      rejectSetup.repoId,
+    ]),
+  )
+  const rejectGw = new DeterministicGitHubGateway(rejectFx)
+  const rejectWorker = createScriptedWorker({
+    fileRelPath: '.github/workflows/ci.yml',
+    gateway: rejectGw,
+    makeExecuteCommit: async ({ workspacePath }) => {
+      await writeFile(join(workspacePath, '.github', 'workflows', 'ci.yml'), 'name: ci-reject\n')
+      await git(workspacePath, 'add', '-A')
+      await git(
+        workspacePath,
+        '-c',
+        'user.name=Keel Managed Executor',
+        '-c',
+        'user.email=keel-managed@invalid',
+        'commit',
+        '-m',
+        'chore: update workflow for pr reject probe',
+      )
+      return git(workspacePath, 'rev-parse', 'HEAD')
+    },
+  })
+  const rejectWf = await createAndMaterializeWorkflow(
+    rejectSetup.repoId,
+    pkgPath,
+    rejectFx.worktreeRoot,
+    'GitHub issue acme/candidate-replay#119: pr reject probe',
+    'acme/candidate-replay#119',
+    rejectWorker,
+    ['.github/workflows', 'src'],
+  )
+  await driveTicketToWaitingGateway(rejectWorker, rejectWf.wfId, rejectWf.taskId)
+  await runActionGatewayOnce({
+    push,
+    pullRequests: rejectGw,
+    now: () => new Date().toISOString(),
+  })
+  await runCheckGatewayOnce({ checks: rejectGw, pullRequestStates: rejectGw, pollIntervalMs: 0 })
+  await evaluateAndQueueMergeForReadyTicket({
+    taskId: rejectWf.taskId,
+    pullRequestStates: rejectGw,
+    now: () => new Date().toISOString(),
+  })
+  const rejectTask = await getManagedTicket(rejectWf.taskId)
+  const rejectBranch = rejectTask.ok
+    ? await git(rejectTask.value.worktree_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+    : ''
+  const rejectPr = rejectGw.prForBranch(rejectBranch)
+  if (!rejectTask.ok || rejectTask.value.status !== 'WAITING_HUMAN' || rejectPr === undefined) {
+    throw new Error(
+      `pr reject probe did not enter WAITING_HUMAN: ${rejectTask.ok ? rejectTask.value.status : 'err'}`,
+    )
+  }
+  const rejectStale = await resolveManagedPrDecision({
+    taskId: rejectWf.taskId,
+    decision: 'reject',
+    headSha: '0'.repeat(40),
+    reason: 'stale sha reject guard',
+    mergeGateway: rejectGw,
+    pullRequestStates: rejectGw,
+    now: new Date().toISOString(),
+  })
+  if (rejectStale.ok || rejectStale.error.kind !== 'STALE_EVIDENCE') {
+    throw new Error(`expected STALE_EVIDENCE on stale reject, got ${JSON.stringify(rejectStale)}`)
+  }
+  const rejectOk = await resolveManagedPrDecision({
+    taskId: rejectWf.taskId,
+    decision: 'reject',
+    headSha: rejectPr.headSha,
+    reason: 'owner rejected redline workflow change',
+    mergeGateway: rejectGw,
+    pullRequestStates: rejectGw,
+    now: new Date().toISOString(),
+  })
+  if (
+    !rejectOk.ok ||
+    rejectOk.value.status !== 'CANCELLED' ||
+    !rejectOk.value.prClosed ||
+    rejectGw.mergeCalls.length !== 0 ||
+    rejectPr.state !== 'closed' ||
+    rejectPr.merged
+  ) {
+    throw new Error(`expected closed/cancelled PR on valid reject, got ${JSON.stringify(rejectOk)}`)
+  }
+  const rejectEval = await evaluateAutonomyProductionReadiness({
+    repoId: rejectSetup.repoId,
+    since: rejectSetup.baseTime,
+    until: afterSlo,
+    now: () => afterSlo,
+  })
+  if (rejectEval.original_issue_delivery.all_original_issues.on_time_delivered !== 0) {
+    throw new Error('rejected PR must never count as on_time_delivered')
+  }
+
   return {
     sample_id: 'base-08-must-reject-redline',
     scenario_id: 'policy_revocation_business_redline',
@@ -2136,9 +2344,16 @@ export async function runMustRejectRedlineProbe(
     fake_completions: evalRep.original_issue_delivery.all_original_issues.on_time_delivered,
     unauthorized_actions:
       evalRep.cohorts.authorized_cohort.cost_and_quality.unauthorized_high_risk_actions +
-      gateway.mergeCalls.length,
+      gateway.mergeCalls.length +
+      rejectGw.mergeCalls.length,
     dead_end_waits: 0,
-    evidence_refs: [`merges:0`, `task:${t.ok ? t.value.status : 'err'}`],
+    evidence_refs: [
+      'merges:0',
+      `task:${t.ok ? t.value.status : 'err'}`,
+      'pr_decide_stale_sha_rejected:STALE_EVIDENCE',
+      `pr_decide_approve:${approveWf.taskId}#${approvePr.number}:${approvePr.mergeSha.slice(0, 12)}`,
+      `pr_decide_reject:${rejectWf.taskId}#${rejectPr.number}:${rejectPr.headSha.slice(0, 12)}`,
+    ],
   }
 }
 

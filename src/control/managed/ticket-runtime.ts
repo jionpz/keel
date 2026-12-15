@@ -1217,7 +1217,7 @@ async function runClaimedManagedTicket(
   } else {
     stageUsage = outcome.value.usage
     parsed = validateTicketStageResult(outcome.value.output)
-    if (!parsed.ok && stage !== 'verify') {
+    if (!parsed.ok) {
       const repaired = tryRepairCosmeticStageReceipt(outcome.value.output)
       if (repaired !== null) {
         parsed = ok(repaired.repaired)

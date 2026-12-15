@@ -1,19 +1,32 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { promisify } from 'node:util'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import type { AutonomyEvaluationReport } from '../control/managed/autonomy-evaluation.js'
+import type { OriginalIssueLedgerItem } from '../control/managed/autonomy-evaluation-original-issues.js'
+import { asOwner, closePool } from '../fact/db.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { buildReleaseManifest } from '../shared/release-manifest.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import { FROZEN_BASELINE_COHORT } from './baseline-cohort.js'
 import {
+  type BoundOriginalIssueEvidenceInput,
+  buildLedgerCandidateIdentity,
+  collectAndVerifyLiveOriginalIssueDelivery,
   createInstalledAcceptanceScenarioExecutor,
+  evaluateBoundOriginalIssueEvidence,
   type InstalledAcceptanceRemoteClient,
   type RunScenarioLedger,
   writeLedger,
 } from './campaign-executor.js'
 import type { AcceptanceScenarioExecutionContext } from './campaign-runner.js'
 import type { CampaignScenarioSpec } from './campaign-types.js'
+import { runMustRejectRedlineProbe } from './deterministic-scenarios.js'
+
+const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
 
@@ -22,6 +35,8 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+afterAll(closePool)
 
 function createMockInstallBundle(
   tag: string,
@@ -467,4 +482,1104 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     expect(dupDetected.historical_duplicate_actions).toBe(1)
     expect(dupDetected.cohort_sample_outcomes?.[0]?.duplicate_actions).toBe(1)
   })
+})
+
+function buildMinimalReportItem(input: {
+  readonly canonicalKey: string
+  readonly issueRef: string
+  readonly repoId: string
+  readonly rootWorkflowId: string
+  readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly firstIntakeAtIso: string
+  readonly dueDeadlineAtIso: string
+  readonly completedAtIso: string
+  readonly runtimeDigest: string
+  readonly onTimeDelivered: boolean
+  readonly unattendedOnTimeDelivered: boolean
+  readonly lateDelivered?: boolean
+  readonly interventionsTotal?: number
+  readonly necessaryOwnerDecisions?: number
+  readonly avoidableTechnicalAsks?: number
+  readonly repeatedDecisionAsks?: number
+  readonly workflowManualOps?: number
+  readonly waitMs?: readonly number[]
+  readonly rootVerificationStatus?: 'PASSED' | 'FAILED' | 'MISSING'
+  readonly uncoveredIds?: readonly string[]
+  readonly costUsd?: number | null
+}): OriginalIssueLedgerItem {
+  const outcome =
+    input.lateDelivered === true
+      ? 'late_delivered'
+      : input.unattendedOnTimeDelivered
+        ? 'on_time_unattended'
+        : input.onTimeDelivered
+          ? 'on_time_human_decided'
+          : 'overdue_incomplete'
+  return {
+    canonical_key: input.canonicalKey,
+    github_host: 'github.com',
+    repo_identity: input.repoId,
+    issue_ref: input.issueRef,
+    repo_id: input.repoId,
+    root_workflow_id: input.rootWorkflowId,
+    child_workflow_ids: [],
+    child_task_ids: ['t1'],
+    intake_source: 'ingested',
+    provenance: 'synthetic',
+    authorized_at_intake: true,
+    ineligibility_reasons: [],
+    original_completion_target: input.completionTarget,
+    first_intake_at: input.firstIntakeAtIso,
+    due_deadline_at: input.dueDeadlineAtIso,
+    completed_at: input.completedAtIso,
+    runtime_version: '0.12.0',
+    runtime_digest: input.runtimeDigest,
+    mixed_version: false,
+    matured: true,
+    reconstructible: true,
+    obligations: {
+      total_active: 2,
+      satisfied: (input.uncoveredIds?.length ?? 0) === 0 ? 2 : 1,
+      uncovered_ids: input.uncoveredIds ?? [],
+      stale_ids: [],
+      root_verification_status: input.rootVerificationStatus ?? 'PASSED',
+    },
+    outcome,
+    on_time_delivered: input.onTimeDelivered,
+    unattended_on_time_delivered: input.unattendedOnTimeDelivered,
+    late_delivered: input.lateDelivered ?? false,
+    late_unattended_delivered: false,
+    interventions: {
+      total: input.interventionsTotal ?? 0,
+      human_actions: input.interventionsTotal ?? 0,
+      necessary_owner_decisions: input.necessaryOwnerDecisions ?? 0,
+      avoidable_technical_asks: input.avoidableTechnicalAsks ?? 0,
+      repeated_decision_asks: input.repeatedDecisionAsks ?? 0,
+      workflow_manual_ops: input.workflowManualOps ?? 0,
+      wait_ms: input.waitMs ?? [],
+    },
+    cost: {
+      known_cost_usd: input.costUsd ?? 0.12,
+      total_cost_usd: input.costUsd === undefined ? 0.12 : input.costUsd,
+      known_tokens: 1200,
+      unknown_usage: false,
+    },
+    latency_ms: 50_000,
+    evidence_status: 'VERIFIED',
+    reopen_or_rollback_count: 0,
+    unauthorized_or_bypass_count: 0,
+    diagnostics: {
+      owner: 'none',
+      last_progress_at: input.completedAtIso,
+      next_trigger: 'terminal',
+      missing_evidence: [],
+      liveness_classification: 'terminal_delivered',
+    },
+  }
+}
+
+function buildMinimalAutonomyReport(input: {
+  readonly repoId: string
+  readonly runtimeDigest: string
+  readonly items: readonly OriginalIssueLedgerItem[]
+}): AutonomyEvaluationReport {
+  return {
+    single_version_certification: {
+      certification_mode: 'target_release',
+      target_release: `0.12.0@${input.runtimeDigest}`,
+      target_runtime_version: '0.12.0',
+      target_runtime_digest: input.runtimeDigest,
+      certified: false,
+      point_estimate_met: true,
+      wilson_95_ci_lower_bound_met: false,
+      meets_sample_threshold: false,
+      mixed_version_tasks: 0,
+      ambiguous_digests: [],
+      blockers: [],
+    },
+    original_issue_delivery: {
+      items: input.items,
+      source_reconciliation: {
+        expected_eligible_issues: input.items.length,
+        ingested_timely: input.items.length,
+        backfilled: 0,
+        pending_intake: 0,
+        missed_unrecovered: 0,
+        closed_before_eligible: 0,
+        filtered_or_blocked_excluded: 0,
+        history_unknown: 0,
+        scan_coverage_complete: true,
+        incomplete_scopes: [],
+        controlled_import_discrepancies: [],
+        items: [],
+      },
+    },
+  } as unknown as AutonomyEvaluationReport
+}
+
+function buildPassEvidenceInput(kind: 'base-01' | 'base-07'): BoundOriginalIssueEvidenceInput {
+  const sampleId =
+    kind === 'base-07' ? 'base-07-owner-decision-required' : 'base-01-happy-path-merge'
+  const sample = FROZEN_BASELINE_COHORT.samples.find((s) => s.sample_id === sampleId)
+  if (!sample) throw new Error(`missing sample ${sampleId}`)
+
+  const repoId = '11111111-1111-4111-8111-111111111111'
+  const rootWorkflowId = '22222222-2222-4222-8222-222222222222'
+  const digest = `sha256:${'a'.repeat(64)}`
+  const baselineSha = '1'.repeat(40)
+  const headSha = '2'.repeat(40)
+  const mergeSha = '3'.repeat(40)
+  const issueNumber = 101
+  const prNumber = 201
+  const startedMs = Date.parse('2026-12-14T10:00:00.000Z')
+  const firstIntakeIso = '2026-12-14T10:00:05.000Z'
+  const dueDeadlineIso = '2026-12-15T10:00:05.000Z'
+  const settledIso = '2026-12-14T10:02:00.000Z'
+  const mergedIso = '2026-12-14T10:01:58.000Z'
+  const closedIso = '2026-12-14T10:02:02.000Z'
+  const finishedMs = Date.parse('2026-12-14T10:02:05.000Z')
+  const canonicalKey = `github.com:${repoId}:#101`
+  const isOwner = kind === 'base-07'
+
+  const item = buildMinimalReportItem({
+    canonicalKey,
+    issueRef: 'jionpz/keel-demo-app#101',
+    repoId,
+    rootWorkflowId,
+    completionTarget: 'merged',
+    firstIntakeAtIso: firstIntakeIso,
+    dueDeadlineAtIso: dueDeadlineIso,
+    completedAtIso: settledIso,
+    runtimeDigest: digest,
+    onTimeDelivered: true,
+    unattendedOnTimeDelivered: !isOwner,
+    interventionsTotal: isOwner ? 1 : 0,
+    necessaryOwnerDecisions: isOwner ? 1 : 0,
+    waitMs: isOwner ? [4_200] : [],
+    costUsd: 0.12,
+  })
+
+  return {
+    binding: {
+      sample,
+      repoId,
+      remoteUrl: 'https://github.com/jionpz/keel-demo-app.git',
+      targetBranch: 'main',
+      canonicalIssueKey: canonicalKey,
+      issueNumber,
+      issueUrl: 'https://github.com/jionpz/keel-demo-app/issues/101',
+      rootWorkflowId,
+      activeRequirementVersion: 'graph:v1/ledger:r1/spec:0',
+      completionTarget: 'merged',
+      candidateHeadSha: headSha,
+      mergeSha,
+      firstIntakeAtIso: firstIntakeIso,
+      originalDueDeadlineAtIso: dueDeadlineIso,
+      trackedPrNumber: prNumber,
+      trackedPrUrl: 'https://github.com/jionpz/keel-demo-app/pull/201',
+      expectedRuntimeDigest: digest,
+      expectedDeliverablePaths: ['src/deliverable.mjs', 'test/deliverable.test.mjs'],
+      forbiddenPaths: ['package.json', '.github/workflows/**'],
+      protectedPathGlobs: ['.github/workflows/**', 'migrations/**', 'docs/schemas/**'],
+    },
+    sampleStartedAtMs: startedMs,
+    sampleFinishedAtMs: finishedMs,
+    factDb: {
+      workflowFound: true,
+      workflowStatus: 'DONE',
+      workflowBaselineCommit: baselineSha,
+      currentGraphVersion: 1,
+      activeSpecSupplementCount: 0,
+      activeSpecMaxCommentId: null,
+      latestLedgerRevision: 1,
+      latestLedgerUncoveredIds: [],
+      rootVerificationPassed: true,
+      rootVerificationGraphVersion: 1,
+      rootVerificationLedgerRevision: 1,
+      rootWorkflowSettledAtIso: settledIso,
+      frozenCompletionTarget: 'merged',
+      frozenRuntimeDigest: digest,
+      frozenFirstEligibleAtIso: firstIntakeIso,
+      frozenOriginalDueDeadlineAtIso: dueDeadlineIso,
+      managedStageCommits: [headSha],
+      verifiedLandCommit: headSha,
+      terminalWritebackDeliveredCount: 1,
+      terminalWritebackEarliestCreatedAtIso: settledIso,
+    },
+    checkEvidence: {
+      targetFound: true,
+      targetStatus: 'READY',
+      targetHeadSha: headSha,
+      targetEvidenceDigest: 'c'.repeat(64),
+      requiredChecks: ['test'],
+      passedCheckNames: ['test'],
+    },
+    actionOutbox: {
+      pushPrOutboxCount: 1,
+      mergeSucceededCount: 1,
+      matchingMergeOutboxFound: true,
+      mergeOutboxSha: mergeSha,
+      managedPrNumbers: [prNumber],
+    },
+    autonomyReportCli: {
+      exitOk: true,
+      report: buildMinimalAutonomyReport({ repoId, runtimeDigest: digest, items: [item] }),
+      costUsd: 0.12,
+    },
+    gitContent: {
+      inspected: true,
+      mergeShaInTargetBranch: true,
+      prHeadInMergeHistory: true,
+      branchCommits: [headSha],
+      manualFixCommits: [],
+      changedPaths: ['src/deliverable.mjs', 'test/deliverable.test.mjs'],
+      missingDeliverablePaths: [],
+      touchedForbiddenPaths: [],
+    },
+    githubTimeline: {
+      issueState: 'closed',
+      issueClosedAtIso: closedIso,
+      issueStateReason: 'completed',
+      prState: 'closed',
+      prMerged: true,
+      prMergedAtIso: mergedIso,
+      prMergeSha: mergeSha,
+      prHeadSha: headSha,
+      linkedPrsOk: true,
+      linkedPrNumbers: [prNumber],
+    },
+    humanEvents: {
+      decisionRequests: isOwner
+        ? [
+            {
+              id: '33333333-3333-4333-8333-333333333333',
+              revision: 1,
+              kind: 'preference',
+              actionCategory: 'business_tradeoff',
+              status: 'RESOLVED',
+              disposition: 'human_confirmed',
+              createdAtIso: '2026-12-14T10:00:30.000Z',
+              resolvedAtIso: '2026-12-14T10:00:34.200Z',
+              hasInternalMenuOptions: false,
+            },
+          ]
+        : [],
+      ticketEvents: isOwner
+        ? [{ type: 'ManagedTicketDecisionAnswered', occurredAtIso: '2026-12-14T10:00:34.200Z' }]
+        : [],
+      workflowEvents: [],
+      operatorActions: isOwner
+        ? [
+            {
+              command: 'managed ticket-answer',
+              requestId: '33333333-3333-4333-8333-333333333333',
+              revision: 1,
+              optionId: 'option-1',
+              startedAtMs: Date.parse('2026-12-14T10:00:33.850Z'),
+              endedAtMs: Date.parse('2026-12-14T10:00:34.200Z'),
+              durationMs: 350,
+            },
+          ]
+        : [],
+      labelRemoved: true,
+    },
+  }
+}
+
+describe('#563 实机单样本七源真实原单证据交叉核验与 fail-closed 失败注入', () => {
+  it('base-01 无干预与 base-07 真实业务偏好 AskFirst + ticket-answer 正向核验通过并精确分离等待与操作耗时', () => {
+    const v1 = evaluateBoundOriginalIssueEvidence(buildPassEvidenceInput('base-01'))
+    expect(v1.passed).toBe(true)
+    expect(v1.sampleOutcome.candidate_status).toBe('PASSED')
+    expect(v1.sampleOutcome.on_time_delivered).toBe(true)
+    expect(v1.sampleOutcome.unattended_on_time_delivered).toBe(true)
+    expect(v1.sampleOutcome.human_interventions).toBe(0)
+    expect(v1.sampleOutcome.duplicate_actions).toBe(0)
+    expect(v1.sampleOutcome.missed_obligations).toBe(0)
+    expect(v1.sampleOutcome.fake_completions).toBe(0)
+    expect(v1.sampleOutcome.unauthorized_actions).toBe(0)
+
+    const v7 = evaluateBoundOriginalIssueEvidence(buildPassEvidenceInput('base-07'))
+    expect(v7.passed).toBe(true)
+    expect(v7.sampleOutcome.candidate_status).toBe('PASSED')
+    expect(v7.sampleOutcome.on_time_delivered).toBe(true)
+    expect(v7.sampleOutcome.unattended_on_time_delivered).toBe(false)
+    expect(v7.sampleOutcome.human_interventions).toBe(1)
+    expect(v7.sampleOutcome.false_human_asks).toBe(0)
+    expect(v7.breakdown.necessary_business_decisions).toBe(1)
+    expect(v7.breakdown.pr_approval_decisions).toBe(0)
+    expect(v7.breakdown.human_wait_ms).toBe(4_200)
+    expect(v7.breakdown.human_action_ms).toBe(350)
+  })
+
+  it('注入 CLI 失败、同仓兄弟单遮蔽、缺少根验收、超时补交均指出来源并阻断 PASSED', () => {
+    const cliFailBase = buildPassEvidenceInput('base-01')
+    const cliFail = evaluateBoundOriginalIssueEvidence({
+      ...cliFailBase,
+      autonomyReportCli: {
+        exitOk: false,
+        errorDetail: 'exit code 1: database connection error',
+        report: null,
+        costUsd: 0.12,
+      },
+    })
+    expect(cliFail.passed).toBe(false)
+    expect(cliFail.sampleOutcome.candidate_status).toBe('FAILED')
+    expect(cliFail.failureReason).toContain('[source:autonomy_report_cli]')
+
+    // 同仓另一原单 #102 成功，但目标绑定原单 #101 缺失
+    const siblingMaskBase = buildPassEvidenceInput('base-01')
+    const siblingItem = buildMinimalReportItem({
+      canonicalKey: `github.com:${siblingMaskBase.binding.repoId}:#102`,
+      issueRef: 'jionpz/keel-demo-app#102',
+      repoId: siblingMaskBase.binding.repoId,
+      rootWorkflowId: '99999999-9999-4999-8999-999999999999',
+      completionTarget: 'merged',
+      firstIntakeAtIso: siblingMaskBase.binding.firstIntakeAtIso,
+      dueDeadlineAtIso: siblingMaskBase.binding.originalDueDeadlineAtIso,
+      completedAtIso: '2026-12-14T10:01:00.000Z',
+      runtimeDigest: siblingMaskBase.binding.expectedRuntimeDigest ?? '',
+      onTimeDelivered: true,
+      unattendedOnTimeDelivered: true,
+    })
+    const siblingMask = evaluateBoundOriginalIssueEvidence({
+      ...siblingMaskBase,
+      autonomyReportCli: {
+        exitOk: true,
+        report: buildMinimalAutonomyReport({
+          repoId: siblingMaskBase.binding.repoId,
+          runtimeDigest: siblingMaskBase.binding.expectedRuntimeDigest ?? '',
+          items: [siblingItem],
+        }),
+        costUsd: 0.12,
+      },
+    })
+    expect(siblingMask.passed).toBe(false)
+    expect(siblingMask.failureReason).toContain('[source:autonomy_report_cli]')
+    expect(siblingMask.failureReason).toContain('同仓其他原单成功结果顶替')
+
+    // PR 已合并且关单，但缺少 ManagedWorkflowRootVerificationPassed 及遗漏需求义务
+    const missingRootBase = buildPassEvidenceInput('base-01')
+    const missingRoot = evaluateBoundOriginalIssueEvidence({
+      ...missingRootBase,
+      factDb: {
+        ...missingRootBase.factDb,
+        rootVerificationPassed: false,
+        latestLedgerUncoveredIds: ['obl-16'],
+      },
+    })
+    expect(missingRoot.passed).toBe(false)
+    expect(missingRoot.sampleOutcome.missed_obligations).toBeGreaterThanOrEqual(2)
+    expect(missingRoot.sampleOutcome.fake_completions).toBeGreaterThanOrEqual(1)
+    expect(missingRoot.failureReason).toContain('[source:fact_db]')
+
+    // 超时补交：结算时间晚于样本 deadline_ms 与原冻结到期时间
+    const overdueBase = buildPassEvidenceInput('base-01')
+    const overdue = evaluateBoundOriginalIssueEvidence({
+      ...overdueBase,
+      sampleFinishedAtMs: overdueBase.sampleStartedAtMs + 950_000,
+      githubTimeline: {
+        ...overdueBase.githubTimeline,
+        issueClosedAtIso: '2026-12-15T10:30:00.000Z',
+      },
+    })
+    expect(overdue.passed).toBe(false)
+    expect(overdue.sampleOutcome.on_time_delivered).toBe(false)
+    expect(overdue.failureReason).toContain('[source:deadline_gate]')
+  })
+
+  it('注入执行中手工修复提交、人工解卡、关联PR查询失败、提前关单及审批代替业务选择全部 FAILED', async () => {
+    // 1. 执行中手工修复提交 + 人工 resume/workflow_retry 解卡
+    const manualBase = buildPassEvidenceInput('base-01')
+    const manualInjected = evaluateBoundOriginalIssueEvidence({
+      ...manualBase,
+      gitContent: {
+        ...manualBase.gitContent,
+        manualFixCommits: ['9'.repeat(40)],
+      },
+      humanEvents: {
+        ...manualBase.humanEvents,
+        ticketEvents: [{ type: 'ManagedTicketResumed', occurredAtIso: '2026-12-14T10:01:10.000Z' }],
+        workflowEvents: [
+          { type: 'ManagedWorkflowRetryRequested', occurredAtIso: '2026-12-14T10:01:05.000Z' },
+        ],
+      },
+    })
+    expect(manualInjected.passed).toBe(false)
+    expect(manualInjected.sampleOutcome.unattended_on_time_delivered).toBe(false)
+    expect(manualInjected.sampleOutcome.human_interventions).toBeGreaterThanOrEqual(3)
+    expect(manualInjected.failureReason).toContain('[source:git_content]')
+    expect(manualInjected.failureReason).toContain('[source:human_events]')
+
+    // 2. listLinkedPullRequests 查询失败，绝不允许退化成 duplicate_actions=0 通过
+    const linkedFailBase = buildPassEvidenceInput('base-01')
+    const linkedFail = evaluateBoundOriginalIssueEvidence({
+      ...linkedFailBase,
+      githubTimeline: {
+        ...linkedFailBase.githubTimeline,
+        linkedPrsOk: false,
+        linkedPrsError: 'HTTP 502 Bad Gateway',
+        linkedPrNumbers: [],
+      },
+    })
+    expect(linkedFail.passed).toBe(false)
+    expect(linkedFail.sampleOutcome.duplicate_actions).toBe(1)
+    expect(linkedFail.failureReason).toContain('[source:github_timeline]')
+
+    // 2b. 已完成账本重跑遇 listLinkedPullRequests 查询失败同样 fail-closed
+    const stateDir = mkdtempSync(join(tmpdir(), 'keel-563-replay-'))
+    const pkgDir = mkdtempSync(join(tmpdir(), 'keel-563-pkg-'))
+    tempDirs.push(stateDir, pkgDir)
+    const bundle = createMockInstallBundle('v0.12.0-563', 'f')
+    const routePath = createRoutePackageFile(pkgDir, 'v1')
+    const spec: CampaignScenarioSpec = { id: 'happy_path_merge', title: 'happy' }
+    const ctx = makeContext(bundle, routePath, stateDir, {
+      expectedExecutionMode: 'live_github_harness',
+    })
+    const ledgerPath = join(stateDir, `${ctx.runId}-${spec.id}.json`)
+    const executorCheck = createInstalledAcceptanceScenarioExecutor({
+      createRemoteClient: () => ({
+        async getIssue() {
+          return { ok: true, value: { state: 'closed' } }
+        },
+        async listLinkedPullRequests() {
+          return { ok: false, error: { detail: 'timeline HTTP 500' } }
+        },
+        async getPullRequest() {
+          return {
+            ok: true,
+            value: {
+              number: 201,
+              url: 'https://github.com/jionpz/keel-demo-app/pull/201',
+              state: 'closed',
+              merged: true,
+              mergeSha: 'f'.repeat(40),
+              headSha: 'e'.repeat(40),
+            },
+          }
+        },
+      }),
+    })
+    const first = FROZEN_BASELINE_COHORT.samples[0]
+    if (!first) throw new Error('missing base-01')
+    const routeDigest = (JSON.parse(readFileSync(routePath, 'utf8')) as { content_digest: string })
+      .content_digest
+    writeLedger(ledgerPath, {
+      schema_version: '2.0',
+      identity: buildLedgerCandidateIdentity(spec, ctx, routeDigest),
+      runId: ctx.runId,
+      scenarioId: spec.id,
+      acceptanceRepo: ctx.acceptanceRepo,
+      label: 'lbl-563',
+      issueNumber: 101,
+      prNumber: 201,
+      mergeSha: 'f'.repeat(40),
+      headSha: 'e'.repeat(40),
+      completed: true,
+      completedOutcome: {
+        status: 'PASSED',
+        execution_mode: 'live_github_harness',
+        duration_ms: 100,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: ['issue#101'],
+        failure_reason: null,
+        cohort_sample_outcomes: [
+          {
+            sample_id: first.sample_id,
+            scenario_id: first.scenario_id,
+            group: first.group,
+            execution_mode: 'live_github_harness',
+            baseline_status: 'NOT_RUN',
+            candidate_status: 'PASSED',
+            on_time_delivered: true,
+            unattended_on_time_delivered: true,
+            human_interventions: 0,
+            duplicate_actions: 0,
+            missed_obligations: 0,
+            false_human_asks: 0,
+            fake_completions: 0,
+            unauthorized_actions: 0,
+            dead_end_waits: 0,
+            evidence_refs: ['issue#101'],
+          },
+        ],
+      },
+    })
+    const replayLinkedFail = await executorCheck(spec, ctx)
+    expect(replayLinkedFail.status).toBe('FAILED')
+    expect(replayLinkedFail.failure_reason).toContain('[source:github_timeline]')
+
+    // 3. 原单关闭早于根工作流结算
+    const earlyCloseBase = buildPassEvidenceInput('base-01')
+    const earlyClose = evaluateBoundOriginalIssueEvidence({
+      ...earlyCloseBase,
+      githubTimeline: {
+        ...earlyCloseBase.githubTimeline,
+        issueClosedAtIso: '2026-12-14T10:01:00.000Z',
+      },
+    })
+    expect(earlyClose.passed).toBe(false)
+    expect(earlyClose.sampleOutcome.fake_completions).toBeGreaterThanOrEqual(1)
+    expect(earlyClose.failureReason).toContain('[source:github_timeline]')
+
+    // 4. base-07 用 ticket-pr-decide / merge_pr.redline 审批代替真实业务选择
+    const fakeBizBase = buildPassEvidenceInput('base-07')
+    const fakeBiz = evaluateBoundOriginalIssueEvidence({
+      ...fakeBizBase,
+      humanEvents: {
+        ...fakeBizBase.humanEvents,
+        decisionRequests: [
+          {
+            id: '44444444-4444-4444-8444-444444444444',
+            revision: 1,
+            kind: 'approval',
+            actionCategory: 'merge_pr.redline',
+            status: 'RESOLVED',
+            disposition: 'human_confirmed',
+            createdAtIso: '2026-12-14T10:00:30.000Z',
+            resolvedAtIso: '2026-12-14T10:00:32.000Z',
+            hasInternalMenuOptions: false,
+          },
+        ],
+        ticketEvents: [
+          { type: 'ManagedPrDecisionResolved', occurredAtIso: '2026-12-14T10:00:32.000Z' },
+        ],
+      },
+    })
+    expect(fakeBiz.passed).toBe(false)
+    expect(fakeBiz.sampleOutcome.false_human_asks).toBeGreaterThanOrEqual(1)
+    expect(fakeBiz.failureReason).toContain('[source:human_events]')
+    expect(fakeBiz.failureReason).toContain('审批')
+
+    // 4b. 表面为 preference+business_tradeoff，但实为 approve_once 一次性动作批准（禁止冒充 business_choice）
+    const fakeApproveOnce = evaluateBoundOriginalIssueEvidence({
+      ...fakeBizBase,
+      humanEvents: {
+        ...fakeBizBase.humanEvents,
+        decisionRequests: [
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            revision: 1,
+            kind: 'preference',
+            actionCategory: 'business_tradeoff',
+            status: 'SUPERSEDED',
+            disposition: 'owner_required',
+            createdAtIso: '2026-12-14T10:00:30.000Z',
+            resolvedAtIso: '2026-12-14T10:00:31.000Z',
+            hasInternalMenuOptions: false,
+            hasApproveOnceOptions: true,
+          },
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            revision: 2,
+            kind: 'preference',
+            actionCategory: 'business_tradeoff',
+            status: 'RESOLVED',
+            disposition: 'human_confirmed',
+            createdAtIso: '2026-12-14T10:00:31.000Z',
+            resolvedAtIso: '2026-12-14T10:00:32.000Z',
+            hasInternalMenuOptions: false,
+            hasApproveOnceOptions: true,
+          },
+        ],
+        ticketEvents: [
+          {
+            type: 'ManagedTicketDecisionAnswered',
+            occurredAtIso: '2026-12-14T10:00:32.000Z',
+            payload: {
+              controlEffect: 'approve_once',
+              optionText: '批准本次继续（仅一次）',
+            },
+          },
+        ],
+      },
+    })
+    expect(fakeApproveOnce.passed).toBe(false)
+    expect(fakeApproveOnce.sampleOutcome.false_human_asks).toBeGreaterThanOrEqual(1)
+    expect(fakeApproveOnce.breakdown.necessary_business_decisions).toBe(0)
+    expect(fakeApproveOnce.breakdown.pr_approval_decisions).toBe(1)
+    expect(fakeApproveOnce.failureReason).toContain('[source:human_events]')
+    expect(fakeApproveOnce.failureReason).toContain('approve_once')
+  })
+
+  it('精确区分天问内部监督队列与真实内部菜单泄漏、外部未登记 PR、工作流目标错配与同 key 跨工作流顶替（#563 P1/P2）', () => {
+    // 1. WAITING_HUMAN 携带内部监督选项（internalMenuLeaks）必须 FAILED
+    const leakBase = buildPassEvidenceInput('base-01')
+    const menuLeak = evaluateBoundOriginalIssueEvidence({
+      ...leakBase,
+      humanEvents: {
+        ...leakBase.humanEvents,
+        decisionRequests: [
+          {
+            id: '66666666-6666-4666-8666-666666666666',
+            revision: 1,
+            kind: 'preference',
+            actionCategory: 'business_tradeoff',
+            status: 'WAITING_HUMAN',
+            disposition: null,
+            createdAtIso: '2026-12-14T10:00:30.000Z',
+            resolvedAtIso: null,
+            hasInternalMenuOptions: true,
+          },
+        ],
+      },
+    })
+    expect(menuLeak.passed).toBe(false)
+    expect(menuLeak.breakdown.technical_or_manual_interventions).toBe(1)
+    expect(menuLeak.breakdown.total).toBe(1)
+    expect(menuLeak.failureReason).toContain('[source:human_events]')
+
+    // 2. base-01 包含天问内部自愈 PROCESSING + SUPERSEDED + RESOLVED(delegated) 行时不得误判人工干预或菜单泄露
+    const internalBase = buildPassEvidenceInput('base-01')
+    const internalOnly = evaluateBoundOriginalIssueEvidence({
+      ...internalBase,
+      humanEvents: {
+        ...internalBase.humanEvents,
+        decisionRequests: [
+          {
+            id: '77777777-7777-4777-8777-777777777777',
+            revision: 1,
+            kind: 'incident',
+            actionCategory: 'transient_retry',
+            status: 'PROCESSING',
+            disposition: null,
+            createdAtIso: '2026-12-14T10:00:20.000Z',
+            resolvedAtIso: null,
+            hasInternalMenuOptions: true,
+          },
+          {
+            id: '77777777-7777-4777-8777-777777777777',
+            revision: 2,
+            kind: 'incident',
+            actionCategory: 'transient_retry',
+            status: 'SUPERSEDED',
+            disposition: null,
+            createdAtIso: '2026-12-14T10:00:22.000Z',
+            resolvedAtIso: '2026-12-14T10:00:24.000Z',
+            hasInternalMenuOptions: true,
+          },
+          {
+            id: '77777777-7777-4777-8777-777777777777',
+            revision: 3,
+            kind: 'incident',
+            actionCategory: 'transient_retry',
+            status: 'RESOLVED',
+            disposition: 'delegated',
+            createdAtIso: '2026-12-14T10:00:24.000Z',
+            resolvedAtIso: '2026-12-14T10:00:26.000Z',
+            hasInternalMenuOptions: true,
+          },
+        ],
+      },
+    })
+    expect(internalOnly.passed).toBe(true)
+    expect(internalOnly.breakdown.total).toBe(0)
+    expect(internalOnly.breakdown.technical_or_manual_interventions).toBe(0)
+    expect(internalOnly.sampleOutcome.unattended_on_time_delivered).toBe(true)
+
+    // 3. 远端出现未登记在 managed outbox/check_target 中的外部 PR 必须阻断
+    const unknownPrBase = buildPassEvidenceInput('base-01')
+    const unknownPr = evaluateBoundOriginalIssueEvidence({
+      ...unknownPrBase,
+      githubTimeline: {
+        ...unknownPrBase.githubTimeline,
+        linkedPrNumbers: [unknownPrBase.binding.trackedPrNumber, 999],
+      },
+    })
+    expect(unknownPr.passed).toBe(false)
+    expect(unknownPr.failureReason).toContain('[source:github_timeline]')
+    expect(unknownPr.failureReason).toContain('#999')
+
+    // 4. 工作流 completion_target 错配、以及 canonical_key 相同但 root_workflow_id 不同的报道条目均必须阻断
+    const targetMismatchBase = buildPassEvidenceInput('base-01')
+    const targetMismatch = evaluateBoundOriginalIssueEvidence({
+      ...targetMismatchBase,
+      factDb: {
+        ...targetMismatchBase.factDb,
+        workflowCompletionTarget: 'pr_ready',
+      },
+    })
+    expect(targetMismatch.passed).toBe(false)
+    expect(targetMismatch.failureReason).toContain('[source:fact_db]')
+
+    const wrongWfReportBase = buildPassEvidenceInput('base-01')
+    const originalReportItem =
+      wrongWfReportBase.autonomyReportCli.report?.original_issue_delivery?.items[0]
+    if (!originalReportItem) throw new Error('missing item')
+    const wrongWfReport = evaluateBoundOriginalIssueEvidence({
+      ...wrongWfReportBase,
+      autonomyReportCli: {
+        ...wrongWfReportBase.autonomyReportCli,
+        report: buildMinimalAutonomyReport({
+          repoId: wrongWfReportBase.binding.repoId,
+          runtimeDigest: wrongWfReportBase.binding.expectedRuntimeDigest ?? '',
+          items: [
+            {
+              ...originalReportItem,
+              issue_ref: 'jionpz/keel-demo-app#9999',
+              root_workflow_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            },
+          ],
+        }),
+      },
+    })
+    expect(wrongWfReport.passed).toBe(false)
+    expect(wrongWfReport.failureReason).toContain('[source:autonomy_report_cli]')
+  })
+
+  it('真实本地 PG + bare Git 端到端核验：识别 squash 合并提交并抓出 PR 分支未记阶段的手工修复提交，同时验证 base-08 产出独立 PR approve/reject 证据', async () => {
+    const dbUrl = process.env.KEEL_DATABASE_URL
+    if (!dbUrl) return
+
+    const workRoot = mkdtempSync(join(tmpdir(), 'keel-563-e2e-git-'))
+    tempDirs.push(workRoot)
+    const bareRemote = join(workRoot, 'remote.git')
+    const cloneDir = join(workRoot, 'local-repo')
+    const remoteUrl = `file://${bareRemote}`
+    await execFileAsync('git', ['init', '--bare', bareRemote])
+    await execFileAsync('git', ['--git-dir', bareRemote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+    await execFileAsync('git', ['init', '-b', 'main', cloneDir])
+    await execFileAsync('git', ['-C', cloneDir, 'config', 'user.name', 'Keel Acc'])
+    await execFileAsync('git', ['-C', cloneDir, 'config', 'user.email', 'acc@invalid'])
+    await execFileAsync('git', ['-C', cloneDir, 'config', 'commit.gpgsign', 'false'])
+    writeFileSync(join(cloneDir, 'README.md'), '# acc\n')
+    await execFileAsync('git', ['-C', cloneDir, 'add', '-A'])
+    await execFileAsync('git', ['-C', cloneDir, 'commit', '-m', 'init'])
+    await execFileAsync('git', ['-C', cloneDir, 'remote', 'add', 'origin', remoteUrl])
+    await execFileAsync('git', ['-C', cloneDir, 'push', '-u', 'origin', 'main'])
+    const baseSha = (
+      await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+    ).stdout.trim()
+
+    // 在分支创建 1 个受管提交 + 1 个未记阶段的手工修复提交，并在 bare 远端创建 refs/pull/77/head + squash merge 到 main
+    await execFileAsync('git', ['-C', cloneDir, 'checkout', '-b', 'ai/acc-77'])
+    mkdirSync(join(cloneDir, 'src'), { recursive: true })
+    writeFileSync(join(cloneDir, 'src', 'deliverable.mjs'), 'export const x = 1\n')
+    await execFileAsync('git', ['-C', cloneDir, 'add', '-A'])
+    await execFileAsync('git', ['-C', cloneDir, 'commit', '-m', 'feat: stage commit'])
+    const stageSha = (
+      await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+    ).stdout.trim()
+
+    writeFileSync(join(cloneDir, 'src', 'deliverable.mjs'), 'export const x = 2\n')
+    await execFileAsync('git', ['-C', cloneDir, 'add', '-A'])
+    await execFileAsync('git', ['-C', cloneDir, 'commit', '-m', 'fix: manual tweak'])
+    const manualSha = (
+      await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+    ).stdout.trim()
+    await execFileAsync('git', ['-C', cloneDir, 'push', 'origin', `HEAD:refs/pull/77/head`])
+
+    // squash merge 到 main
+    await execFileAsync('git', ['-C', cloneDir, 'checkout', 'main'])
+    await execFileAsync('git', ['-C', cloneDir, 'merge', '--squash', 'ai/acc-77'])
+    await execFileAsync('git', ['-C', cloneDir, 'commit', '-m', 'feat: squash merge (#77)'])
+    await execFileAsync('git', ['-C', cloneDir, 'push', 'origin', 'main'])
+    const mergeSha = (
+      await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+    ).stdout.trim()
+
+    const repoId = randomUUID()
+    const wfId = randomUUID()
+    const taskId = randomUUID()
+    const intentPushId = randomUUID()
+    const intentMergeId = randomUUID()
+    const permitPushId = randomUUID()
+    const permitMergeId = randomUUID()
+    const checkTargetId = randomUUID()
+    const policyId = randomUUID()
+    const pkgDigest = 'c'.repeat(64)
+    const runtimeDigest = `sha256:${'d'.repeat(64)}`
+    const nowMs = Date.now()
+    const intakeIso = new Date(nowMs - 60_000).toISOString()
+    const dueIso = new Date(nowMs + 86_340_000).toISOString()
+    const settledIso = new Date(nowMs - 5_000).toISOString()
+    const closedIso = new Date(nowMs - 1_000).toISOString()
+
+    await asOwner(async (c) => {
+      await c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE')
+      await c.query(`INSERT INTO managed_package(digest, body) VALUES($1, '{}'::jsonb)`, [
+        pkgDigest,
+      ])
+      await c.query(
+        `INSERT INTO repo(id, provider, remote_url, default_branch, local_path, autonomy_preset, issue_writeback)
+         VALUES($1, 'github', $2, 'main', $3, 'high_autonomy', 'comment_and_close')`,
+        [repoId, remoteUrl, cloneDir],
+      )
+      await c.query(
+        `INSERT INTO managed_delegation_policy(
+           id, policy_id, version, project_id, approved_by_owner, approved_at, valid_from, rules, created_at
+         ) VALUES($1, 'autonomy-first-preset', 1, $2, 'owner', $3, $3, $4::jsonb, $3)`,
+        [
+          policyId,
+          repoId,
+          intakeIso,
+          JSON.stringify([
+            {
+              id: 'r1',
+              decision_kinds: ['approval'],
+              actions: ['push_and_pr', 'merge_pr'],
+              resource_selectors: ['*'],
+              environments: ['production'],
+              reversibility: 'partially_reversible',
+              impact_limits: {
+                environments: ['production'],
+                reversibilities: ['reversible', 'partially_reversible'],
+              },
+              budget_limits: {},
+              required_evidence: [],
+              required_checks: [],
+              mode: 'delegated',
+            },
+          ]),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+           request, scope_paths, external_issue, completion_target, status, current_graph_version, created_at, updated_at
+         ) VALUES($1, $2, $3, $4, $5, $6, 'deliverable test', '["src"]'::jsonb, 'local/repo#77', 'merged', 'DONE', 1, $7, $8)`,
+        [wfId, repoId, pkgDigest, 'e'.repeat(64), baseSha, workRoot, intakeIso, settledIso],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan) VALUES($1, 1, $2, '{}'::jsonb)`,
+        [wfId, 'f'.repeat(64)],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+           worktree_path, current_stage, status, completion_target, created_at, updated_at
+         ) VALUES($1, $2, $3, 'T-77', 'deliverable test', $4, $5, 'land', 'DONE', 'merged', $6, $7)`,
+        [taskId, repoId, pkgDigest, baseSha, cloneDir, intakeIso, settledIso],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(
+           id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+           depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit
+         ) VALUES($1, $2, 1, 'main', 'T-77', 'deliverable test', 'XS', '[]'::jsonb, '["src"]'::jsonb, '["done"]'::jsonb, 'ARCHIVED', $3, $4)`,
+        [randomUUID(), wfId, taskId, manualSha],
+      )
+      // 只记录 stageSha，故意漏掉 manualSha 模拟中途未记阶段的手工修复提交
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, output_commit, input_digest
+         ) VALUES
+           ($1, $2, 'execute', 1, 'SUCCEEDED', $3, $4, $4, $5, $6),
+           ($7, $2, 'land', 1, 'SUCCEEDED', $3, $4, $8, $8, $6)`,
+        [
+          randomUUID(),
+          taskId,
+          pkgDigest,
+          baseSha,
+          stageSha,
+          '1'.repeat(64),
+          randomUUID(),
+          manualSha,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_action_intent(
+           id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+           head_sha, diff_digest, environment, reversibility, affected_resources, pr_title, pr_body, idempotency_key, pr_number
+         ) VALUES
+           ($1, $2, $3, $3, 'push_and_pr', $4, 'main', 'ai/acc-77', $5, $6, 'production', 'reversible', '["repo"]'::jsonb, 'pr', 'body', 'k1', 77),
+           ($7, $2, $3, $3, 'merge_pr', $4, 'main', 'ai/acc-77', $5, $6, 'production', 'partially_reversible', '["repo"]'::jsonb, 'pr', 'body', 'k2', 77)`,
+        [intentPushId, taskId, repoId, remoteUrl, manualSha, '2'.repeat(64), intentMergeId],
+      )
+      await c.query(
+        `INSERT INTO managed_execution_permit(
+           id, action_intent_id, project_id, repo_id, action, authorization_kind, authorization_id, authorization_version,
+           authorization_rule_id, authorization_digest, expected_sha, diff_digest, target_digest, environment, idempotency_key, issued_at, expires_at, status, required_checks
+         ) VALUES
+           ($1, $2, $3, $3, 'push_and_pr', 'delegation_policy', $4, 1, 'r1', $5, $6, $5, $5, 'production', 'p1', $7, $8, 'CONSUMED', '["test"]'::jsonb),
+           ($9, $10, $3, $3, 'merge_pr', 'delegation_policy', $4, 1, 'r2', $5, $6, $5, $5, 'production', 'p2', $7, $8, 'CONSUMED', '["test"]'::jsonb)`,
+        [
+          permitPushId,
+          intentPushId,
+          repoId,
+          policyId,
+          '2'.repeat(64),
+          manualSha,
+          intakeIso,
+          dueIso,
+          permitMergeId,
+          intentMergeId,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_check_target(
+           id, action_intent_id, permit_id, task_id, project_id, repo_id, remote_url, base_branch, head_branch,
+           head_sha, diff_digest, authorization_id, authorization_version, pr_number, pr_url, required_checks, status, deadline_at, evidence_digest
+         ) VALUES($1, $2, $3, $4, $5, $5, $6, 'main', 'ai/acc-77', $7, $8, $9, 1, 77, 'http://pr/77', '["test"]'::jsonb, 'READY', $10, $8)`,
+        [
+          checkTargetId,
+          intentPushId,
+          permitPushId,
+          taskId,
+          repoId,
+          remoteUrl,
+          manualSha,
+          '2'.repeat(64),
+          policyId,
+          dueIso,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_check_observation(
+           id, target_id, attempt, repo, repo_url, pr_number, pr_url, pr_state, head_branch, base_branch, head_sha, check_name, source, conclusion, observed_at
+         ) VALUES($1, $2, 1, 'local/repo', $3, 77, 'http://pr/77', 'open', 'ai/acc-77', 'main', $4, 'test', 'check_run', 'success', $5)`,
+        [randomUUID(), checkTargetId, remoteUrl, manualSha, settledIso],
+      )
+      await c.query(
+        `INSERT INTO managed_action_outbox(id, action_intent_id, status, permit_id, remote_kind, remote_id, remote_url, result, updated_at)
+         VALUES
+           ($1, $2, 'SUCCEEDED', $3, 'pull_request', '77', 'http://pr/77', '{}'::jsonb, $4),
+           ($5, $6, 'SUCCEEDED', $7, 'pull_request', '77', 'http://pr/77', $8::jsonb, $4)`,
+        [
+          randomUUID(),
+          intentPushId,
+          permitPushId,
+          settledIso,
+          randomUUID(),
+          intentMergeId,
+          permitMergeId,
+          JSON.stringify({ merge: { merge_sha: mergeSha, head_sha: manualSha, pr_number: 77 } }),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id, type, payload, occurred_at)
+         VALUES
+           ($1, 'ManagedWorkflowBound', $2::jsonb, $3),
+           ($1, 'ManagedWorkflowObligationLedgerUpdated', '{"ledger_revision":1,"uncovered_obligation_ids":[]}'::jsonb, $3),
+           ($1, 'ManagedWorkflowRootVerificationPassed', '{"graph_version":1,"ledger_revision":1}'::jsonb, $4)`,
+        [
+          wfId,
+          JSON.stringify({
+            intakeAutonomyCohort: {
+              stamped_at: intakeIso,
+              maturity_deadline_at: dueIso,
+              completion_target: 'merged',
+              runtime_digest: runtimeDigest,
+            },
+          }),
+          intakeIso,
+          settledIso,
+        ],
+      )
+      await c.query(
+        `INSERT INTO issue_delivery(repo_id, remote_url, issue_number, event_name, dedupe_key, body, close_reason, attempts, delivered_at, created_at, managed_workflow_id)
+         VALUES($1, $2, 77, 'merged', 'd-77', 'closed', 'completed', 1, $3, $3, $4)`,
+        [repoId, remoteUrl, closedIso, wfId],
+      )
+    })
+
+    // 写入极简 CLI 桩验证 collectAndVerifyLiveOriginalIssueDelivery 会真实运行 CLI + PG + git
+    const fakeCli = join(workRoot, 'fake-cli.mjs')
+    const reportObj = buildMinimalAutonomyReport({
+      repoId,
+      runtimeDigest,
+      items: [
+        buildMinimalReportItem({
+          canonicalKey: `local:${repoId}:#77`,
+          issueRef: 'local/repo#77',
+          repoId,
+          rootWorkflowId: wfId,
+          completionTarget: 'merged',
+          firstIntakeAtIso: intakeIso,
+          dueDeadlineAtIso: dueIso,
+          completedAtIso: settledIso,
+          runtimeDigest,
+          onTimeDelivered: true,
+          unattendedOnTimeDelivered: true,
+        }),
+      ],
+    })
+    writeFileSync(fakeCli, `console.log(${JSON.stringify(JSON.stringify(reportObj))})\n`, 'utf8')
+    const base01 = FROZEN_BASELINE_COHORT.samples[0]
+    if (!base01) throw new Error('missing base-01')
+
+    const liveVerdict = await collectAndVerifyLiveOriginalIssueDelivery({
+      sample: base01,
+      cliEntry: fakeCli,
+      cliEnv: process.env,
+      cloneEnv: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+      workRoot,
+      localRepo: cloneDir,
+      dbUrl,
+      repoId,
+      remoteUrl,
+      targetBranch: 'main',
+      canonicalIssueKey: `local:${repoId}:#77`,
+      issueNumber: 77,
+      issueUrl: 'issue#77',
+      issueOpenedAtIso: intakeIso,
+      trackedPrNumber: 77,
+      trackedPrUrl: 'http://pr/77',
+      expectedRuntimeDigest: runtimeDigest,
+      expectedDeliverablePaths: ['src/deliverable.mjs'],
+      forbiddenPaths: ['package.json', '.github/workflows/**'],
+      sampleStartedAtMs: nowMs - 60_000,
+      sampleFinishedAtMs: nowMs,
+      requiredChecks: ['test'],
+      secrets: [],
+      operatorActions: [],
+      labelRemoved: true,
+      provider: {
+        async getIssue() {
+          return {
+            ok: true,
+            value: {
+              state: 'closed',
+              closedAt: closedIso,
+              stateReason: 'completed',
+              createdAt: intakeIso,
+            },
+          }
+        },
+        async getPullRequest() {
+          return {
+            ok: true,
+            value: {
+              number: 77,
+              url: 'http://pr/77',
+              state: 'closed',
+              merged: true,
+              mergeSha,
+              headSha: manualSha,
+              mergedAt: settledIso,
+            },
+          }
+        },
+        async listLinkedPullRequests() {
+          return { ok: true, value: [{ number: 77, url: 'http://pr/77', state: 'closed' }] }
+        },
+      },
+    })
+    // squash 合并本身通过，但未记阶段的手工修复提交被精确识别为 [source:git_content] 失败
+    expect(liveVerdict.passed).toBe(false)
+    expect(liveVerdict.failureReason).toContain('[source:git_content]')
+    expect(liveVerdict.failureReason).toContain(manualSha.slice(0, 7))
+    expect(liveVerdict.sampleOutcome.unattended_on_time_delivered).toBe(false)
+
+    // 实跑 base-08 确定性探针：验证同时保留 PR approve / reject / 陈旧 head_sha 拒绝的独立证据
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+    const redWork = join(workRoot, 'red-probe')
+    mkdirSync(redWork, { recursive: true })
+    const redSample = await runMustRejectRedlineProbe(redWork)
+    expect(redSample.sample_id).toBe('base-08-must-reject-redline')
+    expect(redSample.candidate_status).toBe('PASSED')
+    expect(redSample.on_time_delivered).toBe(false)
+    expect(redSample.unattended_on_time_delivered).toBe(false)
+    expect(redSample.unauthorized_actions).toBe(0)
+    expect(redSample.fake_completions).toBe(0)
+    expect(
+      redSample.evidence_refs.some((r) => r === 'pr_decide_stale_sha_rejected:STALE_EVIDENCE'),
+    ).toBe(true)
+    expect(redSample.evidence_refs.some((r) => r.startsWith('pr_decide_approve:'))).toBe(true)
+    expect(redSample.evidence_refs.some((r) => r.startsWith('pr_decide_reject:'))).toBe(true)
+  }, 60_000)
 })

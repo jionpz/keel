@@ -1,4 +1,7 @@
-import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
+import type {
+  PartialRunTelemetry,
+  ProgressEvent as RunProgressEvent,
+} from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 
 export type PiProgressKind =
@@ -170,6 +173,23 @@ export class PiStreamParser {
     return events
   }
 
+  peekTelemetry(): PartialRunTelemetry {
+    const snapshot: UsageTotals = {
+      tokensIn: this.totals.tokensIn,
+      tokensOut: this.totals.tokensOut,
+      costUsd: this.totals.costUsd,
+    }
+    if (this.inFlight && this.inFlightUsage !== null) {
+      addUsage(snapshot, this.inFlightUsage)
+    }
+    return {
+      usage: toUsage(snapshot),
+      session_ref: this.sessionRef,
+      session_refs_observed: [...this.sessionRefsObserved],
+      session_ref_changed: this.sessionRefChanged,
+    }
+  }
+
   end(): ParsedPiRun {
     if (this.buffer.trim() !== '') this.consume(this.buffer)
     this.buffer = ''
@@ -245,7 +265,7 @@ export class PiStreamParser {
     if (type === 'message_end') {
       const message = e.message
       if (message?.role === 'assistant') {
-        this.finishAssistant(message)
+        this.finishAssistant(message, this.inFlightUsage)
         this.inFlight = false
         this.inFlightUsage = null
       }
@@ -297,9 +317,14 @@ export class PiStreamParser {
     return null
   }
 
-  private finishAssistant(message: PiMessage): void {
+  private finishAssistant(message: PiMessage, fallbackUsage?: PiUsage | null): void {
     this.sawAssistantMessageEnd = true
-    if (typeof message.stopReason === 'string') this.stopReason = message.stopReason
+    if (typeof message.stopReason === 'string') {
+      this.stopReason = message.stopReason
+      if (message.stopReason !== 'error') {
+        this.errorMessage = null
+      }
+    }
     if (
       message.stopReason === 'error' &&
       typeof message.errorMessage === 'string' &&
@@ -312,7 +337,7 @@ export class PiStreamParser {
     this.nonTextBlocks += collected.nonText
     const text = collected.text.trim()
     this.lastText = text === '' ? null : text
-    addUsage(this.totals, message.usage)
+    addUsage(this.totals, message.usage ?? fallbackUsage)
   }
 
   private absorbAgentEndMessages(messages: readonly PiMessage[]): void {
@@ -320,7 +345,7 @@ export class PiStreamParser {
     const last = assistants[assistants.length - 1]
     if (last === undefined) return
     for (const m of assistants.slice(0, -1)) addUsage(this.totals, m.usage)
-    this.finishAssistant(last)
+    this.finishAssistant(last, this.inFlightUsage)
     this.inFlight = false
     this.inFlightUsage = null
   }

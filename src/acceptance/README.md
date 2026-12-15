@@ -61,3 +61,4 @@ pnpm run acceptance:campaign -- \
 
 - 若缺少隔离验收仓、GitHub 凭据、真实 Harness 凭据或已安装发行清单，战役固定返回 `BLOCKED_MISSING_PREREQ` 或 `NOT_RUN`（非 `PASSED`），严禁以 stub 结果冒充真实验收。
 - 所有战役指标同时记录打断次数、人工实际处置时间（`human_action_ms`，区别于等待人工耗时 `human_wait_ms`）、恢复延迟与交付成本；若未提供基线采样方法，`attention_savings_methodology` 保持 `null`。
+- **真实原单七源交叉核验（#563）**：实机样本严格绑定原单、根工作流、有效需求版本、目标、候选提交与原到期时间，必须同时核对事实库根验收（`ManagedWorkflowRootVerificationPassed`）、检查观测、动作 outbox/回写、安装版 `managed autonomy-report --json`、实际 Git 树内容/手工提交、远端 PR 关联时间线（关闭早于结算或查询失败立即阻断）与人工事件分类；`base-07` 通过真实业务偏好请求与 `managed ticket-answer` 自动续跑，PR `approve` / `reject` / 陈旧 SHA 拒绝（`STALE_EVIDENCE`）由 `base-08` 独立提供可核验证据，保护组样本绝不计入交付成功分子。

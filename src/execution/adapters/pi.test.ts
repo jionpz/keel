@@ -521,10 +521,12 @@ describe('契约拒绝 —— 不得降级执行', () => {
     expect(res.value.session_ref).toBe('s-fail')
   })
 
-  it('assistant stopReason=error → PROTOCOL_ERROR（JSON 模式退出码仍是 0）', async () => {
+  it('assistant stopReason=error 为上游过载或限流时返回 HARNESS_UNAVAILABLE，并支持 peekRunTelemetry 读出部分用量；非上游错误仍返回 PROTOCOL_ERROR', async () => {
     const stream = [
       '{"type":"session","id":"s1"}',
-      '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"529 overloaded"}}',
+      '{"type":"message_start","message":{"role":"assistant","content":[]}}',
+      '{"type":"message_update","usage":{"input":12,"output":0,"cost":{"total":0}}}',
+      '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 CREDIT_CONSUMPTION_RATE_EXCEEDED"}}',
       '{"type":"agent_end","messages":[],"willRetry":false}',
       '{"type":"agent_settled","aborted":false}',
     ].join('\n')
@@ -536,8 +538,28 @@ describe('契约拒绝 —— 不得降级执行', () => {
     const res = await a.awaitResult(started.value)
     expect(res.ok).toBe(false)
     if (res.ok) return
-    expect(res.error.kind).toBe('PROTOCOL_ERROR')
-    expect(res.error.detail).toMatch(/529 overloaded/)
+    expect(res.error.kind).toBe('HARNESS_UNAVAILABLE')
+    expect(res.error.detail).toMatch(/429 CREDIT_CONSUMPTION_RATE_EXCEEDED/)
+    const peeked = a.peekRunTelemetry(started.value)
+    expect(peeked?.session_ref).toBe('s1')
+    expect(peeked?.usage.tokens_in).toBe(12)
+
+    const protoStream = [
+      '{"type":"session","id":"s2"}',
+      '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"malformed tool payload"}}',
+      '{"type":"agent_end","messages":[],"willRetry":false}',
+      '{"type":"agent_settled","aborted":false}',
+    ].join('\n')
+    const protoSpawn = recordingSpawn(protoStream, 0)
+    const b = new PiAdapter({ spawnFn: protoSpawn.spawnFn })
+    const started2 = await b.startRun(spec({ idempotency_key: 'pi-local-proto-err' }))
+    expect(started2.ok).toBe(true)
+    if (!started2.ok) return
+    const res2 = await b.awaitResult(started2.value)
+    expect(res2.ok).toBe(false)
+    if (res2.ok) return
+    expect(res2.error.kind).toBe('PROTOCOL_ERROR')
+    expect(res2.error.detail).toMatch(/malformed tool payload/)
   })
 
   it('输出被 length 截断 → PROTOCOL_ERROR（不把半截文本当成功）', async () => {
@@ -641,11 +663,11 @@ describe('契约拒绝 —— 不得降级执行', () => {
     expect(res.error.detail).toMatch(/自动重试尚未结束/)
   })
 
-  it('自动重试最终失败 → PROTOCOL_ERROR', async () => {
+  it('自动重试最终失败（上游 529 → HARNESS_UNAVAILABLE，非服务错误 → PROTOCOL_ERROR）', async () => {
     const stream = [
       '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"529 overloaded"}}',
       '{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000}',
-      '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"terminated"}',
+      '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"529 overloaded"}',
       '{"type":"agent_settled","aborted":false}',
     ].join('\n')
     const { spawnFn } = recordingSpawn(stream, 0)
@@ -656,8 +678,24 @@ describe('契约拒绝 —— 不得降级执行', () => {
     const res = await a.awaitResult(started.value)
     expect(res.ok).toBe(false)
     if (res.ok) return
-    expect(res.error.kind).toBe('PROTOCOL_ERROR')
+    expect(res.error.kind).toBe('HARNESS_UNAVAILABLE')
     expect(res.error.detail).toMatch(/自动重试最终失败/)
+
+    const nonUpstream = [
+      '{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000}',
+      '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"terminated"}',
+      '{"type":"agent_settled","aborted":false}',
+    ].join('\n')
+    const nonUpSpawn = recordingSpawn(nonUpstream, 0)
+    const b = new PiAdapter({ spawnFn: nonUpSpawn.spawnFn })
+    const started2 = await b.startRun(spec({ idempotency_key: 'pi-retry-terminated' }))
+    expect(started2.ok).toBe(true)
+    if (!started2.ok) return
+    const res2 = await b.awaitResult(started2.value)
+    expect(res2.ok).toBe(false)
+    if (res2.ok) return
+    expect(res2.error.kind).toBe('PROTOCOL_ERROR')
+    expect(res2.error.detail).toMatch(/自动重试最终失败/)
   })
 
   it('末条 assistant 消息无文本 → PROTOCOL_ERROR', async () => {
@@ -770,6 +808,54 @@ describe('成功路径：文本 / usage / session_ref', () => {
     expect(res.value.text).toBe('final')
     expect(res.value.usage.tokens_in).toBe(3)
     expect(res.value.usage.tokens_out).toBe(3)
+  })
+
+  it('前序 assistant chunk 报错后重试以 stop 或 length 结束时清空旧 errorMessage，agent_end 回退保留 inFlightUsage', async () => {
+    // 1. 前序 message_end(stopReason='error') 后再收 message_end(stopReason='length') 时清空旧 errorMessage
+    const lengthAfterErrorStream = [
+      '{"type":"message_start","message":{"role":"assistant","content":[]}}',
+      '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limited"}}',
+      '{"type":"message_start","message":{"role":"assistant","content":[]}}',
+      '{"type":"message_update","usage":{"input":10,"output":4,"cost":{"total":0.002}},"assistantMessageEvent":{"type":"text_delta","delta":"partial"}}',
+      '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}],"stopReason":"length"}}',
+      '{"type":"agent_end","messages":[],"willRetry":false}',
+      '{"type":"agent_settled","aborted":false}',
+    ].join('\n')
+    const { spawnFn: spawnLen } = recordingSpawn(lengthAfterErrorStream, 0)
+    const aLen = new PiAdapter({ spawnFn: spawnLen })
+    const sLen = await aLen.startRun(spec({ idempotency_key: 'k-retry-len' }))
+    expect(sLen.ok).toBe(true)
+    if (!sLen.ok) return
+    const rLen = await aLen.awaitResult(sLen.value)
+    expect(rLen.ok).toBe(false)
+    if (!rLen.ok) {
+      expect(rLen.error.kind).toBe('PROTOCOL_ERROR')
+      expect(rLen.error.detail).not.toContain('429 rate limited')
+      expect(rLen.error.detail).toContain('length')
+    }
+    const lenTel = aLen.peekRunTelemetry(sLen.value)
+    expect(lenTel?.usage.tokens_in).toBe(10)
+    expect(lenTel?.usage.tokens_out).toBe(4)
+
+    // 2. 缺失 message_end 仅靠 agent_end(stopReason='stop') 收尾时回退计入 inFlightUsage
+    const agentEndFallbackStream = [
+      '{"type":"message_start","message":{"role":"assistant","content":[]}}',
+      '{"type":"message_update","usage":{"input":10,"output":4,"cost":{"total":0.002}},"assistantMessageEvent":{"type":"text_delta","delta":"recovered"}}',
+      '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"recovered text"}],"stopReason":"stop"}],"willRetry":false}',
+      '{"type":"agent_settled","aborted":false}',
+    ].join('\n')
+    const { spawnFn: spawnStop } = recordingSpawn(agentEndFallbackStream, 0)
+    const aStop = new PiAdapter({ spawnFn: spawnStop })
+    const sStop = await aStop.startRun(spec({ idempotency_key: 'k-retry-stop' }))
+    expect(sStop.ok).toBe(true)
+    if (!sStop.ok) return
+    const rStop = await aStop.awaitResult(sStop.value)
+    expect(rStop.ok).toBe(true)
+    if (!rStop.ok) return
+    expect(rStop.value.status).toBe('SUCCEEDED')
+    expect(rStop.value.text).toBe('recovered text')
+    expect(rStop.value.usage.tokens_in).toBe(10)
+    expect(rStop.value.usage.tokens_out).toBe(4)
   })
 
   it('usage 从未上报 → null + unavailable，不补 0', async () => {

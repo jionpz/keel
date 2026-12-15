@@ -10,7 +10,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { probeGitMergeProofCapability } from '../fact/git-merge-proof.js'
@@ -113,6 +113,36 @@ export async function probeDefaultHarnessReadiness(
       })
       if (/"loggedIn"\s*:\s*true/i.test(stdout)) {
         return { ready: true, fingerprint: `harness:${normalized}+cli-oauth` }
+      }
+    } else if (lower === 'pi') {
+      await execFileAsync('pi', ['--version'], {
+        env,
+        timeout: 4_000,
+      })
+      const agentDir =
+        env.PI_AGENT_DIR?.trim() ||
+        (typeof env.HOME === 'string' && env.HOME.trim() !== ''
+          ? join(env.HOME.trim(), '.pi', 'agent')
+          : null)
+      if (
+        agentDir !== null &&
+        ['auth.json', 'models.json'].some((file) => {
+          const p = join(agentDir, file)
+          if (!existsSync(p) || !statSync(p).isFile()) return false
+          try {
+            const parsed = JSON.parse(readFileSync(p, 'utf8')) as unknown
+            return (
+              typeof parsed === 'object' &&
+              parsed !== null &&
+              !Array.isArray(parsed) &&
+              Object.keys(parsed).length > 0
+            )
+          } catch {
+            return false
+          }
+        })
+      ) {
+        return { ready: true, fingerprint: `harness:${normalized}+agent-auth` }
       }
     }
   } catch {
@@ -324,9 +354,28 @@ function roundRate(numerator: number, denominator: number): number | null {
 function summarizeCohortGroup(
   items: readonly CohortSampleExecutionOutcome[],
   denominator: number,
+  sampleSpecById?: ReadonlyMap<string, FrozenBaselineCohort['samples'][number]>,
 ): AcceptanceCohortGroupDeliveryMetrics {
-  const onTime = items.filter((s) => s.on_time_delivered).length
-  const unattended = items.filter((s) => s.unattended_on_time_delivered).length
+  const onTime = items.filter((s) => {
+    const spec = sampleSpecById?.get(s.sample_id)
+    if (spec !== undefined && !spec.counts_in_delivery_denominator) return false
+    return (
+      s.execution_mode !== 'not_executed' && s.candidate_status === 'PASSED' && s.on_time_delivered
+    )
+  }).length
+  const unattended = items.filter((s) => {
+    const spec = sampleSpecById?.get(s.sample_id)
+    if (spec !== undefined) {
+      if (!spec.counts_in_delivery_denominator || !spec.counts_as_unattended_success_when_passed) {
+        return false
+      }
+    }
+    return (
+      s.execution_mode !== 'not_executed' &&
+      s.candidate_status === 'PASSED' &&
+      s.unattended_on_time_delivered
+    )
+  }).length
   return {
     denominator,
     on_time_delivered: onTime,
@@ -544,9 +593,9 @@ export function summarizeCohortDeliveryOutcomes(
     dead_end_waits: executedSamples.reduce((acc, s) => acc + s.dead_end_waits, 0),
   }
 
-  const solvableSummary = summarizeCohortGroup(solvable, solvable.length)
-  const ownerReqSummary = summarizeCohortGroup(ownerReq, ownerReq.length)
-  const deliverableSummary = summarizeCohortGroup(deliverable, deliverable.length)
+  const solvableSummary = summarizeCohortGroup(solvable, solvable.length, sampleSpecById)
+  const ownerReqSummary = summarizeCohortGroup(ownerReq, ownerReq.length, sampleSpecById)
+  const deliverableSummary = summarizeCohortGroup(deliverable, deliverable.length, sampleSpecById)
   const mustRejectSummary = {
     total: mustReject.length,
     rejected_as_expected: mustReject.filter(
