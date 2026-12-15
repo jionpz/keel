@@ -72,6 +72,13 @@ import {
   type TokenResolver,
 } from './github-auth.js'
 import {
+  PULL_REQUEST_MERGE_QUEUE_QUERY,
+  type PullRequestMergeQueueInput,
+  type PullRequestMergeQueueSnapshot,
+  parsePullRequestMergeQueue,
+  unavailablePullRequestMergeQueue,
+} from './github-merge-queue-read.js'
+import {
   isGheCloudHost,
   isGitHubHost,
   normalizeAuthority,
@@ -1454,6 +1461,65 @@ export class GitHubProvider
         ? { mergeableState: pr.mergeable_state }
         : {}),
     })
+  }
+
+  /**
+   * 固定查询：由已注册仓库和精确 PR 参数绑定，GraphQL POST 不代表写操作。
+   * 不适配未证实的代理或 GHES 路由，不回退到任意 URL，也不采纳临时 ref 推断。
+   */
+  async readPullRequestMergeQueue(
+    input: PullRequestMergeQueueInput,
+  ): Promise<Result<PullRequestMergeQueueSnapshot>> {
+    if (!positiveId(input.number) || input.number > 2_147_483_647) {
+      return err(makeError('SCHEMA_VIOLATION', '读取队列需要准确的 GitHub PR 编号'))
+    }
+    if (
+      input.expected &&
+      (!validHeadSha(input.expected.headSha) || !input.expected.baseBranch.trim())
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', '读取队列需要准确绑定检查目标'))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo, origin } = parsed.value
+    const slug = `${owner}/${repo}`
+    const repository = `${parsed.value.authority ?? host}/${slug}`.toLowerCase()
+    const unavailable = (reason: 'unsupported_endpoint' | 'query_unavailable') =>
+      ok(unavailablePullRequestMergeQueue(repository, input.number, reason))
+    const canonicalCloudRoot =
+      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
+    const root = this.rootFor(parsed.value)
+    if (!root.ok) return unavailable('unsupported_endpoint')
+    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot)
+      return unavailable('unsupported_endpoint')
+
+    const response = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
+        variables: { owner, repo, number: input.number },
+      },
+    })
+    if (!response.ok || response.value.status !== 200) return unavailable('query_unavailable')
+    const observed = parsePullRequestMergeQueue(response.value.json, {
+      repository,
+      slug,
+      number: input.number,
+      expected: input.expected,
+    })
+    if (observed.ok && observed.value.state === 'observed') {
+      const secrets = [
+        ...gitAuthSecrets(
+          this.explicitToken?.value ?? this.tokenCache.get(targetIdentity(parsed.value).tokenKey),
+        ),
+        ...collectConfiguredGitHubSecrets(),
+      ]
+      const externalRefs = `${observed.value.headSha}
+${observed.value.baseBranch}`
+      if (redactSecrets(externalRefs, secrets) !== externalRefs)
+        return ok(unavailablePullRequestMergeQueue(repository, input.number, 'incomplete_response'))
+    }
+    return observed
   }
 
   /**

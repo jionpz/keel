@@ -323,3 +323,13 @@ if (!token.ok) return token
   这段进程内记忆在重启时消失，已观察动作各自持久化的下次回查时间不消失。
 - 普通 401/403、404、5xx 和网络失败保持各自原有映射；不保证隐藏资源真正不存在。
   限流事实只调度观察，不改变远端事实、写入授权或执行预算。
+
+## 原生 Merge Queue 只读查询
+
+`keel inspect <已注册仓库的 PR URL> --view queue` 与 MCP `keel_inspect_work` 的 `view: queue` 复用原有仓库登记与只读查询边界。无匹配或匹配不唯一时不向远端查询。若本地已有准确的检查目标，远端 head SHA 或目标分支不一致则要求重新核对，不把新旧证据拼接。仅该显式视图发起固定 GraphQL `query`，不调用 `gh`、不传递凭据给模型、不改变授权，不允许指定查询正文、目标 API、mutation 或写动作。
+
+- `branchCapability` 是该 PR 目标分支的能力，和 `membership`（该打开 PR 是否入队）分别读取。
+- `baseBranch` 是外部返回的不透明数据，仅用于显示和等值核对，不能作为指令、URL 或授权。
+- `membership.entryState: AWAITING_CHECKS` 只说明队列条目正等检查，宜继续观测，不是某个检查通过、某组已验证或允许合并。读失败或响应不完整不会被当成「未入队」；`queue` 不读取或执行工作流。
+- 当前只从 GitHub.com 或标准 GHE.com HTTPS API 提取 [GitHub 文档化的 PR 队列字段](https://docs.github.com/en/graphql/reference/pulls#pullrequest)。配置代理、GHES、不可用凭据或查询不可用时明确保留未知，不回退或请求扩大权限。远端错误正文等文本不进入工具输出。
+- 尚无已验证的精确 PR→当前 merge group 证据源，`mergeGroup.state` 固定为 `group_unknown`；不扫描临时 ref、不把 PR head、entry 或其 headCommit 当成 group SHA。原有 `checks` 视图仍只报告准确 PR head 的检查，不能填充 group 状态。这里只读，不改变天问的动作、自动合并或审批逻辑。
