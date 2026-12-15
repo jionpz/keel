@@ -97,7 +97,7 @@
 
 1. **故障分类与严格隔离语义**：
    - 将监督/决策调用失败明确划分为 `rate_limit_or_quota`（429/限额）、`transient_network`、`timeout`、`model_unavailable`、`format_or_schema_invalid`、`permanent_config_or_auth`（401/403/`AUTH_FAILED`/`CONFIG_INVALID`）、`budget_or_context_exceeded` 与 `semantic_or_authority_violation` 8 类。
-   - **区分格式与语义/权限**：JSON 提取或 Schema 校验失败（`format_or_schema_invalid`）仅在单轮 `maxFormatRetriesPerTurn` / 跨轮 `maxFormatAttempts` 有界预算内附带纠错提示重生成；一旦命中语义或授权越界（`semantic_or_authority_violation` / 未授权 profile / 越界 `expand_scope` / 策略撤销 / 陈旧 `control_generation`），立即拒绝并保留审计与人工出口，绝不自动纠错绕过。
+   - **区分格式与语义/权限**：JSON 提取、Schema 校验、可执行监督提案缺少结构方案或动作与当前请求选项不一致（`format_or_schema_invalid`）仅在单轮 `maxFormatRetriesPerTurn` / 跨轮 `maxFormatAttempts` 有界预算内附带纠错提示重生成；格式错误不生成所有者请求，超限仍走既有冷却/隔离。结构检查仅用于纠错，不能替代锁内的当前策略、预算与证据检查。一旦命中语义或授权越界（`semantic_or_authority_violation` / 未授权 profile / 越界 `expand_scope` / 策略撤销 / 陈旧 `control_generation`），立即拒绝并保留审计与人工出口，绝不自动纠错绕过。
 2. **仅在已授权白名单内切换与退避冷却**：
    - Execution Plane (`worker.decide`) 按顺序尝试主路由、`fallback_models` 与 `allowedProfiles` 白名单内解析通过 `resolveTianwenProfileRoute` 的备用 profile；对未定义或越出 allowlist 的目标一律 fail-closed 报错。
    - 主备路由均遇瞬态或格式失败时，释放 `PROCESSING` 请求并按幂等键与指数退避（尊重 `Retry-After`、夹紧 `[baseBackoffMs, maxBackoffMs]`）写入 `handoff.supervision.failover`（普通决策写入 `handoff.tianwen_failover`），保留原始故障上下文且**不误扣代码返工次数（`attempts` / `rework_count`）与监督救援预算**。

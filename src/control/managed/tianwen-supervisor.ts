@@ -60,6 +60,7 @@ import { hasManualPauseEventInTx } from './liveness-store.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
 import {
   buildSanitizedDiagnosisContext,
+  checkSupervisorRunnableProposalShape,
   executeApprovedSupervisorActionInTx,
 } from './supervisor-actions.js'
 import { tryDeterministicRecovery } from './supervisor-deterministic.js'
@@ -1000,6 +1001,8 @@ export async function tickTianwenSupervisor(
       failoverPolicy: prepared.failoverPolicy,
       enableLeaseRenewal: deps.now === undefined,
       feedbackSourceRef: 'control:tianwen-supervisor:validation-feedback',
+      checkDecisionShape: (decision) =>
+        checkSupervisorRunnableProposalShape(prepared.request, decision),
     })
 
     const {
@@ -1028,7 +1031,10 @@ export async function tickTianwenSupervisor(
       const failureError = !decideOutcome.ok
         ? decideOutcome.error
         : makeError('SCHEMA_VIOLATION', validationErrorDetail ?? '未知天问结构化校验失败')
-      const failureCategory = classifyTianwenFailure(failureError)
+      // 解析/结构校验失败来自本地控制器，不按正文关键词判作权限缺口。
+      const failureCategory = decideOutcome.ok
+        ? 'format_or_schema_invalid'
+        : classifyTianwenFailure(failureError)
 
       if (failureCategory === 'semantic_or_authority_violation') {
         let settledConflict = false

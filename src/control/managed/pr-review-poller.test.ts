@@ -107,8 +107,8 @@ async function seedManagedPrTask(
     await c.query(
       `INSERT INTO managed_workflow(
          id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
-         request, scope_paths, external_issue, completion_target, status
-       ) VALUES($1,$2,$3,$4,$5,'/tmp/wt-root','test','["src"]'::jsonb,'acme/widget#245','merged','RUNNING')`,
+         request, scope_paths, external_issue, completion_target, status, current_graph_version
+       ) VALUES($1,$2,$3,$4,$5,'/tmp/wt-root','test','["src"]'::jsonb,'acme/widget#245','merged','RUNNING',1)`,
       [workflowId, repoId, pkgDigest, '1'.repeat(64), '0'.repeat(40)],
     )
     await c.query(
@@ -412,7 +412,7 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
     }
   })
 
-  it.each(['当前待答', '投递前已答'] as const)(
+  it.each(['当前待答', '投递前已答', '等待节点已不属当前图'] as const)(
     '#589 已有 review 限制请求时，旧 HEAD 与重复受信评论不增发（%s）',
     async (state) => {
       const fixture = await seedManagedPrTask({ status: 'WAITING_HUMAN', prReworkCount: 2 })
@@ -511,6 +511,18 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
           }),
         )
       }
+      if (state === '等待节点已不属当前图') {
+        await asOwner(async (c) => {
+          await c.query(
+            "INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan) VALUES ($1,2,$2,'{}'::jsonb)",
+            [fixture.workflowId, 'b'.repeat(64)],
+          )
+          await c.query('UPDATE managed_workflow SET current_graph_version=2 WHERE id=$1', [
+            fixture.workflowId,
+          ])
+        })
+        expect(await noticeSnapshot()).toEqual(after)
+      }
       const fake = fakeIssues([])
       const send = vi.fn(fake.createIssueComment)
       await drainIssueWriteback({ ...fake, createIssueComment: send }, '2026-12-01T01:06:00.000Z', {
@@ -518,6 +530,20 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
       })
       expect(send).toHaveBeenCalledTimes(state === '当前待答' ? 2 : 0)
       if (state === '当前待答') expect(send.mock.calls[1]?.[2]).toContain('再次收到 trusted-bot')
+      if (state === '等待节点已不属当前图') {
+        const suppressions = await asOwner((c) =>
+          c.query<{ reason: string }>(
+            `SELECT payload->>'suppression_reason' AS reason FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
+             AND payload->>'suppressed_waiting_notice'='true' ORDER BY seq`,
+            [fixture.workflowId],
+          ),
+        )
+        expect(suppressions.rows).toEqual([
+          { reason: 'not_current_owner_wait' },
+          { reason: 'not_current_owner_wait' },
+        ])
+      }
     },
   )
 

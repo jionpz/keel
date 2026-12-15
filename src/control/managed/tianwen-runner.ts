@@ -8,7 +8,7 @@
  * - 成本、用量与路由轨迹汇总。
  */
 
-import { makeError } from '../../contracts/errors.js'
+import { makeError, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
 import { type Context, mergeUsage, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
@@ -52,6 +52,7 @@ export interface TianwenDecisionRunInput {
   readonly failoverPolicy: TianwenFailoverPolicy
   readonly enableLeaseRenewal?: boolean
   readonly feedbackSourceRef?: string
+  readonly checkDecisionShape?: (decision: TianwenDecision) => Result<void>
 }
 
 export interface TianwenDecisionRunResult {
@@ -184,7 +185,9 @@ export async function runTianwenDecisionWithFailover(
         input.failoverPolicy.maxCostUsd === null || costUsd < input.failoverPolicy.maxCostUsd
 
       if (outcome.ok) {
-        validatedDecision = validateTianwenDecision(outcome.value.output)
+        const parsed = validateTianwenDecision(outcome.value.output)
+        const shape = parsed.ok ? input.checkDecisionShape?.(parsed.value) : undefined
+        validatedDecision = shape?.ok === false ? shape : parsed
         if (validatedDecision.ok) break
 
         const schemaFeedback = `上轮提案未通过 Schema 校验：${validatedDecision.error.detail}。请严格修正 JSON 字段后重新输出。`

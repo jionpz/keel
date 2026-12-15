@@ -22,11 +22,12 @@ import {
 } from '../../shared/managed-limits.js'
 import { parseProjectVerificationBinding } from '../../shared/project-verification.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
-import { drainIssueWriteback } from '../issue-writeback.js'
+import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import {
   answerManagedTicketDecision,
+  getDecisionRequest,
   overrideManagedTicketDecision,
   recordDelegationPolicy,
   recordProjectDecision,
@@ -8094,8 +8095,8 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       await c.query(
         `INSERT INTO managed_workflow(
           id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
-          request,scope_paths,completion_target,status,current_graph_version
-        ) VALUES($1,$2,$3,$3,'abcdef1',$4,'joint-550','["docs"]','branch_ready','WAITING_HUMAN',1)`,
+          request,scope_paths,completion_target,status,current_graph_version,external_issue
+        ) VALUES($1,$2,$3,$3,'abcdef1',$4,'joint-550','["docs"]','branch_ready','WAITING_HUMAN',1,'acme/joint#550')`,
         [wfId, seedMain.repoId, pkgDigestRow?.package_digest ?? 'a'.repeat(64), seedMain.base],
       )
       await c.query(
@@ -8120,17 +8121,23 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const reqAId = aWait.ok ? (aWait.value.pending_decision_id ?? '') : ''
     expect(reqAId).not.toBe('')
 
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO issue_delivery(managed_workflow_id,repo_id,remote_url,issue_number,target_kind,event_name,dedupe_key,body)
-         VALUES($1,$2,'https://github.com/acme/joint.git',550,'issue','waiting_human',$3,'waiting')`,
-        [
-          wfId,
-          seedMain.repoId,
-          `managed-issue:${wfId}:waiting_human:${reqAId}:m-deadbeef:acme/joint#550`,
-        ],
-      ),
-    )
+    await asRole('keel_control', async (c) => {
+      const currentRequest = await getDecisionRequest(reqAId, 1, c)
+      if (currentRequest?.status !== 'WAITING_HUMAN') throw new Error('缺少真实待答修订')
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: wfId,
+        event: 'waiting_human',
+        now: currentRequest.created_at,
+        requestId: currentRequest.id,
+        revision: currentRequest.revision,
+        decisionKey: currentRequest.decision_key,
+        kind: currentRequest.kind,
+        actionCategory: currentRequest.action_category,
+        impact: currentRequest.impact,
+        question: currentRequest.question,
+        options: currentRequest.options.map(({ text }) => text),
+      })
+    })
 
     const sinceIso = new Date(Date.now() - 600_000).toISOString()
     const ansAtIso = new Date().toISOString()
@@ -8175,14 +8182,17 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(suppressedCount).toBe(0)
     expect(createCommentSpy).not.toHaveBeenCalled()
     const suppressedEv = await asOwner((c) =>
-      c.query<{ payload: { suppressed_already_resolved?: boolean } }>(
+      c.query<{ payload: { suppressed_already_resolved?: boolean; request_revision?: number } }>(
         `SELECT payload FROM managed_workflow_event
          WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
          ORDER BY seq DESC LIMIT 1`,
         [wfId],
       ),
     )
-    expect(suppressedEv.rows[0]?.payload?.suppressed_already_resolved).toBe(true)
+    expect(suppressedEv.rows[0]?.payload).toMatchObject({
+      suppressed_already_resolved: true,
+      request_revision: 1,
+    })
 
     const aResumed = await getManagedTicket(taskA)
     const bResumed = await getManagedTicket(taskB)

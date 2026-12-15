@@ -46,6 +46,13 @@ export interface CreateIssueInput {
   readonly labels?: readonly string[]
 }
 
+export const ISSUE_COMMENT_DEADLINE_PASSED = 'Issue 评论发送期限已到，未发起请求'
+
+/** 进程内 performance.now() 的最晚发起时间；凭据准备完成后、实际写请求前复查。 */
+export interface IssueCommentSendDeadline {
+  readonly sendBeforeMonotonicMs: number
+}
+
 export interface IssueGateway {
   getIssue?(remoteUrl: string, number: number): Promise<Result<IssueBodySnapshot>>
   createIssue?(remoteUrl: string, input: CreateIssueInput): Promise<Result<IssueBodySnapshot>>
@@ -57,7 +64,12 @@ export interface IssueGateway {
     remoteUrl: string,
     number: number,
   ): Promise<Result<readonly IssueLinkedPullRequestRef[]>>
-  createIssueComment(remoteUrl: string, number: number, body: string): Promise<Result<IssueComment>>
+  createIssueComment(
+    remoteUrl: string,
+    number: number,
+    body: string,
+    deadline?: IssueCommentSendDeadline,
+  ): Promise<Result<IssueComment>>
   updateIssueComment?(
     remoteUrl: string,
     commentId: number,

@@ -35,14 +35,16 @@ import type {
   PullRequestUpdateBranchInput,
   PullRequestUpdateBranchResult,
 } from '../contracts/git-provider.js'
-import type {
-  CreateIssueInput,
-  IssueBodySnapshot,
-  IssueComment,
-  IssueCommentPage,
-  IssueGateway,
-  IssueLinkedPullRequestRef,
-  IssueStateReason,
+import {
+  type CreateIssueInput,
+  ISSUE_COMMENT_DEADLINE_PASSED,
+  type IssueBodySnapshot,
+  type IssueComment,
+  type IssueCommentPage,
+  type IssueCommentSendDeadline,
+  type IssueGateway,
+  type IssueLinkedPullRequestRef,
+  type IssueStateReason,
 } from '../contracts/issue-gateway.js'
 import type {
   MergeIntegrationCapability,
@@ -720,6 +722,7 @@ export class GitHubProvider
       body?: unknown
       allowStatuses?: readonly number[]
       reconciliationObservation?: true
+      commentDeadline?: IssueCommentSendDeadline
     } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
     const id = targetIdentity(target)
@@ -766,8 +769,7 @@ export class GitHubProvider
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
-        const response = await this.fetchFn(
-          url,
+        const requestInit: RequestInit =
           init.body === undefined
             ? {
                 method,
@@ -781,8 +783,15 @@ export class GitHubProvider
                 body: JSON.stringify(init.body),
                 redirect: 'manual',
                 signal: AbortSignal.timeout(30_000),
-              },
-        )
+              }
+        const sendBeforeMs = init.commentDeadline?.sendBeforeMonotonicMs
+        if (
+          sendBeforeMs !== undefined &&
+          (!Number.isFinite(sendBeforeMs) || performance.now() >= sendBeforeMs)
+        ) {
+          return err(makeError('STALE_EVIDENCE', ISSUE_COMMENT_DEADLINE_PASSED))
+        }
+        const response = await this.fetchFn(url, requestInit)
         return ok(response)
       } catch {
         // 刻意不透传错误对象:其信息可能包含完整 URL(含 query),虽无 token 也避免噪音
@@ -2821,6 +2830,7 @@ export class GitHubProvider
     remoteUrl: string,
     number: number,
     body: string,
+    deadline?: IssueCommentSendDeadline,
   ): Promise<Result<IssueComment>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
@@ -2831,6 +2841,7 @@ export class GitHubProvider
       {
         method: 'POST',
         body: { body },
+        ...(deadline === undefined ? {} : { commentDeadline: deadline }),
       },
     )
     if (!response.ok) return response
