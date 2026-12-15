@@ -1010,6 +1010,199 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
       })
     },
   )
+
+  it.each([
+    { afterFailedWrite: false, status: 'SUCCEEDED' },
+    { afterFailedWrite: false, status: 'FAILED' },
+    { afterFailedWrite: false, status: 'UNCERTAIN' },
+    { afterFailedWrite: true, status: 'SUCCEEDED' },
+    { afterFailedWrite: true, status: 'FAILED' },
+    { afterFailedWrite: true, status: 'UNCERTAIN' },
+  ] as const)(
+    '#592 执行中区分可核销、明确反证和未知（已有写入调用=$afterFailedWrite，结算=$status）',
+    async ({ afterFailedWrite, status }) => {
+      const ctx = await setupZeroTouchWorkflow({
+        files: { 'src/receipt.ts': 'export const r = true\n' },
+      })
+      const before = await ctx.gateway.getPullRequest({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        number: ctx.gateway.prNumber,
+      })
+      if (!before.ok) throw new Error(before.error.detail)
+      const exact: PullRequestState = {
+        ...before.value,
+        state: 'closed',
+        merged: true,
+        mergedAt: LATER,
+        mergeSha: MERGE_SHA,
+      }
+      const observed: PullRequestState =
+        status === 'SUCCEEDED'
+          ? exact
+          : status === 'FAILED'
+            ? { ...exact, headSha: '8'.repeat(40) }
+            : { ...exact, headSha: null, baseBranch: 'another-target' }
+      const lookup = vi.spyOn(ctx.gateway, 'getPullRequest')
+      if (afterFailedWrite) {
+        lookup.mockResolvedValueOnce(before)
+        ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', '合成合并回执丢失')
+      }
+      lookup.mockResolvedValueOnce(ok(observed))
+      const result = await runActionGatewayOnce(ctx.actionDeps)
+      if (!result.ok) throw new Error(result.error.detail)
+      if (result.value === null) throw new Error('缺少 merge_pr outbox')
+      expect(result.value.status).toBe(status)
+      expect(ctx.gateway.mergeCalls).toHaveLength(afterFailedWrite ? 1 : 0)
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: { status: status === 'SUCCEEDED' ? 'MERGED' : 'PAUSED' },
+      })
+      const persisted = await getActionOutbox(result.value.outboxId)
+      expect(persisted?.status).toBe(status)
+      if (status === 'SUCCEEDED') {
+        expect(persisted?.result).toMatchObject({
+          merge: { merge_sha: MERGE_SHA, branch_deleted: false },
+        })
+      } else if (status === 'FAILED') {
+        expect(persisted?.last_error).toContain('与意图')
+      }
+    },
+  )
+
+  it('#592 失败写入后读到无法绑定的回执保持未知，不启动其他远端动作', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/bad-receipt.ts': 'export const r = false\n' },
+    })
+    const before = await ctx.gateway.getPullRequest({
+      repoId: ctx.repoId,
+      remoteUrl: ctx.remoteUrl,
+      number: ctx.gateway.prNumber,
+    })
+    if (!before.ok) throw new Error(before.error.detail)
+    vi.spyOn(ctx.gateway, 'getPullRequest')
+      .mockResolvedValueOnce(before)
+      .mockResolvedValueOnce(err(makeError('PROTOCOL_ERROR', '合并回执未绑定预期仓库及 PR')))
+    ctx.gateway.nextMergeError = makeError('CONFLICT', 'synthetic earlier merge conflict')
+    expect(await runActionGatewayOnce(ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'UNCERTAIN',
+        error: expect.stringContaining('未绑定预期仓库'),
+      },
+    })
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+  })
+
+  it('#592 只读回查可确定同一 PR 合并了另一个 head，不归档或清理', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/other-head.ts': 'export const x = true\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'synthetic lost merge response')
+    const attempted = await runActionGatewayOnce(ctx.actionDeps)
+    if (!attempted.ok) throw new Error(attempted.error.detail)
+    if (attempted.value === null) throw new Error('缺少 merge_pr outbox')
+    const { outboxId } = attempted.value
+    expect(attempted.value.status).toBe('UNCERTAIN')
+    const before = await ctx.gateway.getPullRequest({
+      repoId: ctx.repoId,
+      remoteUrl: ctx.remoteUrl,
+      number: ctx.gateway.prNumber,
+    })
+    if (!before.ok) throw new Error(before.error.detail)
+    const observedHead = '8'.repeat(40)
+    vi.spyOn(ctx.gateway, 'getPullRequest').mockResolvedValueOnce(
+      ok({
+        ...before.value,
+        state: 'closed',
+        merged: true,
+        mergedAt: LATER,
+        closedAt: LATER,
+        mergeSha: MERGE_SHA,
+        headSha: observedHead,
+      }),
+    )
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'FAILED', error: expect.stringContaining(observedHead) },
+    })
+    expect(await getActionOutbox(outboxId)).toMatchObject({
+      status: 'FAILED',
+      attempts: 1,
+      last_error: expect.stringContaining('与意图'),
+    })
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED' },
+    })
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+  })
+
+  it('#592 不完整或身份不匹配的合并回执不结算；精确回查后只结算一次', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/exact-merge.ts': 'export const x = true\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'synthetic lost merge response')
+    const attempted = await runActionGatewayOnce(ctx.actionDeps)
+    if (!attempted.ok) throw new Error(attempted.error.detail)
+    if (attempted.value === null) throw new Error('缺少 merge_pr outbox')
+    const { outboxId } = attempted.value
+    expect(attempted.value.status).toBe('UNCERTAIN')
+    const previous = await getActionOutbox(outboxId)
+    expect(previous?.status).toBe('UNCERTAIN')
+    const withoutBase: PullRequestState = {
+      number: ctx.gateway.prNumber,
+      url: ctx.gateway.prUrl,
+      state: 'closed',
+      merged: true,
+      mergedAt: LATER,
+      mergeSha: MERGE_SHA,
+      closedAt: LATER,
+      headSha: ctx.gateway.headSha,
+    }
+    const exact = { ...withoutBase, baseBranch: 'main' }
+    const unproven: readonly PullRequestState[] = [
+      withoutBase,
+      { ...exact, headSha: null },
+      { ...exact, headSha: 'bad' },
+      { ...exact, headSha: '8'.repeat(40), baseBranch: 'release' },
+      { ...exact, number: exact.number + 1 },
+      { ...exact, baseBranch: 'release' },
+      { ...exact, mergeSha: null },
+      { ...exact, merged: true, state: 'open', mergeSha: null },
+    ]
+    const lookup = vi.spyOn(ctx.gateway, 'getPullRequest')
+    for (const observed of unproven) {
+      lookup.mockResolvedValueOnce(ok(observed))
+      expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+        ok: true,
+        value: { status: 'UNCERTAIN', error: expect.stringContaining('不能证明本次动作') },
+      })
+      expect(await getActionOutbox(outboxId)).toEqual(previous)
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED' },
+      })
+    }
+    lookup.mockResolvedValueOnce(ok(exact))
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'SUCCEEDED', prNumber: exact.number },
+    })
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'MERGED', handoff: { merge_gate: { head_sha: exact.headSha } } },
+    })
+  })
 })
 
 describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => {

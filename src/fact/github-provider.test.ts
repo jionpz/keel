@@ -14,6 +14,8 @@ import { listenTestServer } from '../test-support/http-server.js'
 
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ok } from '../contracts/errors.js'
+import type { PullRequestInput } from '../contracts/git-provider.js'
 import {
   apiRootForHost,
   GitHubProvider,
@@ -548,6 +550,11 @@ describe('IssueGateway', () => {
   })
 })
 
+function createFixturePr(input: PullRequestInput, client = provider()) {
+  // 此文件强制使用上面的本地模拟 HTTP；只授权本例的固定请求。
+  return client.createPullRequest(input, { checkCurrentAuthority: async () => ok(undefined) })
+}
+
 describe('createPullRequest 幂等', () => {
   it('无已有 PR → 创建,created=true,payload 只含标题与分支', async () => {
     let createBody: unknown
@@ -557,7 +564,7 @@ describe('createPullRequest 幂等', () => {
       return { status: 201, json: { number: 7, html_url: `${REMOTE}/pull/7` } }
     })
 
-    const r = await provider().createPullRequest({
+    const r = await createFixturePr({
       repoId: 'r1',
       remoteUrl: REMOTE,
       baseBranch: 'main',
@@ -582,7 +589,7 @@ describe('createPullRequest 幂等', () => {
       return { status: 201, json: {} }
     })
 
-    const r = await provider().createPullRequest({
+    const r = await createFixturePr({
       repoId: 'r1',
       remoteUrl: REMOTE,
       baseBranch: 'main',
@@ -608,7 +615,7 @@ describe('createPullRequest 幂等', () => {
   }
   const mergedPr = {
     number: 3,
-    html_url: `${REMOTE}/pull/3`,
+    html_url: 'https://github.com/acme/widget/pull/3',
     state: 'closed',
     merged: true,
     merged_at: '2026-11-01T10:00:00Z',
@@ -649,7 +656,7 @@ describe('createPullRequest 幂等', () => {
     })
     const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
     routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
-    expect(await provider().createPullRequest(boundInput)).toEqual({
+    expect(await createFixturePr(boundInput)).toEqual({
       ok: true,
       value: { number: 3, url: mergedPr.html_url, created: false },
     })
@@ -670,7 +677,7 @@ describe('createPullRequest 幂等', () => {
     }))
     const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
     routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
-    expect(await provider().createPullRequest(boundInput)).toEqual({
+    expect(await createFixturePr(boundInput)).toEqual({
       ok: true,
       value: { number: 4, url: `${REMOTE}/pull/4`, created: true },
     })
@@ -694,7 +701,7 @@ describe('createPullRequest 幂等', () => {
       status: 201,
       json: { number: 4, html_url: `${REMOTE}/pull/4` },
     }))
-    expect(await provider().createPullRequest(boundInput)).toMatchObject({
+    expect(await createFixturePr(boundInput)).toMatchObject({
       ok: true,
       value: { number: 4, created: true },
     })
@@ -708,12 +715,12 @@ describe('createPullRequest 幂等', () => {
     }))
     const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
     routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
-    expect(await provider().createPullRequest(boundInput)).toMatchObject({ ok: false })
+    expect(await createFixturePr(boundInput)).toMatchObject({ ok: false })
     expect(post).not.toHaveBeenCalled()
   })
 
   it('非 ai/* 分支直接拒绝 —— PERMISSION_DENIED,不发任何请求', async () => {
-    const r = await provider().createPullRequest({
+    const r = await createFixturePr({
       repoId: 'r1',
       remoteUrl: REMOTE,
       baseBranch: 'main',
@@ -727,7 +734,7 @@ describe('createPullRequest 幂等', () => {
   })
 
   it('无法解析的 remote URL 报 WORKSPACE_ERROR', async () => {
-    const r = await provider().createPullRequest({
+    const r = await createFixturePr({
       repoId: 'r1',
       remoteUrl: 'https://gitlab.com/x/y.git',
       baseBranch: 'main',
@@ -751,7 +758,7 @@ describe('错误映射(design.md §7)', () => {
   ] as const) {
     it(`HTTP ${status} → ${kind}`, async () => {
       routes.set(routeKey('GET', '/repos/acme/widget/pulls'), () => ({ status, json: {} }))
-      const r = await provider().createPullRequest({
+      const r = await createFixturePr({
         repoId: 'r1',
         remoteUrl: REMOTE,
         baseBranch: 'main',
@@ -772,14 +779,17 @@ describe('错误映射(design.md §7)', () => {
       fetchFn: (input, init) => http.fetch(input, init),
       token: null,
     })
-    const r = await p.createPullRequest({
-      repoId: 'r1',
-      remoteUrl: REMOTE,
-      baseBranch: 'main',
-      headBranch: 'ai/task-abc',
-      title: 't',
-      body: 'b',
-    })
+    const r = await createFixturePr(
+      {
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        baseBranch: 'main',
+        headBranch: 'ai/task-abc',
+        title: 't',
+        body: 'b',
+      },
+      p,
+    )
     expect(r.ok).toBe(false)
     if (r.ok) return
     expect(r.error.kind).toBe('AUTH_FAILED')
@@ -1220,6 +1230,65 @@ describe('getPullRequest', () => {
       mergeSha: 'b'.repeat(40),
       closedAt: '2026-11-12T01:02:03Z',
     })
+  })
+
+  it.each([
+    { label: '没有仓库身份', base: undefined, htmlUrl: undefined, valid: false },
+    {
+      label: '目标仓库身份正确',
+      base: { ref: 'main', repo: { full_name: 'ACME/Widget' } },
+      htmlUrl: undefined,
+      valid: true,
+    },
+    {
+      label: 'PR URL 身份正确',
+      base: undefined,
+      htmlUrl: 'https://github.com/ACME/Widget/pull/7',
+      valid: true,
+    },
+    {
+      label: '目标仓库和 PR URL 矛盾',
+      base: { ref: 'main', repo: { full_name: 'ACME/Other' } },
+      htmlUrl: 'https://github.com/acme/widget/pull/7',
+      valid: false,
+    },
+    {
+      label: '其他同主机仓库的同号 PR URL',
+      base: { ref: 'main', repo: { full_name: 'ACME/Widget' } },
+      htmlUrl: 'https://github.com/acme/other/pull/7',
+      valid: false,
+    },
+    {
+      label: '错误 PR 编号的 URL',
+      base: undefined,
+      htmlUrl: 'https://github.com/acme/widget/pull/8',
+      valid: false,
+    },
+  ])('合并回执仓库与编号验证：$label', async ({ base, htmlUrl, valid }) => {
+    routes.set(routeKey('GET', PR_PATH), () => ({
+      status: 200,
+      json: {
+        number: 7,
+        state: 'closed',
+        merged: true,
+        merge_commit_sha: 'b'.repeat(40),
+        head: { sha: SHA },
+        base,
+        html_url: htmlUrl,
+      },
+    }))
+    expect(
+      await provider().getPullRequest({
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        number: 7,
+        reconciliationObservation: true,
+      }),
+    ).toMatchObject(
+      valid
+        ? { ok: true, value: { number: 7, merged: true } }
+        : { ok: false, error: { kind: 'PROTOCOL_ERROR' } },
+    )
   })
 
   it('closed 未合并 → merged=false，完成语义不靠 state=closed 推断', async () => {

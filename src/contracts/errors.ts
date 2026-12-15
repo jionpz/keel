@@ -20,6 +20,7 @@ export const ERROR_KINDS = [
   'WORKSPACE_ERROR',
   'BUDGET_EXCEEDED',
   'PERMISSION_DENIED',
+  'PR_DISPATCH_DENIED',
   'CAPABILITY_UNSUPPORTED',
   'CONFIG_INVALID',
   'CONFLICT',
@@ -61,6 +62,8 @@ export const RETRYABLE: Readonly<Record<ErrorKind, boolean>> = {
   BUDGET_EXCEEDED: false,
   /** 越权调用被拦 */
   PERMISSION_DENIED: false,
+  /** 本地许可未通过，未发送创建 PR 请求；不是远端拒绝。 */
+  PR_DISPATCH_DENIED: false,
   /** 调了 Adapter 未声明的能力 —— 这是编程错误，不是运行时故障 */
   CAPABILITY_UNSUPPORTED: false,
   /** 部署配置、环境变量、CLI 参数或 profiles JSON 非法 —— 重试不会改变结果，需修正配置 */

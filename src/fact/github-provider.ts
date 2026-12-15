@@ -191,6 +191,9 @@ const POLL_TIMEOUT_MS = 30 * 60_000
 const EMPTY_SETTLE_MS = 90_000
 const ISSUE_READ_BACKOFF_MS = 60_000
 
+type PrCreationDispatchControl = Parameters<PullRequestGateway['createPullRequest']>[1]
+type PrCreationDispatchTarget = Parameters<PrCreationDispatchControl['checkCurrentAuthority']>[0]
+
 function githubRateLimitFact(
   status: 403 | 429,
   headers: Headers,
@@ -394,7 +397,42 @@ interface RawPullRequest {
     readonly sha?: string
     readonly repo?: { readonly full_name?: string } | null
   }
-  readonly base?: { readonly ref?: string; readonly sha?: string }
+  readonly base?: {
+    readonly ref?: string
+    readonly sha?: string
+    readonly repo?: { readonly full_name?: string } | null
+  }
+}
+
+/** 合并回执不能用别的仓库的同号 PR，也不能从请求重建一个缺失的身份。 */
+function mergedPullRequestMatchesRepo(
+  pr: RawPullRequest,
+  target: ParsedRemote,
+  number: number,
+): boolean {
+  const repo = pr.base?.repo?.full_name
+  const url = pr.html_url
+  if (repo === undefined && url === undefined) return false
+  if (
+    repo !== undefined &&
+    (typeof repo !== 'string' ||
+      repo.toLowerCase() !== `${target.owner}/${target.repo}`.toLowerCase())
+  )
+    return false
+  if (url === undefined) return true
+  if (typeof url !== 'string') return false
+  try {
+    const reported = new URL(url)
+    const expected = new URL(pullRequestUrlFor(target, number))
+    return (
+      reported.origin === expected.origin &&
+      reported.username === '' &&
+      reported.password === '' &&
+      reported.pathname.toLowerCase().replace(/\/$/, '') === expected.pathname.toLowerCase()
+    )
+  } catch {
+    return false
+  }
 }
 
 interface RawCheckRun {
@@ -723,6 +761,7 @@ export class GitHubProvider
       allowStatuses?: readonly number[]
       reconciliationObservation?: true
       commentDeadline?: IssueCommentSendDeadline
+      prCreationDispatch?: PrCreationDispatchControl & { readonly target: PrCreationDispatchTarget }
     } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
     const id = targetIdentity(target)
@@ -769,21 +808,31 @@ export class GitHubProvider
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
-        const requestInit: RequestInit =
+        const headers =
           init.body === undefined
-            ? {
-                method,
-                headers: this.headers(token),
-                redirect: 'manual',
-                signal: AbortSignal.timeout(30_000),
-              }
-            : {
-                method,
-                headers: { ...this.headers(token), 'Content-Type': 'application/json' },
-                body: JSON.stringify(init.body),
-                redirect: 'manual',
-                signal: AbortSignal.timeout(30_000),
-              }
+            ? this.headers(token)
+            : { ...this.headers(token), 'Content-Type': 'application/json' }
+        const body = init.body === undefined ? undefined : JSON.stringify(init.body)
+        const dispatch = init.prCreationDispatch
+        if (dispatch !== undefined) {
+          try {
+            const current = await dispatch.checkCurrentAuthority(dispatch.target)
+            if (current.ok !== true) {
+              return err(
+                makeError('PR_DISPATCH_DENIED', '当前许可不允许发送创建 PR 请求', current.error),
+              )
+            }
+          } catch {
+            return err(makeError('PR_DISPATCH_DENIED', '无法确认当前创建 PR 许可，未发送请求'))
+          }
+        }
+        const requestInit: RequestInit = {
+          method,
+          headers,
+          ...(body === undefined ? {} : { body }),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30_000),
+        }
         const sendBeforeMs = init.commentDeadline?.sendBeforeMonotonicMs
         if (
           sendBeforeMs !== undefined &&
@@ -1049,28 +1098,47 @@ export class GitHubProvider
     return this.findExistingPr(parsed.value, input, true)
   }
 
-  async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
-    if (!input.headBranch.startsWith('ai/')) {
+  async createPullRequest(
+    input: PullRequestInput,
+    dispatch: PrCreationDispatchControl,
+  ): Promise<Result<PullRequestInfo>> {
+    const write = { ...input }
+    if (!write.headBranch.startsWith('ai/')) {
       return err(
-        makeError('PERMISSION_DENIED', `只允许为 ai/* 分支创建 PR,收到:${input.headBranch}`),
+        makeError('PERMISSION_DENIED', `只允许为 ai/* 分支创建 PR,收到:${write.headBranch}`),
       )
     }
-    const parsed = parseRemoteUrl(input.remoteUrl)
+    const parsed = parseRemoteUrl(write.remoteUrl)
     if (!parsed.ok) return parsed
     const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
+    const checkCurrentAuthority = dispatch?.checkCurrentAuthority
+    if (typeof checkCurrentAuthority !== 'function')
+      return err(makeError('PR_DISPATCH_DENIED', '未提供创建 PR 的当前许可检查'))
 
-    const existing = await this.findExistingPr(parsed.value, input)
+    const existing = await this.findExistingPr(parsed.value, write)
     if (!existing.ok) return existing
     if (existing.value !== null) return ok(existing.value)
 
     const created = await this.request(parsed.value, `/repos/${slug}/pulls`, {
       method: 'POST',
       body: {
-        title: input.title,
-        body: input.body,
-        head: input.headBranch,
-        base: input.baseBranch,
+        title: write.title,
+        body: write.body,
+        head: write.headBranch,
+        base: write.baseBranch,
+      },
+      prCreationDispatch: {
+        checkCurrentAuthority,
+        target: {
+          repoId: write.repoId,
+          remoteUrl: write.remoteUrl,
+          baseBranch: write.baseBranch,
+          headBranch: write.headBranch,
+          ...(write.expectedHeadSha === undefined
+            ? {}
+            : { expectedHeadSha: write.expectedHeadSha }),
+        },
       },
     })
     if (!created.ok) return created
@@ -1358,6 +1426,9 @@ export class GitHubProvider
     }
     if (typeof pr.merged !== 'boolean') {
       return err(makeError('PROTOCOL_ERROR', `PR #${input.number} 缺少 merged 事实`))
+    }
+    if (pr.merged && !mergedPullRequestMatchesRepo(pr, parsed.value, input.number)) {
+      return err(makeError('PROTOCOL_ERROR', `合并回执未绑定预期仓库及 PR #${input.number}`))
     }
 
     return ok({

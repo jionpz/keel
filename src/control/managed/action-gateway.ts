@@ -9,6 +9,7 @@ import type {
 } from '../../contracts/managed.js'
 import type {
   PullRequestFile,
+  PullRequestState,
   PullRequestStateGateway,
 } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
@@ -37,6 +38,7 @@ import {
   claimActionOutbox,
   deferUncertainObservation,
   executionPermitAvailable,
+  executionPermitCanDispatch,
   expireExecutingActions,
   getActionIntent,
   getActionOutbox,
@@ -66,6 +68,7 @@ import {
   type QualifyingReviewGate,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
+import { classifyMergedObservation } from './merge-observation.js'
 import {
   classifyMergeConflict,
   verifyOrRenewMergeSlotForExecutionInTx,
@@ -854,6 +857,42 @@ async function acquireExecutingPermit(
   return { ok: true, permit, worktreePath: afterPermit.value.worktreePath }
 }
 
+async function settleExecutingMergeObservation(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  observed: PullRequestState,
+  prNumber: number,
+  mergeMethod: NonNullable<ManagedActionOutboxClaim['intent']['merge_method']>,
+  now: string,
+): Promise<Result<ManagedActionGatewayResult>> {
+  const evidence = classifyMergedObservation(observed, {
+    prNumber,
+    headSha: claim.intent.head_sha,
+    baseBranch: claim.intent.base_branch,
+  })
+  if (evidence.kind !== 'exact') {
+    const status = evidence.kind === 'contradictory_head' ? 'FAILED' : 'UNCERTAIN'
+    const unsettled = await settleActionFailure(claim, permit, status, evidence.detail, now)
+    if (!unsettled.ok) return unsettled
+    return ok(result(claim, unsettled.value.status, { error: evidence.detail }))
+  }
+  // 只核销已观察的事实；看到合并不产生新的远端清理权限。
+  const settled = await settleMergeActionSuccess(
+    claim,
+    permit,
+    {
+      prNumber,
+      prUrl: evidence.url,
+      mergeSha: evidence.mergeSha,
+      mergeMethod,
+      branchDeleted: false,
+    },
+    now,
+  )
+  if (!settled.ok) return settled
+  return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
+}
+
 async function executeMergeClaim(
   claim: ManagedActionOutboxClaim,
   deps: ManagedActionGatewayDeps,
@@ -920,35 +959,8 @@ async function executeMergeClaim(
     prUrl = pr.value.url
     prMergeable = pr.value.mergeable
     prMergeableState = pr.value.mergeableState
-    if (pr.value.merged) {
-      if (pr.value.headSha !== null && pr.value.headSha !== claim.intent.head_sha) {
-        const detail = `PR #${prNumber} 已按另一 head SHA ${pr.value.headSha} 合并，不能用当前 intent ${claim.intent.head_sha} 核销`
-        const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
-        if (!settled.ok) return settled
-        return ok(result(claim, settled.value.status, { error: detail }))
-      }
-      if (pr.value.mergeSha === null || !VALID_SHA.test(pr.value.mergeSha)) {
-        const detail = `PR #${prNumber} 已合并但缺少 40 位 mergeSha`
-        const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
-        if (!settled.ok) return settled
-        return ok(result(claim, settled.value.status, { error: detail }))
-      }
-      const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
-      const settled = await settleMergeActionSuccess(
-        claim,
-        permit,
-        {
-          prNumber,
-          prUrl: pr.value.url,
-          mergeSha: pr.value.mergeSha,
-          mergeMethod,
-          branchDeleted,
-        },
-        now,
-      )
-      if (!settled.ok) return settled
-      return ok(result(claim, settled.value.status, { prNumber, prUrl: pr.value.url }))
-    }
+    if (pr.value.merged)
+      return settleExecutingMergeObservation(claim, permit, pr.value, prNumber, mergeMethod, now)
     if (pr.value.state === 'closed') {
       const detail = `PR #${prNumber} 已关闭且未合并`
       const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
@@ -1052,28 +1064,25 @@ async function executeMergeClaim(
         remoteUrl: claim.intent.remote_url,
         number: prNumber,
       })
-      if (
-        afterPr.ok &&
-        afterPr.value.merged &&
-        afterPr.value.mergeSha !== null &&
-        VALID_SHA.test(afterPr.value.mergeSha) &&
-        (afterPr.value.headSha === null || afterPr.value.headSha === claim.intent.head_sha)
-      ) {
-        const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
-        const settled = await settleMergeActionSuccess(
+      if (afterPr.ok && afterPr.value.merged)
+        return settleExecutingMergeObservation(
           claim,
           permit,
-          {
-            prNumber,
-            prUrl: afterPr.value.url,
-            mergeSha: afterPr.value.mergeSha,
-            mergeMethod,
-            branchDeleted,
-          },
+          afterPr.value,
+          prNumber,
+          mergeMethod,
           now,
         )
-        if (!settled.ok) return settled
-        return ok(result(claim, settled.value.status, { prNumber, prUrl: afterPr.value.url }))
+      if (!afterPr.ok && afterPr.error.kind === 'PROTOCOL_ERROR') {
+        const unsettled = await settleActionFailure(
+          claim,
+          permit,
+          'UNCERTAIN',
+          afterPr.error.detail,
+          now,
+        )
+        if (!unsettled.ok) return unsettled
+        return ok(result(claim, unsettled.value.status, { error: afterPr.error.detail }))
       }
     }
     const conflictClassification = classifyMergeConflict({
@@ -1209,18 +1218,46 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: detail }))
   }
 
-  const pr = await deps.pullRequests.createPullRequest({
-    repoId: claim.intent.repo_id,
-    remoteUrl: claim.intent.remote_url,
-    baseBranch: claim.intent.base_branch,
-    headBranch: claim.intent.head_branch,
-    expectedHeadSha: claim.intent.head_sha,
-    title: effectivePrTitle,
-    body: claim.intent.pr_body,
-  })
+  const pr = await deps.pullRequests.createPullRequest(
+    {
+      repoId: claim.intent.repo_id,
+      remoteUrl: claim.intent.remote_url,
+      baseBranch: claim.intent.base_branch,
+      headBranch: claim.intent.head_branch,
+      expectedHeadSha: claim.intent.head_sha,
+      title: effectivePrTitle,
+      body: claim.intent.pr_body,
+    },
+    {
+      async checkCurrentAuthority(target) {
+        if (
+          target.repoId !== claim.intent.repo_id ||
+          target.remoteUrl !== claim.intent.remote_url ||
+          target.baseBranch !== claim.intent.base_branch ||
+          target.headBranch !== claim.intent.head_branch ||
+          target.expectedHeadSha !== claim.intent.head_sha
+        ) {
+          return err(makeError('CONFLICT', '创建 PR 的请求绑定与当前 action intent 不一致'))
+        }
+        const current = await revalidate(claim, () => clock(deps))
+        if (!current.ok) return current
+        if (!(await executionPermitCanDispatch(permit.id, () => clock(deps))))
+          return err(makeError('CONFLICT', '创建 PR 请求发送前授权已失效或到期'))
+        return ok(undefined)
+      },
+    },
+  )
   if (!pr.ok) {
-    const status = definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
-    const settled = await settleActionFailure(claim, permit, status, pr.error.detail, now)
+    const localDenial = pr.error.kind === 'PR_DISPATCH_DENIED'
+    // 未发送 PR 请求不否认先前已执行的 push，仍由只读对账确认整体结果。
+    const status = !localDenial && definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
+    const settled = await settleActionFailure(
+      claim,
+      permit,
+      status,
+      pr.error.detail,
+      localDenial ? clock(deps) : now,
+    )
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: pr.error.detail }))
   }
@@ -1303,36 +1340,34 @@ async function reconcileMergeClaim(
   if (!pr.ok) {
     return unknownObservation(claim, pr.error, recordHint)
   }
-  if (pr.value.merged && pr.value.mergeSha !== null && VALID_SHA.test(pr.value.mergeSha)) {
-    if (pr.value.headSha !== null && pr.value.headSha !== claim.intent.head_sha) {
-      const failed = await markReconciledFailure(
-        claim,
-        `远端 PR #${prNumber} 已按 ${pr.value.headSha} 合并，与 intent ${claim.intent.head_sha} 不一致`,
-        now,
-      )
+  if (pr.value.merged) {
+    const evidence = classifyMergedObservation(pr.value, {
+      prNumber,
+      headSha: claim.intent.head_sha,
+      baseBranch: claim.intent.base_branch,
+    })
+    if (evidence.kind === 'unknown') {
+      return ok(result(claim, 'UNCERTAIN', { error: evidence.detail }))
+    }
+    if (evidence.kind === 'contradictory_head') {
+      const failed = await markReconciledFailure(claim, evidence.detail, now)
       if (!failed.ok) return failed
-      return ok(
-        result(
-          claim,
-          failed.value.status,
-          failed.value.last_error === null ? {} : { error: failed.value.last_error },
-        ),
-      )
+      return ok(result(claim, failed.value.status, { error: evidence.detail }))
     }
     // 对账只核销已观察的合并。旧意图不能授权新的远端分支清理。
     const settled = await markReconciledMergeSuccess(
       claim,
       {
         prNumber,
-        prUrl: pr.value.url,
-        mergeSha: pr.value.mergeSha,
+        prUrl: evidence.url,
+        mergeSha: evidence.mergeSha,
         mergeMethod,
         branchDeleted: false,
       },
       now,
     )
     if (!settled.ok) return settled
-    return ok(result(claim, settled.value.status, { prNumber, prUrl: pr.value.url }))
+    return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
   }
   if (pr.value.state === 'open' && pr.value.headSha === claim.intent.head_sha) {
     const retried = await markReconciledRetry(

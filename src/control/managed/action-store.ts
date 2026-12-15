@@ -899,6 +899,52 @@ export async function executionPermitAvailable(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+/**
+ * 发送外部写入前读取已锁定授权的最早截止时间；事务结束后再取当前时间。
+ * 授权谓词始终由 managed_execution_permit_available 执行，本查询只读取同一批边界。
+ */
+export async function executionPermitCanDispatch(
+  permitId: string,
+  clock: () => string,
+): Promise<boolean> {
+  const checkedAt = clock()
+  const deadline = await asRole('keel_control', async (c) => {
+    if (!(await executionPermitAvailable(permitId, checkedAt, c))) return null
+    const result = await c.query<{ deadline: Date | string | null }>(
+      `SELECT LEAST(p.expires_at, policy.valid_until, refs.deadline) AS deadline
+       FROM managed_execution_permit p
+       JOIN managed_delegation_policy policy
+         ON policy.id=p.authorization_id AND policy.project_id=p.project_id
+        AND policy.version=p.authorization_version
+       LEFT JOIN managed_decision_resolution resolution
+         ON resolution.id=p.decision_resolution_id
+        AND resolution.request_id=p.decision_request_id
+        AND resolution.request_revision=p.decision_request_revision
+        AND resolution.context_digest=p.decision_digest
+       CROSS JOIN LATERAL (
+         SELECT MIN(LEAST(decision.valid_until, referenced_policy.valid_until)) AS deadline,
+                COUNT(*) FILTER (WHERE decision.id IS NULL AND referenced_policy.id IS NULL) AS missing
+         FROM jsonb_array_elements(resolution.authority_refs) AS authority(value)
+         LEFT JOIN managed_project_decision decision
+           ON authority.value->>'kind'='project_decision'
+          AND decision.id=(authority.value->>'id')::uuid
+          AND decision.version=(authority.value->>'version')::int AND decision.project_id=p.project_id
+         LEFT JOIN managed_delegation_policy referenced_policy
+           ON authority.value->>'kind'='delegation_policy'
+          AND referenced_policy.id=(authority.value->>'id')::uuid
+          AND referenced_policy.version=(authority.value->>'version')::int
+          AND referenced_policy.project_id=p.project_id
+       ) refs
+       WHERE p.id=$1 AND refs.missing=0
+         AND (p.decision_request_id IS NULL OR resolution.id IS NOT NULL)`,
+      [permitId],
+    )
+    const [row] = result.rows
+    return result.rows.length === 1 && row !== undefined ? iso(row.deadline) : null
+  })
+  return deadline !== null && Date.parse(clock()) < Date.parse(deadline)
+}
+
 export async function getExecutionPermit(
   id: string,
   client?: PoolClient,
