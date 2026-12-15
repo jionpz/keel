@@ -4,6 +4,7 @@ import { errorFrom, type KeelError, type Result } from '../../contracts/errors.j
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { DEFAULT_INTERVAL_MS, interruptibleSleep } from '../../ingress/poller.js'
+import { MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS } from '../../shared/managed-limits.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
@@ -377,7 +378,7 @@ export function createOutboxComponent(options: {
   let lastReconcileAt = 0
   let nextSupplementPollAt = Number.NEGATIVE_INFINITY
   const supplementPollIntervalMs = options.supplementPollIntervalMs ?? DEFAULT_INTERVAL_MS
-  const reconcileIntervalMs = options.reconcileIntervalMs ?? 60_000
+  const reconcileIntervalMs = options.reconcileIntervalMs ?? MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS
   return {
     name: 'outbox',
     intervalMs: options.intervalMs ?? 2_000,

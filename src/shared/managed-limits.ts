@@ -14,6 +14,9 @@ export const MANAGED_PURE_BASE_SYNC_LIMIT = 8
 export const MANAGED_MERGE_CONFLICT_SYNC_LIMIT = 2
 export const MANAGED_MERGE_QUEUE_LEASE_SECONDS = 300
 
+/** 批量回查仍未确认的远端动作，下一次普通回查最快等一个默认周期。 */
+export const MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS = 60_000
+
 /**
  * 执行租约秒数 = 单次运行的最长墙钟 + 清理等待 + 60 秒余量。
  *

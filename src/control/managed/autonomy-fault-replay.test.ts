@@ -216,6 +216,14 @@ class FakeReplayGitHubGateway
     return ok({ number: entry.number, url: entry.url, created: true })
   }
 
+  async findExistingPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo | null>> {
+    const entry = this.byBranch.get(input.headBranch)
+    if (entry === undefined) return ok(null)
+    if (input.expectedHeadSha !== undefined && entry.headSha !== input.expectedHeadSha)
+      return err(makeError('CONFLICT', 'synthetic PR head differs from the intent'))
+    return ok({ number: entry.number, url: entry.url, created: false })
+  }
+
   async findOpenPullRequest(input: {
     readonly remoteUrl: string
     readonly baseBranch: string
@@ -991,6 +999,7 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
     })
     expect(uncertainAct.ok && uncertainAct.value?.status).toBe('UNCERTAIN')
     const prTotalBefore = gateway.uniquePrCount()
+    const createCallsBefore = gateway.createCalls.length
     const reconRes = await reconcileUncertainActions({
       push,
       pullRequests: gateway,
@@ -998,6 +1007,7 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
     })
     expect(reconRes.ok).toBe(true)
     expect(gateway.uniquePrCount()).toBe(prTotalBefore)
+    expect(gateway.createCalls).toHaveLength(createCallsBefore)
     await runCheckGatewayOnce({
       checks: gateway,
       pullRequestStates: gateway,

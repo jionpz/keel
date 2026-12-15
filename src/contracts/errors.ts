@@ -77,11 +77,23 @@ export const RETRYABLE: Readonly<Record<ErrorKind, boolean>> = {
   NOT_FOUND: false,
 }
 
+/**
+ * GitHub 返回的限流事实，不是重放动作、恢复授权或重置预算的凭据。
+ * 仅携带归一化的时间与来源，不传播响应头、凭据或响应正文。
+ */
+export interface GitHubRateLimitFact {
+  readonly provider: 'github'
+  readonly status: 403 | 429
+  readonly notBeforeMs: number
+  readonly basis: 'retry_after' | 'quota_reset' | 'fallback'
+}
+
 export interface KeelError {
   readonly kind: ErrorKind
   readonly detail: string
   readonly retryable: boolean
   readonly cause?: KeelError
+  readonly rateLimit?: GitHubRateLimitFact
 }
 
 export function makeError(kind: ErrorKind, detail: string, cause?: KeelError): KeelError {

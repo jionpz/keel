@@ -962,35 +962,54 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     expect(paused.value.blockedOutboxIds).toHaveLength(1)
   })
 
-  it('网络超时 UNCERTAIN 后经 reconcileAction 回查确认远端已合并，不再重复调用 merge', async () => {
-    const ctx = await setupZeroTouchWorkflow({
-      files: { 'src/uncertain.ts': 'export const u = true\n' },
-    })
-    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'GitHub API timeout')
+  it.each([
+    { revoke: false, expectedStatus: 'MERGED' },
+    { revoke: true, expectedStatus: 'PAUSED' },
+  ])(
+    'UNCERTAIN 回查只核销已合并结果，不清理分支（撤权=$revoke）',
+    async ({ revoke, expectedStatus }) => {
+      const ctx = await setupZeroTouchWorkflow({
+        files: { 'src/uncertain.ts': 'export const u = true\n' },
+      })
+      ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'GitHub API timeout')
 
-    const first = await runActionGatewayOnce(ctx.actionDeps)
-    expect(first.ok).toBe(true)
-    if (!first.ok) return
-    expect(first.value?.status).toBe('UNCERTAIN')
-    if (first.value === null) return
-    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+      const first = await runActionGatewayOnce(ctx.actionDeps)
+      if (!first.ok) throw new Error(first.error.detail)
+      if (first.value === null) throw new Error('缺少 merge_pr outbox')
+      expect(first.value.status).toBe('UNCERTAIN')
+      expect(ctx.gateway.mergeCalls).toHaveLength(1)
 
-    // 模拟远端实际上已经成功合并
-    ctx.gateway.merged = true
-    ctx.gateway.mergeSha = MERGE_SHA
+      // 模拟已合并但回执丢失；旧清理意图仍在，但对账不能产生新外部动作。
+      ctx.gateway.merged = true
+      ctx.gateway.mergeSha = MERGE_SHA
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      if (revoke) {
+        expect(
+          await revokeDelegationPolicy(ctx.policyId, 'owner-test', 'synthetic freeze', LATER),
+        ).toEqual(ok(undefined))
+      }
 
-    const reconciled = await reconcileAction(first.value.outboxId, ctx.actionDeps)
-    expect(reconciled.ok).toBe(true)
-    if (!reconciled.ok) return
-    expect(reconciled.value.status).toBe('SUCCEEDED')
-    expect(ctx.gateway.mergeCalls).toHaveLength(1)
-    expect(ctx.gateway.deletedBranches).toEqual([ctx.gateway.headBranch])
-
-    const task = await getManagedTicket(ctx.taskId)
-    expect(task.ok).toBe(true)
-    if (!task.ok) return
-    expect(task.value.status).toBe('MERGED')
-  })
+      const reconciled = await reconcileAction(first.value.outboxId, ctx.actionDeps)
+      expect(reconciled).toMatchObject({ ok: true, value: { status: 'SUCCEEDED', prNumber: 42 } })
+      expect(ctx.gateway.mergeCalls).toHaveLength(1)
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      expect(await getActionOutbox(first.value.outboxId)).toMatchObject({
+        status: 'SUCCEEDED',
+        attempts: 1,
+        result: { reconciled: true, merge: { merge_sha: MERGE_SHA, branch_deleted: false } },
+      })
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: {
+          status: expectedStatus,
+          handoff: {
+            merge_gate: { merge_sha: MERGE_SHA, branch_deleted: false, reconciled: true },
+            ...(revoke ? { external_action_completed: true } : {}),
+          },
+        },
+      })
+    },
+  )
 })
 
 describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => {

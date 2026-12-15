@@ -377,6 +377,37 @@ it('#589 sees all ten separate CHECK contracts in the existing compound Up ALTER
   expect(report.branches.every((anchor) => anchor.evidence === 'unobserved')).toBe(true)
 })
 
+it('#592 只把当前到期选窗归为软等待，到期边界变化必须重新核对', () => {
+  const file = 'src/control/managed/action-store.ts'
+  const sql = readFileSync(file, 'utf8')
+  const findWindow = (source: string) =>
+    auditStopRuleConsumers(new Map([[file, source]])).branches.filter(
+      ({ consumer_id, signal }) =>
+        consumer_id === `${file}#listUncertainActions` && signal === 'sql:uncertain_window',
+    )
+  expect(findWindow(sql)).toEqual([
+    expect.objectContaining({
+      disposition: 'mapped',
+      evidence: 'unobserved',
+      assessment: expect.objectContaining({
+        classification: 'soft',
+        rule_id: 'BASE-OUTBOX-01',
+        owner_ticket: 592,
+        wake: expect.objectContaining({ kind: 'linked' }),
+      }),
+    }),
+  ])
+  const due = "status='UNCERTAIN' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)"
+  expect(sql).toContain(due)
+  expect(findWindow(sql.replace(due, due.replace('<=', '<')))).toEqual([
+    expect.objectContaining({
+      disposition: 'unknown',
+      evidence: 'unobserved',
+      assessment: expect.objectContaining({ classification: 'pending' }),
+    }),
+  ])
+})
+
 it('#589 治理生产者守卫独立绑定；同一降级的状态转移和落库不是两条规则', () => {
   const redline = 'src/shared/redline-policy.ts'
   const merge = 'src/control/managed/merge-controller.ts'
@@ -1121,6 +1152,17 @@ it('#589 共同网关暂停仍需单独固定权限、阶段事实与结果分�
   )
   expect(changed.invalid_producers).toContain('GATEWAY-DEFINITE-OUTCOME-CLASSIFIER')
   expect(changed.invalid_producers).not.toContain('GATEWAY-PRECHECK-AUTHENTIC-PERMIT')
+  const livePermit = '!(await executionPermitAvailable(permit.id, permitClock()))'
+  expect(original).toContain(livePermit)
+  const changedPermit = auditStopRuleConsumers(
+    new Map(sources).set(
+      gw,
+      original.replace(livePermit, '!(await executionPermitAvailable(permit.id, task.updated_at))'),
+    ),
+  )
+  expect(changedPermit.invalid_producers).toContain('GATEWAY-PRECHECK-AUTHENTIC-PERMIT')
+  expect(changedPermit.invalid_producers).not.toContain('GATEWAY-DEFINITE-OUTCOME-CLASSIFIER')
+  expect(changedPermit.invalid_producers).not.toContain('GATEWAY-PAUSE-ONLY-EXACT-CURRENT-STATE')
   const state = sources.get(store) ?? ''
   const phase = "row.status !== 'WAITING_GATEWAY' && row.status !== 'MERGING'"
   expect(state).toContain(phase)
