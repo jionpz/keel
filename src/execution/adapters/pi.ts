@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -47,6 +48,7 @@ export interface PiOptions extends CliAdapterOptions {
 interface PiRunState extends CliRunState {
   readonly model: string | undefined
   readonly thinking: string | undefined
+  parser: PiStreamParser | null
 }
 
 export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
@@ -136,6 +138,7 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
         spec,
         model: model.value,
         thinking: thinking.value,
+        parser: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -144,6 +147,11 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       }),
       (state) => this.exec(spec, state, [...tools.value], hooks),
     )
+  }
+
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    return state?.parser?.peekTelemetry() ?? null
   }
 
   private async exec(
@@ -163,6 +171,7 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
     })
 
     const parser = new PiStreamParser()
+    state.parser = parser
     const progress = createCliProgressTracker<PiProgressEvent>(
       hooks,
       'message_update',
@@ -237,8 +246,12 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       )
     }
     if (parsed.autoRetryFailed) {
+      const detail = parsed.errorMessage ?? '无错误文本'
       return err(
-        makeError('PROTOCOL_ERROR', `pi 自动重试最终失败：${parsed.errorMessage ?? '无错误文本'}`),
+        makeError(
+          isPiUpstreamServiceError(detail) ? 'HARNESS_UNAVAILABLE' : 'PROTOCOL_ERROR',
+          `pi 自动重试最终失败：${detail}`,
+        ),
       )
     }
     if (parsed.pendingToolCalls > 0) {
@@ -250,11 +263,15 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       )
     }
     if (parsed.stopReason !== 'stop') {
+      const detail = parsed.errorMessage ?? (parsed.nonJsonLines.join(' ') || '无错误文本')
+      const kind =
+        parsed.stopReason === 'error' && isPiUpstreamServiceError(detail)
+          ? 'HARNESS_UNAVAILABLE'
+          : 'PROTOCOL_ERROR'
       return err(
         makeError(
-          'PROTOCOL_ERROR',
-          `pi 末条 assistant stopReason=${parsed.stopReason ?? 'none'}（成功要求 stop）：` +
-            `${parsed.errorMessage ?? (parsed.nonJsonLines.join(' ') || '无错误文本')}`,
+          kind,
+          `pi 末条 assistant stopReason=${parsed.stopReason ?? 'none'}（成功要求 stop）：${detail}`,
         ),
       )
     }
@@ -441,6 +458,13 @@ export function buildPiArgv(spec: RunSpec, opts: PiArgvOpts = {}): string[] {
 }
 
 const PI_PROMPT_PREFIX = '任务上下文如下：\n\n'
+
+const PI_UPSTREAM_SERVICE_ERROR_RE =
+  /\b(?:401|403|408|429|500|502|503|504|529)\b|authentication_error|token_revoked|api_key_expired|rate[_ -]?limit|rate limited|too many requests|credit_consumption_rate_exceeded|insufficient_quota|resource_exhausted|overloaded|service unavailable|bad gateway|gateway timeout|econnrefused|econnreset|etimedout|enotfound|fetch failed|network error|upstream request failed|no available channel/i
+
+function isPiUpstreamServiceError(detail: string): boolean {
+  return PI_UPSTREAM_SERVICE_ERROR_RE.test(detail)
+}
 
 function hasReportedUsage(usage: Usage): boolean {
   return usage.tokens_in !== null || usage.tokens_out !== null || usage.cost_usd !== null

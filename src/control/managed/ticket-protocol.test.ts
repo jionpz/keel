@@ -4,6 +4,7 @@ import { fixtureTicketPackage, fixtureToolPolicy } from '../../test-support/tick
 import {
   stageHasShellCapability,
   ticketPackageDigest,
+  tryRepairCosmeticStageReceipt,
   validateTicketPackage,
   validateTicketStageResult,
 } from './ticket-protocol.js'
@@ -242,6 +243,47 @@ describe('managed ticket protocol', () => {
       planning_contract: 'advisory',
     }
     expect(validateTicketPackage(v1WithAdvisory).ok).toBe(false)
+  })
+
+  it('validateTicketStageResult 输出 additionalProperty 具体键名且 tryRepairCosmeticStageReceipt 仅清理已知可选 null 字段', () => {
+    const extraRes = validateTicketStageResult({
+      schema_version: '1.0',
+      stage: 'verify',
+      status: 'completed',
+      summary: 'ok',
+      passed: true,
+    })
+    expect(extraRes.ok).toBe(false)
+    if (!extraRes.ok) {
+      expect(extraRes.error.kind).toBe('SCHEMA_VIOLATION')
+      expect(extraRes.error.detail).toContain('must NOT have additional properties')
+      expect(extraRes.error.detail).toContain('[/: additionalProperty=passed]')
+    }
+
+    // 已知可选字段为 null 时可修复，未知语义键仍 fail-closed
+    const nullableCleaned = tryRepairCosmeticStageReceipt({
+      schema_version: '1.0',
+      stage: 'verify',
+      status: 'completed',
+      summary: 'ok',
+      review: null,
+      claim: null,
+    })
+    expect(nullableCleaned).not.toBeNull()
+    expect(nullableCleaned?.repairs).toEqual([
+      'removed_null_optional(claim)',
+      'removed_null_optional(review)',
+    ])
+
+    const unknownNotStripped = tryRepairCosmeticStageReceipt({
+      schema_version: '1.0',
+      stage: 'verify',
+      status: 'completed',
+      summary: 'ok',
+      passed: true,
+      claim: null,
+    })
+    expect(unknownNotStripped).toBeNull()
   })
 })
 

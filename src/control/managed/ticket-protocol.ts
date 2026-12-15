@@ -406,16 +406,47 @@ export function validateTicketPackage(value: unknown): Result<ValidatedTicketPac
   return ok({ package: ticketPackage, toolPolicy: core.value })
 }
 
+const OPTIONAL_STAGE_RESULT_NULLABLE_KEYS = [
+  'claim',
+  'commit',
+  'worktree_head',
+  'checks',
+  'obligation_verifications',
+  'review',
+  'land',
+] as const
+
+function formatStageResultValidationErrors(errors: typeof stageResultValidator.errors): string {
+  const base = ajv.errorsText(errors)
+  if (!Array.isArray(errors) || errors.length === 0) return base
+  const hints: string[] = []
+  for (const e of errors) {
+    if (e.keyword === 'additionalProperties') {
+      const prop = (e.params as { additionalProperty?: unknown } | undefined)?.additionalProperty
+      if (typeof prop === 'string' && prop !== '') {
+        hints.push(`[${e.instancePath || '/'}: additionalProperty=${prop}]`)
+      }
+    }
+  }
+  return hints.length > 0 ? `${base} ${hints.join(' ')}` : base
+}
+
 export function validateTicketStageResult(value: unknown): Result<ManagedTicketStageResult> {
   return stageResultValidator(value)
     ? ok(value)
-    : err(makeError('SCHEMA_VIOLATION', ajv.errorsText(stageResultValidator.errors)))
+    : err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          formatStageResultValidationErrors(stageResultValidator.errors),
+        ),
+      )
 }
 
 /**
  * 契约允许的有界、可验证修饰性字段修复：
- * 仅处理 `status === 'completed'` 时纯展示字段（`claim` 单行 160 字限制 / `summary` 16000 字上限），
- * 严禁截断或改写 `decision`、`requested_action`、`review`、`checks`、`land` 等有语义授权或证据字段。
+ * 仅处理 `status === 'completed'` 时纯展示字段（`claim` 单行 160 字限制 / `summary` 16000 字上限）
+ * 以及已知可选字段显式写为 `null` 的情形；严禁静默丢弃未知字段，严禁改写
+ * `decision`、`requested_action`、`review`、`checks`、`land` 等有语义授权或证据字段。
  */
 export function tryRepairCosmeticStageReceipt(
   value: unknown,
@@ -427,6 +458,13 @@ export function tryRepairCosmeticStageReceipt(
 
   const candidate: Record<string, unknown> = { ...raw }
   const repairs: string[] = []
+
+  for (const key of OPTIONAL_STAGE_RESULT_NULLABLE_KEYS) {
+    if (key in raw && raw[key] === null) {
+      delete candidate[key]
+      repairs.push(`removed_null_optional(${key})`)
+    }
+  }
 
   if (typeof raw.claim === 'string') {
     const singleLine = raw.claim

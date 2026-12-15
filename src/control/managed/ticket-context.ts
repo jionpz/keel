@@ -220,7 +220,7 @@ export function roleInstruction(
         ' 逐条记录 command、exit_code、passed、output_digest、output_excerpt。' +
         ' checks 的每一项都是硬门禁，只列仓库内定义或 ticket 明确要求的确定性验证命令；' +
         '严禁在 /tmp 或仓库外编写临时脚本、monkey-patch 探针或额外推断断言并列入 checks 阻塞交付，辅助观察请写入 summary。' +
-        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）、具体 basis 与 check_commands。' +
+        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）、具体 basis 与 check_commands（check_commands 中的每项必须与本轮 checks 列表中实际执行通过的某条 command 原文完全一致或为其精确子串，严禁填写未列入 checks 的等价别名命令）。' +
         (options?.advisoryPlanning
           ? ' 当前已协商 advisory 规划契约，且本会话是由 Keel 控制的独立 verify 上下文：无论 ticket 规模估计是否为 L/XL，都只须运行确定性真实检查并如实汇报 verdict，不要因规模标签或交互式子代理工具缺失而自判 blocked。'
           : '') +
@@ -236,7 +236,7 @@ export function roleInstruction(
         ' 只把真实阻断缺陷（功能/逻辑错误、安全或权限漏洞、C1–C4/schema 违反、未满足明确验收条目）标为 open 并输出 status=rework；' +
         '非阻断的风格、命名、局部重构偏好或假想的额外测试用例不得设为 open，应标为 dismissed 并输出 status=completed，避免无效返工循环。' +
         ' claim 写评审关注点与判断依据（例如“重点检查事实与叙述边界，确认证据可回查”），不写 open finding 数量或“通过/打回”。' +
-        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出评审结论、basis 与证据依据。' +
+        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）与具体 basis（元素仅允许 obligation_id、status、basis、check_commands 四个键，证据依据写入 basis 字符串内，严禁新增 evidence 等未定义键）。' +
         ' 不修改代码；需要修改时输出 status=rework 并保留 open findings。' +
         ' reviewed_commit 必须等于当前 HEAD，diff_digest 必须等于实际 diff 摘要。'
       )
@@ -1397,7 +1397,11 @@ export async function buildTicketContext(
     },
     section(
       'output',
-      `只输出一个符合此 JSON Schema 的 JSON 对象：\n${JSON.stringify(MANAGED_SCHEMAS.ticket_stage_result)}`,
+      '只输出一个符合此 JSON Schema 的 JSON 对象（所有层级 additionalProperties 均为 false，严禁输出任何未声明的多余键——' +
+        '顶层仅允许 schema_version/stage/status/summary 及按需可选的 claim/commit/worktree_head/checks/obligation_verifications/review/land/requested_action/decision，' +
+        '严禁在顶层写 passed/verdict/evidence/notes/files；checks[] 元素仅允许 command/exit_code/passed/output_digest/output_excerpt 且 output_digest 须为 64 位小写十六进制 SHA-256；' +
+        'obligation_verifications[] 元素仅允许 obligation_id/status/basis/check_commands；review.findings[] 元素仅允许 id/severity/summary/disposition/reason；' +
+        `所有未使用的可选键必须完全省略，严禁设为 null）：\n${JSON.stringify(MANAGED_SCHEMAS.ticket_stage_result)}`,
       'fixed:ticket/output-v1',
     ),
   ]

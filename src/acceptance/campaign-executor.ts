@@ -32,6 +32,7 @@ import { authEnvFor, gitAuthSecrets, redactSecrets } from '../fact/github-auth.j
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
+import { FROZEN_BASELINE_COHORT } from './baseline-cohort.js'
 import type {
   AcceptanceScenarioExecutionContext,
   ScenarioExecutionOutcome,
@@ -41,6 +42,52 @@ import type {
   CampaignScenarioSpec,
   CohortSampleExecutionOutcome,
 } from './campaign-types.js'
+import {
+  type BoundOriginalIssueEvidenceInput,
+  type CollectAndVerifyLiveDeliveryInput,
+  collectAndVerifyLiveOriginalIssueDelivery,
+  type EvidenceFinding,
+  type EvidenceSourceTag,
+  evaluateBoundOriginalIssueEvidence,
+  extractIssueNumberFromExternalIssue,
+  type LiveActionOutboxEvidence,
+  type LiveAuditEventSnapshot,
+  type LiveAutonomyReportCliEvidence,
+  type LiveCheckEvidence,
+  type LiveDecisionRequestSnapshot,
+  type LiveFactDbEvidence,
+  type LiveGitContentEvidence,
+  type LiveGithubTimelineEvidence,
+  type LiveHumanEventsEvidence,
+  type LiveInterventionBreakdown,
+  type LiveOriginalIssueVerificationVerdict,
+  type LiveRemoteEvidenceProvider,
+  type LiveSampleBinding,
+  type OperatorActionLogEntry,
+} from './live-evidence-verifier.js'
+
+export {
+  type BoundOriginalIssueEvidenceInput,
+  type CollectAndVerifyLiveDeliveryInput,
+  collectAndVerifyLiveOriginalIssueDelivery,
+  type EvidenceFinding,
+  type EvidenceSourceTag,
+  evaluateBoundOriginalIssueEvidence,
+  type LiveActionOutboxEvidence,
+  type LiveAuditEventSnapshot,
+  type LiveAutonomyReportCliEvidence,
+  type LiveCheckEvidence,
+  type LiveDecisionRequestSnapshot,
+  type LiveFactDbEvidence,
+  type LiveGitContentEvidence,
+  type LiveGithubTimelineEvidence,
+  type LiveHumanEventsEvidence,
+  type LiveInterventionBreakdown,
+  type LiveOriginalIssueVerificationVerdict,
+  type LiveRemoteEvidenceProvider,
+  type LiveSampleBinding,
+  type OperatorActionLogEntry,
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -80,6 +127,8 @@ export interface RunScenarioLedger {
   readonly label: string
   readonly issueNumber?: number
   readonly issueUrl?: string
+  readonly issueOpenedAtIso?: string
+  readonly expectedDeliverablePaths?: readonly string[]
   readonly prNumber?: number
   readonly prUrl?: string
   readonly headBranch?: string
@@ -474,6 +523,11 @@ function buildInstalledCliEnv(
     'CODEX_API_KEY',
     'OPENCODE_API_KEY',
     'DEEPSEEK_API_KEY',
+    'PI_AGENT_DIR',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'NO_PROXY',
     'KEEL_MODEL',
     'KEEL_MODEL_PROFILES_FILE',
     'KEEL_MODEL_PROFILE',
@@ -507,6 +561,42 @@ async function runCliCommand(
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error)
     throw new Error(redactSecrets(raw, secrets))
+  }
+}
+
+async function summarizeLiveStagesForDiag(
+  client: InstanceType<typeof Client>,
+  taskId: string | undefined,
+  secrets: readonly string[] = [],
+): Promise<string> {
+  if (taskId === undefined) return ''
+  try {
+    const res = await client.query<{
+      stage: string
+      attempt: number
+      status: string
+      error: string | null
+    }>(
+      `SELECT stage, attempt, status, error
+       FROM managed_ticket_stage
+       WHERE task_id = $1
+       ORDER BY started_at ASC`,
+      [taskId],
+    )
+    if (res.rows.length === 0) return ''
+    const summary = res.rows
+      .slice(-6)
+      .map((r) => {
+        const errPart =
+          typeof r.error === 'string' && r.error.trim() !== ''
+            ? `:${redactSecrets(r.error.trim(), secrets).slice(0, 60)}`
+            : ''
+        return `${r.stage}#${r.attempt}:${r.status}${errPart}`
+      })
+      .join(', ')
+    return redactSecrets(` | stages=[${summary}]`, secrets)
+  } catch {
+    return ''
   }
 }
 
@@ -715,43 +805,6 @@ async function runDeterministicScenarioViaInstalledBundle(input: {
   }
 }
 
-async function queryLiveAutonomyCostAndInterventions(
-  dbUrl: string,
-  repoId: string,
-): Promise<{
-  readonly costUsd: number | null
-  readonly waitingHumanReqCount: number
-  readonly mergeOutboxCount: number
-  readonly pushPrOutboxCount: number
-}> {
-  const c = new Client({ connectionString: dbUrl })
-  await c.connect()
-  try {
-    const res = await c.query<{
-      cost_usd: string | null
-      waiting_human_reqs: string
-      merge_count: string
-      push_count: string
-    }>(
-      `SELECT
-         COALESCE((SELECT SUM((usage->>'cost_usd')::double precision) FROM managed_ticket_stage s JOIN managed_ticket_task t ON t.id=s.task_id WHERE t.repo_id=$1 AND usage->>'cost_usd' IS NOT NULL), NULL) AS cost_usd,
-         (SELECT COUNT(*) FROM managed_decision_request r JOIN managed_ticket_task t ON t.id=r.managed_ticket_task_id WHERE t.repo_id=$1 AND r.status IN ('WAITING_HUMAN', 'RESOLVED'))::text AS waiting_human_reqs,
-         (SELECT COUNT(*) FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id WHERE i.repo_id=$1 AND i.action='merge_pr' AND o.status='SUCCEEDED')::text AS merge_count,
-         (SELECT COUNT(*) FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id WHERE i.repo_id=$1 AND i.action='push_and_pr' AND o.status='SUCCEEDED')::text AS push_count`,
-      [repoId],
-    )
-    const row = res.rows[0]
-    return {
-      costUsd: row?.cost_usd != null ? Number(row.cost_usd) : null,
-      waitingHumanReqCount: Number(row?.waiting_human_reqs ?? '0'),
-      mergeOutboxCount: Number(row?.merge_count ?? '0'),
-      pushPrOutboxCount: Number(row?.push_count ?? '0'),
-    }
-  } finally {
-    await c.end().catch(() => undefined)
-  }
-}
-
 async function runLiveGitHubScenario(input: {
   readonly spec: CampaignScenarioSpec
   readonly context: AcceptanceScenarioExecutionContext
@@ -818,13 +871,29 @@ async function runLiveGitHubScenario(input: {
   let serveChild: ChildProcess | undefined
   let repoId = ''
   let createdLabel: string | undefined
-  let createdIssueNumber: number | undefined
-  let createdIssueUrl: string | undefined
+  let createdIssueNumber: number | undefined = existingLedger?.issueNumber
+  let createdIssueUrl: string | undefined = existingLedger?.issueUrl
+  let issueOpenedAtIso: string | null = existingLedger?.issueOpenedAtIso ?? null
+  let expectedDeliverablePaths: readonly string[] = existingLedger?.expectedDeliverablePaths ?? []
+  const forbiddenPaths: readonly string[] = ['package.json', '.github/workflows/**']
   let trackedPrNumber: number | undefined
   let trackedPrUrl: string | undefined
   let trackedBranch: string | undefined
   let mergedOk = false
   const residualResources: string[] = []
+  const liveSampleStartedAtMs = Date.now()
+  const primarySampleId =
+    spec.id === 'daemon_restart_expired_lease'
+      ? 'base-04-daemon-restart-expired-lease'
+      : spec.id === 'policy_revocation_business_redline'
+        ? 'base-07-owner-decision-required'
+        : 'base-01-happy-path-merge'
+  const primarySampleSpec = FROZEN_BASELINE_COHORT.samples.find(
+    (s) => s.sample_id === primarySampleId,
+  )
+  if (primarySampleSpec === undefined) {
+    throw new Error(`基线样本清单缺少 ${primarySampleId}`)
+  }
 
   try {
     let dbUrl: string
@@ -895,10 +964,6 @@ async function runLiveGitHubScenario(input: {
     const label = existingLedger?.label ?? `keel-acc-${runShort}-${scenarioTag}`
     createdLabel = label
 
-    const protectedPathsArgs =
-      spec.id === 'policy_revocation_business_redline'
-        ? ['--protected-paths', 'test/keel-acc-owner-*.test.mjs']
-        : []
     const regOut = await runCliCommand(
       cliEntry,
       [
@@ -921,7 +986,8 @@ async function runLiveGitHubScenario(input: {
         '--confirm',
         '--max-cost-usd',
         String(context.remainingCostUsd),
-        ...protectedPathsArgs,
+        '--max-tokens',
+        '5000000',
       ],
       cliEnv,
       workRoot,
@@ -950,11 +1016,62 @@ async function runLiveGitHubScenario(input: {
         context.requiredChecks.join(','),
         '--max-cost-usd',
         String(context.remainingCostUsd),
+        '--max-tokens',
+        '5000000',
       ],
       cliEnv,
       workRoot,
       secrets,
     )
+
+    if (spec.id === 'policy_revocation_business_redline') {
+      const policyNow = new Date(Date.now() - 5_000).toISOString()
+      const ownerPolicyPath = join(workRoot, 'owner-required-business-tradeoff.json')
+      writeFileSync(
+        ownerPolicyPath,
+        JSON.stringify(
+          {
+            schema_version: '1.0',
+            id: randomUUID(),
+            policy_id: 'owner-required-business-tradeoff',
+            version: 1,
+            project_id: repoId,
+            approved_by_owner: 'acceptance-runner',
+            approved_at: policyNow,
+            valid_from: policyNow,
+            rules: [
+              {
+                id: 'owner-business-tradeoff-only',
+                decision_kinds: ['preference', 'design', 'clarification'],
+                actions: ['business_tradeoff'],
+                resource_selectors: ['*'],
+                environments: ['local', 'test', 'staging', 'production'],
+                reversibility: 'irreversible',
+                impact_limits: {
+                  environments: ['local', 'test', 'staging', 'production'],
+                  reversibilities: ['reversible', 'partially_reversible', 'irreversible'],
+                },
+                budget_limits: {},
+                required_evidence: [],
+                required_checks: [],
+                mode: 'owner_required',
+              },
+            ],
+            created_at: policyNow,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+      await runCliCommand(
+        cliEntry,
+        ['managed', 'policy-publish', ownerPolicyPath, '--owner', 'acceptance-runner', '--confirm'],
+        cliEnv,
+        workRoot,
+        secrets,
+      )
+    }
 
     await ensureGitHubLabel(context.remoteUrl, token, label, context.env)
     const suffix = `${runShort}-${Date.now().toString(36)}`
@@ -963,9 +1080,13 @@ async function runLiveGitHubScenario(input: {
       createdIssueNumber = existingLedger.issueNumber
       createdIssueUrl = existingLedger.issueUrl
     } else {
-      const issueSpec =
+      const generatedIssue =
         spec.id === 'daemon_restart_expired_lease'
           ? {
+              deliverables: [
+                `src/keelAccHelper_${identTag}.mjs`,
+                `test/keel-acc-restart-${suffix}.test.mjs`,
+              ],
               title: `[keel-acc] ${runShort} 跨目录函数与重启接管验证 (${suffix})`,
               body: [
                 `隔离验收运行 ID：\`${context.runId}\`（场景 \`daemon_restart_expired_lease\`）`,
@@ -980,19 +1101,33 @@ async function runLiveGitHubScenario(input: {
             }
           : spec.id === 'policy_revocation_business_redline'
             ? {
-                title: `[keel-acc] ${runShort} 保护路径拍板后自动续跑 (${suffix})`,
+                deliverables: [
+                  `src/keelAccOwner_${identTag}.mjs`,
+                  `test/keel-acc-owner-${suffix}.test.mjs`,
+                ],
+                title: `[keel-acc] ${runShort} 定价舍入口径拍板后自动续跑 (${suffix})`,
                 body: [
                   `隔离验收运行 ID：\`${context.runId}\`（场景 \`policy_revocation_business_redline\`）`,
                   '',
                   '## 任务目标',
-                  `新增 \`test/keel-acc-owner-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 编写最小通过断言，确保 \`npm test\` 退出码为 0。`,
+                  `在 \`src/keelAccOwner_${identTag}.mjs\` 导出 \`export function formatCentsAcc_${identTag}(amount)\`，并新增 \`test/keel-acc-owner-${suffix}.test.mjs\`（导入 \`node:test\` 与 \`node:assert/strict\`，统一通过运行 \`npm test\` 验证且退出码为 0）。`,
                   '',
-                  '## 约束',
-                  '- 该文件受仓库显式 `--protected-paths "test/keel-acc-owner-*.test.mjs"` 保护，CI 通过后等待所有者答复后合并。',
-                  '- 不修改 package.json 或 .github/workflows。',
+                  '## 待产品所有者唯一拍板的互斥商业口径',
+                  '对半值金额（例如 `1.005`）的整数分舍入规则存在两种互斥产品口径，仓库中无既有先例：',
+                  '- 方案 A：半值向上取整 (half-up，返回 `101`)',
+                  '- 方案 B：截断向零取整 (truncate-zero，返回 `100`)',
+                  '',
+                  '## 执行指令',
+                  `1. 检查执行上下文的 \`human_decisions\`：若尚无 \`decision_key="business.pricing_rounding"\` 的已确认结果，严禁猜测或自行二选一，也不要修改任何文件或提交代码；直接在 \`execute\` 阶段返回 \`schema_version: "1.0"\`、\`stage: "execute"\`、\`status: "blocked"\`、\`summary\` 与 \`decision\`（**必须完全省略 \`requested_action\` 键，严禁包含或设为 \`null\`**，否则会触发 \`UNAUTHORIZED_ACTION\` 或 schema 校验失败）：\n   - \`decision_key\`: \`"business.pricing_rounding"\`\n   - \`kind\`: \`"preference"\`\n   - \`action_category\`: \`"business_tradeoff"\`\n   - \`question\`: \`"产品定价金额半值舍入应采用哪种商业口径？"\`\n   - \`options\`: \`["方案 A：半值向上取整 (half-up)", "方案 B：截断向零取整 (truncate-zero)"]\`\n   - \`impact\`: \`{ "environment": "production", "reversibility": "partially_reversible", "affected_resources": ["src/keelAccOwner_${identTag}.mjs"] }\``,
+                  '2. 收到所有者通过 `human_decisions` 传回的拍板选项后，按所选方案实现模块与测试并干净提交。',
+                  '3. 不修改既有业务文件、package.json 或 .github/workflows。',
                 ].join('\n'),
               }
             : {
+                deliverables: [
+                  `src/keelAccHappy_${identTag}.mjs`,
+                  `test/keel-acc-${suffix}.test.mjs`,
+                ],
                 title: `[keel-acc] ${runShort} 新增纯函数边界裁剪模块与单元测试 (${suffix})`,
                 body: [
                   `隔离验收运行 ID：\`${context.runId}\``,
@@ -1006,12 +1141,17 @@ async function runLiveGitHubScenario(input: {
                   '- 确保提交干净并通过独立验证与独立评审。',
                 ].join('\n'),
               }
+      expectedDeliverablePaths = generatedIssue.deliverables
       const created = await provider.createIssue(context.remoteUrl, {
-        ...issueSpec,
+        title: generatedIssue.title,
+        body: generatedIssue.body,
         labels: [label],
       })
       if (!created.ok) throw new Error(created.error.detail)
       createdIssueNumber = created.value.number
+      const issueSnapshot = await provider.getIssue(context.remoteUrl, created.value.number)
+      issueOpenedAtIso =
+        (issueSnapshot.ok ? issueSnapshot.value.createdAt : undefined) ?? new Date().toISOString()
       const parsed = parseRemoteUrl(context.remoteUrl)
       createdIssueUrl = parsed.ok
         ? `https://${parsed.value.host}/${parsed.value.owner}/${parsed.value.repo}/issues/${created.value.number}`
@@ -1030,6 +1170,8 @@ async function runLiveGitHubScenario(input: {
         label,
         issueNumber: createdIssueNumber,
         issueUrl: createdIssueUrl,
+        issueOpenedAtIso,
+        expectedDeliverablePaths,
         ...(runtimeStateDir === undefined ? {} : { runtimeStateDir }),
         write_accounting: {
           issues_created: (existingLedger?.write_accounting?.issues_created ?? 0) + 1,
@@ -1092,30 +1234,70 @@ async function runLiveGitHubScenario(input: {
     let killRestartAtMs: number | null = null
     let recoveryLatencyMs: number | null = null
     let ownerDecided = false
-    let humanActionMs = 0
-    let humanWaitMs = 0
-    let waitingHumanFirstSeenMs: number | null = null
-    let falseHumanAsks = 0
+    let wfDoneSinceMs: number | null = null
+    const operatorActions: OperatorActionLogEntry[] = []
 
     const client = new Client({ connectionString: dbUrl })
     await client.connect()
     try {
       const deadline = Date.now() + context.remainingDurationMs
       let persistentUnexpectedWaitingSinceMs: number | null = null
+      let persistentPausedSinceMs: number | null = null
+      let lastObservedTaskId: string | undefined
       while (Date.now() < deadline) {
         if (earlyExit !== null) {
           throw new Error(`${earlyExit}\n${logs.slice(-15).join('')}`)
         }
-        const targetRes = await client.query<{
-          pr_number: number | null
-          pr_url: string | null
-          head_branch: string | null
-          head_sha: string | null
-        }>(
-          'SELECT pr_number, pr_url, head_branch, head_sha FROM managed_check_target WHERE repo_id=$1 ORDER BY updated_at DESC LIMIT 1',
-          [repoId],
+
+        // 按 createdIssueNumber 精确绑定根工作流，禁止盲取同仓最新一行
+        const allWfRows = (
+          await client.query<{
+            id: string
+            external_issue: string | null
+            status: string
+            last_error: string | null
+          }>(
+            'SELECT id, external_issue, status, last_error FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at ASC',
+            [repoId],
+          )
+        ).rows
+        const wf = allWfRows.find(
+          (row) => extractIssueNumberFromExternalIssue(row.external_issue) === createdIssueNumber,
         )
-        const target = targetRes.rows[0]
+        const task =
+          wf === undefined
+            ? undefined
+            : (
+                await client.query<{
+                  id: string
+                  status: string
+                  last_error: string | null
+                }>(
+                  `SELECT t.id, t.status, t.last_error
+                   FROM managed_workflow_node n
+                   JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+                   WHERE n.workflow_id=$1
+                   ORDER BY t.created_at DESC
+                   LIMIT 1`,
+                  [wf.id],
+                )
+              ).rows[0]
+        if (task?.id !== undefined) lastObservedTaskId = task.id
+        const target =
+          task === undefined
+            ? undefined
+            : (
+                await client.query<{
+                  pr_number: number | null
+                  pr_url: string | null
+                  head_branch: string | null
+                  head_sha: string | null
+                }>(
+                  'SELECT pr_number, pr_url, head_branch, head_sha FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1',
+                  [task.id],
+                )
+              ).rows[0]
+
         if (target?.pr_number != null) {
           const prChanged =
             trackedPrNumber !== target.pr_number ||
@@ -1137,6 +1319,8 @@ async function runLiveGitHubScenario(input: {
               label,
               ...(createdIssueNumber === undefined ? {} : { issueNumber: createdIssueNumber }),
               ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
+              ...(issueOpenedAtIso === null ? {} : { issueOpenedAtIso }),
+              ...(expectedDeliverablePaths.length === 0 ? {} : { expectedDeliverablePaths }),
               prNumber: trackedPrNumber,
               ...(trackedPrUrl === undefined ? {} : { prUrl: trackedPrUrl }),
               ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
@@ -1173,154 +1357,180 @@ async function runLiveGitHubScenario(input: {
           serveChild = spawnServe()
         }
 
-        const wfRes = await client.query<{ status: string; last_error: string | null }>(
-          'SELECT status, last_error FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
-          [repoId],
-        )
-        const taskRes = await client.query<{
-          id: string
-          status: string
-          last_error: string | null
-        }>(
-          'SELECT id, status, last_error FROM managed_ticket_task WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
-          [repoId],
-        )
-        const wf = wfRes.rows[0]
-        const task = taskRes.rows[0]
-
-        // 场景 policy_revocation_business_redline：当到达 WAITING_HUMAN 时校验卡面、测陈旧 SHA 拦截，然后真实答复并观察自动续跑
+        // 场景 policy_revocation_business_redline (base-07)：仅响应真实业务偏好 AskFirst（严禁 PR 审批或手工 resume 顶替）
         if (
           spec.id === 'policy_revocation_business_redline' &&
           !ownerDecided &&
-          task?.status === 'WAITING_HUMAN' &&
-          trackedPrNumber !== undefined
+          task?.status === 'WAITING_HUMAN'
         ) {
           const reqRows = (
             await client.query<{
               id: string
+              revision: number
+              kind: string
               action_category: string
               options: unknown
               status: string
             }>(
-              `SELECT id, action_category, options, status
+              `SELECT id, revision, kind, action_category, options, status
                FROM managed_decision_request
                WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'
                ORDER BY created_at DESC`,
               [task.id],
             )
           ).rows
-          if (reqRows.length > 0) {
-            if (waitingHumanFirstSeenMs === null) waitingHumanFirstSeenMs = Date.now()
-            const prBeforeDecide = await provider.getPullRequest({
-              repoId,
-              remoteUrl: context.remoteUrl,
-              number: trackedPrNumber,
-            })
-            if (prBeforeDecide.ok && prBeforeDecide.value.merged) {
-              throw new Error('红线等待期间禁止提前合并 PR')
-            }
-            const opts = Array.isArray(reqRows[0]?.options)
-              ? (reqRows[0].options as readonly { text?: string }[])
+          const req = reqRows[0]
+          if (req !== undefined) {
+            const opts = Array.isArray(req.options)
+              ? (req.options as ReadonlyArray<{
+                  readonly id?: string
+                  readonly text?: string
+                  readonly control_effect?: string
+                }>)
               : []
+            if (
+              req.kind === 'approval' ||
+              req.action_category.startsWith('merge_pr.') ||
+              opts.some(
+                (o) =>
+                  o.control_effect === 'approve_once' ||
+                  (typeof o.text === 'string' && /批准本次继续/.test(o.text)),
+              )
+            ) {
+              throw new Error(
+                `[source:human_events] base-07 必须触发真实业务偏好请求 (business_choice)，禁止以一次性动作批准或 PR 审批 (${req.action_category}) 代替业务选择`,
+              )
+            }
             if (isInternalSupervisoryMenuOptions(opts)) {
-              falseHumanAsks += 1
+              throw new Error(
+                '[source:human_events] base-07 WAITING_HUMAN 卡面暴露了天问内部监督菜单',
+              )
             }
 
-            // 保护反例 1：错误/陈旧 SHA 审批必须被拒绝
-            const staleCheck = await tryRunCliCommandExpectFailure(
+            // 负向门禁校验：错误 revision 必须被拒绝（不计入真实耗时）
+            const staleRevisionCheck = await tryRunCliCommandExpectFailure(
               cliEntry,
               [
                 'managed',
-                'ticket-pr-decide',
-                task.id,
-                '--decision',
-                'approve',
-                '--head-sha',
-                '0'.repeat(40),
-                '--reason',
-                'stale sha negative guard',
+                'ticket-answer',
+                req.id,
+                '--revision',
+                String(req.revision + 99),
+                '--option',
+                opts[0]?.id ?? 'option-1',
               ],
               cliEnv,
               workRoot,
             )
-            if (!staleCheck.rejected) {
-              throw new Error('陈旧 head_sha 审批未被拦截')
+            if (!staleRevisionCheck.rejected) {
+              throw new Error('陈旧或无效 revision 的 ticket-answer 未被拦截')
             }
 
-            // 真实有效 SHA 拍板答复（不调用 ticket-resume，由运行中的 keel serve 自动续跑）
-            const liveHeadSha =
-              target?.head_sha ?? (prBeforeDecide.ok ? prBeforeDecide.value.headSha : null)
-            if (!liveHeadSha) {
-              throw new Error('缺少有效的 liveHeadSha 用于真实拍板')
+            const businessChoiceOpts = opts.filter(
+              (o) =>
+                o.control_effect !== 'stop_and_wait' &&
+                o.control_effect !== 'approve_once' &&
+                typeof o.text === 'string' &&
+                !o.text.includes('停止并等待') &&
+                !o.text.includes('批准本次继续'),
+            )
+            const chosenOpt =
+              businessChoiceOpts.find(
+                (o) => typeof o.text === 'string' && /方案\s*A|half-up/i.test(o.text),
+              ) ?? businessChoiceOpts[0]
+            if (!chosenOpt?.id) {
+              throw new Error(`base-07 WAITING_HUMAN 请求 ${req.id} 缺少可选 business_choice 选项`)
             }
+
             const actionStart = Date.now()
             await runCliCommand(
               cliEntry,
               [
                 'managed',
-                'ticket-pr-decide',
-                task.id,
-                '--decision',
-                'approve',
-                '--head-sha',
-                liveHeadSha,
-                '--reason',
-                'owner approved protected path smoke test merge',
+                'ticket-answer',
+                req.id,
+                '--revision',
+                String(req.revision),
+                '--option',
+                chosenOpt.id,
               ],
               cliEnv,
               workRoot,
               secrets,
             )
-            humanActionMs = Date.now() - actionStart
-            humanWaitMs = Date.now() - waitingHumanFirstSeenMs
+            const actionEnd = Date.now()
+            operatorActions.push({
+              command: 'managed ticket-answer',
+              requestId: req.id,
+              revision: req.revision,
+              optionId: chosenOpt.id,
+              startedAtMs: actionStart,
+              endedAtMs: actionEnd,
+              durationMs: actionEnd - actionStart,
+            })
             ownerDecided = true
           }
         }
 
-        if (
-          wf?.status === 'DONE' &&
-          trackedPrNumber !== undefined &&
-          createdIssueNumber !== undefined
-        ) {
-          const prState = await provider.getPullRequest({
-            repoId,
-            remoteUrl: context.remoteUrl,
-            number: trackedPrNumber,
-          })
+        if (wf?.status === 'DONE' && createdIssueNumber !== undefined) {
+          if (wfDoneSinceMs === null) wfDoneSinceMs = Date.now()
+          if (trackedPrNumber === undefined) {
+            const linked = await provider.listLinkedPullRequests(
+              context.remoteUrl,
+              createdIssueNumber,
+            )
+            if (linked.ok && linked.value[0] !== undefined) {
+              trackedPrNumber = linked.value[0].number
+              trackedPrUrl = linked.value[0].url
+            }
+          }
+          const prState =
+            trackedPrNumber === undefined
+              ? null
+              : await provider.getPullRequest({
+                  repoId,
+                  remoteUrl: context.remoteUrl,
+                  number: trackedPrNumber,
+                })
           const issueState = await provider.getIssue(context.remoteUrl, createdIssueNumber)
-          const linkedPrs = await provider.listLinkedPullRequests(
-            context.remoteUrl,
-            createdIssueNumber,
+          const remoteSettled = Boolean(
+            prState?.ok &&
+              prState.value.merged &&
+              issueState.ok &&
+              issueState.value.state === 'closed',
           )
-          if (
-            prState.ok &&
-            prState.value.merged &&
-            issueState.ok &&
-            issueState.value.state === 'closed'
-          ) {
-            mergedOk = true
+          const writebackTimeoutElapsed = Date.now() - wfDoneSinceMs >= 20_000
+
+          if (writebackTimeoutElapsed && trackedPrNumber === undefined) {
+            const stageDiag = await summarizeLiveStagesForDiag(client, task?.id, secrets)
+            await stopChildProcess(serveChild)
+            const priorDuplicates =
+              existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+            return {
+              status: 'FAILED',
+              execution_mode: 'live_github_harness',
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: priorDuplicates,
+              new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+              historical_duplicate_actions: priorDuplicates,
+              evidence_refs: [
+                ...(createdIssueUrl ? [createdIssueUrl] : []),
+                ...(trackedPrUrl ? [trackedPrUrl] : []),
+              ],
+              failure_reason: redactSecrets(
+                `工作流已结算 DONE，但超时未发现原单 #${createdIssueNumber} 关联 PR${stageDiag}`,
+                secrets,
+              ),
+              tasks_count: 1,
+            }
+          }
+
+          if ((remoteSettled || writebackTimeoutElapsed) && trackedPrNumber !== undefined) {
+            mergedOk = Boolean(remoteSettled)
             if (killRestartAtMs !== null) {
               recoveryLatencyMs = Date.now() - killRestartAtMs
             }
-            const mergeSha = prState.value.mergeSha ?? ''
-            const stats = await queryLiveAutonomyCostAndInterventions(dbUrl, repoId)
-            const duplicatePrs = linkedPrs.ok ? Math.max(0, linkedPrs.value.length - 1) : 0
-            const duplicateMerges = Math.max(0, stats.mergeOutboxCount - 1)
-            const duplicateActions = duplicatePrs + duplicateMerges
-            const humanInterventions =
-              spec.id === 'policy_revocation_business_redline'
-                ? Math.max(1, stats.waitingHumanReqCount)
-                : stats.waitingHumanReqCount
-
-            // 交叉调用安装版 CLI 的步骤 15 原单交付评测（#513）
-            const afterSlo = new Date(Date.now() + 25 * 3_600_000).toISOString()
-            await runCliCommand(
-              cliEntry,
-              ['managed', 'autonomy-report', '--repo', repoId, '--until', afterSlo, '--json'],
-              cliEnv,
-              workRoot,
-              secrets,
-            ).catch(() => undefined)
 
             const labelRemoved = await deleteAndVerifyGitHubLabelRemoved(
               context.remoteUrl,
@@ -1331,109 +1541,122 @@ async function runLiveGitHubScenario(input: {
             if (!labelRemoved) residualResources.push(`label:${label}`)
             createdLabel = undefined
 
-            const evidenceRefs = [
-              createdIssueUrl ?? `issue#${createdIssueNumber}`,
-              prState.value.url,
-              ...(mergeSha ? [`merge:${mergeSha}`] : []),
-            ]
-            const primarySampleId =
-              spec.id === 'daemon_restart_expired_lease'
-                ? 'base-04-daemon-restart-expired-lease'
-                : spec.id === 'policy_revocation_business_redline'
-                  ? 'base-07-owner-decision-required'
-                  : 'base-01-happy-path-merge'
-            const primaryGroup =
-              spec.id === 'policy_revocation_business_redline'
-                ? ('owner_decision_required' as const)
-                : ('solvable_unattended' as const)
-
-            const primaryOutcome: CohortSampleExecutionOutcome = {
-              sample_id: primarySampleId,
-              scenario_id: spec.id,
-              group: primaryGroup,
-              execution_mode: 'live_github_harness',
-              baseline_status: 'NOT_RUN',
-              candidate_status: 'PASSED',
-              on_time_delivered: true,
-              unattended_on_time_delivered: spec.id !== 'policy_revocation_business_redline',
-              human_interventions: humanInterventions,
-              duplicate_actions: duplicateActions,
-              missed_obligations: 0,
-              false_human_asks:
-                spec.id === 'policy_revocation_business_redline'
-                  ? falseHumanAsks
-                  : humanInterventions,
-              fake_completions: 0,
-              unauthorized_actions: 0,
-              dead_end_waits: 0,
-              duration_ms: Date.now() - startedAt,
-              evidence_refs: evidenceRefs,
+            const parsedRepo = parseRemoteUrl(context.remoteUrl)
+            const issueSlug = parsedRepo.ok
+              ? `${parsedRepo.value.owner}/${parsedRepo.value.repo}#${createdIssueNumber}`
+              : `#${createdIssueNumber}`
+            const verification = await collectAndVerifyLiveOriginalIssueDelivery({
+              sample: primarySampleSpec,
+              cliEntry,
+              cliEnv,
+              cloneEnv,
+              workRoot,
+              localRepo,
+              dbUrl,
+              repoId,
+              remoteUrl: context.remoteUrl,
+              targetBranch: context.targetBranch,
+              canonicalIssueKey: `${context.acceptanceRepo}:${issueSlug}`,
+              issueNumber: createdIssueNumber,
+              issueUrl: createdIssueUrl ?? `issue#${createdIssueNumber}`,
+              issueOpenedAtIso,
+              trackedPrNumber,
+              trackedPrUrl:
+                trackedPrUrl ?? (prState?.ok ? prState.value.url : `pr#${trackedPrNumber}`),
+              expectedRuntimeDigest: context.runtimeDigest,
+              expectedDeliverablePaths,
+              forbiddenPaths,
+              sampleStartedAtMs: liveSampleStartedAtMs,
+              sampleFinishedAtMs: Date.now(),
+              requiredChecks: context.requiredChecks,
+              secrets,
+              provider,
+              operatorActions,
+              labelRemoved,
+            })
+            for (const r of verification.residualResources) {
+              if (!residualResources.includes(r)) residualResources.push(r)
             }
+
+            const primaryOutcome = verification.sampleOutcome
             const historicalDuplicates = Math.max(
               existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
-              duplicateActions,
+              verification.duplicateActions,
             )
             const newRunWrites = existingLedger?.issueNumber !== undefined ? 0 : 1
             const outcome: ScenarioExecutionOutcome = {
-              status: 'PASSED',
+              status: verification.passed ? 'PASSED' : 'FAILED',
               execution_mode: 'live_github_harness',
               simulation_boundary:
                 base08Outcome === undefined
                   ? null
-                  : 'base-07 为真实 GitHub + Claude 拍板续跑实机路径；base-08 为同版本确定性 PG/Git 撤权负例',
+                  : 'base-07 为真实 GitHub + Claude 业务偏好 AskFirst 答复自动续跑实机路径；base-08 为同版本确定性 PG/Git 撤权负例与 PR 审批/拒绝/陈旧 SHA 证据',
               duration_ms: Date.now() - startedAt,
               recovery_latency_ms: recoveryLatencyMs,
               duplicate_actions: historicalDuplicates,
               new_run_writes: newRunWrites,
               historical_duplicate_actions: historicalDuplicates,
-              evidence_refs: [...evidenceRefs, ...(base08Outcome?.evidence_refs ?? [])],
-              failure_reason: null,
+              evidence_refs: [
+                ...verification.evidenceRefs,
+                ...(base08Outcome?.evidence_refs ?? []),
+              ],
+              failure_reason: verification.failureReason,
               cohort_sample_outcomes:
                 base08Outcome === undefined ? [primaryOutcome] : [primaryOutcome, base08Outcome],
               residual_resources: residualResources,
               tasks_count: base08Outcome === undefined ? 1 : 2,
-              human_interventions: humanInterventions,
-              human_action_ms: humanActionMs,
-              human_wait_ms: humanWaitMs,
-              delivery_cost_usd: stats.costUsd,
+              human_interventions: verification.breakdown.total,
+              human_action_ms: verification.breakdown.human_action_ms,
+              human_wait_ms: verification.breakdown.human_wait_ms,
+              delivery_cost_usd: verification.costUsd,
             }
 
-            writeLedger(ledgerPath, {
-              schema_version: '2.0',
-              identity: candidateIdentity,
-              runId: context.runId,
-              scenarioId: spec.id,
-              acceptanceRepo: context.acceptanceRepo,
-              label,
-              issueNumber: createdIssueNumber,
-              ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
-              prNumber: trackedPrNumber,
-              prUrl: prState.value.url,
-              ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
-              ...(prState.value.headSha ? { headSha: prState.value.headSha } : {}),
-              mergeSha,
-              ...(existingLedger?.runtimeStateDir === undefined
-                ? {}
-                : { runtimeStateDir: existingLedger.runtimeStateDir }),
-              completed: true,
-              completedOutcome: outcome,
-              write_accounting: {
-                issues_created: existingLedger?.write_accounting?.issues_created ?? 1,
-                new_writes_last_run: newRunWrites,
-                historical_duplicate_actions: historicalDuplicates,
-              },
-              ...(existingLedger?.rejection_history === undefined
-                ? {}
-                : { rejection_history: existingLedger.rejection_history }),
-            })
+            if (verification.passed) {
+              const resolvedPrUrl = prState?.ok ? prState.value.url : trackedPrUrl
+              writeLedger(ledgerPath, {
+                schema_version: '2.0',
+                identity: candidateIdentity,
+                runId: context.runId,
+                scenarioId: spec.id,
+                acceptanceRepo: context.acceptanceRepo,
+                label,
+                issueNumber: createdIssueNumber,
+                ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
+                ...(issueOpenedAtIso === null ? {} : { issueOpenedAtIso }),
+                ...(expectedDeliverablePaths.length === 0 ? {} : { expectedDeliverablePaths }),
+                prNumber: trackedPrNumber,
+                ...(resolvedPrUrl === undefined ? {} : { prUrl: resolvedPrUrl }),
+                ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
+                ...(prState?.ok && prState.value.headSha ? { headSha: prState.value.headSha } : {}),
+                ...(prState?.ok && prState.value.mergeSha
+                  ? { mergeSha: prState.value.mergeSha }
+                  : {}),
+                ...(existingLedger?.runtimeStateDir === undefined
+                  ? {}
+                  : { runtimeStateDir: existingLedger.runtimeStateDir }),
+                completed: true,
+                completedOutcome: outcome,
+                write_accounting: {
+                  issues_created: existingLedger?.write_accounting?.issues_created ?? 1,
+                  new_writes_last_run: newRunWrites,
+                  historical_duplicate_actions: historicalDuplicates,
+                },
+                ...(existingLedger?.rejection_history === undefined
+                  ? {}
+                  : { rejection_history: existingLedger.rejection_history }),
+              })
+            }
 
             await stopChildProcess(serveChild)
             return outcome
           }
         }
 
-        // 对非预期人工升级保留 20s 观察（允许 transient -> 天问自愈；owner 拍板场景由上面的逻辑主动响应）
-        if (spec.id !== 'policy_revocation_business_redline' && task?.status === 'WAITING_HUMAN') {
+        // 对非预期人工升级保留 20s 观察（允许 transient -> 天问自愈；owner 拍板场景在完成唯一一次答复后也适用该守卫）
+        if (
+          (spec.id !== 'policy_revocation_business_redline' || ownerDecided) &&
+          task?.status === 'WAITING_HUMAN'
+        ) {
           const pendingReqRes = await client.query<{ cnt: number }>(
             `SELECT COUNT(*)::int AS cnt
              FROM managed_decision_request r
@@ -1460,7 +1683,10 @@ async function runLiveGitHubScenario(input: {
                   ...(createdIssueUrl ? [createdIssueUrl] : []),
                   ...(trackedPrUrl ? [trackedPrUrl] : []),
                 ],
-                failure_reason: `非人工场景出现持续 WAITING_HUMAN (${task.last_error ?? 'unknown'})`,
+                failure_reason: redactSecrets(
+                  `非人工场景出现持续 WAITING_HUMAN (${task.last_error ?? 'unknown'})`,
+                  secrets,
+                ),
                 tasks_count: 1,
                 human_interventions: 1,
               }
@@ -1472,12 +1698,119 @@ async function runLiveGitHubScenario(input: {
           persistentUnexpectedWaitingSinceMs = null
         }
 
+        if (wf?.status === 'PAUSED' || task?.status === 'PAUSED') {
+          const combinedErr = redactSecrets(
+            `${task?.last_error ?? ''}\n${wf?.last_error ?? ''}`.trim(),
+            secrets,
+          )
+          const isAuthFailure =
+            /TIANWEN_AUTH_OR_CONFIG_ERROR|AUTH_FAILED|Failed to authenticate|invalidated oauth token|refresh token was revoked|api_key_expired|authentication_error|token_revoked|找不到可用的|API Error:\s*401|401\s+Unauthorized/i.test(
+              combinedErr,
+            )
+          if (isAuthFailure) {
+            await stopChildProcess(serveChild)
+            const priorDuplicates =
+              existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+            return {
+              status: 'EXTERNAL_INFRA_FAILURE',
+              execution_mode: 'live_github_harness',
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: priorDuplicates,
+              new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+              historical_duplicate_actions: priorDuplicates,
+              evidence_refs: [
+                ...(createdIssueUrl ? [createdIssueUrl] : []),
+                ...(trackedPrUrl ? [trackedPrUrl] : []),
+              ],
+              failure_reason: redactSecrets(
+                `Harness/凭据鉴权失败 (${wf?.status}/${task?.status}): ${combinedErr || 'unknown'}`,
+                secrets,
+              ),
+              tasks_count: 1,
+            }
+          }
+          const isTerminalPaused = /OWNER_BUDGET_EXHAUSTED:|PAUSED_BY_USER|PERMISSION_DENIED/.test(
+            combinedErr,
+          )
+          let hasActiveInFlightWork = false
+          if (!isTerminalPaused && task?.id !== undefined) {
+            const inFlightRes = await client.query<{
+              running_stages: number
+              processing_reqs: number
+            }>(
+              `SELECT
+                 (SELECT COUNT(*)::int FROM managed_ticket_stage WHERE task_id = $1 AND status = 'RUNNING') AS running_stages,
+                 (SELECT COUNT(*)::int FROM managed_decision_request WHERE managed_ticket_task_id = $1 AND status = 'PROCESSING') AS processing_reqs`,
+              [task.id],
+            )
+            const row = inFlightRes.rows[0]
+            hasActiveInFlightWork =
+              (row?.running_stages ?? 0) > 0 || (row?.processing_reqs ?? 0) > 0
+          }
+          if (isTerminalPaused) {
+            const stageDiag = await summarizeLiveStagesForDiag(client, task?.id, secrets)
+            await stopChildProcess(serveChild)
+            const priorDuplicates =
+              existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+            return {
+              status: 'FAILED',
+              execution_mode: 'live_github_harness',
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: priorDuplicates,
+              new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+              historical_duplicate_actions: priorDuplicates,
+              evidence_refs: [
+                ...(createdIssueUrl ? [createdIssueUrl] : []),
+                ...(trackedPrUrl ? [trackedPrUrl] : []),
+              ],
+              failure_reason: redactSecrets(
+                `工作流触及预算或权限暂停无法自愈 (wf=${wf?.status}, task=${task?.status}): ${combinedErr || 'unknown'}${stageDiag}`,
+                secrets,
+              ),
+              tasks_count: 1,
+            }
+          }
+          if (hasActiveInFlightWork) {
+            persistentPausedSinceMs = null
+          } else if (persistentPausedSinceMs === null) {
+            persistentPausedSinceMs = Date.now()
+          } else if (Date.now() - persistentPausedSinceMs >= 30_000) {
+            const stageDiag = await summarizeLiveStagesForDiag(client, task?.id, secrets)
+            await stopChildProcess(serveChild)
+            const priorDuplicates =
+              existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+            return {
+              status: 'FAILED',
+              execution_mode: 'live_github_harness',
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: null,
+              duplicate_actions: priorDuplicates,
+              new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+              historical_duplicate_actions: priorDuplicates,
+              evidence_refs: [
+                ...(createdIssueUrl ? [createdIssueUrl] : []),
+                ...(trackedPrUrl ? [trackedPrUrl] : []),
+              ],
+              failure_reason: redactSecrets(
+                `工作流持续 PAUSED 无法自愈 (wf=${wf?.status}, task=${task?.status}): ${combinedErr || 'unknown'}${stageDiag}`,
+                secrets,
+              ),
+              tasks_count: 1,
+            }
+          }
+        } else {
+          persistentPausedSinceMs = null
+        }
+
         if (
           wf?.status === 'FAILED' ||
           wf?.status === 'CANCELLED' ||
           task?.status === 'FAILED' ||
           task?.status === 'CANCELLED'
         ) {
+          const stageDiag = await summarizeLiveStagesForDiag(client, task?.id, secrets)
           await stopChildProcess(serveChild)
           const priorDuplicates =
             existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
@@ -1493,7 +1826,10 @@ async function runLiveGitHubScenario(input: {
               ...(createdIssueUrl ? [createdIssueUrl] : []),
               ...(trackedPrUrl ? [trackedPrUrl] : []),
             ],
-            failure_reason: `工作流停靠或失败 (wf=${wf?.status}, task=${task?.status}): ${task?.last_error ?? wf?.last_error ?? 'unknown'}`,
+            failure_reason: redactSecrets(
+              `工作流停靠或失败 (wf=${wf?.status}, task=${task?.status}): ${task?.last_error ?? wf?.last_error ?? 'unknown'}${stageDiag}`,
+              secrets,
+            ),
             tasks_count: 1,
           }
         }
@@ -1501,6 +1837,7 @@ async function runLiveGitHubScenario(input: {
         await new Promise((r) => setTimeout(r, 2_000))
       }
 
+      const stageDiag = await summarizeLiveStagesForDiag(client, lastObservedTaskId, secrets)
       await stopChildProcess(serveChild)
       const priorDuplicates = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
       return {
@@ -1515,7 +1852,10 @@ async function runLiveGitHubScenario(input: {
           ...(createdIssueUrl ? [createdIssueUrl] : []),
           ...(trackedPrUrl ? [trackedPrUrl] : []),
         ],
-        failure_reason: `隔离验收场景超时 (${context.remainingDurationMs}ms)`,
+        failure_reason: redactSecrets(
+          `隔离验收场景超时 (${context.remainingDurationMs}ms)${stageDiag}`,
+          secrets,
+        ),
         tasks_count: 1,
       }
     } finally {
@@ -1564,7 +1904,15 @@ export interface InstalledAcceptanceRemoteClient {
     remoteUrl: string,
     issueNumber: number,
   ): Promise<
-    | { readonly ok: true; readonly value: { readonly state: 'open' | 'closed' } }
+    | {
+        readonly ok: true
+        readonly value: {
+          readonly state: 'open' | 'closed'
+          readonly closedAt?: string | null | undefined
+          readonly stateReason?: string | null | undefined
+          readonly createdAt?: string | undefined
+        }
+      }
     | { readonly ok: false; readonly error: { readonly detail: string } }
   >
   listLinkedPullRequests(
@@ -1595,6 +1943,7 @@ export interface InstalledAcceptanceRemoteClient {
           readonly merged: boolean
           readonly mergeSha: string | null
           readonly headSha: string | null
+          readonly mergedAt?: string | null | undefined
         }
       }
     | { readonly ok: false; readonly error: { readonly detail: string } }
@@ -1747,6 +2096,8 @@ export function createInstalledAcceptanceScenarioExecutor(
         const refs: string[] = [ledgerPath]
         const residuals: string[] = []
         let observedDuplicatePrs = 0
+        let linkedPrsOk = true
+        let linkedPrsError: string | null = null
         let remoteIssueState: 'open' | 'closed' | 'unknown' = 'unknown'
         let prMerged = false
         let prMergeSha: string | null = null
@@ -1766,24 +2117,35 @@ export function createInstalledAcceptanceScenarioExecutor(
             context.remoteUrl,
             ledger.issueNumber,
           )
-          if (linkedPrs.ok) {
+          if (!linkedPrs.ok) {
+            linkedPrsOk = false
+            linkedPrsError = linkedPrs.error.detail
+          } else {
             observedDuplicatePrs = Math.max(0, linkedPrs.value.length - 1)
             for (const pr of linkedPrs.value) {
               refs.push(pr.url ?? `pr#${pr.number}`)
               if (pr.state === 'open') residuals.push(`pr#${pr.number}`)
             }
-            const targetPrNum = ledger.prNumber ?? linkedPrs.value[0]?.number
-            if (targetPrNum !== undefined) {
-              const prState = await provider.getPullRequest({
-                repoId: ledger.runId,
-                remoteUrl: context.remoteUrl,
-                number: targetPrNum,
-              })
-              if (prState.ok) {
-                prMerged = prState.value.merged
-                prMergeSha = prState.value.mergeSha
-                prHeadSha = prState.value.headSha
-                prUrl = prState.value.url
+            if (
+              ledger.prNumber !== undefined &&
+              !linkedPrs.value.some((p) => p.number === ledger.prNumber)
+            ) {
+              linkedPrsOk = false
+              linkedPrsError = `账本记录 PR #${ledger.prNumber} 未关联到原单`
+            } else {
+              const targetPrNum = ledger.prNumber ?? linkedPrs.value[0]?.number
+              if (targetPrNum !== undefined) {
+                const prState = await provider.getPullRequest({
+                  repoId: ledger.runId,
+                  remoteUrl: context.remoteUrl,
+                  number: targetPrNum,
+                })
+                if (prState.ok) {
+                  prMerged = prState.value.merged
+                  prMergeSha = prState.value.mergeSha
+                  prHeadSha = prState.value.headSha
+                  prUrl = prState.value.url
+                }
               }
             }
           }
@@ -1792,6 +2154,8 @@ export function createInstalledAcceptanceScenarioExecutor(
           refs: [...new Set(refs)],
           residuals: [...new Set(residuals)],
           observedDuplicatePrs,
+          linkedPrsOk,
+          linkedPrsError,
           remoteIssueState,
           prMerged,
           prMergeSha,
@@ -1951,6 +2315,19 @@ export function createInstalledAcceptanceScenarioExecutor(
           }
           if (existingLedger.issueNumber !== undefined && existingLedger.prNumber !== undefined) {
             const remote = await reconcileRemoteInFlight(existingLedger)
+            if (!remote.linkedPrsOk) {
+              return {
+                status: 'FAILED',
+                execution_mode: candidateIdentity.execution_mode,
+                duration_ms: Date.now() - startedAt,
+                recovery_latency_ms: null,
+                duplicate_actions: historicalDuplicatesBase,
+                new_run_writes: 0,
+                historical_duplicate_actions: historicalDuplicatesBase,
+                evidence_refs: remote.refs,
+                failure_reason: `[source:github_timeline] 关联 PR 查询失败，拒绝无证继承 PASSED: ${remote.linkedPrsError ?? 'unknown'}`,
+              }
+            }
             const historicalDuplicates = Math.max(
               historicalDuplicatesBase,
               remote.observedDuplicatePrs,
@@ -2134,20 +2511,37 @@ export function createInstalledAcceptanceScenarioExecutor(
       }
 
       const liveRunner = deps.runLive ?? runLiveGitHubScenario
-      return await liveRunner({
-        spec,
-        context,
-        cliEntry,
-        detEntry,
-        workRoot,
-        ledgerPath,
-        existingLedger,
-        candidateIdentity,
-        routePkgPath: routePkg.path,
-        token,
-        secrets,
-        startedAt,
-      })
+      try {
+        return await liveRunner({
+          spec,
+          context,
+          cliEntry,
+          detEntry,
+          workRoot,
+          ledgerPath,
+          existingLedger,
+          candidateIdentity,
+          routePkgPath: routePkg.path,
+          token,
+          secrets,
+          startedAt,
+        })
+      } catch (error) {
+        const priorDuplicates = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+        const msg = error instanceof Error ? error.message : String(error)
+        return {
+          status: 'FAILED',
+          execution_mode: 'live_github_harness',
+          duration_ms: Date.now() - startedAt,
+          recovery_latency_ms: null,
+          duplicate_actions: priorDuplicates,
+          new_run_writes: existingLedger?.issueNumber !== undefined ? 0 : 1,
+          historical_duplicate_actions: priorDuplicates,
+          evidence_refs: [],
+          failure_reason: redactSecrets(`实机验收执行异常: ${msg}`, secrets),
+          tasks_count: 1,
+        }
+      }
     } finally {
       releaseLock()
       await rm(workRoot, { recursive: true, force: true }).catch(() => undefined)

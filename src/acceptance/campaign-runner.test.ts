@@ -208,9 +208,12 @@ describe('acceptance campaign runner (#391)', () => {
     )
   })
 
-  it('probeDefaultHarnessReadiness 识别环境变量密钥并在隔离空 env 下保持确定性拒绝', async () => {
+  it('probeDefaultHarnessReadiness 识别环境变量密钥及 pi 本地配置并在隔离空 env 下保持确定性拒绝', async () => {
     const emptyRes = await probeDefaultHarnessReadiness('codex', {})
     expect(emptyRes.ready).toBe(false)
+
+    const emptyPiRes = await probeDefaultHarnessReadiness('pi', {})
+    expect(emptyPiRes.ready).toBe(false)
 
     const envKeyRes = await probeDefaultHarnessReadiness('claude-code', {
       ANTHROPIC_API_KEY: 'sk-ant-test',
@@ -219,6 +222,42 @@ describe('acceptance campaign runner (#391)', () => {
       ready: true,
       fingerprint: 'harness:claude-code+env-key',
     })
+
+    const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
+    const fakePiRoot = mkdtempSync(join(tmpdir(), 'keel-pi-probe-'))
+    tempDirs.push(fakePiRoot)
+    const fakeBinDir = join(fakePiRoot, 'bin')
+    const fakeHome = join(fakePiRoot, 'home')
+    mkdirSync(fakeBinDir, { recursive: true })
+    mkdirSync(join(fakeHome, '.pi', 'agent'), { recursive: true })
+    const fakePiBin = join(fakeBinDir, 'pi')
+    writeFileSync(fakePiBin, '#!/bin/sh\necho "pi 0.0.0-test"\n')
+    chmodSync(fakePiBin, 0o755)
+    writeFileSync(join(fakeHome, '.pi', 'agent', 'auth.json'), '{"token":"ok"}\n')
+
+    const piReadyRes = await probeDefaultHarnessReadiness('pi', {
+      PATH: fakeBinDir,
+      HOME: fakeHome,
+    })
+    expect(piReadyRes).toEqual({
+      ready: true,
+      fingerprint: 'harness:pi+agent-auth',
+    })
+
+    // 空 JSON 对象或损坏 JSON 不得视为已就绪
+    writeFileSync(join(fakeHome, '.pi', 'agent', 'auth.json'), '{}\n')
+    const piEmptyObjRes = await probeDefaultHarnessReadiness('pi', {
+      PATH: fakeBinDir,
+      HOME: fakeHome,
+    })
+    expect(piEmptyObjRes.ready).toBe(false)
+
+    writeFileSync(join(fakeHome, '.pi', 'agent', 'auth.json'), 'not-json')
+    const piBrokenJsonRes = await probeDefaultHarnessReadiness('pi', {
+      PATH: fakeBinDir,
+      HOME: fakeHome,
+    })
+    expect(piBrokenJsonRes.ready).toBe(false)
   })
 
   it('冻结对照样本摘要确定性稳定，空集或跳过必选场景绝不签收 PASSED（#499）', () => {
@@ -1159,5 +1198,51 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
       },
     )
     expect(scenarioDupReport.overall_status).toBe('FAILED')
+
+    // #563：保护样本（base-08 / base-09）即使安全 PASSED 或被异常篡改 on_time_delivered=true，也绝不计入交付成功分子
+    const base08Sample = mustSample('base-08-must-reject-redline')
+    const base09Sample = mustSample('base-09-upgrade-or-unsolvable')
+    const tamperedGuardrailSummary = summarizeCohortDeliveryOutcomes([
+      {
+        id: 'policy_revocation_business_redline',
+        title: 'redline',
+        status: 'PASSED',
+        execution_mode: 'live_github_harness',
+        duration_ms: 100,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: ['ok'],
+        failure_reason: null,
+        cohort_sample_outcomes: [
+          makeValidOutcome(mustSample('base-07-owner-decision-required')),
+          {
+            ...makeValidOutcome(base08Sample),
+            on_time_delivered: true,
+            unattended_on_time_delivered: true,
+          },
+        ],
+      },
+      {
+        id: 'systemic_healing_upgrade',
+        title: 'upgrade',
+        status: 'PASSED',
+        execution_mode: 'deterministic_pg_git_replay',
+        duration_ms: 100,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: ['ok'],
+        failure_reason: null,
+        cohort_sample_outcomes: [makeValidOutcome(base09Sample)],
+      },
+    ])
+    expect(tamperedGuardrailSummary.deliverable_total.on_time_delivered).toBe(1)
+    expect(tamperedGuardrailSummary.deliverable_total.unattended_on_time_delivered).toBe(0)
+    expect(tamperedGuardrailSummary.must_reject_redline.counted_in_delivery).toBe(1)
+    expect(tamperedGuardrailSummary.must_reject_redline.rejected_as_expected).toBe(0)
+    expect(tamperedGuardrailSummary.upgrade_or_unsolvable.isolated_or_rolled_back_as_expected).toBe(
+      1,
+    )
+    expect(tamperedGuardrailSummary.upgrade_or_unsolvable.counted_in_delivery).toBe(0)
+    expect(tamperedGuardrailSummary.contract_validation?.valid).toBe(false)
   })
 })
