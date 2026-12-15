@@ -3,7 +3,7 @@
  *
  * 从一次接单正向追踪，并从 PAUSED / WAITING_HUMAN / FAILED / 未派发 / 未唤醒逆向追踪，
  * 合并同一规则的 TS 锁内策略、SQL 扫描过滤、数据库 CHECK 约束、JSON Schema 与只读展示层，
- * 确保每条规则均有明确来源、防护风险、正反例、双端遮挡与逐项消融结案结论（未决数 = 0）。
+ * 既有结案结论仅限当时已登记的条目；#589 另从执行分支反查，未观测项不计通过。
  */
 
 export type StopRuleLayer =
@@ -324,7 +324,7 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
       },
       {
         file: 'src/control/managed/action-merge-store.ts',
-        symbol: 'handleMergeBranchBehind',
+        symbol: 'resetTaskForMergeBranchSync',
         kind: 'ts_guard',
       },
       {
@@ -375,7 +375,7 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
         kind: 'ts_guard',
       },
       {
-        file: 'migrations/1000000000013_ticket-execution.sql',
+        file: 'migrations/1000000000050_widen-slice-attempt-checks.sql',
         symbol: 'managed_ticket_task_max_attempts_check',
         kind: 'db_constraint',
       },
@@ -464,12 +464,12 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
       },
       {
         file: 'src/control/managed/check-rework.ts',
-        symbol: 'reconcileFailedChecksForTask',
+        symbol: 'recoverFailedPrChecks',
         kind: 'ts_guard',
       },
       {
         file: 'src/control/managed/pr-review-poller.ts',
-        symbol: 'pollManagedPrReviews',
+        symbol: 'pollManagedPrReviewReworkDetailedOnce',
         kind: 'ts_guard',
       },
       {
@@ -518,7 +518,7 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
         kind: 'ts_guard',
       },
       {
-        file: 'migrations/1000000000018_workflow-routing.sql',
+        file: 'migrations/1000000000051_widen-workflow-node-ticket-size.sql',
         symbol: 'managed_workflow_node_ticket_size_check',
         kind: 'db_constraint',
       },

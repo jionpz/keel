@@ -161,6 +161,7 @@ describe('#569 冻结原单验收矩阵、30 票覆盖与确定性组合故障�
     expect(report.residual_resources).toEqual([])
     expect(report.original_issue_matrix?.complete_ticket_coverage).toBe(true)
     expect(report.original_issue_matrix?.matrix_digest).toBe(computeOriginalIssueMatrixDigest())
+    expect(report.fault_schedule?.evidence).toBe('planned_only')
     expect(report.fault_schedule?.seed_commitment).toBe(
       computeFaultSeedCommitment('seed-wave1-check'),
     )

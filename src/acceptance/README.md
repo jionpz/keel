@@ -30,6 +30,18 @@ pnpm run test:git234
 pnpm run check:package
 ```
 
+### #589 原生前置与 20+1 对照
+
+```bash
+pnpm run check:isolated -- pnpm exec vitest run \
+  src/ingress/poller.test.ts src/control/managed/action-gateway.test.ts \
+  -t '#589'
+```
+
+前置样本在合成 GitHub 响应上运行实际 Provider；2→1→0→0 只驱动一次。20+1 样本在隔离迁移库和本地 bare Git 产生实际 outbox 与续接证据；A 原调度三轮未看到健康仓，B 仅改变试验排序并仅核销一次，没有实际 GitHub 写入。对照展示现有缺陷和隔离替代，不证明最终交付或整个盲测的五类事件已运行。
+
+同原单组合回放：`pnpm run check:isolated -- pnpm exec vitest run src/acceptance/check-fault-replay-pg.test.ts`。两 seed 对调实际 PR 评论截断、CI 未触发的发生顺序并核实独立数据库事件、当前 HEAD 门禁与真实 Git merge；合并后对照旧根租约拒绝和新验收一次结算。合并前，同一原单还要消费晚到的受信规范：阻止旧合并待办，拒绝旧验证账本，在同一个 PR 对新提交重新检查并核对真实合并制品。同一原单首次认领前也会遇到同路径持有者，使用逻辑时钟跨过 15 分钟等待窗，观察有效进展重查、零尝试、零询问和持有者退出后恰好一次唤醒；退出的是无原单的合成持有者。无人组覆盖热点等待、评论截断、规格补充、根租约过期，以及额外 CI 故障。单独的本人组在两 seed 的同原单注入第五类业务取舍，经过实际卡片、模拟渠道实投、版本拒绝、真实接纳和内容交付；明确记一次本人干预、不计无人交付。回答者和 GitHub 渠道均为合成；只证明本地两种被验证路径，不能将全局盲测 `fault_schedule` 升为已运行，也不是生产 SLA。
+
 ### 2. 隔离环境无人值守验收战役
 
 下面的 CLI 校验隔离验收仓、安装目录中的 `RELEASE_MANIFEST.json`、GitHub 写凭据、真实 Harness 与可用数据库，并在已安装候选制品上执行全部 8 个战役场景（其中 3 个场景走真实隔离 GitHub + Claude CLI + Postgres，5 个高故障率/并发/回滚场景走真实候选制品 `dist/` + 隔离 Postgres + 本地 bare Git 仓库确定性重放），同时记录 `execution_mode`、模拟边界、冻结对照样本 `base-01`..`base-09` 对比与 `residual_resources`。
@@ -54,6 +66,10 @@ pnpm run acceptance:campaign -- \
 ```
 
 使用相同 `--run-id` 与 `--state-dir` 重复执行同一命令时，执行器从账本对账已终结场景并返回幂等结果（`duplicate_actions: 0`）。若仅需校验前置条件而不触发真实执行，可追加 `--preflight-only`（此时输出 `NOT_RUN`）。
+
+复制、移动或重跑到另一目录的确定性账本可用
+`pnpm run acceptance:campaign -- --summarize-trials <ledger-a.json> <ledger-b.json>`
+只读去重。输出保留同指纹失败、中断、通过的记录，不连接数据库、不运行场景、不把重复回执变成独立试验；未知或旧账本会列为排除。此报告不代表新的真实验收或生产资格。
 
 ### 诚实状态说明
 

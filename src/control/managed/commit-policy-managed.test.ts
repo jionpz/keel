@@ -32,11 +32,13 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import {
+  commitPolicyFromRow,
   normalizeCommitSubjectForPolicy,
   validateCommitPolicy,
 } from '../../shared/commit-policy.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { getRepoBinding } from './action-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
@@ -208,6 +210,143 @@ beforeEach(async () => {
 afterAll(closePool)
 
 describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', () => {
+  it('#589 提交配置的实际 SQL 形状和数目限制分开，允许合法当前配置而非放宽身份', async () => {
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        "INSERT INTO repo(id,provider,remote_url,default_branch) VALUES($1,'github',$2,'main')",
+        [repoId, `https://example.test/fixture/commit-shape-${repoId}.git`],
+      ),
+    )
+    const liveConstraints = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ conname: string; convalidated: boolean }>(
+            `SELECT conname,convalidated FROM pg_constraint
+         WHERE conrelid='public.repo'::regclass AND conname=ANY($1::text[]) ORDER BY conname`,
+            [['repo_commit_author_valid', 'repo_commit_template_valid']],
+          )
+        ).rows,
+    )
+    expect(liveConstraints).toEqual([
+      { conname: 'repo_commit_author_valid', convalidated: true },
+      { conname: 'repo_commit_template_valid', convalidated: true },
+    ])
+
+    const authorSuffix = ' <fixture@example.test>'
+    const validAuthor = 'a'.repeat(320 - authorSuffix.length) + authorSuffix
+    const tooLongAuthor = `b${validAuthor}`
+    const wrongAuthor = `${'a'.repeat(319)}>`
+    const setAuthor = (author: string | null) =>
+      asOwner((c) => c.query('UPDATE repo SET commit_author=$2 WHERE id=$1', [repoId, author]))
+    expect(validAuthor).toHaveLength(320)
+    expect(wrongAuthor).toHaveLength(validAuthor.length)
+    expect(validateCommitPolicy({ commit_author: validAuthor }).ok).toBe(true)
+    await setAuthor(validAuthor)
+    for (const author of [wrongAuthor, tooLongAuthor]) {
+      await expect(setAuthor(author)).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'repo_commit_author_valid',
+      })
+    }
+
+    const format = '{type}({scope}): {summary}'
+    const validTemplate = format + 'x'.repeat(100 - format.length)
+    const multilineTemplate = `${validTemplate.slice(0, -1)}\n`
+    const types = ['feat']
+    const scopes = ['fixture']
+    const setTemplate = (
+      template: string | null,
+      typesValue: string[] | null,
+      scopesValue: string[] | null,
+    ) =>
+      asOwner((c) =>
+        c.query(
+          'UPDATE repo SET commit_message_template=$2,commit_types=$3,commit_scopes=$4 WHERE id=$1',
+          [repoId, template, typesValue, scopesValue],
+        ),
+      )
+    expect(
+      validateCommitPolicy({
+        commit_message_template: validTemplate,
+        commit_types: types,
+        commit_scopes: scopes,
+      }).ok,
+    ).toBe(true)
+    await setTemplate(validTemplate, types, scopes)
+    const candidates = [
+      [multilineTemplate, types, scopes],
+      [`${validTemplate}x`, types, scopes],
+      [validTemplate, null, scopes],
+      [validTemplate, types, null],
+    ] as const
+    expect(multilineTemplate).toHaveLength(validTemplate.length)
+    for (const [template, presentTypes, presentScopes] of candidates) {
+      await expect(setTemplate(template, presentTypes, presentScopes)).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'repo_commit_template_valid',
+      })
+    }
+    // 单行 SQL 合法并不保证配置语义：仍由正常配置校验拒绝未包含全部变量的样例。
+    expect(
+      validateCommitPolicy({
+        commit_message_template: 'literal',
+        commit_types: types,
+        commit_scopes: scopes,
+      }).ok,
+    ).toBe(false)
+    const current = await asOwner(
+      async (c) =>
+        (
+          await c.query(
+            'SELECT commit_author,commit_message_template,commit_types,commit_scopes FROM repo WHERE id=$1',
+            [repoId],
+          )
+        ).rows[0],
+    )
+    expect(current).toEqual({
+      commit_author: validAuthor,
+      commit_message_template: validTemplate,
+      commit_types: types,
+      commit_scopes: scopes,
+    })
+    await setAuthor(null)
+    await setTemplate(null, null, null)
+    const absent = await getRepoBinding(repoId)
+    expect(absent?.commit_policy).toEqual({})
+    // 独立记录当前读取缺口。不调用 push/merge，不预设无效配置能交付。
+    const saved = await setTemplate('literal', types, scopes)
+    expect(saved.rowCount).toBe(1)
+    const malformed = (
+      await asRole('keel_control', (c) =>
+        c.query('SELECT commit_message_template,commit_types,commit_scopes FROM repo WHERE id=$1', [
+          repoId,
+        ]),
+      )
+    ).rows[0]
+    expect(malformed).toMatchObject({ commit_message_template: 'literal' })
+    expect(commitPolicyFromRow(malformed).ok).toBe(false)
+    const invalidBinding = await getRepoBinding(repoId)
+    expect(invalidBinding).toEqual(absent)
+    await setTemplate(validTemplate, types, scopes)
+    const correctedFixture = await getRepoBinding(repoId)
+    expect(correctedFixture?.commit_policy).toMatchObject({
+      commit_message_template: validTemplate,
+      commit_types: types,
+      commit_scopes: scopes,
+    })
+    console.info(
+      JSON.stringify({
+        fixture: 'invalid-stored-commit-policy-action-binding-read-v1',
+        shape_accepted_by_sql: true,
+        semantic_parser_rejected: true,
+        current_binding_collapses_to_absent: true,
+        valid_control_visible: true,
+        runtime_effect_attempted: false,
+      }),
+    )
+  })
+
   it('execute 注入 commit_author 并拦截违规提交触发 COMMIT_POLICY_VIOLATION 返工；合入时按模板渲染 commitTitle 与 commitMessage', async () => {
     const base = await mkdtemp(join(tmpdir(), 'keel-t4-commit-'))
     const remote = join(base, 'remote.git')

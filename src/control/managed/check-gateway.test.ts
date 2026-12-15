@@ -312,6 +312,65 @@ describe('managed required check gateway', () => {
         observed_at: LATER,
       }),
     ])
+
+    // 不是只读 catalog：同一真实 READY 行允许维护时点，拒绝改成另一条合法形状但错误的提交证据。
+    const settled = evidence[0]?.target
+    if (settled === undefined) throw new Error('缺少实际 READY 目标')
+    const rejectedId = randomUUID()
+    // 原目标由正式 writer 成功插入；修改一个具备合法形状的绑定字段，须命中 BEFORE INSERT 而非唯一键/FK。
+    await expect(
+      asRole('keel_control', (c) =>
+        c.query(
+          `INSERT INTO managed_check_target
+       SELECT (jsonb_populate_record(NULL::managed_check_target,to_jsonb(t) ||
+         jsonb_build_object('id',$2::uuid,'base_branch',$3::text))).*
+       FROM managed_check_target t WHERE t.id=$1 RETURNING id`,
+          [
+            settled.id,
+            rejectedId,
+            settled.base_branch === 'other-fixture' ? 'fixture-alt' : 'other-fixture',
+          ],
+        ),
+      ),
+    ).rejects.toThrow('check target does not match action intent and execution permit')
+    expect(await listCheckEvidence({ targetId: rejectedId })).toEqual([])
+
+    const otherTree =
+      settled.integration_tree_sha === 'd'.repeat(40) ? 'e'.repeat(40) : 'd'.repeat(40)
+    await expect(
+      asRole('keel_control', (c) =>
+        c.query('UPDATE managed_check_target SET integration_tree_sha=$2 WHERE id=$1', [
+          settled.id,
+          otherTree,
+        ]),
+      ),
+    ).rejects.toThrow('check target integration evidence is immutable after READY')
+    const touched = await asRole('keel_control', (c) =>
+      c.query<{
+        status: string
+        head_sha: string
+        integration_tree_sha: string | null
+      }>(
+        'UPDATE managed_check_target SET updated_at=$2 WHERE id=$1 RETURNING status,head_sha,integration_tree_sha',
+        [settled.id, new Date(Date.parse(LATER) + 1000).toISOString()],
+      ),
+    )
+    expect(touched.rows).toEqual([
+      {
+        status: 'READY',
+        head_sha: settled.head_sha,
+        integration_tree_sha: settled.integration_tree_sha,
+      },
+    ])
+    console.info(
+      JSON.stringify({
+        fixture: 'check-target-ready-integration-evidence-immutable-v1',
+        stayed_ready: true,
+        shape_valid_changed_tree_rejected: true,
+        metadata_update_row_count: touched.rowCount,
+        different_insert_binding_rejected: true,
+      }),
+    )
   })
 
   it('required check 缺失时不完成，截止后进入 PR_CHECKS_FAILED', async () => {

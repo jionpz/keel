@@ -8,6 +8,8 @@ import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
   createInstalledAcceptanceScenarioExecutor,
+  readLedgerStrict,
+  summarizeDeterministicTrialLedgers,
   verifyExternalAcceptanceDatabaseSafety,
 } from '../src/acceptance/campaign-executor.js'
 import {
@@ -17,6 +19,23 @@ import {
 
 const rawArgs = process.argv.slice(2)
 const cliArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+
+// The accounting path consumes only explicit ledger paths. Never run preflight or execute scenarios.
+if (cliArgs[0] === '--summarize-trials') {
+  if (cliArgs.length < 2) {
+    console.error('usage: acceptance:campaign -- --summarize-trials <ledger.json> [...]')
+    process.exit(2)
+  }
+  const summary = summarizeDeterministicTrialLedgers(
+    cliArgs.slice(1).map((path) => readLedgerStrict(resolve(path))),
+  )
+  writeFileSync(
+    1,
+    `${JSON.stringify(summary, null, 2)}
+`,
+  )
+  process.exit(summary.excluded.length === 0 ? 0 : 1)
+}
 
 const { values } = parseArgs({
   args: cliArgs,

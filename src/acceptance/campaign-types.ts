@@ -2,6 +2,23 @@
  * 真实 managed 无人值守验收战役与晋级证据契约类型（#391 / #499）。
  */
 
+import type { CheckFaultReplay } from './check-fault-replay.js'
+
+/** 配对消融的冻结输入。现有账本另行绑定候选制品、route 包、场景和运行约束。 */
+export interface AblationArm {
+  readonly rule_id: string
+  readonly consumer_id: string
+  readonly variant: 'A' | 'B' | 'C' | 'D'
+  readonly pair_id: string
+  readonly repetition: number
+  readonly baseline_sha: string
+  readonly baseline_artifact_digest: string
+  readonly fixture_digest: string
+  readonly authorization_digest: string
+  readonly tools_digest: string
+  readonly deadline: string
+}
+
 export type AcceptanceCampaignTier =
   | 'deterministic_ci'
   | 'isolated_real_acceptance'
@@ -162,6 +179,9 @@ export interface AcceptanceCampaignScenarioResult {
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
+  readonly check_fault_replay?: CheckFaultReplay
+  readonly reused_completed_evidence?: boolean
+  readonly same_trial_retry?: boolean
   readonly new_run_writes?: number
   readonly historical_duplicate_actions?: number
   readonly evidence_refs: readonly string[]
@@ -199,6 +219,14 @@ export interface AcceptanceAttentionMetrics {
   readonly attention_savings_methodology: string | null
 }
 
+export interface AcceptanceTrialAccounting {
+  readonly fresh_sample_ids: readonly string[]
+  readonly reused_sample_ids: readonly string[]
+  readonly retried_sample_ids: readonly string[]
+  readonly unobserved_sample_ids: readonly string[]
+  readonly fresh_deliverable: AcceptanceCohortGroupDeliveryMetrics
+}
+
 export interface AcceptanceCampaignReport {
   readonly format: 'keel-acceptance-campaign/v1'
   readonly generated_at: string
@@ -217,6 +245,7 @@ export interface AcceptanceCampaignReport {
     readonly complete_ticket_coverage: boolean
   }
   readonly fault_schedule?: {
+    readonly evidence: 'planned_only'
     readonly seed_commitment: string
     readonly event_order: readonly string[]
   }
@@ -234,7 +263,9 @@ export interface AcceptanceCampaignReport {
   }
   readonly scenarios: readonly AcceptanceCampaignScenarioResult[]
   readonly attention_metrics: AcceptanceAttentionMetrics
+  /** 同一 run 的验收对账可复用已核验历史；比较实验应使用 trial_accounting。 */
   readonly cohort_delivery_summary?: AcceptanceCohortDeliverySummary
+  readonly trial_accounting?: AcceptanceTrialAccounting
   readonly residual_resources?: readonly string[]
   readonly unverified_items: readonly string[]
 }

@@ -216,6 +216,64 @@ describe('GitHub Enterprise 多主机路由与凭据隔离（#395）', () => {
     expect(calls[0]).toContain('redirect=manual')
   })
 
+  it('#589 隔离传输只跟随同源读取，不跟随写入或接受异源响应', async () => {
+    const apiRoot = 'https://provider-fixture.invalid'
+    const remoteUrl = 'https://github.com/acme/widget.git'
+    const issuePath = '/repos/acme/widget/issues/7'
+    const sameOrigin = `${apiRoot}${issuePath}?moved=1`
+    const redirect = () => mockResponse(307, null, { location: sameOrigin })
+    const issue = () => mockResponse(200, { number: 7, title: '合成问题' })
+    const transport = (responses: readonly Response[]) => {
+      const calls: { url: string; method: string | undefined; redirect: string | undefined }[] = []
+      const provider = new GitHubProvider({
+        apiRoot,
+        token: 'synthetic-fixture-token',
+        fetchFn: async (input, init) => {
+          const response = responses[calls.length]
+          calls.push({ url: String(input), method: init?.method, redirect: init?.redirect })
+          if (response === undefined) throw new Error('隔离夹具收到计划外请求')
+          return response
+        },
+      })
+      return { provider, calls }
+    }
+
+    const allowedRead = transport([redirect(), issue()])
+    expect(await allowedRead.provider.getIssue(remoteUrl, 7)).toMatchObject({ ok: true })
+    expect(allowedRead.calls).toEqual([
+      { url: `${apiRoot}${issuePath}`, method: 'GET', redirect: 'manual' },
+      { url: sameOrigin, method: 'GET', redirect: 'manual' },
+    ])
+
+    const refusedWrite = transport([redirect()])
+    expect(
+      await refusedWrite.provider.mergePullRequest({
+        repoId: 'synthetic-project',
+        remoteUrl,
+        prNumber: 7,
+        mergeMethod: 'squash',
+        expectedHeadSha: 'a'.repeat(40),
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'AUTH_FAILED' } })
+    expect(refusedWrite.calls).toEqual([
+      { url: `${apiRoot}/repos/acme/widget/pulls/7/merge`, method: 'PUT', redirect: 'manual' },
+    ])
+
+    const refusedChain = transport([redirect(), redirect()])
+    expect(await refusedChain.provider.getIssue(remoteUrl, 7)).toMatchObject({
+      ok: false,
+      error: { kind: 'AUTH_FAILED' },
+    })
+    expect(refusedChain.calls).toHaveLength(2)
+
+    const refusedOrigin = transport([{ ...issue(), url: 'https://other-fixture.invalid/response' }])
+    expect(await refusedOrigin.provider.getIssue(remoteUrl, 7)).toMatchObject({
+      ok: false,
+      error: { kind: 'AUTH_FAILED' },
+    })
+    expect(refusedOrigin.calls).toHaveLength(1)
+  })
+
   it('GHES 缺少 timeline 或 dependencies/blocked_by 返回 404/501 时优雅退回空列表，但必需检查不放行', async () => {
     const fetchFn: typeof fetch = async (input) => {
       const url = String(input)
