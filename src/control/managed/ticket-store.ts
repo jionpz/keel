@@ -180,6 +180,7 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
        FROM managed_ticket_task
        WHERE status = 'PAUSED'
          AND last_error LIKE $1
+         AND COALESCE(handoff->'head_drift_rejection'->>'reason', '') <> 'OWNER_BUDGET_EXHAUSTED'
          AND ($2::uuid IS NULL OR id = $2)
        ORDER BY updated_at ASC
        LIMIT 32`,

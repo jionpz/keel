@@ -14,7 +14,13 @@ import {
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
-import { getRepoBinding } from './action-store.js'
+import {
+  canReissueCheckPermitForCurrentGenerationInTx,
+  getActionIntent,
+  getExecutionPermit,
+  getRepoBinding,
+  rebindCheckTargetPermitIfNeededInTx,
+} from './action-store.js'
 import { validateCheckWorktree } from './check-gateway.js'
 import { observeBoundPullRequest } from './check-reconcile.js'
 import {
@@ -33,6 +39,8 @@ import {
   readNonBusinessExitState,
 } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import { isManualPauseError } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import {
   checkHighAutonomyRootBudgetInTx,
   evaluateCiReworkProgress,
@@ -43,6 +51,7 @@ import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from '
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
+  moveWorkflowNodeAndSyncInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
@@ -51,7 +60,7 @@ export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED' | 'PR_OPENED'
   readonly stage: 'land'
 }
 
@@ -203,7 +212,10 @@ async function claimRecoverableTarget(
        FROM managed_ticket_task t
        JOIN managed_check_target ct ON ct.task_id=t.id
        WHERE ($1::uuid IS NULL OR t.id=$1)
-         AND t.status='PR_CHECKS_FAILED'
+         AND (
+           t.status='PR_CHECKS_FAILED'
+           OR (t.status='PAUSED' AND t.last_error LIKE 'CHECK_TIMEOUT:%' AND ct.failure_kind='CHECK_TIMEOUT')
+         )
          AND t.completion_target IN ('pr_ready', 'merged')
          AND t.pending_decision_id IS NULL
          AND (t.lease_token IS NULL OR t.lease_until <= clock_timestamp())
@@ -360,14 +372,45 @@ export async function recoverFailedPrChecks(
         handoffMergeableState?.toLowerCase() === 'behind' ||
         Boolean(previewTarget.last_error?.toLowerCase().includes('mergeable_state=behind'))
 
-      if (isBehindPr && candidate.task.attempts < candidate.task.max_attempts) {
+      if (
+        isBehindPr &&
+        candidate.task.status === 'PR_CHECKS_FAILED' &&
+        candidate.task.attempts < candidate.task.max_attempts
+      ) {
         if (previewTarget.reobserve_deadline_at !== null) {
           const worktree = await validateCheckWorktree(candidate.task, previewTarget)
           if (!worktree.ok) return worktree
         }
-        const authorized = await asRole('keel_control', (c) =>
-          checkAuthorizationAvailable(c, previewTarget, candidate.task.control_generation, nowFn()),
-        )
+        const checkedAtAuth = nowFn()
+        const authorized = await asRole('keel_control', async (c) => {
+          if (
+            await checkAuthorizationAvailable(
+              c,
+              previewTarget,
+              candidate.task.control_generation,
+              checkedAtAuth,
+            )
+          ) {
+            return true
+          }
+          const oldPermit = await getExecutionPermit(previewTarget.permit_id, c)
+          const intent = await getActionIntent(previewTarget.action_intent_id, c)
+          if (
+            oldPermit === null ||
+            intent === null ||
+            Number(candidate.task.control_generation) <= oldPermit.task_control_generation ||
+            intent.head_sha !== previewTarget.head_sha ||
+            intent.diff_digest !== previewTarget.diff_digest
+          ) {
+            return false
+          }
+          const reissuable = await canReissueCheckPermitForCurrentGenerationInTx(c, {
+            task: candidate.task,
+            intent,
+            now: checkedAtAuth,
+          })
+          return reissuable
+        })
         if (authorized) {
           const syncFn = options.syncBranch ?? syncTicketBranchWithBase
           const synced = await syncFn({
@@ -409,9 +452,15 @@ export async function recoverFailedPrChecks(
               [target.task_id],
             )
           ).rows[0]
+          const isPausedCheckTimeout =
+            task !== undefined &&
+            task.status === 'PAUSED' &&
+            (task.last_error?.startsWith('CHECK_TIMEOUT:') ?? false) &&
+            !isManualPauseError(task.last_error) &&
+            !(await hasManualPauseEventInTx(c, task.id))
           if (
             task === undefined ||
-            task.status !== 'PR_CHECKS_FAILED' ||
+            (task.status !== 'PR_CHECKS_FAILED' && !isPausedCheckTimeout) ||
             task.pending_decision_id !== null ||
             task.lease_token !== null ||
             task.control_generation !== candidate.task.control_generation
@@ -429,12 +478,200 @@ export async function recoverFailedPrChecks(
           if (alreadyEscalated.rowCount !== 0) return ok(null)
 
           const checkedAt = nowFn()
+          const rebound = await rebindCheckTargetPermitIfNeededInTx(c, task, target, checkedAt)
+          const activeTarget = rebound.target
           const authValid = await checkAuthorizationAvailable(
             c,
-            target,
+            activeTarget,
             task.control_generation,
             checkedAt,
           )
+          if (task.status === 'PAUSED') {
+            if (activeTarget.reobserve_deadline_at === null && authValid) {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='PENDING',
+                     failure_kind=NULL,
+                     last_error=NULL,
+                     next_attempt_at=$2,
+                     reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
+                     updated_at=$2
+                 WHERE id=$1`,
+                [activeTarget.id, checkedAt],
+              )
+              assertManagedTicketStatusTransition(task.status, 'PR_OPENED', 'ReconcilePrOpened')
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='PR_OPENED', last_error=NULL, updated_at=$2
+                 WHERE id=$1`,
+                [task.id, checkedAt],
+              )
+              await syncWorkflowOnTaskResumeInTx(c, task.id, checkedAt)
+              await ticketEvent(c, task.id, 'ManagedCheckAutoReobserved', {
+                targetId: activeTarget.id,
+                prNumber: activeTarget.pr_number,
+                headSha: activeTarget.head_sha,
+                previousFailureKind: activeTarget.failure_kind,
+                reboundPermit: rebound.rebound,
+              })
+              return ok({ taskId: task.id, status: 'PR_OPENED', stage: 'land' })
+            }
+            const escalatePausedTarget = async (reasonPrefix: string, withExpiry: boolean) => {
+              const summaryText = activeTarget.last_error ?? `${activeTarget.failure_kind}`
+              const decisionKey = escalationDecisionKey(task, activeTarget)
+              const expiresAt = withExpiry
+                ? defaultTechnicalDecisionExpiresAt({
+                    kind: 'recovery',
+                    actionCategory: 'ticket.check.reobserve-exhausted',
+                    decisionKey,
+                    nowIso: checkedAt,
+                  })
+                : undefined
+              const opened = await openDecisionRequestForTicket(
+                {
+                  task_id: task.id,
+                  repo_id: task.repo_id,
+                  stage: 'land',
+                  attempt: activeTarget.attempts,
+                  decision_key: decisionKey,
+                  kind: 'recovery',
+                  question:
+                    `PR #${activeTarget.pr_number}（${activeTarget.head_sha}）${reasonPrefix}：${summaryText}`.slice(
+                      0,
+                      15000,
+                    ),
+                  options: ['人工确认后继续或重观测 checks', '停止并保留检查失败现场'],
+                  option_specs: [
+                    { text: '人工确认后继续或重观测 checks', control_effect: 'approve_once' },
+                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+                  ],
+                  action_category: 'ticket.check.reobserve-exhausted',
+                  impact: {
+                    environment: 'local',
+                    reversibility: 'reversible',
+                    affected_resources: [`check-target:${activeTarget.id}`],
+                  },
+                  workflow_digest: task.package_digest,
+                  ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
+                },
+                checkedAt,
+                c,
+              )
+              if (!opened.ok) return opened
+              const escalationError = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
+              assertManagedTicketStatusTransition(
+                task.status,
+                'WAITING_HUMAN',
+                'SupervisorNeedDecision',
+              )
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='WAITING_HUMAN',
+                     pending_decision_id=$2,
+                     pending_decision_revision=$3,
+                     last_error=$4,
+                     lease_token=NULL,
+                     lease_until=NULL,
+                     updated_at=$5
+                 WHERE id=$1`,
+                [task.id, opened.value.id, opened.value.revision, escalationError, checkedAt],
+              )
+              await moveWorkflowNodeAndSyncInTx(
+                c,
+                task.id,
+                'WAITING_HUMAN',
+                escalationError,
+                checkedAt,
+              )
+              await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
+                targetId: activeTarget.id,
+                prNumber: activeTarget.pr_number,
+                reason: escalationError,
+                decisionRequestId: opened.value.id,
+                decisionRevision: opened.value.revision,
+              })
+              return ok({
+                taskId: task.id,
+                status: 'WAITING_HUMAN' as const,
+                stage: 'land' as const,
+              })
+            }
+            if (!authValid) {
+              return escalatePausedTarget(
+                'AUTHORIZATION_UNAVAILABLE: 原 PR 绑定、授权或控制代次已失效，无法自动重观测',
+                false,
+              )
+            }
+            const pausedSummaryText = activeTarget.last_error ?? `${activeTarget.failure_kind}`
+            const pausedRepoBinding = await getRepoBinding(task.repo_id, c)
+            if (pausedRepoBinding?.autonomy_preset === 'high_autonomy') {
+              const prevExit = readNonBusinessExitState(task.handoff)
+              const cooldownAttempts =
+                prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
+              const nextRetryAt = new Date(
+                (Date.parse(checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+              ).toISOString()
+              const reason =
+                `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${pausedSummaryText}`.slice(
+                  0,
+                  2000,
+                )
+              const exitMeta: NonBusinessExitMetadata = {
+                attribution: 'transient_resource_unavailable',
+                code: 'CHECK_REOBSERVE_EXHAUSTED',
+                reason,
+                retry_condition: 'ci_checks_cooldown_or_remote_state_change',
+                next_retry_at: nextRetryAt,
+                cooldown_attempts: cooldownAttempts,
+                exited_at: checkedAt,
+              }
+              const baseHandoff = objectRecord(task.handoff) ?? {}
+              const supObj = objectRecord(baseHandoff.supervision) ?? {}
+              const nextHandoff = {
+                ...baseHandoff,
+                supervision: { ...supObj, non_business_exit: exitMeta },
+              }
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='PAUSED',
+                     pending_decision_id=NULL,
+                     pending_decision_revision=NULL,
+                     last_error=$2,
+                     handoff=$3::jsonb,
+                     lease_token=NULL,
+                     lease_until=NULL,
+                     updated_at=$4
+                 WHERE id=$1`,
+                [task.id, reason, JSON.stringify(nextHandoff), checkedAt],
+              )
+              await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, reason, checkedAt)
+              await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+                code: 'CHECK_REOBSERVE_EXHAUSTED',
+                detail: reason,
+                nonBusinessExit: exitMeta,
+              })
+              await ticketEvent(c, task.id, 'ManagedNonBusinessExit', {
+                targetId: activeTarget.id,
+                prNumber: activeTarget.pr_number,
+                prUrl: activeTarget.pr_url,
+                headSha: activeTarget.head_sha,
+                round: candidate.ciReworkCount,
+                limit,
+                code: 'CHECK_REOBSERVE_EXHAUSTED',
+                attribution: exitMeta.attribution,
+                reason,
+                retryCondition: exitMeta.retry_condition,
+                cooldownAttempts,
+                ownerOnly: false,
+                nextRetryAt,
+              })
+              return ok({ taskId: task.id, status: 'PAUSED' as const, stage: 'land' as const })
+            }
+            return escalatePausedTarget(
+              'CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时',
+              true,
+            )
+          }
           if (target.reobserve_deadline_at === null && authValid) {
             await c.query(
               `UPDATE managed_check_target

@@ -80,6 +80,32 @@ export const RETRYABLE: Readonly<Record<ErrorKind, boolean>> = {
   NOT_FOUND: false,
 }
 
+/** 外部动作/探针失败的语义分类；保留远端行为事实而不靠错误文案猜测。 */
+export type ExternalFailureCategory =
+  | 'auth_denied'
+  | 'rate_limited'
+  | 'resource_not_found_or_hidden'
+  | 'conflict_or_rule_change'
+  | 'validation_rejected'
+  | 'transient_unavailable'
+  | 'transport_ambiguous'
+  | 'protocol_invalid'
+  | 'dispatch_denied_before_send'
+
+/**
+ * 外部调用的结构化运行事实（全字段均须已完成脱敏与归一，不含凭据/原始响应正文/请求头）。
+ */
+export interface ExternalOperationalFact {
+  readonly provider: 'github' | 'git'
+  readonly category: ExternalFailureCategory
+  readonly httpStatus?: number
+  readonly method?: string
+  readonly targetHost?: string
+  readonly targetPath?: string
+  readonly retryNotBeforeMs?: number
+  readonly remoteEffectUnknown?: boolean
+}
+
 /**
  * GitHub 返回的限流事实，不是重放动作、恢复授权或重置预算的凭据。
  * 仅携带归一化的时间与来源，不传播响应头、凭据或响应正文。
@@ -97,6 +123,14 @@ export interface KeelError {
   readonly retryable: boolean
   readonly cause?: KeelError
   readonly rateLimit?: GitHubRateLimitFact
+  readonly operationalFact?: ExternalOperationalFact
+}
+
+export function withOperationalFact(error: KeelError, fact: ExternalOperationalFact): KeelError {
+  return {
+    ...error,
+    operationalFact: fact,
+  }
 }
 
 export function makeError(kind: ErrorKind, detail: string, cause?: KeelError): KeelError {

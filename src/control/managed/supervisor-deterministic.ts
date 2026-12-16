@@ -53,6 +53,12 @@ import {
   terminateTaskNonBusinessInTx,
 } from './supervisor-human-reeval.js'
 import {
+  inspectWorktreeSnapshotForHead,
+  syncOrphanedGatewayReceiptInTx,
+  tryPausedTechnicalRecovery,
+  tryReobserveDueHeadDriftCooldown,
+} from './supervisor-paused-recovery.js'
+import {
   readHeartbeatStallForFenceInTx,
   type SelectedAnomalyCandidate,
   SUPERVISOR_ACTION_CATEGORY,
@@ -244,6 +250,13 @@ export async function tryDeterministicRecovery(
   }
 
   if (candidate.anomaly === 'orphaned_gateway_wait') {
+    const worktreeSnapshot =
+      candidate.task.status === 'WAITING_GATEWAY'
+        ? await inspectWorktreeSnapshotForHead(
+            candidate.task.worktree_path,
+            candidate.task.baseline_commit,
+          )
+        : { clean: false, headSha: null, diffDigestValue: null }
     const settledGateway = await asRole('keel_control', async (c) => {
       const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
       if (!wfLock.ok) return null
@@ -270,8 +283,19 @@ export async function tryDeterministicRecovery(
       if ((inflight ?? 0) > 0) return null
 
       const latestOb = (
-        await c.query<{ action: string; status: string }>(
-          `SELECT i.action, o.status
+        await c.query<{
+          intent_id: string
+          action: string
+          head_sha: string
+          diff_digest: string
+          pr_number: number | null
+          outbox_id: string
+          status: string
+          permit_id: string | null
+          result: unknown
+        }>(
+          `SELECT i.id AS intent_id, i.action, i.head_sha, i.diff_digest, i.pr_number,
+                  o.id AS outbox_id, o.status, o.permit_id, o.result
            FROM managed_action_intent i
            JOIN managed_action_outbox o ON o.action_intent_id = i.id
            WHERE i.task_id=$1
@@ -281,56 +305,20 @@ export async function tryDeterministicRecovery(
       ).rows[0]
 
       const nextGen = Number(locked.control_generation) + 1
-      if (
-        locked.status === 'WAITING_GATEWAY' &&
-        latestOb?.status === 'SUCCEEDED' &&
-        latestOb.action === 'push_and_pr'
-      ) {
-        const hasTarget =
-          (
-            await c.query<{ id: string }>(
-              'SELECT id FROM managed_check_target WHERE task_id=$1 LIMIT 1',
-              [locked.id],
-            )
-          ).rows.length > 0
-        if (hasTarget) {
-          assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'PushAndPrSucceeded')
-          await c.query(
-            `UPDATE managed_ticket_task
-             SET status='PR_OPENED', control_generation=$2, lease_token=NULL, lease_until=NULL,
-                 last_error=NULL, updated_at=$3
-             WHERE id=$1`,
-            [locked.id, nextGen, now],
-          )
-          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
-            anomaly: 'orphaned_gateway_wait',
-            action: 'sync_pr_opened',
-            controlGeneration: nextGen,
-          })
-          return { action: 'sync_orphaned_gateway_pr_opened', status: 'PR_OPENED' as const }
-        }
-      }
-
-      const mergeGate = objectRecord(objectRecord(locked.handoff)?.merge_gate)
-      if (
-        latestOb?.status === 'SUCCEEDED' &&
-        latestOb.action === 'merge_pr' &&
-        mergeGate !== null
-      ) {
-        assertManagedTicketStatusTransition(locked.status, 'MERGED', 'MergePrSucceeded')
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status='MERGED', control_generation=$2, lease_token=NULL, lease_until=NULL,
-               last_error=NULL, updated_at=$3
-           WHERE id=$1`,
-          [locked.id, nextGen, now],
-        )
-        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
-          anomaly: 'orphaned_gateway_wait',
-          action: 'sync_merged',
-          controlGeneration: nextGen,
+      if (latestOb !== undefined) {
+        const synced = await syncOrphanedGatewayReceiptInTx({
+          c,
+          locked,
+          worktreeSnapshot:
+            locked.worktree_path === candidate.task.worktree_path &&
+            locked.baseline_commit === candidate.task.baseline_commit
+              ? worktreeSnapshot
+              : { clean: false, headSha: null, diffDigestValue: null },
+          latestOb,
+          nextGen,
+          now,
         })
-        return { action: 'sync_orphaned_gateway_merged', status: 'MERGED' as const }
+        if (synced !== null) return synced
       }
 
       const trigger =
@@ -991,6 +979,22 @@ export async function tryDeterministicRecovery(
            WHERE id=$1`,
           [locked.id, nextGen, `PR_READY_STALLED: ${safeErr}`, now],
         )
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb
+           WHERE id=$1`,
+          [
+            locked.id,
+            JSON.stringify({
+              pr_ready_stalled: {
+                attempts: 1,
+                next_retry_at: new Date(Date.parse(now) + 60_000).toISOString(),
+                detail: safeErr,
+                recorded_at: now,
+              },
+            }),
+          ],
+        )
         await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
           code: 'PR_READY_STALLED',
           detail: safeErr,
@@ -1356,6 +1360,11 @@ export async function tryDeterministicRecovery(
     }
   }
 
+  if (candidate.task.status === 'PAUSED') {
+    const pausedRecovered = await tryPausedTechnicalRecovery(candidate, deps, now)
+    if (pausedRecovered !== null) return pausedRecovered
+  }
+
   if (
     candidate.task.status === 'PAUSED' &&
     candidate.assessment?.kind === 'recoverable' &&
@@ -1622,6 +1631,16 @@ export async function tryDeterministicRecovery(
                     : 'checks 冷却到期但授权已失效，按红线升级 WAITING_HUMAN',
             }
           }
+        }
+
+        if (nonExit.code === 'HEAD_DRIFT_LIMIT') {
+          const driftReobserved = await tryReobserveDueHeadDriftCooldown(
+            candidate,
+            nonExit,
+            deps,
+            now,
+          )
+          if (driftReobserved !== null) return driftReobserved
         }
 
         if (nonExit.code === 'HEAD_DRIFT_LIMIT') {

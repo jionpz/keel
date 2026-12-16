@@ -208,7 +208,58 @@ export async function checkAuthorizationAvailable(
        AND r.remote_url=$4 AND r.default_branch=$5`,
     [target.permit_id, now, controlGeneration, target.remote_url, target.base_branch],
   )
-  return binding.rows[0]?.available === true
+  if (binding.rows[0]?.available !== true) return false
+  const deepCheck = await c.query<{ valid: boolean }>(
+    `SELECT (
+       r.authorization_epoch = p.authorization_epoch
+       AND (
+         p.decision_request_id IS NULL
+         OR EXISTS (
+           SELECT 1
+           FROM managed_decision_request req
+           JOIN managed_decision_resolution res
+             ON res.id = p.decision_resolution_id
+            AND res.request_id = req.id
+            AND res.request_revision = req.revision
+           WHERE req.id = p.decision_request_id
+             AND req.revision = p.decision_request_revision
+             AND req.project_id = p.project_id
+             AND req.managed_ticket_task_id = $3
+             AND req.status = 'RESOLVED'
+             AND res.input_digest = req.input_digest
+             AND res.context_digest = p.decision_digest
+             AND res.disposition IN ('delegated', 'human_confirmed')
+             AND NOT EXISTS (
+               SELECT 1 FROM jsonb_array_elements(res.authority_refs) AS a(value)
+               LEFT JOIN managed_project_decision pd
+                 ON a.value->>'kind' = 'project_decision'
+                AND pd.id = (a.value->>'id')::uuid
+                AND pd.project_id = p.project_id
+                AND pd.version = (a.value->>'version')::int
+                AND pd.revoked_at IS NULL
+                AND pd.superseded_by IS NULL
+                AND pd.valid_from <= $2::timestamptz
+                AND (pd.valid_until IS NULL OR pd.valid_until > $2::timestamptz)
+               LEFT JOIN managed_delegation_policy dp
+                 ON a.value->>'kind' = 'delegation_policy'
+                AND dp.id = (a.value->>'id')::uuid
+                AND dp.project_id = p.project_id
+                AND dp.version = (a.value->>'version')::int
+                AND dp.revoked_at IS NULL
+                AND dp.superseded_by IS NULL
+                AND dp.valid_from <= $2::timestamptz
+                AND (dp.valid_until IS NULL OR dp.valid_until > $2::timestamptz)
+               WHERE pd.id IS NULL AND dp.id IS NULL
+             )
+         )
+       )
+     ) AS valid
+     FROM managed_execution_permit p
+     JOIN repo r ON r.id = p.repo_id
+     WHERE p.id = $1`,
+    [target.permit_id, now, target.task_id],
+  )
+  return deepCheck.rows[0]?.valid === true
 }
 
 export async function insertCheckTarget(
@@ -606,6 +657,23 @@ export async function listCheckEvidence(options: {
   readonly targetId?: string
 }): Promise<readonly ManagedCheckEvidenceView[]> {
   return asRole('keel_control', (c) => listCheckEvidenceInTx(c, options))
+}
+
+export async function supersedeStaleCheckTargetsInTx(
+  c: PoolClient,
+  taskId: string,
+  currentHeadSha: string,
+  now: string,
+  reason = 'PR_HEAD_DRIFT: 已有更新的提交检查目标，作废历史检查目标',
+): Promise<number> {
+  const res = await c.query(
+    `UPDATE managed_check_target
+     SET status='FAILED', failure_kind='PR_HEAD_DRIFT', last_error=$3,
+         lease_token=NULL, lease_until=NULL, next_attempt_at=NULL, updated_at=$1
+     WHERE task_id=$2 AND head_sha <> $4 AND status IN ('PENDING','CHECKING')`,
+    [now, taskId, reason, currentHeadSha],
+  )
+  return res.rowCount ?? 0
 }
 
 export async function ticketHasBoundCheckTarget(

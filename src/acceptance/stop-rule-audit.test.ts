@@ -256,11 +256,9 @@ it('#589 适配器与根 cooldown 回执不是独立门；非字面缺口仍为 
       evidence: 'unobserved',
     }),
   )
-  expect(report.manual_pending).toContainEqual(
+  expect(report.manual_pending).not.toContainEqual(
     expect.objectContaining({
       id: 'head-drift-cooldown-no-reobserve',
-      rule_id: 'BASE-HEAD-DRIFT-COOLDOWN',
-      evidence: 'unobserved',
     }),
   )
 })
@@ -541,16 +539,16 @@ it('#589 独立重放入口已可用，仍不把技术停止和当前权限当�
     assessment: { classification: 'pending', fixture_argv: expect.any(Array) },
     evidence: 'unobserved',
   })
-  for (const [id, coverage] of [
-    ['head-drift-cooldown-no-reobserve', 'paired_inputs'],
-    ['archive-moved-head-reverify', 'baseline_characterization'],
-  ] as const) {
-    expect(report.manual_pending.find((gap) => gap.id === id)).toMatchObject({
-      fixture: { coverage },
-      fixture_argv: expect.any(Array),
-      evidence: 'unobserved',
-    })
-  }
+  expect(
+    report.manual_pending.find((gap) => gap.id === 'head-drift-cooldown-no-reobserve'),
+  ).toBeUndefined()
+  expect(
+    report.manual_pending.find((gap) => gap.id === 'archive-moved-head-reverify'),
+  ).toMatchObject({
+    fixture: { coverage: 'baseline_characterization' },
+    fixture_argv: expect.any(Array),
+    evidence: 'unobserved',
+  })
   expect(
     report.manual_pending.find((gap) => gap.id === 'supervisor-preparation-returned-error'),
   ).toMatchObject({
@@ -589,15 +587,15 @@ it('#589 CI 代次、委托与许可形状独立绑定；改写 SQL 或参数不
   }
   const composite = find(baseline, '515119ad')
   expect(composite).toMatchObject({ assessment: { classification: 'composite' } })
-  for (const id of [
-    'supervisor-check-timeout-current-binding',
-    'check-reobserve-outreach-necessity',
-  ]) {
-    expect(baseline.manual_pending.find((gap) => gap.id === id)).toMatchObject({
-      evidence: 'unobserved',
-      fixture_argv: expect.any(Array),
-    })
-  }
+  expect(
+    baseline.manual_pending.find((gap) => gap.id === 'supervisor-check-timeout-current-binding'),
+  ).toBeUndefined()
+  expect(
+    baseline.manual_pending.find((gap) => gap.id === 'check-reobserve-outreach-necessity'),
+  ).toMatchObject({
+    evidence: 'unobserved',
+    fixture_argv: expect.any(Array),
+  })
 
   const checkStore = files.get(CHECK_STORE_SOURCE)
   const migration = files.get(PERMIT_CHECK_MIGRATION)
@@ -695,9 +693,15 @@ it('#589 检查缺链与孤立请求分别绑定可执行夹具，不以状态�
     )
     expect(reports).toHaveLength(2)
     expect(reports.every((row) => row.evidence === 'unobserved')).toBe(true)
-    expect(compare.manual_pending).toContainEqual(
-      expect.objectContaining({ rule_id: ruleId, evidence: 'unobserved' }),
-    )
+    if (ruleId === 'BASE-MISSING-CHECK-TARGET') {
+      expect(compare.manual_pending).not.toContainEqual(
+        expect.objectContaining({ rule_id: ruleId }),
+      )
+    } else {
+      expect(compare.manual_pending).toContainEqual(
+        expect.objectContaining({ rule_id: ruleId, evidence: 'unobserved' }),
+      )
+    }
   }
   const liveness = originals.get(policy) ?? ''
   const deterministic = originals.get(supervisor) ?? ''
@@ -794,11 +798,9 @@ it('#589 网关失败、孤立补投影、未读回执不是动作成功', () =>
       evidence: 'unobserved',
     })
   }
-  expect(report.manual_pending).toContainEqual(
+  expect(report.manual_pending).not.toContainEqual(
     expect.objectContaining({
       id: 'uncertain-supervisor-receipt-identity',
-      evidence: 'unobserved',
-      fixture_argv: expect.arrayContaining(['UNCERTAIN 选窗配对']),
     }),
   )
   const gateway = sourcePaths[0]

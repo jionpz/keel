@@ -302,7 +302,7 @@ const mergeGovernanceProducers = [
 export const checkTimeoutFixture = fixture(
   'src/control/managed/head-drift.test.ts',
   '同一时限到期，监督代次栅栏',
-  'baseline_characterization',
+  'paired_inputs',
 )
 
 export const requiredChecksShapeFixture = fixture(
@@ -495,13 +495,13 @@ export const gatewaySameHeadFixture = fixture(
 export const orphanGatewayReceiptFixture = fixture(
   'src/control/managed/action-gateway.test.ts',
   '孤立网关按真实回执',
-  'baseline_characterization',
+  'paired_inputs',
 )
 
 export const uncertainSelectionFixture = fixture(
   'src/control/managed/action-gateway.test.ts',
   'UNCERTAIN 选窗配对',
-  'baseline_characterization',
+  'paired_inputs',
 )
 
 const gatewayProducers = [
@@ -544,7 +544,7 @@ const gatewayProducers = [
       guard(
         'src/control/managed/supervisor-deterministic.ts',
         'tryDeterministicRecovery',
-        'e37ef7be755ca603a6d05f3e09959ea352f762fecc8c97ed2c09499c0a7368bb',
+        '9d897ef9093394c97692ed5b454312448a4bf38bab020255cc22f9fbbe1ce8a8',
       ),
     ],
     fixtures: [orphanGatewayReceiptFixture],
@@ -1351,7 +1351,7 @@ export const inheritedRescueFixture = fixture(
 )
 export const driftCauseFixture = fixture(
   driftTest,
-  '脏现场、撤权和技术轮次分别举证',
+  '脏现场、撤权、所有者根预算与技术轮次分别举证',
   'paired_inputs',
 )
 const recoveryIdentityProducers = [
@@ -1501,7 +1501,7 @@ const recoveryIdentityProducers = [
         driftSource,
         driftSymbol,
         '!budgetCheck.allowed',
-        '688fc9c7cdef553e17fa860cb290f0169f438d98832f513501ca228754ac106f',
+        '4836f49ff5f5de7e660c530cefde8659494ca6238ee8bf3117ed97c20b96e9a2',
       ),
     ],
     fixtures: [driftCauseFixture],

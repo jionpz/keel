@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type {
@@ -57,6 +58,7 @@ import {
   readTaskBudgetUsage,
 } from './budget-evidence.js'
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx, readTicketLivenessInTx } from './liveness-store.js'
 import { inheritWorkflowObligationLedgerInTx } from './requirement-obligations.js'
@@ -1541,7 +1543,11 @@ async function selectDedicatedWaitCandidatesInTx(
  */
 export async function reconcileReplanAndAdaptiveWaits(
   now: string,
-  options: { readonly taskId?: string; readonly repoId?: string } = {},
+  options: {
+    readonly taskId?: string
+    readonly repoId?: string
+    readonly pullRequestStates?: PullRequestStateGateway
+  } = {},
 ): Promise<AdaptiveWaitReconcileResult | null> {
   const bucketKey = adaptiveWaitBucketKey(options)
   const { candidates, seqIds, endCursor } = await asRole('keel_control', (c) =>
@@ -1638,6 +1644,16 @@ export async function reconcileReplanAndAdaptiveWaits(
           const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
           nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
         }
+        const driftRej = objectRecord(objectRecord(locked.handoff)?.head_drift_rejection)
+        if (driftRej?.reason === 'OWNER_BUDGET_EXHAUSTED') {
+          if (nextMaxAttempts !== null) {
+            await c.query(
+              `UPDATE managed_ticket_task SET max_attempts=$2, updated_at=$3 WHERE id=$1`,
+              [locked.id, nextMaxAttempts, now],
+            )
+          }
+          return 'head_drift_owner_budget' as const
+        }
         assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
         const nextGen = Number(locked.control_generation) + 1
         await c.query(
@@ -1659,9 +1675,58 @@ export async function reconcileReplanAndAdaptiveWaits(
           action: 'owner_budget_resumed',
           controlGeneration: nextGen,
         })
-        return true
+        return 'resumed' as const
       })
-      if (wokeBudget) {
+      if (wokeBudget === 'head_drift_owner_budget') {
+        const driftRej = objectRecord(objectRecord(cand.handoff)?.head_drift_rejection)
+        const prObj = objectRecord(objectRecord(cand.handoff)?.pull_request)
+        const gateObj = objectRecord(objectRecord(cand.handoff)?.check_gate)
+        const repoBinding = await getRepoBinding(cand.repo_id)
+        const remoteUrl =
+          typeof driftRej?.remote_url === 'string' ? driftRej.remote_url : repoBinding?.remote_url
+        const baseBranch =
+          typeof driftRej?.base_branch === 'string'
+            ? driftRej.base_branch
+            : (repoBinding?.default_branch ?? 'main')
+        const headBranch =
+          typeof driftRej?.head_branch === 'string'
+            ? driftRej.head_branch
+            : typeof gateObj?.head_branch === 'string'
+              ? gateObj.head_branch
+              : undefined
+        const prNumber =
+          typeof driftRej?.pr_number === 'number'
+            ? driftRej.pr_number
+            : typeof prObj?.number === 'number'
+              ? prObj.number
+              : undefined
+        if (remoteUrl !== undefined && headBranch !== undefined) {
+          const reconciled = await reconcileTicketHeadDrift({
+            taskId: cand.id,
+            remoteUrl,
+            baseBranch,
+            headBranch,
+            ...(prNumber === undefined ? {} : { prNumber }),
+            trigger: 'supervisor_cooldown',
+            ...(options.pullRequestStates === undefined
+              ? {}
+              : { pullRequestStates: options.pullRequestStates }),
+            now,
+          })
+          if (reconciled.ok && reconciled.value.outcome !== 'unchanged') {
+            recordServedAndAdvance(cand)
+            return {
+              kind: 'deterministic_recovery',
+              taskId: cand.id,
+              action: 'owner_budget_head_drift_reconciled',
+              status: reconciled.value.status,
+              detail: '所有者总预算已恢复，已重新核验并采纳远端分支头变更',
+            }
+          }
+        }
+        continue
+      }
+      if (wokeBudget === 'resumed') {
         recordServedAndAdvance(cand)
         return {
           kind: 'deterministic_recovery',

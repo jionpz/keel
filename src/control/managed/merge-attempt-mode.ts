@@ -1,7 +1,7 @@
 import type { ManagedActionOutboxClaim } from '../../contracts/managed.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 
-export type ActionDispatchMode = 'push_and_pr' | 'legacy_direct'
+export type ActionDispatchMode = 'push_and_pr' | 'legacy_direct' | 'native_merge_queue'
 
 export function legacyDirectAttempt(
   permit: Pick<ManagedExecutionPermit, 'action_intent_id' | 'id' | 'fencing_token'>,
@@ -9,7 +9,21 @@ export function legacyDirectAttempt(
   return {
     merge_attempt: {
       version: 1,
-      mode: 'legacy_direct',
+      mode: 'legacy_direct' as const,
+      intent_id: permit.action_intent_id,
+      permit_id: permit.id,
+      fence: permit.fencing_token,
+    },
+  }
+}
+
+export function nativeMergeQueueAttempt(
+  permit: Pick<ManagedExecutionPermit, 'action_intent_id' | 'id' | 'fencing_token'>,
+) {
+  return {
+    merge_attempt: {
+      version: 1,
+      mode: 'native_merge_queue' as const,
       intent_id: permit.action_intent_id,
       permit_id: permit.id,
       fence: permit.fencing_token,
@@ -25,7 +39,10 @@ function hasMergeIntentBinding({ intent, outbox }: ManagedActionOutboxClaim): bo
   )
 }
 
-function recordedDirectPermitId({ intent, outbox }: ManagedActionOutboxClaim): string | undefined {
+function recordedPermitIdForMode(
+  { intent, outbox }: ManagedActionOutboxClaim,
+  mode: 'legacy_direct' | 'native_merge_queue',
+): string | undefined {
   const envelope = outbox.result
   if (typeof envelope !== 'object' || envelope === null || !('merge_attempt' in envelope))
     return undefined
@@ -36,7 +53,7 @@ function recordedDirectPermitId({ intent, outbox }: ManagedActionOutboxClaim): s
     !('version' in attempt) ||
     attempt.version !== 1 ||
     !('mode' in attempt) ||
-    attempt.mode !== 'legacy_direct' ||
+    attempt.mode !== mode ||
     !('intent_id' in attempt) ||
     attempt.intent_id !== intent.id ||
     !('permit_id' in attempt) ||
@@ -50,12 +67,40 @@ function recordedDirectPermitId({ intent, outbox }: ManagedActionOutboxClaim): s
   return attempt.permit_id
 }
 
+function hasMergeAttemptEnvelope(result: ManagedActionOutboxClaim['outbox']['result']): boolean {
+  return (
+    typeof result === 'object' &&
+    result !== null &&
+    'merge_attempt' in result &&
+    result.merge_attempt !== undefined
+  )
+}
+
+export function readMergeAttemptMode(
+  claim: ManagedActionOutboxClaim,
+): 'legacy_direct' | 'native_merge_queue' | 'legacy_unrecorded' | 'invalid' {
+  if (!hasMergeIntentBinding(claim) || !claim.outbox.permit_id || claim.outbox.fence <= 0) {
+    return 'invalid'
+  }
+  if (!hasMergeAttemptEnvelope(claim.outbox.result)) return 'legacy_unrecorded'
+  if (recordedPermitIdForMode(claim, 'legacy_direct') === claim.outbox.permit_id) {
+    return 'legacy_direct'
+  }
+  if (recordedPermitIdForMode(claim, 'native_merge_queue') === claim.outbox.permit_id) {
+    return 'native_merge_queue'
+  }
+  return 'invalid'
+}
+
 /** 当前观察必须绑定被观察的许可。不能拿重排后保留的旧回执来决定回队。 */
 export function isKnownDirectMergeAttempt(claim: ManagedActionOutboxClaim): boolean {
-  const { outbox } = claim
-  if (!hasMergeIntentBinding(claim) || !outbox.permit_id || outbox.fence <= 0) return false
-  // 旧版只有同步 PUT；后续异步写者必须先提交绑定的非空封套。
-  return outbox.result === null || recordedDirectPermitId(claim) === outbox.permit_id
+  const mode = readMergeAttemptMode(claim)
+  return mode === 'legacy_direct' || mode === 'legacy_unrecorded'
+}
+
+/** 原生合并队列回查必须明确绑定当前的 native_merge_queue 尝试封套。 */
+export function isKnownNativeMergeQueueAttempt(claim: ManagedActionOutboxClaim): boolean {
+  return readMergeAttemptMode(claim) === 'native_merge_queue'
 }
 
 /** 正常重排会清除当前许可但保留旧模式。旧模式不授权新发送。 */
@@ -74,8 +119,34 @@ export function canStartLegacyDirectMerge(
     permit.fencing_token <= outbox.fence
   )
     return false
-  if (outbox.result === null) return true
-  const priorPermitId = recordedDirectPermitId(claim)
+  if (!hasMergeAttemptEnvelope(outbox.result)) return true
+  const priorPermitId = recordedPermitIdForMode(claim, 'legacy_direct')
+  return (
+    priorPermitId !== undefined &&
+    priorPermitId !== permit.id &&
+    (outbox.permit_id === null || outbox.permit_id === priorPermitId)
+  )
+}
+
+export function canStartNativeMergeQueueAttempt(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+): boolean {
+  const { intent, outbox } = claim
+  if (
+    !hasMergeIntentBinding(claim) ||
+    outbox.status !== 'LEASED' ||
+    permit.action !== 'merge_pr' ||
+    permit.action_intent_id !== intent.id ||
+    permit.id === outbox.permit_id ||
+    !Number.isSafeInteger(permit.fencing_token) ||
+    permit.fencing_token <= outbox.fence
+  )
+    return false
+  if (!hasMergeAttemptEnvelope(outbox.result)) return true
+  const priorPermitId =
+    recordedPermitIdForMode(claim, 'native_merge_queue') ??
+    recordedPermitIdForMode(claim, 'legacy_direct')
   return (
     priorPermitId !== undefined &&
     priorPermitId !== permit.id &&

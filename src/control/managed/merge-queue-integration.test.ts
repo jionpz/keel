@@ -1118,16 +1118,38 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
         expect(await getActiveMergeQueueSlot(repo.repoId, 'main', next)).toBeNull()
         if (condition === '读取仍失败') {
           const read = vi.spyOn(gateway, 'getPullRequest')
-          const retry = await tickTianwenSupervisor(
+          const beforeCooldown = await tickTianwenSupervisor(
+            {
+              now: () => '2026-11-11T00:12:30.000Z',
+              pullRequestStates: gateway,
+            },
+            { taskId: task.taskId },
+          )
+          expect(beforeCooldown).toMatchObject({ ok: true, value: null })
+          expect(read).not.toHaveBeenCalled()
+          expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+
+          // 到期后，由于 listPullRequestFiles 已恢复且授权与干净现场有效，监督器重签 check permit 并推进 MERGING
+          const recovered = await tickTianwenSupervisor(
             {
               now: () => '2026-11-11T00:13:00.000Z',
               pullRequestStates: gateway,
             },
             { taskId: task.taskId },
           )
-          expect(retry).toMatchObject({ ok: true, value: null })
-          expect(read).not.toHaveBeenCalled()
-          expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+          expect(recovered).toMatchObject({
+            ok: true,
+            value: {
+              action: 'recheck_stalled_pr_ready',
+              status: 'MERGING',
+            },
+          })
+          expect(read).toHaveBeenCalledTimes(2)
+          expect((await getManagedTicketTask(task.taskId))?.status).toBe('MERGING')
+          expect(
+            (await getActiveMergeQueueSlot(repo.repoId, 'main', '2026-11-11T00:13:00.000Z'))
+              ?.holder_task_id,
+          ).toBe(task.taskId)
         }
       }
     },

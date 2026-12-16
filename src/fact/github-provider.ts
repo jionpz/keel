@@ -22,7 +22,16 @@ import {
   type CiWaitInput,
   isTransientCiObservation,
 } from '../contracts/ci-gateway.js'
-import { err, type GitHubRateLimitFact, makeError, ok, type Result } from '../contracts/errors.js'
+import {
+  type ExternalFailureCategory,
+  type ExternalOperationalFact,
+  err,
+  type GitHubRateLimitFact,
+  makeError,
+  ok,
+  type Result,
+  withOperationalFact,
+} from '../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestCloseInput,
@@ -787,19 +796,43 @@ export class GitHubProvider
     } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
     const id = targetIdentity(target)
+    const method = (init.method ?? 'GET').toUpperCase()
     const token = await this.tokenFor(target)
+    const targetPath = path.split('?')[0] ?? path
+    const opFact = (
+      category: ExternalFailureCategory,
+      extra: {
+        readonly httpStatus?: number
+        readonly retryNotBeforeMs?: number
+        readonly remoteEffectUnknown?: boolean
+      } = {},
+    ): ExternalOperationalFact => ({
+      provider: 'github',
+      category,
+      method,
+      targetHost: id.tokenKey,
+      targetPath,
+      ...(extra.httpStatus === undefined ? {} : { httpStatus: extra.httpStatus }),
+      ...(extra.retryNotBeforeMs === undefined ? {} : { retryNotBeforeMs: extra.retryNotBeforeMs }),
+      ...(extra.remoteEffectUnknown === undefined
+        ? {}
+        : { remoteEffectUnknown: extra.remoteEffectUnknown }),
+    })
+    const isReadMethod = method === 'GET' || method === 'HEAD'
     if (token === undefined) {
       return err(
-        makeError(
-          'AUTH_FAILED',
-          `缺少 GitHub 凭据（${id.tokenKey}）：请配置 host 绑定环境变量（KEEL_GITHUB_TOKENS / KEEL_GITHUB_TOKEN_* / GH_ENTERPRISE_TOKEN` +
-            `${id.host === 'github.com' ? ' / KEEL_GITHUB_TOKEN / GITHUB_TOKEN' : ''}），或执行 \`gh auth login --hostname ${id.host}\``,
+        withOperationalFact(
+          makeError(
+            'AUTH_FAILED',
+            `缺少 GitHub 凭据（${id.tokenKey}）：请配置 host 绑定环境变量（KEEL_GITHUB_TOKENS / KEEL_GITHUB_TOKEN_* / GH_ENTERPRISE_TOKEN` +
+              `${id.host === 'github.com' ? ' / KEEL_GITHUB_TOKEN / GITHUB_TOKEN' : ''}），或执行 \`gh auth login --hostname ${id.host}\``,
+          ),
+          opFact('auth_denied', { remoteEffectUnknown: false }),
         ),
       )
     }
     const root = this.rootFor(target)
     if (!root.ok) return root
-    const method = (init.method ?? 'GET').toUpperCase()
     const baseUrl = new URL(`${root.value}${path}`)
     const rootOrigin = new URL(root.value).origin
     const readScope =
@@ -826,6 +859,11 @@ export class GitHubProvider
           `GitHub ${readScope === 'issue' ? 'Issue 读取' : 'PR 对账观察'}限流，重试时间 ${new Date(readLimit.notBeforeMs).toISOString()}`,
         ),
         rateLimit: readLimit,
+        operationalFact: opFact('rate_limited', {
+          httpStatus: readLimit.status,
+          retryNotBeforeMs: readLimit.notBeforeMs,
+          remoteEffectUnknown: false,
+        }),
       })
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
@@ -841,11 +879,19 @@ export class GitHubProvider
             const current = await dispatch.checkCurrentAuthority(dispatch.target)
             if (current.ok !== true) {
               return err(
-                makeError('PR_DISPATCH_DENIED', '当前许可不允许发送创建 PR 请求', current.error),
+                withOperationalFact(
+                  makeError('PR_DISPATCH_DENIED', '当前许可不允许发送创建 PR 请求', current.error),
+                  opFact('dispatch_denied_before_send', { remoteEffectUnknown: false }),
+                ),
               )
             }
           } catch {
-            return err(makeError('PR_DISPATCH_DENIED', '无法确认当前创建 PR 许可，未发送请求'))
+            return err(
+              withOperationalFact(
+                makeError('PR_DISPATCH_DENIED', '无法确认当前创建 PR 许可，未发送请求'),
+                opFact('dispatch_denied_before_send', { remoteEffectUnknown: false }),
+              ),
+            )
           }
         }
         const requestInit: RequestInit = {
@@ -860,13 +906,25 @@ export class GitHubProvider
           sendBeforeMs !== undefined &&
           (!Number.isFinite(sendBeforeMs) || performance.now() >= sendBeforeMs)
         ) {
-          return err(makeError('STALE_EVIDENCE', ISSUE_COMMENT_DEADLINE_PASSED))
+          return err(
+            withOperationalFact(
+              makeError('STALE_EVIDENCE', ISSUE_COMMENT_DEADLINE_PASSED),
+              opFact('dispatch_denied_before_send', { remoteEffectUnknown: false }),
+            ),
+          )
         }
         const response = await this.fetchFn(url, requestInit)
         return ok(response)
       } catch {
         // 刻意不透传错误对象:其信息可能包含完整 URL(含 query),虽无 token 也避免噪音
-        return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 请求失败:${path}`))
+        return err(
+          withOperationalFact(
+            makeError('HARNESS_UNAVAILABLE', `GitHub API 请求失败:${path}`),
+            opFact(isReadMethod ? 'transient_unavailable' : 'transport_ambiguous', {
+              remoteEffectUnknown: !isReadMethod,
+            }),
+          ),
+        )
       }
     }
 
@@ -930,6 +988,11 @@ export class GitHubProvider
         return err({
           ...makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`),
           rateLimit,
+          operationalFact: opFact('rate_limited', {
+            httpStatus: res.status,
+            retryNotBeforeMs: rateLimit.notBeforeMs,
+            remoteEffectUnknown: false,
+          }),
         })
       }
     }
@@ -957,20 +1020,46 @@ export class GitHubProvider
     }
 
     if (res.status === 401 || res.status === 403) {
-      return err(makeError('AUTH_FAILED', `GitHub 认证失败(HTTP ${res.status})`))
+      return err(
+        withOperationalFact(
+          makeError('AUTH_FAILED', `GitHub 认证失败(HTTP ${res.status})`),
+          opFact('auth_denied', { httpStatus: res.status, remoteEffectUnknown: false }),
+        ),
+      )
     }
     if (res.status === 404) {
-      return err(makeError('NOT_FOUND', `GitHub 资源不存在:${path}`))
+      return err(
+        withOperationalFact(
+          makeError('NOT_FOUND', `GitHub 资源不存在:${path}`),
+          opFact('resource_not_found_or_hidden', { httpStatus: 404, remoteEffectUnknown: false }),
+        ),
+      )
     }
     if (res.status >= 500) {
-      return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`))
+      return err(
+        withOperationalFact(
+          makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`),
+          opFact('transient_unavailable', {
+            httpStatus: res.status,
+            remoteEffectUnknown: !isReadMethod,
+          }),
+        ),
+      )
     }
 
     let text: string
     try {
       text = await res.text()
     } catch {
-      return err(makeError('HARNESS_UNAVAILABLE', 'GitHub API 响应读取失败'))
+      return err(
+        withOperationalFact(
+          makeError('HARNESS_UNAVAILABLE', 'GitHub API 响应读取失败'),
+          opFact(isReadMethod ? 'transient_unavailable' : 'transport_ambiguous', {
+            httpStatus: res.status,
+            remoteEffectUnknown: !isReadMethod,
+          }),
+        ),
+      )
     }
     try {
       const json: unknown = text === '' ? null : JSON.parse(text)
@@ -980,7 +1069,15 @@ export class GitHubProvider
         hasNextPage: /;\s*rel="next"/.test(res.headers.get('link') ?? ''),
       })
     } catch {
-      return err(makeError('PROTOCOL_ERROR', 'GitHub API 响应不是 JSON'))
+      return err(
+        withOperationalFact(
+          makeError('PROTOCOL_ERROR', 'GitHub API 响应不是 JSON'),
+          opFact('protocol_invalid', {
+            httpStatus: res.status,
+            remoteEffectUnknown: !isReadMethod,
+          }),
+        ),
+      )
     }
   }
 
@@ -1164,9 +1261,67 @@ export class GitHubProvider
       },
     })
     if (!created.ok) return created
+    const createHost = targetIdentity(parsed.value).tokenKey
+    const createPath = `/repos/${slug}/pulls`
+    const createBody = created.value.json as { message?: unknown } | null
+    const createRawMessage = typeof createBody?.message === 'string' ? createBody.message : ''
+    const createSecrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
+    const createMessage = sanitizeCiDiagnosticText(createRawMessage, createSecrets, 500)
+    if (created.value.status === 405 || created.value.status === 409) {
+      return err(
+        withOperationalFact(
+          makeError(
+            'CONFLICT',
+            createMessage === '' ? `创建 PR 冲突（HTTP ${created.value.status}）` : createMessage,
+          ),
+          {
+            provider: 'github',
+            category: 'conflict_or_rule_change',
+            httpStatus: created.value.status,
+            method: 'POST',
+            targetHost: createHost,
+            targetPath: createPath,
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
+    if (created.value.status === 422) {
+      return err(
+        withOperationalFact(
+          makeError(
+            'SCHEMA_VIOLATION',
+            createMessage === '' ? '创建 PR 参数或远端规则校验未通过（HTTP 422）' : createMessage,
+          ),
+          {
+            provider: 'github',
+            category: 'validation_rejected',
+            httpStatus: 422,
+            method: 'POST',
+            targetHost: createHost,
+            targetPath: createPath,
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
     if (created.value.status !== 201) {
       return err(
-        makeError('WORKSPACE_ERROR', `创建 PR 返回非预期状态 HTTP ${created.value.status}`),
+        withOperationalFact(
+          makeError('WORKSPACE_ERROR', `创建 PR 返回非预期状态 HTTP ${created.value.status}`),
+          {
+            provider: 'github',
+            category: 'transient_unavailable',
+            httpStatus: created.value.status,
+            method: 'POST',
+            targetHost: createHost,
+            targetPath: createPath,
+            remoteEffectUnknown: false,
+          },
+        ),
       )
     }
     const pr = created.value.json as { number: number; html_url: string }
@@ -1213,38 +1368,84 @@ export class GitHubProvider
       ...collectConfiguredGitHubSecrets(),
     ]
     const message = sanitizeCiDiagnosticText(rawMessage, secrets, 500)
+    const mergeHost = targetIdentity(parsed.value).tokenKey
+    const mergePath = `/repos/${slug}/pulls/${input.prNumber}/merge`
     if (response.value.status === 405 || response.value.status === 409) {
       return err(
-        makeError(
-          'CONFLICT',
-          message === ''
-            ? `合并 PR #${input.prNumber} 冲突（HTTP ${response.value.status}）`
-            : message,
+        withOperationalFact(
+          makeError(
+            'CONFLICT',
+            message === ''
+              ? `合并 PR #${input.prNumber} 冲突（HTTP ${response.value.status}）`
+              : message,
+          ),
+          {
+            provider: 'github',
+            category: 'conflict_or_rule_change',
+            httpStatus: response.value.status,
+            method: 'PUT',
+            targetHost: mergeHost,
+            targetPath: mergePath,
+            remoteEffectUnknown: false,
+          },
         ),
       )
     }
     if (response.value.status === 422) {
       return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          message === '' ? `合并 PR #${input.prNumber} 参数被拒绝` : message,
+        withOperationalFact(
+          makeError(
+            'SCHEMA_VIOLATION',
+            message === '' ? `合并 PR #${input.prNumber} 参数被拒绝` : message,
+          ),
+          {
+            provider: 'github',
+            category: 'validation_rejected',
+            httpStatus: 422,
+            method: 'PUT',
+            targetHost: mergeHost,
+            targetPath: mergePath,
+            remoteEffectUnknown: false,
+          },
         ),
       )
     }
     if (response.value.status !== 200) {
       return err(
-        makeError(
-          'WORKSPACE_ERROR',
-          `合并 PR #${input.prNumber} 返回非预期状态 HTTP ${response.value.status}`,
+        withOperationalFact(
+          makeError(
+            'WORKSPACE_ERROR',
+            `合并 PR #${input.prNumber} 返回非预期状态 HTTP ${response.value.status}`,
+          ),
+          {
+            provider: 'github',
+            category: 'transient_unavailable',
+            httpStatus: response.value.status,
+            method: 'PUT',
+            targetHost: mergeHost,
+            targetPath: mergePath,
+            remoteEffectUnknown: false,
+          },
         ),
       )
     }
     const sha = typeof body?.sha === 'string' ? body.sha : undefined
     if (body?.merged !== true || !validHeadSha(sha)) {
       return err(
-        makeError(
-          'PROTOCOL_ERROR',
-          `GitHub 合并 PR #${input.prNumber} 响应缺少 merged=true 或 merge SHA`,
+        withOperationalFact(
+          makeError(
+            'PROTOCOL_ERROR',
+            `GitHub 合并 PR #${input.prNumber} 响应缺少 merged=true 或 merge SHA`,
+          ),
+          {
+            provider: 'github',
+            category: 'protocol_invalid',
+            httpStatus: response.value.status,
+            method: 'PUT',
+            targetHost: mergeHost,
+            targetPath: mergePath,
+            remoteEffectUnknown: true,
+          },
         ),
       )
     }
@@ -1539,6 +1740,9 @@ export class GitHubProvider
       response = await runQueueQuery(PULL_REQUEST_MERGE_QUEUE_QUERY)
     }
     if (!response.ok) {
+      if (response.error.operationalFact !== undefined) {
+        input.onUnavailableFact?.(response.error.operationalFact)
+      }
       const limit = response.error.rateLimit
       if (limit !== undefined && (limit.status === 429 || limit.basis !== 'fallback')) {
         const retryNotBefore =
@@ -1552,7 +1756,18 @@ export class GitHubProvider
       }
       return unavailable('query_unavailable')
     }
-    if (response.value.status !== 200) return unavailable('query_unavailable')
+    if (response.value.status !== 200) {
+      input.onUnavailableFact?.({
+        provider: 'github',
+        category: 'transient_unavailable',
+        httpStatus: response.value.status,
+        method: 'POST',
+        targetHost: targetIdentity(parsed.value).tokenKey,
+        targetPath: '/graphql',
+        remoteEffectUnknown: false,
+      })
+      return unavailable('query_unavailable')
+    }
     const observed = parsePullRequestMergeQueue(response.value.json, {
       repository,
       slug,
