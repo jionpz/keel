@@ -818,10 +818,15 @@ async function archiveNode(
         allowMergedHeadMismatch: workflow.completion_target === 'pr_ready',
       })
       if (!observed.ok) {
+        const isCurrentTarget =
+          bound.target.status === 'READY' &&
+          bound.target.repo_id === workflow.repo_id &&
+          deliveryTargetId === bound.target.id &&
+          deliveryHead === bound.target.head_sha
         if (
           workflow.completion_target === 'pr_ready' &&
-          observed.error.kind === 'STALE_EVIDENCE' &&
-          observed.error.detail.includes('head SHA')
+          isCurrentTarget &&
+          'changedOpenHeadSha' in observed
         ) {
           const reconciled = await reconcileTicketHeadDrift({
             taskId: bound.target.task_id,
@@ -829,6 +834,8 @@ async function archiveNode(
             baseBranch: bound.target.base_branch,
             headBranch: bound.target.head_branch,
             prNumber: bound.target.pr_number,
+            targetId: bound.target.id,
+            archiveObservation: { claim, nodeId: node.id, headSha: observed.changedOpenHeadSha },
             trigger: 'archive_pr_ready',
             pullRequestStates: pullRequests,
             skipWorkflowLock: true,

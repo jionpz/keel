@@ -1,4 +1,4 @@
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   PullRequestState,
   PullRequestStateGateway,
@@ -15,6 +15,14 @@ export type BoundPullRequest = PullRequestState & {
   readonly disposition: 'OPEN' | 'MERGED' | 'CLOSED_UNMERGED'
 }
 
+type ObserveBoundPullRequestResult =
+  | Result<BoundPullRequest>
+  | {
+      readonly ok: false
+      readonly error: KeelError
+      readonly changedOpenHeadSha: string
+    }
+
 export interface ObserveBoundPullRequestOptions {
   /** `pr_ready` 归档允许 PR 在外部更新分支（例如 Update branch）并已合并时放行。 */
   readonly allowMergedHeadMismatch?: boolean
@@ -24,7 +32,7 @@ export async function observeBoundPullRequest(
   target: ManagedCheckTargetRecord,
   gateway: PullRequestStateGateway,
   options: ObserveBoundPullRequestOptions = {},
-): Promise<Result<BoundPullRequest>> {
+): Promise<ObserveBoundPullRequestResult> {
   const repo = await getRepoBinding(target.repo_id)
   if (repo?.remote_url !== target.remote_url || repo.default_branch !== target.base_branch)
     return err(makeError('STALE_EVIDENCE', 'repo remote 或默认分支已偏离绑定 PR'))
@@ -33,7 +41,7 @@ export async function observeBoundPullRequest(
     remoteUrl: target.remote_url,
     number: target.pr_number,
   })
-  if (!observed.ok) return observed
+  if (!observed.ok) return err(observed.error)
   const pr = observed.value
   if (pr.merged && pr.state !== 'closed')
     return err(makeError('PROTOCOL_ERROR', '已合并 PR 的状态必须为 closed'))
@@ -43,15 +51,21 @@ export async function observeBoundPullRequest(
     pr.number !== target.pr_number ||
     pr.url !== target.pr_url ||
     pr.headBranch !== target.head_branch ||
-    pr.baseBranch !== target.base_branch ||
-    (!allowHeadMismatch && pr.headSha !== target.head_sha)
+    pr.baseBranch !== target.base_branch
   )
     return err(
-      makeError(
-        'STALE_EVIDENCE',
-        `绑定 PR #${target.pr_number} 的编号、URL、分支或 head 已变化或无法核实`,
-      ),
+      makeError('STALE_EVIDENCE', `绑定 PR #${target.pr_number} 身份或分支已变化或无法核实`),
     )
+  if (!allowHeadMismatch && pr.headSha !== target.head_sha) {
+    const error = makeError(
+      'STALE_EVIDENCE',
+      `绑定 PR #${target.pr_number} 的 head 已变化或无法核实`,
+    )
+    if (pr.state === 'open' && pr.headSha !== null && /^[a-f0-9]{40}$/.test(pr.headSha)) {
+      return { ok: false, error, changedOpenHeadSha: pr.headSha }
+    }
+    return err(error)
+  }
   return ok({
     ...pr,
     disposition: pr.merged ? 'MERGED' : pr.state === 'closed' ? 'CLOSED_UNMERGED' : 'OPEN',
