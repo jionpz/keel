@@ -1433,21 +1433,41 @@ export async function markReconciledRetry(
   })
 }
 
+/** 异步观察只能结算被选中的尝试；回查时间或展示错误不构成尝试身份。 */
+export function matchUncertainAttempt(claim: ManagedActionOutboxClaim, first: 3 | 5) {
+  const { intent, outbox } = claim
+  return {
+    predicate: `id=$${first} AND status='UNCERTAIN'
+      AND action_intent_id=$${first + 1} AND attempts=$${first + 2} AND fence=$${first + 3}
+      AND permit_id IS NOT DISTINCT FROM $${first + 4}::uuid
+      AND result IS NOT DISTINCT FROM $${first + 5}::jsonb`,
+    values: [
+      outbox.id,
+      intent.id,
+      outbox.attempts,
+      outbox.fence,
+      outbox.permit_id,
+      outbox.result === null ? null : JSON.stringify(outbox.result),
+    ],
+  }
+}
+
 export async function markReconciledFailure(
   claim: ManagedActionOutboxClaim,
   error: string,
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const attempt = matchUncertainAttempt(claim, 3)
   return asRole('keel_control', async (c) => {
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='FAILED',last_error=$2,lease_token=NULL,
          lease_until=NULL,updated_at=$1
-       WHERE id=$3 AND status='UNCERTAIN'
+       WHERE ${attempt.predicate}
        RETURNING *`,
-      [now, error, claim.outbox.id],
+      [now, error, ...attempt.values],
     )
     if (updated.rows[0] === undefined)
-      return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+      return err(makeError('CONFLICT', '失败回查选择的尝试已变化，需重新观察当前尝试'))
     if (claim.outbox.permit_id !== null) {
       await c.query(
         `UPDATE managed_execution_permit SET status='REVOKED'
@@ -1485,6 +1505,7 @@ export async function markReconciledSuccess(
   now: string,
   deadlineAt = new Date(Date.parse(now) + 30 * 60_000).toISOString(),
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const attempt = matchUncertainAttempt(claim, 5)
   return asRole('keel_control', async (c) => {
     await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const result = {
@@ -1499,12 +1520,12 @@ export async function markReconciledSuccess(
       `UPDATE managed_action_outbox SET status='SUCCEEDED',remote_kind='pull_request',
          remote_id=$2,remote_url=$3,result=$4::jsonb,lease_token=NULL,lease_until=NULL,
          last_error=NULL,updated_at=$1
-       WHERE id=$5 AND status='UNCERTAIN'
+       WHERE ${attempt.predicate}
        RETURNING *`,
-      [now, String(pullRequest.number), pullRequest.url, JSON.stringify(result), claim.outbox.id],
+      [now, String(pullRequest.number), pullRequest.url, JSON.stringify(result), ...attempt.values],
     )
     if (updated.rows[0] === undefined)
-      return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+      return err(makeError('CONFLICT', 'PR 回查选择的尝试已变化，需重新观察当前尝试'))
     if (claim.outbox.permit_id === null)
       throw makeError('CONFLICT', 'UNCERTAIN action 缺少 ExecutionPermit')
     const permit = await getExecutionPermit(claim.outbox.permit_id, c)
