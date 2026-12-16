@@ -15,6 +15,10 @@ type QueueMembership =
   | { readonly state: 'not_queued' | 'unknown' }
 
 type UnavailableReason = 'unsupported_endpoint' | 'query_unavailable' | 'incomplete_response'
+type Throttled = {
+  readonly reason: 'rate_limited'
+  readonly retryNotBefore?: string
+}
 
 type MergeQueueTarget = {
   readonly repository: string
@@ -34,12 +38,11 @@ export type PullRequestMergeQueueSnapshot = MergeQueueTarget &
         readonly branchCapability: BranchCapability
         readonly membership: QueueMembership
       }
-    | {
+    | ({
         readonly state: 'unavailable'
-        readonly reason: UnavailableReason
         readonly branchCapability: 'unknown'
         readonly membership: { readonly state: 'unknown' }
-      }
+      } & ({ readonly reason: UnavailableReason } | Throttled))
   )
 
 // 文档化的 PR 级字段；只取本 PR，不读评论、分组列表、临时 ref 或任意对象。
@@ -71,12 +74,12 @@ function target(repository: string, number: number): MergeQueueTarget {
 export function unavailablePullRequestMergeQueue(
   repository: string,
   number: number,
-  reason: UnavailableReason,
+  reason: UnavailableReason | Throttled,
 ): PullRequestMergeQueueSnapshot {
   return {
     ...target(repository, number),
     state: 'unavailable',
-    reason,
+    ...(typeof reason === 'string' ? { reason } : reason),
     branchCapability: 'unknown',
     membership: { state: 'unknown' },
   }

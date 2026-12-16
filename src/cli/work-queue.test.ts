@@ -80,6 +80,7 @@ function fakeFetch() {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
@@ -111,6 +112,37 @@ describe('显式 queue 视图复用 CLI/MCP 已注册仓库的只读入口', () 
     expect(query).toHaveBeenCalledTimes(4)
     expect(fetchFn).toHaveBeenCalledTimes(1)
     expect(fetchFn.mock.calls[0]?.[0]).toBe('https://api.github.com/graphql')
+  })
+
+  it('CLI 只显示确认限流的可读时间，不安排重试，也不泄露响应正文或凭据', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-16T02:00:00Z'))
+    const query = fakeRegistry([registered], head)
+    const fetchFn = fakeFetch().mockImplementation(async () =>
+      Response.json({ message: 'fixture-only' }, { status: 429, headers: { 'retry-after': '40' } }),
+    )
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    await workMain(['inspect', ref, '--view', 'queue', '--json'])
+    const output = String(stdout.mock.calls[0]?.[0])
+    stdout.mockRestore()
+    expect(JSON.parse(output)).toEqual({
+      version: 1,
+      ok: true,
+      value: {
+        repository: 'github.com/acme/widget',
+        number: 42,
+        state: 'unavailable',
+        reason: 'rate_limited',
+        retryNotBefore: '2026-12-16T02:00:40.000Z',
+        branchCapability: 'unknown',
+        membership: { state: 'unknown' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      },
+    })
+    expect(output).not.toContain('fixture-only')
+    expect(query).toHaveBeenCalledTimes(4)
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+    expect(execFile).not.toHaveBeenCalled()
   })
 
   it('已有 state/checks 仍走原视图，不引入 GraphQL 探测', async () => {
