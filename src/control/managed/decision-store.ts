@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type {
   DecisionRequest,
@@ -76,7 +76,10 @@ import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   assertManagedWorkflowStatusTransition,
+  finishManagedWorkflowCancellationInTx,
+  listWorkflowNodesInTx,
   moveWorkflowNodeAndSyncInTx,
+  releaseWorkflowCancellationClaimsInTx,
   syncManagedWorkflowStatusInTx,
   workflowEvent,
 } from './workflow-store.js'
@@ -1863,8 +1866,14 @@ export async function answerManagedTicketDecision(
             )
           }
           const wfRow = (
-            await c.query<{ id: string; status: 'WAITING_HUMAN' | string }>(
-              'SELECT id, status FROM managed_workflow WHERE id=$1 FOR UPDATE',
+            await c.query<
+              Pick<
+                ManagedWorkflow,
+                'id' | 'status' | 'repo_id' | 'current_graph_version' | 'package_digest'
+              >
+            >(
+              `SELECT id,status,repo_id,current_graph_version,package_digest
+                 FROM managed_workflow WHERE id=$1 FOR UPDATE`,
               [workflowId],
             )
           ).rows[0]
@@ -1889,24 +1898,49 @@ export async function answerManagedTicketDecision(
             return err(makeError('CONFLICT', 'workflow root 不在等待该决策版本'))
           }
           const shouldContinue = optionContinues(option, false)
-          const resolution = await insertHumanResolution(c, request, option, option.text, now)
-          const wfStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
-          assertManagedWorkflowStatusTransition(
-            wfRow.status,
-            wfStatus,
-            shouldContinue ? 'ResumeReady' : 'WorkflowCancel',
-          )
-          await c.query(
-            `UPDATE managed_workflow
-             SET status=$2, last_error=$3, lease_token=NULL, lease_until=NULL, updated_at=$4
-             WHERE id=$1`,
-            [
+          const wfStatus = shouldContinue ? 'READY' : 'CANCELLED'
+          const stoppedReason = shouldContinue
+            ? null
+            : `ROOT_VERIFY_STOPPED_BY_DECISION: ${option.text}`
+          let releasedClaimIds: readonly string[] = []
+          if (stoppedReason !== null) {
+            if (
+              request.action_category !== 'workflow.root.verification' ||
+              request.repo_id !== wfRow.repo_id ||
+              request.attempt_id !== `root-v${wfRow.current_graph_version}` ||
+              request.workflow_digest !== wfRow.package_digest
+            ) {
+              return err(makeError('CONFLICT', 'workflow 根级停止决策已不是当前图和交付包'))
+            }
+            // 根级停止不接管正在执行的子任务，只结算仍处于全归档边界的当前根。
+            const nodes = await listWorkflowNodesInTx(c, workflowId, wfRow.current_graph_version)
+            if (nodes.length === 0 || !nodes.every((node) => node.status === 'ARCHIVED')) {
+              return err(makeError('CONFLICT', 'workflow 根级停止要求当前图的所有节点已归档'))
+            }
+            releasedClaimIds = await releaseWorkflowCancellationClaimsInTx(
+              c,
               workflowId,
-              wfStatus,
-              shouldContinue ? null : `ROOT_VERIFY_STOPPED_BY_DECISION: ${option.text}`,
+              nodes,
               now,
-            ],
-          )
+            )
+          }
+          const resolution = await insertHumanResolution(c, request, option, option.text, now)
+          if (stoppedReason === null) {
+            assertManagedWorkflowStatusTransition(wfRow.status, 'READY', 'ResumeReady')
+            await c.query(
+              `UPDATE managed_workflow
+               SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
+               WHERE id=$1`,
+              [workflowId, now],
+            )
+          } else {
+            await finishManagedWorkflowCancellationInTx(
+              c,
+              wfRow,
+              { cancelledTaskIds: [], releasedClaimIds, blockedOutboxIds: [] },
+              { now, reason: option.text, lastError: stoppedReason },
+            )
+          }
           await c.query(
             `UPDATE issue_delivery
              SET delivered_at=COALESCE(delivered_at,$2)
@@ -1926,7 +1960,7 @@ export async function answerManagedTicketDecision(
             from: wfRow.status,
             to: wfStatus,
             action: 'root_decision_answered',
-            error: shouldContinue ? null : `ROOT_VERIFY_STOPPED_BY_DECISION: ${option.text}`,
+            error: stoppedReason,
           })
           return ok({
             requestId,

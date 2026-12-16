@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { RUN_PID_ENV, workerDatabaseUrl } from '../../../vitest.db.js'
 import { err, makeError, ok } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageRunner,
@@ -83,6 +84,7 @@ import {
   tickManagedWorkflow,
 } from './workflow-runtime.js'
 import {
+  claimIssue,
   claimManagedWorkflow,
   insertWorkflowEvidence,
   renewManagedWorkflowLease,
@@ -8534,4 +8536,276 @@ describe('managed ingress remote mirror baseline', () => {
       value: { kind: 'rescued', workflowId: siblingRoot.workflowId, status: 'READY' },
     })
   }, 60_000)
+
+  it('#593 根级停止与标准取消共享终态、锁序、归档与幂等', async () => {
+    const now = '2026-12-11T10:00:00.000Z'
+    const cases = [
+      { action: 'owner-stop', issue: 'fixtures/root-stop#6171' },
+      { action: 'normal-cancel', issue: 'fixtures/root-stop#6172' },
+    ] as const
+    const databaseUrl = process.env.KEEL_DATABASE_URL
+    const baseUrl = process.env.KEEL_TEST_BASE_DATABASE_URL
+    const poolId = process.env.VITEST_POOL_ID
+    const runPid = process.env[RUN_PID_ENV]
+    if (
+      databaseUrl === undefined ||
+      baseUrl === undefined ||
+      poolId === undefined ||
+      runPid === undefined ||
+      databaseUrl !== workerDatabaseUrl(baseUrl, poolId, runPid)
+    ) {
+      throw new Error('CLI fixture 必须使用本次 Vitest worker 的隔离数据库')
+    }
+    async function invokeCli(args: readonly string[]): Promise<unknown> {
+      const executed = await run(
+        'node',
+        ['--import', 'tsx', 'src/cli/index.ts', 'managed', ...args],
+        {
+          cwd: process.cwd(),
+          timeout: 30_000,
+          encoding: 'utf8',
+          env: {
+            HOME: process.env.HOME ?? '',
+            KEEL_HOME: process.env.KEEL_HOME ?? '',
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            TMPDIR: tmpdir(),
+            KEEL_DATABASE_URL: databaseUrl,
+          },
+        },
+      )
+      expect(executed.stderr).toBe('')
+      return JSON.parse(executed.stdout)
+    }
+    async function facts(workflowId: string) {
+      const row = await asOwner((c) =>
+        c.query<{
+          status: string
+          graph: number
+          lease_cleared: boolean
+          active_claims: number
+          released_claims: number
+          pending_notices: number
+          cancelled_outbox: number
+          normal_cancel_event: number
+          archived: number
+          archived_claims: number
+          archive_evidence: string[][]
+        }>(
+          `SELECT status, current_graph_version AS graph, lease_token IS NULL AS lease_cleared,
+           (SELECT count(*)::int FROM managed_issue_claim q WHERE q.owner_id=w.id
+              AND q.owner_kind='managed_workflow' AND q.status='ACTIVE') AS active_claims,
+           (SELECT count(*)::int FROM managed_issue_claim q WHERE q.owner_id=w.id
+              AND q.owner_kind='managed_workflow' AND q.status='RELEASED') AS released_claims,
+           (SELECT count(*)::int FROM issue_delivery d WHERE d.managed_workflow_id=w.id
+              AND d.event_name='waiting_human' AND d.delivered_at IS NULL) AS pending_notices,
+           (SELECT count(*)::int FROM issue_delivery d WHERE d.managed_workflow_id=w.id
+              AND d.event_name='cancelled') AS cancelled_outbox,
+           (SELECT count(*)::int FROM managed_workflow_event e WHERE e.workflow_id=w.id
+              AND e.type='ManagedWorkflowCancelled') AS normal_cancel_event,
+           (SELECT count(*)::int FROM managed_workflow_node n WHERE n.workflow_id=w.id
+              AND n.graph_version=w.current_graph_version AND n.status='ARCHIVED') AS archived,
+           (SELECT count(*)::int FROM managed_issue_claim q
+              JOIN managed_workflow_node n ON n.id=q.owner_id
+              WHERE q.owner_kind='managed_node' AND q.status='ACTIVE'
+              AND n.workflow_id=w.id AND n.graph_version=w.current_graph_version
+              AND n.status='ARCHIVED') AS archived_claims,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_array(e.node_id,e.evidence_digest) ORDER BY e.id),'[]')
+              FROM managed_workflow_evidence e WHERE e.workflow_id=w.id
+              AND e.stage='archive' AND e.status='VALID') AS archive_evidence
+           FROM managed_workflow w WHERE w.id=$1`,
+          [workflowId],
+        ),
+      )
+      if (row.rows[0] === undefined) throw new Error('missing fixture workflow')
+      return row.rows[0]
+    }
+    for (const pick of cases) {
+      const root = await seedStalledRootForDiagnosis(now, undefined, pick.issue)
+      const archive = await getManagedWorkflowProjection(root.workflowId)
+      if (!archive.ok) throw new Error(archive.error.detail)
+      const archivedNode = archive.value.nodes.find((node) => node.status === 'ARCHIVED')
+      if (archivedNode === undefined) throw new Error('missing archived fixture')
+      await asOwner((c) =>
+        c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [root.repoId]),
+      )
+      const archivedClaim = await asRole('keel_control', (c) =>
+        claimIssue(c, {
+          repo_id: root.repoId,
+          issue_ref:
+            pick.action === 'owner-stop' ? 'fixtures/root-stop#6181' : 'fixtures/root-stop#6182',
+          owner_kind: 'managed_node',
+          owner_id: archivedNode.id,
+        }),
+      )
+      expect(archivedClaim).toEqual(ok(true))
+      const response: TianwenDecision = {
+        ...root.decision,
+        recommendation: 'defer',
+        operator_summary: '需要本地夹具所有者决定是否继续验收',
+        rationale: '当前没有业务约定的默认答案',
+        alternatives: ['继续验证根交付', '停止并取消本次交付'],
+        missing_authority: ['不能替所有者停止或继续本次交付'],
+        supervision_plan: {
+          fault_class: 'business_or_redline_stop',
+          root_cause_code: 'root.verify.owner_contract_choice',
+          diagnosis: '全归档根验证命中真实外部契约选择',
+          recommended_action: 'escalate_human',
+          expected_effect: '等待当前根决策的明确选择',
+          rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+          rollback_method: '保留当前归档提交',
+          owner_escalation: {
+            kind: 'business_tradeoff',
+            question: '继续验证根交付还是取消本次交付？',
+            options: ['继续验证根交付', '停止并取消本次交付'],
+            why_owner_needed: '需要所有者选择是否继续本次交付',
+          },
+        },
+      }
+      const escalated = await tickTianwenSupervisor(
+        {
+          now: () => now,
+          decide: async () => ({ ok: true, value: { output: response, usage: ZERO_USAGE } }),
+        },
+        { repoId: root.repoId },
+      )
+      expect(escalated).toMatchObject({
+        ok: true,
+        value: { workflowId: root.workflowId, status: 'WAITING_HUMAN' },
+      })
+      const before = await facts(root.workflowId)
+      expect(before).toMatchObject({
+        status: 'WAITING_HUMAN',
+        active_claims: 1,
+        released_claims: 0,
+        pending_notices: 1,
+        cancelled_outbox: 0,
+        normal_cancel_event: 0,
+        archived_claims: 1,
+      })
+      expect(before.archived).toBeGreaterThan(0)
+      expect(before.archive_evidence.length).toBeGreaterThan(0)
+      const cancelArgs = [
+        'workflow-cancel',
+        '--workflow',
+        root.workflowId,
+        '--graph-version',
+        String(before.graph),
+        '--reason',
+        'fixture owner explicitly stops this delivery',
+      ]
+      if (pick.action === 'owner-stop') {
+        const selected = await asOwner((c) =>
+          c.query<{ id: string; revision: number }>(
+            `SELECT id, revision FROM managed_decision_request
+              WHERE project_id=$1 AND managed_ticket_task_id IS NULL
+              AND node_id=$2 AND status='WAITING_HUMAN'`,
+            [root.repoId, `root:${root.workflowId}`],
+          ),
+        )
+        expect(selected.rowCount).toBe(1)
+        const request = selected.rows[0]
+        if (request === undefined) throw new Error('missing root request')
+        const answerArgs = [
+          'ticket-answer',
+          request.id,
+          '--revision',
+          String(request.revision),
+          '--option',
+          'option-2',
+        ]
+        const blocker = await getPool().connect()
+        let answer: Promise<unknown> | undefined
+        try {
+          await blocker.query('BEGIN')
+          await blocker.query('SELECT id FROM managed_workflow WHERE id=$1 FOR UPDATE', [
+            root.workflowId,
+          ])
+          answer = invokeCli(answerArgs)
+          // 等待观察期间即登记 rejection handler，随后仍由下面的断言接收原结果。
+          void answer.catch(() => {})
+          await expect
+            .poll(
+              async () => {
+                await blocker.query('SELECT pg_stat_clear_snapshot()')
+                return (
+                  await blocker.query(
+                    `SELECT pid FROM pg_stat_activity
+                 WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                   AND query LIKE '%FROM managed_workflow WHERE id=%FOR UPDATE%'`,
+                  )
+                ).rowCount
+              },
+              { timeout: 15_000 },
+            )
+            .toBe(1)
+          await expect(
+            asOwnerTx((c) =>
+              c.query(
+                'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE NOWAIT',
+                [request.id, request.revision],
+              ),
+            ),
+          ).rejects.toMatchObject({ code: '55P03' })
+          await expect(invokeCli(cancelArgs)).rejects.toMatchObject({
+            code: 1,
+            stderr: expect.stringContaining('流程正在被其他控制操作推进'),
+          })
+          expect(await facts(root.workflowId)).toEqual(before)
+        } finally {
+          try {
+            await blocker.query('ROLLBACK')
+          } finally {
+            blocker.release()
+          }
+        }
+        if (answer === undefined) throw new Error('missing owner CLI process')
+        expect(await answer).toMatchObject({
+          taskStatus: 'CANCELLED',
+          resolution: { answer_option_id: 'option-2' },
+        })
+        await expect(invokeCli(answerArgs)).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining('不可人工答复'),
+        })
+      } else {
+        expect(await invokeCli(cancelArgs)).toMatchObject({ status: 'CANCELLED' })
+      }
+      expect(await tickManagedWorkflow(root.worker, root.workflowId, { now })).toEqual(ok(null))
+      const settled = await facts(root.workflowId)
+      // 普通入口对自己或根决策已完成的取消都只返回原回执，不重复释放或回写。
+      expect(await invokeCli(cancelArgs)).toMatchObject({
+        status: 'CANCELLED',
+        cancelledTaskIds: [],
+        releasedClaimIds: [expect.any(String)],
+        blockedOutboxIds: [],
+      })
+      const after = await facts(root.workflowId)
+      expect(after).toEqual(settled)
+      expect(after).toMatchObject({
+        status: 'CANCELLED',
+        lease_cleared: true,
+        archived: before.archived,
+        archived_claims: before.archived_claims,
+        archive_evidence: before.archive_evidence,
+        active_claims: 0,
+        released_claims: 1,
+        cancelled_outbox: 1,
+        normal_cancel_event: 1,
+        pending_notices: pick.action === 'owner-stop' ? 0 : before.pending_notices,
+      })
+      console.log(
+        JSON.stringify({
+          fixture: pick.action,
+          before: { ...before, archive_evidence: before.archive_evidence.length },
+          after: { ...after, archive_evidence: after.archive_evidence.length },
+          next_tick: 'none',
+          dedup: 'unchanged',
+          locked_order:
+            pick.action === 'owner-stop'
+              ? 'decision-held-before-workflow; ordinary NOWAIT'
+              : 'standard',
+        }),
+      )
+    }
+  }, 70_000)
 })
