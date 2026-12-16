@@ -7436,7 +7436,12 @@ describe('managed ingress remote mirror baseline', () => {
     const resetArm = new Error('夹具还原精确归档根输入')
     let frozenContext: string | undefined
     const rootOutput = (
-      mode: 'technical-defer' | 'technical-reobserve' | 'owner-only-choice',
+      mode:
+        | 'technical-defer'
+        | 'technical-reobserve'
+        | 'technical-escalation'
+        | 'owner-only-choice'
+        | 'systemic-escalation',
     ): TianwenDecision => ({
       recommendation: mode === 'technical-reobserve' ? 'approve' : 'defer',
       operator_summary: mode === 'owner-only-choice' ? rootChoice.question : '根验证暂未取得证据',
@@ -7458,16 +7463,31 @@ describe('managed ingress remote mirror baseline', () => {
           mode === 'owner-only-choice' ? 'business_or_redline_stop' : 'repeated_ci_failure',
         root_cause_code: 'root.verify.synthetic.same_archived_input',
         diagnosis: '复用这一份归档图和根验证事实',
-        recommended_action: mode === 'owner-only-choice' ? 'escalate_human' : 'reobserve_checks',
+        recommended_action:
+          mode === 'owner-only-choice' ||
+          mode === 'technical-escalation' ||
+          mode === 'systemic-escalation'
+            ? 'escalate_human'
+            : 'reobserve_checks',
         expected_effect: '仅当前证据允许重验，业务兼容选择必须由题目指定的所有者确认',
         rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
         rollback_method: '保留原节点与根证据',
+        ...(mode === 'systemic-escalation' ? { systemic: true } : {}),
         ...(mode === 'owner-only-choice'
           ? { owner_escalation: { ...rootChoice, options: [...rootChoice.options] } }
           : {}),
       },
     })
-    for (const mode of ['technical-defer', 'technical-reobserve', 'owner-only-choice'] as const) {
+    const conflictPause = 'INTEGRATION_CONFLICT_NO_PROGRESS: 隔离夹具已持久化的真实合流冲突'
+    for (const mode of [
+      'technical-defer',
+      'technical-reobserve',
+      'technical-escalation',
+      'owner-only-choice',
+      'systemic-escalation',
+      'persisted-conflict-mislabel',
+      'stale-locked-cause',
+    ] as const) {
       await expect(
         originalTransaction('keel_control', async (c) => {
           const inSameTransaction = <T>(
@@ -7478,7 +7498,19 @@ describe('managed ingress remote mirror baseline', () => {
             return work(c)
           }
           const binding = vi.spyOn(db, 'asRole').mockImplementation(inSameTransaction)
+          const replacePauseReason = () =>
+            c.query('UPDATE managed_workflow SET last_error=$2 WHERE id=$1', [
+              older.workflowId,
+              conflictPause,
+            ])
           try {
+            const conflicting = mode === 'persisted-conflict-mislabel'
+            if (conflicting) await replacePauseReason()
+            const stale = mode === 'stale-locked-cause'
+            const modelMode =
+              mode === 'persisted-conflict-mislabel' || mode === 'stale-locked-cause'
+                ? 'technical-escalation'
+                : mode
             const tried = await reconcileStalledRootVerificationWithTianwen(
               {
                 decide: async ({ context }) => {
@@ -7486,15 +7518,37 @@ describe('managed ingress remote mirror baseline', () => {
                     ({ id }) => id === 'root_verification_stall',
                   )
                   if (section === undefined) throw new Error('必须真正接收根验证上下文')
-                  frozenContext ??= section.content
-                  expect(section.content).toBe(frozenContext)
-                  return { ok: true, value: { usage: ZERO_USAGE, output: rootOutput(mode) } }
+                  if (conflicting) {
+                    expect(section.content).toContain('INTEGRATION_CONFLICT_NO_PROGRESS:')
+                  } else {
+                    frozenContext ??= section.content
+                    expect(section.content).toBe(frozenContext)
+                  }
+                  if (stale) await replacePauseReason()
+                  return { ok: true, value: { usage: ZERO_USAGE, output: rootOutput(modelMode) } }
                 },
               },
               () => due,
               { repoId: older.repoId },
             )
-            const reobserve = mode === 'technical-reobserve'
+            if (stale) {
+              expect(tried).toBeNull()
+              const locked = await c.query<{ status: string; last_error: string }>(
+                'SELECT status,last_error FROM managed_workflow WHERE id=$1',
+                [older.workflowId],
+              )
+              expect(locked.rows).toEqual([{ status: 'PAUSED', last_error: conflictPause }])
+              console.info(
+                JSON.stringify({
+                  fixture: 'root-technical-reobserve-locked-cause-changed-v1',
+                  result: tried,
+                  persisted_status: locked.rows[0]?.status,
+                }),
+              )
+              throw resetArm
+            }
+            const reobserve =
+              !conflicting && mode !== 'owner-only-choice' && mode !== 'systemic-escalation'
             expect(tried).toMatchObject({
               workflowId: older.workflowId,
               status: reobserve ? 'READY' : 'WAITING_HUMAN',
@@ -7536,9 +7590,11 @@ describe('managed ingress remote mirror baseline', () => {
             expect(frozenContext).toBeDefined()
             console.info(
               JSON.stringify({
-                fixture: 'same-archived-root-owner-choice-v1',
+                fixture: conflicting
+                  ? 'root-conflicting-persisted-cause-controls-model-mislabel-v1'
+                  : 'same-archived-root-owner-choice-v1',
                 condition: mode,
-                input_context: sha256Text(frozenContext ?? ''),
+                input_context: conflicting ? null : sha256Text(frozenContext ?? ''),
                 input_head: await head(older.repo),
                 package_digest: claimed?.workflow.package_digest,
                 policy_terms_digest: sha256CanonicalJson(older.policy.rules),
@@ -7608,7 +7664,12 @@ describe('managed ingress remote mirror baseline', () => {
     )
     expect(deferred).toMatchObject({
       ok: true,
-      value: { kind: 'escalated', workflowId: older.workflowId, status: 'WAITING_HUMAN' },
+      value: {
+        kind: 'rescued',
+        workflowId: older.workflowId,
+        status: 'READY',
+        action: 'root_strategy_reobserve',
+      },
     })
     expect((await genuineOutreachCount()).rows[0]).toEqual(beforeAsk)
     const current = await claimManagedWorkflow(due, older.workflowId)
@@ -7616,11 +7677,13 @@ describe('managed ingress remote mirror baseline', () => {
     expect((await genuineOutreachCount()).rows[0]).toEqual(beforeAsk)
     console.log(
       JSON.stringify({
-        fixture: 'root-escalation-without-owner-request-v1',
-        status_after_technical_defer: 'WAITING_HUMAN',
+        fixture: 'root-mislabelled-technical-escalation-v2',
+        requested_action: 'escalate_human',
+        applied_action: deferred.ok ? deferred.value?.action : null,
+        result: deferred.ok ? deferred.value?.status : null,
         new_decision_requests: 0,
         new_waiting_human_writebacks: 0,
-        eligible_and_claimed_without_owner_answer: true,
+        reclaimed_for_reverification: current?.workflow.status === 'RUNNING',
       }),
     )
   }, 50_000)
