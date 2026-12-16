@@ -1232,19 +1232,40 @@ describe('#505 统一根任务预算、并发预留与内部切片解耦', () =>
       expect(settled.ok).toBe(true)
     }
 
-    const targetRemainingTask = raceTasks[8] ?? seedTask
-    const nextFamilyClaim = await claimManagedTicketTask(now, targetRemainingTask)
-    expect(nextFamilyClaim).toBeNull()
-    const pausedAfterExactCap = (
-      await asOwner((c) =>
-        c.query<{ status: string; last_error: string | null }>(
-          'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
-          [targetRemainingTask],
-        ),
-      )
-    ).rows[0]
-    expect(pausedAfterExactCap?.status).toBe('PAUSED')
-    expect(pausedAfterExactCap?.last_error).toContain('OWNER_BUDGET_EXHAUSTED:')
+    const settledUsage = await asRole('keel_control', (c) =>
+      readRootWorkflowBudgetUsageInTx(c, { taskId: seedTask, now }),
+    )
+    expect(settledUsage).toMatchObject({
+      knownCostUsd: 1,
+      activeReservedCostUsd: 0,
+      activeReservationCount: 0,
+    })
+
+    const admitted = new Set(familyClaims.map((claim) => claim?.task.id))
+    expect(admitted.size).toBe(3)
+    const remaining = raceTasks.filter((id) => !admitted.has(id))
+    expect(remaining).toHaveLength(7)
+    const readRemaining = async () =>
+      (
+        await asOwner((c) =>
+          c.query<{ id: string; status: string; attempts: number; last_error: string | null }>(
+            'SELECT id, status, attempts, last_error FROM managed_ticket_task WHERE id=ANY($1::uuid[]) ORDER BY id',
+            [remaining],
+          ),
+        )
+      ).rows
+    const ready = await readRemaining()
+    expect(ready.map((task) => task.id)).toEqual([...remaining].sort())
+    for (const task of ready) {
+      expect(task).toMatchObject({ status: 'READY', attempts: 0 })
+      expect(await claimManagedTicketTask(now, task.id)).toBeNull()
+    }
+    const paused = await readRemaining()
+    expect(paused.map((task) => task.id)).toEqual([...remaining].sort())
+    for (const task of paused) {
+      expect(task).toMatchObject({ status: 'PAUSED', attempts: 0 })
+      expect(task.last_error).toContain('OWNER_BUDGET_EXHAUSTED:')
+    }
 
     // 单独验证 maxAttempts = 4 时 10 并发认领总尝试次数绝不突破 4
     const attRepoId = randomUUID()
