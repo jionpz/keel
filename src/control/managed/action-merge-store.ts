@@ -18,6 +18,7 @@ import {
   lockBoundWorkflowRowForUpdateInTx,
   matchUncertainAttempt,
   outboxRow,
+  staleUncertainSettlementError,
 } from './action-store.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
@@ -236,7 +237,7 @@ export async function markReconciledMergeSuccess(
       [now, String(input.prNumber), input.prUrl, JSON.stringify(result), ...attempt.values],
     )
     if (updated.rows[0] === undefined) {
-      return err(makeError('CONFLICT', '合并成功回查选择的尝试已变化，需重新观察当前尝试'))
+      return err(staleUncertainSettlementError('合并成功回查选择的尝试已变化，需重新观察当前尝试'))
     }
     if (claim.outbox.permit_id !== null) {
       await c.query(

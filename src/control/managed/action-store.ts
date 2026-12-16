@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { GitPushResult } from '../../contracts/git-push.js'
 import type {
   ManagedActionKind,
@@ -1433,6 +1433,19 @@ export async function markReconciledRetry(
   })
 }
 
+const staleUncertainSettlement = Symbol('staleUncertainSettlement')
+
+/** 仅用于终态结算 CAS 未更新任何行，且尚未触碰许可、任务或观察回执。 */
+export function staleUncertainSettlementError(detail: string): KeelError {
+  return Object.defineProperty(makeError('CONFLICT', detail), staleUncertainSettlement, {
+    value: true,
+  })
+}
+
+export function isStaleUncertainSettlement(error: KeelError): boolean {
+  return staleUncertainSettlement in error
+}
+
 /** 异步观察只能结算被选中的尝试；回查时间或展示错误不构成尝试身份。 */
 export function matchUncertainAttempt(claim: ManagedActionOutboxClaim, first: 3 | 5) {
   const { intent, outbox } = claim
@@ -1467,7 +1480,7 @@ export async function markReconciledFailure(
       [now, error, ...attempt.values],
     )
     if (updated.rows[0] === undefined)
-      return err(makeError('CONFLICT', '失败回查选择的尝试已变化，需重新观察当前尝试'))
+      return err(staleUncertainSettlementError('失败回查选择的尝试已变化，需重新观察当前尝试'))
     if (claim.outbox.permit_id !== null) {
       await c.query(
         `UPDATE managed_execution_permit SET status='REVOKED'
@@ -1525,7 +1538,7 @@ export async function markReconciledSuccess(
       [now, String(pullRequest.number), pullRequest.url, JSON.stringify(result), ...attempt.values],
     )
     if (updated.rows[0] === undefined)
-      return err(makeError('CONFLICT', 'PR 回查选择的尝试已变化，需重新观察当前尝试'))
+      return err(staleUncertainSettlementError('PR 回查选择的尝试已变化，需重新观察当前尝试'))
     if (claim.outbox.permit_id === null)
       throw makeError('CONFLICT', 'UNCERTAIN action 缺少 ExecutionPermit')
     const permit = await getExecutionPermit(claim.outbox.permit_id, c)
