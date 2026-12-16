@@ -8,7 +8,7 @@
 Keel 是单用户本机运行层。无 OS 沙箱模式下，执行层（Execution Plane）仍遵守以下三道**逻辑分权与防误触护栏（defense-in-depth）**，防止正常运行过程越权触碰 Fact Plane、主工作区或远端 GitHub：
 
 > **威胁模型声明（可信宿主 / 同 UID，Trusted-Host / Same-UID）**：
-> 在宿主直连执行模式下，执行子进程与 Keel 控制进程共享同一操作系统 UID。**同 UID 的恶意代码本质上可读取同 UID 可读文件（如 `~/.pgpass`、`~/.config/gh`、`.env`、`0600` 凭据文件）及本机回环套接字；环境变量剥离、`0600` 文件权限与私有 Git 目录属于逻辑分权与防误触护栏，而非对抗恶意同 UID 进程的 OS 级物理隔离。**`keel doctor` 与运行诊断必须如实声明 `isolation_level: "trusted_host_same_uid"`。
+> 在宿主直连执行模式下，执行子进程与 Keel 控制进程共享同一操作系统 UID。**同 UID 的恶意代码本质上可读取同 UID 可读文件（如 `~/.pgpass`、`~/.config/gh`、`.env`、`0600` 凭据文件）及本机回环套接字；环境变量剥离、`0600` 文件权限与私有 Git 目录属于逻辑分权与防误触护栏，而非对抗恶意同 UID 进程的 OS 级物理隔离。**`keel doctor` 与运行诊断必须如实声明 `isolation_level: "trusted_host_same_uid"`。正因无法证明 OS 级同 UID 隔离，执行面与天问只开放受控只读查询与脱敏观测摘要（如 `keel_inspect_work` / `github_observations`），GitHub 写凭据与控制面数据库写权限永不下发给模型进程，所有远端写动作必须经 Action Gateway 校验后代执行。
 
 ## 1. 控制面凭据与父会话变量剥离（`src/execution/host-env.ts`）
 

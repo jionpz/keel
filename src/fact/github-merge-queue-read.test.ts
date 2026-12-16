@@ -52,17 +52,36 @@ afterEach(() => {
 })
 
 describe('已注册的精确 PR 只读队列快照', () => {
-  it('用固定 query 区分能力、成员、等待检查和未知分组，不回传响应文本', async () => {
+  it('用固定 query 区分能力、成员、精确 mergeGroup 检查和未知分组，不回传响应文本', async () => {
+    const groupHead = 'c'.repeat(40)
+    const groupBase = 'd'.repeat(40)
     const { github, fetchFn } = fixture(
       Response.json(
         body({
-          // 即使响应提供多余字段，也不能把 entry SHA 或其他字段当作 group 证据。
           body: fixtureToken,
           mergeGroup: { headSha: head, status: 'success' },
           mergeQueueEntry: {
             state: 'AWAITING_CHECKS',
-            headCommit: { oid: head },
             position: 1,
+            baseCommit: { oid: groupBase },
+            headCommit: {
+              oid: groupHead,
+              statusCheckRollup: {
+                state: 'PENDING',
+                contexts: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    {
+                      __typename: 'CheckRun',
+                      name: 'ci/test',
+                      status: 'COMPLETED',
+                      conclusion: 'FAILURE',
+                    },
+                    { __typename: 'StatusContext', context: 'lint', state: 'PENDING' },
+                  ],
+                },
+              },
+            },
           },
         }),
       ),
@@ -78,7 +97,18 @@ describe('已注册的精确 PR 只读队列快照', () => {
         baseBranch: base,
         branchCapability: 'enabled',
         membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
-        mergeGroup: groupUnknown,
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: groupHead,
+          baseCommitOid: groupBase,
+          position: 1,
+          rollupState: 'PENDING',
+          checks: [
+            { kind: 'check_run', name: 'ci/test', status: 'COMPLETED', conclusion: 'FAILURE' },
+            { kind: 'status_context', name: 'lint', status: 'PENDING', conclusion: null },
+          ],
+          checksTruncated: false,
+        },
       },
     })
     expect(JSON.stringify(observed)).not.toContain(fixtureToken)
@@ -89,9 +119,80 @@ describe('已注册的精确 PR 只读队列快照', () => {
     expect(init?.redirect).toBe('manual')
     const request = JSON.parse(String(init?.body))
     expect(request.variables).toEqual({ owner: 'acme', repo: 'widget', number: 42 })
-    expect(request.query.trim()).toMatch(/^query KeelPullRequestMergeQueue\(/)
-    expect(request.query).not.toMatch(/\b(mutation|node|body|headCommit|comments|mergeGroup)\b/)
+    expect(request.query.trim()).toMatch(/^query KeelPullRequestMergeQueueExtended\(/)
+    expect(request.query).not.toMatch(/\b(mutation|node|body|comments|mergeGroup)\b/)
     expect(Object.keys(request).sort()).toEqual(['query', 'variables'])
+  })
+
+  it('扩展字段在旧版 schema 不可用时安全回退基础 query，保持 group_unknown', async () => {
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({
+          errors: [
+            {
+              message: "Field 'headCommit' doesn't exist on type 'MergeQueueEntry'",
+              extensions: { code: 'undefinedField' },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(body()))
+    const github = new GitHubProvider({
+      token: fixtureToken,
+      apiRoot: 'https://api.github.com',
+      fetchFn,
+    })
+    const observed = await github.readPullRequestMergeQueue(input)
+    expect(observed).toEqual({
+      ok: true,
+      value: {
+        repository: 'github.com/acme/widget',
+        number: 42,
+        state: 'observed',
+        headSha: head,
+        baseBranch: base,
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: { state: 'group_unknown', reason: 'query_field_unavailable' },
+      },
+    })
+    expect(fetchFn).toHaveBeenCalledTimes(2)
+    const fallbackReq = JSON.parse(String(fetchFn.mock.calls[1]?.[1]?.body))
+    expect(fallbackReq.query.trim()).toMatch(/^query KeelPullRequestMergeQueue\(/)
+    expect(fallbackReq.query).not.toMatch(/\b(headCommit|baseCommit|statusCheckRollup)\b/)
+  })
+
+  it('mergeGroup 检查名称包含配置凭据时脱敏拦截', async () => {
+    const { github } = fixture(
+      Response.json(
+        body({
+          mergeQueueEntry: {
+            state: 'AWAITING_CHECKS',
+            headCommit: {
+              oid: 'c'.repeat(40),
+              statusCheckRollup: {
+                state: 'FAILURE',
+                contexts: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    {
+                      __typename: 'CheckRun',
+                      name: `secret-${fixtureToken}`,
+                      status: 'COMPLETED',
+                      conclusion: 'FAILURE',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+      ),
+    )
+    const result = await github.readPullRequestMergeQueue(input)
+    expect(result).toMatchObject({ ok: true, value: { ...unknown, reason: 'incomplete_response' } })
+    expect(JSON.stringify(result)).not.toContain(fixtureToken)
   })
 
   it.each([

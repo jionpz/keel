@@ -211,4 +211,72 @@ describe('显式 queue 视图复用 CLI/MCP 已注册仓库的只读入口', () 
     })
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
+
+  it('精确绑定 mergeQueueEntry.headCommit 时透出 mergeGroup 与组检查摘要', async () => {
+    const groupHead = 'c'.repeat(40)
+    fakeRegistry([registered], head)
+    fakeFetch().mockImplementation(async () =>
+      Response.json({
+        data: {
+          repository: {
+            nameWithOwner: 'acme/widget',
+            pullRequest: {
+              number: 42,
+              state: 'OPEN',
+              headRefOid: head,
+              baseRefName: 'main',
+              isMergeQueueEnabled: true,
+              isInMergeQueue: true,
+              mergeQueueEntry: {
+                state: 'AWAITING_CHECKS',
+                position: 2,
+                headCommit: {
+                  oid: groupHead,
+                  statusCheckRollup: {
+                    state: 'FAILURE',
+                    contexts: {
+                      pageInfo: { hasNextPage: false },
+                      nodes: [
+                        {
+                          __typename: 'CheckRun',
+                          name: 'ci/merge-group',
+                          status: 'COMPLETED',
+                          conclusion: 'FAILURE',
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+    )
+    const inspected = await inspectWork(ref, 'queue')
+    expect(inspected).toMatchObject({
+      version: 1,
+      ok: true,
+      value: {
+        headSha: head,
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: groupHead,
+          position: 2,
+          rollupState: 'FAILURE',
+          checks: [
+            {
+              kind: 'check_run',
+              name: 'ci/merge-group',
+              status: 'COMPLETED',
+              conclusion: 'FAILURE',
+            },
+          ],
+          checksTruncated: false,
+        },
+      },
+    })
+  })
 })

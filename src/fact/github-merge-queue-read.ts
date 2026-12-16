@@ -9,6 +9,31 @@ export interface PullRequestMergeQueueInput extends PullRequestStateInput {
 const ENTRY_STATES = ['AWAITING_CHECKS', 'LOCKED', 'MERGEABLE', 'QUEUED', 'UNMERGEABLE'] as const
 type EntryState = (typeof ENTRY_STATES)[number]
 
+const ROLLUP_STATES = ['ERROR', 'EXPECTED', 'FAILURE', 'PENDING', 'SUCCESS'] as const
+type RollupState = (typeof ROLLUP_STATES)[number]
+
+export interface MergeGroupCheckSummary {
+  readonly kind: 'check_run' | 'status_context'
+  readonly name: string
+  readonly status: string
+  readonly conclusion: string | null
+}
+
+export type MergeGroupObservation =
+  | {
+      readonly state: 'observed'
+      readonly headCommitOid: string
+      readonly baseCommitOid?: string
+      readonly position?: number
+      readonly rollupState?: RollupState
+      readonly checks: readonly MergeGroupCheckSummary[]
+      readonly checksTruncated: boolean
+    }
+  | {
+      readonly state: 'group_unknown'
+      readonly reason: 'no_exact_group_binding' | 'query_field_unavailable'
+    }
+
 type BranchCapability = 'enabled' | 'disabled' | 'unknown'
 type QueueMembership =
   | { readonly state: 'queued'; readonly entryState: EntryState | 'unknown' }
@@ -23,10 +48,7 @@ type Throttled = {
 type MergeQueueTarget = {
   readonly repository: string
   readonly number: number
-  readonly mergeGroup: {
-    readonly state: 'group_unknown'
-    readonly reason: 'no_exact_group_binding'
-  }
+  readonly mergeGroup: MergeGroupObservation
 }
 
 export type PullRequestMergeQueueSnapshot = MergeQueueTarget &
@@ -45,7 +67,7 @@ export type PullRequestMergeQueueSnapshot = MergeQueueTarget &
       } & ({ readonly reason: UnavailableReason } | Throttled))
   )
 
-// 文档化的 PR 级字段；只取本 PR，不读评论、分组列表、临时 ref 或任意对象。
+// 文档化的 PR 级基础字段；用于旧版 GraphQL schema 字段不可用时安全回退。
 export const PULL_REQUEST_MERGE_QUEUE_QUERY = /* GraphQL */ `
   query KeelPullRequestMergeQueue($owner: String!, $repo: String!, $number: Int!) {
     repository(owner: $owner, name: $repo) {
@@ -63,11 +85,59 @@ export const PULL_REQUEST_MERGE_QUEUE_QUERY = /* GraphQL */ `
   }
 `
 
-function target(repository: string, number: number): MergeQueueTarget {
+// 文档化的 PR 与 MergeQueueEntry 绑定字段；仅取本 PR 的 entry 与 rollup 检查，不读评论、分组列表或临时 ref。
+export const PULL_REQUEST_MERGE_QUEUE_EXTENDED_QUERY = /* GraphQL */ `
+  query KeelPullRequestMergeQueueExtended($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) {
+      nameWithOwner
+      pullRequest(number: $number) {
+        number
+        state
+        headRefOid
+        baseRefName
+        isMergeQueueEnabled
+        isInMergeQueue
+        mergeQueueEntry {
+          state
+          position
+          baseCommit { oid }
+          headCommit {
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 50) {
+                pageInfo { hasNextPage }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`
+
+const SHA_RE = /^[a-f0-9]{40}$/
+
+function unknownGroup(
+  reason: 'no_exact_group_binding' | 'query_field_unavailable' = 'no_exact_group_binding',
+): MergeGroupObservation {
+  return { state: 'group_unknown', reason }
+}
+
+function target(
+  repository: string,
+  number: number,
+  mergeGroup: MergeGroupObservation = unknownGroup(),
+): MergeQueueTarget {
   return {
     repository,
     number,
-    mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+    mergeGroup,
   }
 }
 
@@ -77,7 +147,7 @@ export function unavailablePullRequestMergeQueue(
   reason: UnavailableReason | Throttled,
 ): PullRequestMergeQueueSnapshot {
   return {
-    ...target(repository, number),
+    ...target(repository, number, unknownGroup()),
     state: 'unavailable',
     ...(typeof reason === 'string' ? { reason } : reason),
     branchCapability: 'unknown',
@@ -89,6 +159,73 @@ function record(raw: unknown): Readonly<Record<string, unknown>> | undefined {
   return raw !== null && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as Readonly<Record<string, unknown>>)
     : undefined
+}
+
+function safeShortText(value: unknown, maxLen = 200): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed.length > maxLen) return undefined
+  if ([...trimmed].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) return undefined
+  return trimmed
+}
+
+function observedMergeGroup(
+  pr: Readonly<Record<string, unknown>>,
+  membership: QueueMembership,
+  fallbackReason: 'no_exact_group_binding' | 'query_field_unavailable',
+): MergeGroupObservation {
+  if (membership.state !== 'queued') return unknownGroup('no_exact_group_binding')
+  const entry = record(pr.mergeQueueEntry)
+  if (entry === undefined) return unknownGroup(fallbackReason)
+  const headCommit = record(entry.headCommit)
+  const headCommitOid = headCommit?.oid
+  if (typeof headCommitOid !== 'string' || !SHA_RE.test(headCommitOid)) {
+    return unknownGroup(fallbackReason)
+  }
+  const baseCommitOid = record(entry.baseCommit)?.oid
+  const validBaseOid =
+    typeof baseCommitOid === 'string' && SHA_RE.test(baseCommitOid) ? baseCommitOid : undefined
+  const position =
+    typeof entry.position === 'number' &&
+    Number.isSafeInteger(entry.position) &&
+    entry.position >= 0
+      ? entry.position
+      : undefined
+  const rollup = record(headCommit?.statusCheckRollup)
+  const rollupState = ROLLUP_STATES.find((s) => s === rollup?.state)
+  const contexts = record(rollup?.contexts)
+  const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes.slice(0, 50) : []
+  const checks: MergeGroupCheckSummary[] = []
+  for (const node of nodes) {
+    const item = record(node)
+    if (item === undefined) continue
+    if (typeof item.context === 'string') {
+      const name = safeShortText(item.context)
+      const status = safeShortText(item.state, 40)
+      if (name !== undefined && status !== undefined) {
+        checks.push({ kind: 'status_context', name, status, conclusion: null })
+      }
+      continue
+    }
+    if (typeof item.name === 'string') {
+      const name = safeShortText(item.name)
+      const status = safeShortText(item.status, 40) ?? 'UNKNOWN'
+      const conclusion = safeShortText(item.conclusion, 40) ?? null
+      if (name !== undefined) {
+        checks.push({ kind: 'check_run', name, status, conclusion })
+      }
+    }
+  }
+  const hasNextPage = record(contexts?.pageInfo)?.hasNextPage === true
+  return {
+    state: 'observed',
+    headCommitOid,
+    ...(validBaseOid === undefined ? {} : { baseCommitOid: validBaseOid }),
+    ...(position === undefined ? {} : { position }),
+    ...(rollupState === undefined ? {} : { rollupState }),
+    checks,
+    checksTruncated: hasNextPage,
+  }
 }
 
 function observedMembership(pr: Readonly<Record<string, unknown>>): QueueMembership {
@@ -106,9 +243,10 @@ export function parsePullRequestMergeQueue(
     readonly slug: string
     readonly number: number
     readonly expected?: PullRequestMergeQueueInput['expected']
+    readonly fallbackReason?: 'no_exact_group_binding' | 'query_field_unavailable'
   },
 ): Result<PullRequestMergeQueueSnapshot> {
-  const { repository, slug, number, expected } = binding
+  const { repository, slug, number, expected, fallbackReason = 'no_exact_group_binding' } = binding
   const response = record(raw)
   if (
     response?.errors !== undefined &&
@@ -133,7 +271,7 @@ export function parsePullRequestMergeQueue(
   const baseBranch = pr.baseRefName
   if (
     typeof headSha !== 'string' ||
-    !/^[a-f0-9]{40}$/.test(headSha) ||
+    !SHA_RE.test(headSha) ||
     typeof baseBranch !== 'string' ||
     !baseBranch ||
     baseBranch.length > 1024 ||
@@ -154,7 +292,7 @@ export function parsePullRequestMergeQueue(
   if (branchCapability === 'disabled' && membership.state === 'queued')
     return ok(unavailablePullRequestMergeQueue(repository, number, 'incomplete_response'))
   return ok({
-    ...target(repository, number),
+    ...target(repository, number, observedMergeGroup(pr, membership, fallbackReason)),
     state: 'observed',
     headSha,
     baseBranch,

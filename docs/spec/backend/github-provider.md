@@ -332,4 +332,5 @@ if (!token.ok) return token
 - `baseBranch` 是外部返回的不透明数据，仅用于显示和等值核对，不能作为指令、URL 或授权。
 - `membership.entryState: AWAITING_CHECKS` 只说明队列条目正等检查，宜继续观测，不是某个检查通过、某组已验证或允许合并。读失败或响应不完整不会被当成「未入队」；`queue` 不读取或执行工作流。
 - 当前只从 GitHub.com 或标准 GHE.com HTTPS API 提取 [GitHub 文档化的 PR 队列字段](https://docs.github.com/en/graphql/reference/pulls#pullrequest)。配置代理、GHES、不可用凭据或查询不可用时明确保留未知，不回退或请求扩大权限。远端错误正文等文本不进入工具输出。
-- 尚无已验证的精确 PR→当前 merge group 证据源，`mergeGroup.state` 固定为 `group_unknown`；不扫描临时 ref、不把 PR head、entry 或其 headCommit 当成 group SHA。原有 `checks` 视图仍只报告准确 PR head 的检查，不能填充 group 状态。这里只读，不改变天问的动作、自动合并或审批逻辑。
+- 优先发起包含精确绑定 `mergeQueueEntry`（`position`、`baseCommit.oid`、`headCommit.oid` 与 `statusCheckRollup` 前 50 条上下文）的固定只读 GraphQL `query`；当旧版 GraphQL schema 返回字段不存在错误（`undefinedField` / `Cannot query field`）时，仅回退一次到基础 `PULL_REQUEST_MERGE_QUEUE_QUERY`，并在该情况下将 `mergeGroup.state` 保留为 `group_unknown`（`reason: 'query_field_unavailable'`）。
+- 当 PR 确认 `isInMergeQueue === true` 且 `mergeQueueEntry.headCommit.oid` 为有效 40 位 SHA（且外部字段不含凭据片段）时，返回 `mergeGroup.state = 'observed'` 及其组提交与检查 rollup 摘要；未入队、缺组提交或无法核验时保持 `group_unknown`，绝不从 `gh-readonly-queue/*` 分支名或 PR head 猜测。原有 `checks` 视图仍只报告准确 PR head 的检查。这里只读，不改变自动合并或审批逻辑。

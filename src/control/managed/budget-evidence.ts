@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import type { ManagedTicketStageRecord, ManagedTicketTask } from '../../contracts/managed.js'
 import type { Usage } from '../../contracts/types.js'
+import { isControlPlaneSecretKey } from '../../execution/host-env.js'
+import { collectConfiguredGitHubSecrets } from '../../fact/github-auth.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import { redactSecretsInText } from '../../shared/redact.js'
 import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
@@ -1396,4 +1399,275 @@ export async function readTaskObservedFacts(
     }
   }
   return facts
+}
+
+export interface TaskGitHubObservationSummary {
+  readonly check_gate?: {
+    readonly status: string | null
+    readonly pr_number: number | null
+    readonly head_sha: string | null
+    readonly base_branch: string | null
+    readonly pr_mergeable_state: string | null
+    readonly failed_checks: readonly {
+      readonly check_name: string
+      readonly source: string
+      readonly conclusion: string
+      readonly title: string | null
+      readonly summary: string | null
+      readonly failed_steps: readonly string[]
+    }[]
+    readonly error: string | null
+  }
+  readonly integration_assurance?: {
+    readonly mode: string | null
+    readonly atomic_base_binding: boolean | null
+    readonly native_merge_queue_enabled: boolean | null
+    readonly strict_required_status_checks: boolean | null
+    readonly residual_risk: string | null
+    readonly reason: string | null
+  }
+  readonly merge_queue_observation?: {
+    readonly state: string | null
+    readonly branch_capability: string | null
+    readonly membership_state: string | null
+    readonly entry_state: string | null
+    readonly merge_group_state: string | null
+    readonly merge_group_head_oid: string | null
+    readonly rollup_state: string | null
+    readonly failed_or_pending_checks: readonly {
+      readonly kind: string
+      readonly name: string
+      readonly status: string
+      readonly conclusion: string | null
+    }[]
+    readonly retry_not_before: string | null
+  }
+  readonly latest_outbox?: {
+    readonly action: string
+    readonly status: string
+    readonly next_attempt_at: string | null
+    readonly last_error: string | null
+  }
+  readonly latest_check_target?: {
+    readonly pr_number: number
+    readonly head_sha: string
+    readonly base_branch: string
+    readonly status: string
+    readonly last_observed_at: string | null
+    readonly last_error: string | null
+  }
+}
+
+function sanitizeObservationText(
+  value: unknown,
+  secrets: readonly string[],
+  maxLength = 300,
+): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed === '') return null
+  return redactSecretsInText(trimmed, secrets).slice(0, maxLength)
+}
+
+function sanitizeOptionalNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null
+}
+
+function sanitizeOptionalBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null
+}
+
+/**
+ * 从持久化 handoff 中提取脱敏后的 GitHub 检查、集成能力与原生队列观测摘要，供天问诊断组合策略。
+ */
+export function extractTaskGitHubObservationFromHandoff(
+  handoff: unknown,
+  secrets: readonly string[] = collectConfiguredGitHubSecrets(),
+): TaskGitHubObservationSummary | null {
+  const root = objectRecord(handoff)
+  if (root === null) return null
+
+  const checkGateRaw = objectRecord(root.check_gate)
+  const checkGate =
+    checkGateRaw === null
+      ? undefined
+      : {
+          status: sanitizeObservationText(checkGateRaw.status, secrets, 60),
+          pr_number: sanitizeOptionalNumber(checkGateRaw.pr_number),
+          head_sha: sanitizeObservationText(checkGateRaw.head_sha, secrets, 64),
+          base_branch: sanitizeObservationText(checkGateRaw.base_branch, secrets, 200),
+          pr_mergeable_state: sanitizeObservationText(checkGateRaw.pr_mergeable_state, secrets, 60),
+          failed_checks: Array.isArray(checkGateRaw.failed_checks)
+            ? checkGateRaw.failed_checks.slice(0, 8).flatMap((entry) => {
+                const rec = objectRecord(entry)
+                if (rec === null) return []
+                const checkName = sanitizeObservationText(rec.checkName, secrets, 160)
+                if (checkName === null) return []
+                const failedSteps = Array.isArray(rec.failedSteps)
+                  ? rec.failedSteps.slice(0, 8).flatMap((step) => {
+                      const text = sanitizeObservationText(step, secrets, 160)
+                      return text === null ? [] : [text]
+                    })
+                  : []
+                return [
+                  {
+                    check_name: checkName,
+                    source: sanitizeObservationText(rec.source, secrets, 40) ?? 'unknown',
+                    conclusion: sanitizeObservationText(rec.conclusion, secrets, 40) ?? 'unknown',
+                    title: sanitizeObservationText(rec.title, secrets, 200),
+                    summary: sanitizeObservationText(rec.summary, secrets, 280),
+                    failed_steps: failedSteps,
+                  },
+                ]
+              })
+            : [],
+          error: sanitizeObservationText(checkGateRaw.error, secrets, 300),
+        }
+
+  const assuranceRaw = objectRecord(root.integration_assurance)
+  const integrationAssurance =
+    assuranceRaw === null
+      ? undefined
+      : {
+          mode: sanitizeObservationText(assuranceRaw.mode, secrets, 80),
+          atomic_base_binding: sanitizeOptionalBoolean(assuranceRaw.atomic_base_binding),
+          native_merge_queue_enabled: sanitizeOptionalBoolean(
+            assuranceRaw.native_merge_queue_enabled,
+          ),
+          strict_required_status_checks: sanitizeOptionalBoolean(
+            assuranceRaw.strict_required_status_checks,
+          ),
+          residual_risk: sanitizeObservationText(assuranceRaw.residual_risk, secrets, 120),
+          reason: sanitizeObservationText(assuranceRaw.reason, secrets, 300),
+        }
+
+  const mqRaw = objectRecord(root.merge_queue_observation)
+  const mergeQueueObservation =
+    mqRaw === null
+      ? undefined
+      : {
+          state: sanitizeObservationText(mqRaw.state, secrets, 60),
+          branch_capability: sanitizeObservationText(mqRaw.branch_capability, secrets, 60),
+          membership_state: sanitizeObservationText(mqRaw.membership_state, secrets, 60),
+          entry_state: sanitizeObservationText(mqRaw.entry_state, secrets, 60),
+          merge_group_state: sanitizeObservationText(mqRaw.merge_group_state, secrets, 60),
+          merge_group_head_oid: sanitizeObservationText(mqRaw.merge_group_head_oid, secrets, 64),
+          rollup_state: sanitizeObservationText(mqRaw.rollup_state, secrets, 60),
+          failed_or_pending_checks: Array.isArray(mqRaw.checks)
+            ? mqRaw.checks
+                .flatMap((entry) => {
+                  const rec = objectRecord(entry)
+                  if (rec === null) return []
+                  const kind = sanitizeObservationText(rec.kind, secrets, 40) ?? 'check_run'
+                  const name = sanitizeObservationText(rec.name, secrets, 160)
+                  if (name === null) return []
+                  const status = sanitizeObservationText(rec.status, secrets, 40) ?? 'UNKNOWN'
+                  const conclusion = sanitizeObservationText(rec.conclusion, secrets, 40)
+                  const passed =
+                    kind === 'status_context'
+                      ? status === 'SUCCESS'
+                      : status === 'COMPLETED' &&
+                        (conclusion === 'SUCCESS' ||
+                          conclusion === 'NEUTRAL' ||
+                          conclusion === 'SKIPPED')
+                  if (passed) return []
+                  return [{ kind, name, status, conclusion }]
+                })
+                .slice(0, 16)
+            : [],
+          retry_not_before: sanitizeObservationText(mqRaw.retry_not_before, secrets, 64),
+        }
+
+  if (
+    checkGate === undefined &&
+    integrationAssurance === undefined &&
+    mergeQueueObservation === undefined
+  ) {
+    return null
+  }
+  return {
+    ...(checkGate === undefined ? {} : { check_gate: checkGate }),
+    ...(integrationAssurance === undefined ? {} : { integration_assurance: integrationAssurance }),
+    ...(mergeQueueObservation === undefined
+      ? {}
+      : { merge_queue_observation: mergeQueueObservation }),
+  }
+}
+
+export async function readTaskGitHubObservationSummaryInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<TaskGitHubObservationSummary | null> {
+  const controlSecrets = Object.entries(process.env)
+    .filter(([k, v]) => typeof v === 'string' && v.trim() !== '' && isControlPlaneSecretKey(k))
+    .map(([, v]) => v as string)
+  const secrets = [...collectConfiguredGitHubSecrets(), ...controlSecrets]
+  // 同一事务连接顺序查询，避免触发 pg 对单连接并发 query 的弃用告警。
+  const taskRow = (
+    await c.query<{ handoff: unknown }>('SELECT handoff FROM managed_ticket_task WHERE id=$1', [
+      taskId,
+    ])
+  ).rows[0]
+  const outboxRow = (
+    await c.query<{
+      action: string
+      status: string
+      next_attempt_at: Date | string | null
+      last_error: string | null
+    }>(
+      `SELECT i.action, o.status, o.next_attempt_at, o.last_error
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id = o.action_intent_id
+       WHERE i.task_id=$1
+       ORDER BY o.updated_at DESC, o.created_at DESC
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  const targetRow = (
+    await c.query<{
+      pr_number: number
+      head_sha: string
+      base_branch: string
+      status: string
+      last_observed_at: Date | string | null
+      last_error: string | null
+    }>(
+      `SELECT pr_number, head_sha, base_branch, status, last_observed_at, last_error
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  const base = extractTaskGitHubObservationFromHandoff(taskRow?.handoff, secrets) ?? {}
+  const toIso = (v: Date | string | null | undefined): string | null =>
+    v instanceof Date ? v.toISOString() : sanitizeObservationText(v, secrets, 64)
+  const latestOutbox =
+    outboxRow === undefined
+      ? undefined
+      : {
+          action: outboxRow.action,
+          status: outboxRow.status,
+          next_attempt_at: toIso(outboxRow.next_attempt_at),
+          last_error: sanitizeObservationText(outboxRow.last_error, secrets, 300),
+        }
+  const latestTarget =
+    targetRow === undefined
+      ? undefined
+      : {
+          pr_number: Number(targetRow.pr_number),
+          head_sha: targetRow.head_sha,
+          base_branch: sanitizeObservationText(targetRow.base_branch, secrets, 200) ?? '',
+          status: targetRow.status,
+          last_observed_at: toIso(targetRow.last_observed_at),
+          last_error: sanitizeObservationText(targetRow.last_error, secrets, 300),
+        }
+  const merged: TaskGitHubObservationSummary = {
+    ...base,
+    ...(latestOutbox === undefined ? {} : { latest_outbox: latestOutbox }),
+    ...(latestTarget === undefined ? {} : { latest_check_target: latestTarget }),
+  }
+  return Object.keys(merged).length === 0 ? null : merged
 }
