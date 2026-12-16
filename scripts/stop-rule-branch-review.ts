@@ -87,6 +87,21 @@ export const STOP_REVIEW_SOURCE = {
       },
     },
   ],
+  root_defer_guard_replacements: {
+    before_commit: '0ce9dcb2516f53725a93d5e9445924c0aa0f9170',
+    reason:
+      '仅在锁定的根验证无进展事实下排除技术重验及无本人事项的重复 CI 误升级；其余人工状态路径仍无实际决策绑定。',
+    branches: [
+      {
+        old_branch_id: 'branch-v1:13c8ab15748def3ae1ec15371046cff51ed7b5a7d08f9684433bbacb30a88c65',
+        new_branch_id: 'branch-v1:0c8ec1e37e1b89da5f32b944a4fda21a7e32d090116134320d86798e47c4bcaa',
+      },
+      {
+        old_branch_id: 'branch-v1:03fb6f14f8c0e15170a9617d86db19b928e9de386d787e338b4651ebe0c9ee42',
+        new_branch_id: 'branch-v1:e6fe57bfac200b8e66179574546e84a08b89c6c6faa85dfc7c3c5868b8a4843d',
+      },
+    ],
+  },
   sql_split_replacements: [
     {
       old_branch_id: 'branch-v1:d67ca001ae052ea8c8385eb59f7d17d69ca4245fc206c4fdaec001aee803c481',
@@ -2069,7 +2084,7 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 593,
     rule_id: 'BASE-ROOT-ESCALATION',
     rationale:
-      '模型 defer/escalate 等写根 WAITING_HUMAN，但未创建 DecisionRequest；不能凭状态计 owner 卡。',
+      '技术重验暂缓及无本人事项的重复 CI 技术误升级走现行根重验；其他 defer/escalate 仍可写根 WAITING_HUMAN，未创建 DecisionRequest。',
     wake: {
       kind: 'linked',
       detail:
@@ -2077,16 +2092,16 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     },
     source_refs: [
       'src/control/managed/workflow-root-verification.ts:2995-3022',
-      'src/control/managed/workflow-root-verification.ts:3257-3289',
+      'src/control/managed/workflow-root-verification.ts:3288-3322',
       'src/control/managed/workflow-store.ts:395-407',
       'src/control/managed/workflow-runtime.ts:1532-1596',
-      'src/control/managed/workflow-root-verification.ts:3264',
-      'src/control/managed/workflow-root-verification.ts:3266',
+      'src/control/managed/workflow-root-verification.ts:3297',
+      'src/control/managed/workflow-root-verification.ts:3299',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:13c8ab15748def3ae1ec15371046cff51ed7b5a7d08f9684433bbacb30a88c65',
-      'branch-v1:03fb6f14f8c0e15170a9617d86db19b928e9de386d787e338b4651ebe0c9ee42',
+      'branch-v1:0c8ec1e37e1b89da5f32b944a4fda21a7e32d090116134320d86798e47c4bcaa',
+      'branch-v1:e6fe57bfac200b8e66179574546e84a08b89c6c6faa85dfc7c3c5868b8a4843d',
     ],
   },
   {
@@ -3345,12 +3360,12 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     owner_ticket: 593,
     rule_id: 'BASE-ROOT-ESCALATION',
     source_refs: [
-      'src/control/managed/workflow-root-verification.ts:3257-3289',
+      'src/control/managed/workflow-root-verification.ts:3288-3322',
       'src/control/managed/workflow-store.ts:395-407',
       'src/control/managed/workflow-runtime.ts:1532-1596',
     ],
     rationale:
-      '同一全归档根的技术 defer 与带明确 owner-only 选项均进 WAITING_HUMAN，无实际请求或通知；受控技术重观测走 READY。根仍可无答重新认领。',
+      '同一全归档根的技术重验与无本人事项的重复 CI 技术误升级应走 READY；带 owner-only 的提案等其余升级仍无实际根请求或通知，且可无答重新认领。',
     fixture: rootStopEvidenceFixture,
     next_fixture:
       '同一真实归档图仍缺正向根级待答：须绑定真实请求和当前修订、仅触达一次、无答不得绕开、答后重新验证；不能用子阶段待答充当根证据。',

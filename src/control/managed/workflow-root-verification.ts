@@ -29,7 +29,11 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
-import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
+import type {
+  JstackRoutePackage,
+  JstackRoutePlan,
+  TianwenDecision,
+} from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   applicableProjectChecks,
@@ -2960,6 +2964,33 @@ async function lockStalledRootForDiagnosis(c: PoolClient, workflowId: string) {
   return row.rows[0]
 }
 
+/** 只有不要求等待的明确技术重验能读现行根门；模型的措辞不是授权，也不是根审批。 */
+export function canReobserveDeferredRootWithoutNewAuthority(
+  decision: TianwenDecision,
+  lockedPauseReason: string | null,
+): boolean {
+  const plan = decision.supervision_plan
+  return (
+    lockedPauseReason?.startsWith(ROOT_VERIFY_NO_PROGRESS_PREFIX) === true &&
+    decision.recommendation === 'defer' &&
+    decision.answer_option_id === undefined &&
+    decision.missing_authority.length === 0 &&
+    decision.unresolved_conflicts.length === 0 &&
+    plan !== undefined &&
+    plan.owner_escalation === undefined &&
+    plan.expand_scope_paths === undefined &&
+    plan.replan_spec === undefined &&
+    plan.dependency_wait === undefined &&
+    plan.diagnostic_profile === undefined &&
+    plan.systemic !== true &&
+    (plan.cooldown_ms ?? 0) === 0 &&
+    (plan.fault_class === 'repeated_ci_failure' || plan.fault_class === 'model_or_harness_fault') &&
+    (plan.recommended_action === 'reobserve_checks' ||
+      plan.recommended_action === 'reverify' ||
+      (plan.fault_class === 'repeated_ci_failure' && plan.recommended_action === 'escalate_human'))
+  )
+}
+
 export interface StalledRootSupervisorResult {
   readonly kind: 'rescued' | 'escalated' | 'cooldown'
   readonly workflowId: string
@@ -3254,9 +3285,12 @@ export async function reconcileStalledRootVerificationWithTianwen(
       return null
     }
 
+    // 无本人事项的重复 CI 故障即使误标升人工，也只能走已存在的重验，不能解除冷却。
+    const mechanicalDefer = canReobserveDeferredRootWithoutNewAuthority(decision, locked.last_error)
+    if (mechanicalDefer && pause?.cooling === true) return null
     if (
-      recAction === 'escalate_human' ||
-      decision.recommendation === 'defer' ||
+      ((recAction === 'escalate_human' || decision.recommendation === 'defer') &&
+        !mechanicalDefer) ||
       plan?.fault_class === 'business_or_redline_stop'
     ) {
       const reason = `ROOT_VERIFY_ESCALATED: ${guidance}`
@@ -3330,6 +3364,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
     }
 
     const isReobserve =
+      mechanicalDefer ||
       recAction === 'reobserve_checks' ||
       recAction === 'reverify' ||
       (recAction === undefined && decision.recommendation === 'approve')
