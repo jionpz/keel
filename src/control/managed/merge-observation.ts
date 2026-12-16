@@ -1,3 +1,4 @@
+import { type KeelError, makeError } from '../../contracts/errors.js'
 import type { PullRequestState } from '../../contracts/pull-request-state.js'
 
 const COMMIT_SHA = /^[a-f0-9]{40}$/
@@ -6,6 +7,21 @@ type MergedObservation =
   | { readonly kind: 'exact'; readonly url: string; readonly mergeSha: string }
   | { readonly kind: 'contradictory_head'; readonly detail: string }
   | { readonly kind: 'unknown'; readonly detail: string }
+
+/** 只校验观察到的目标；远端合并接口没有固定 base 的原子前置条件。 */
+export function openMergeTargetError(
+  observedBase: string | undefined,
+  authorizedBase: string,
+): KeelError | null {
+  if (
+    !observedBase ||
+    [...observedBase].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
+  )
+    return makeError('PROTOCOL_ERROR', '当前 PR 缺少可核验的目标分支')
+  if (observedBase !== authorizedBase)
+    return makeError('STALE_EVIDENCE', '当前 PR 目标分支与 merge_pr 意图不一致')
+  return null
+}
 
 /** 区分精确证据、同一 PR 上的明确反证，以及不足以结算的回执。 */
 export function classifyMergedObservation(

@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../../contracts/issue-gateway.js'
+import type { PullRequestState, PullRequestStateInput } from '../../contracts/pull-request-state.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { createStopToken } from '../../ingress/poller.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
@@ -1153,6 +1154,31 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
       maxRounds: 2,
     }
     const mergeCalls: number[] = []
+    const observeFixturePr = vi.fn(
+      async (input: PullRequestStateInput): Promise<Result<PullRequestState>> => {
+        const repo = [repoA, repoB].find(
+          (candidate) =>
+            candidate.repoId === input.repoId &&
+            candidate.remoteUrl === input.remoteUrl &&
+            candidate.prNumber === input.number,
+        )
+        if (repo === undefined) return err(makeError('NOT_FOUND', '缺少对应仓库与 PR 的夹具'))
+        const merged = mergeCalls.includes(repo.prNumber)
+        return ok({
+          number: repo.prNumber,
+          url: `${repo.remoteUrl.replace(/\.git$/, '')}/pull/${repo.prNumber}`,
+          state: merged ? 'closed' : 'open',
+          merged,
+          mergedAt: null,
+          mergeSha: merged ? '9'.repeat(40) : null,
+          closedAt: null,
+          headBranch: 'ai/t1',
+          headSha: repo.headSha,
+          baseBranch: 'main',
+          baseSha: repo.baseSha,
+        })
+      },
+    )
     const outbox = createOutboxComponent({
       deps: {
         push: {
@@ -1161,6 +1187,7 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
         } as never,
         pullRequests: {
           createPullRequest: vi.fn(),
+          getPullRequest: observeFixturePr,
           mergePullRequest: vi.fn(async (input: { readonly prNumber: number }) => {
             mergeCalls.push(input.prNumber)
             return ok({ merged: true, sha: '9'.repeat(40), message: 'Pull Request merged' })
@@ -1218,6 +1245,11 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
     expect(stateAfterTick1.intentACount).toBe(0)
     expect(stateAfterTick1.taskB).toEqual({ status: 'MERGED', last_error: null })
     expect(mergeCalls).toEqual([22])
+    expect(observeFixturePr).toHaveBeenCalledWith({
+      repoId: repoB.repoId,
+      remoteUrl: repoB.remoteUrl,
+      number: repoB.prNumber,
+    })
     expect(createdComments.length).toBeGreaterThanOrEqual(1)
 
     // check_gateway 在截断/未观测状态下同样禁止释放 merge_pr

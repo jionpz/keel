@@ -70,7 +70,7 @@ import {
   type QualifyingReviewGate,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
-import { classifyMergedObservation } from './merge-observation.js'
+import { classifyMergedObservation, openMergeTargetError } from './merge-observation.js'
 import {
   classifyMergeConflict,
   verifyOrRenewMergeSlotForExecutionInTx,
@@ -970,6 +970,13 @@ async function executeMergeClaim(
       if (!settled.ok) return settled
       return ok(result(claim, settled.value.status, { error: detail }))
     }
+    const targetError = openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch)
+    if (targetError !== null) {
+      const status = targetError.kind === 'STALE_EVIDENCE' ? 'FAILED' : 'UNCERTAIN'
+      const settled = await settleActionFailure(claim, permit, status, targetError.detail, now)
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { error: targetError.detail }))
+    }
     if (pr.value.headSha !== claim.intent.head_sha) {
       const detail = `PR #${prNumber} head SHA ${pr.value.headSha ?? '未知'} 与 intent ${claim.intent.head_sha} 不一致`
       const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now, {
@@ -1015,6 +1022,11 @@ async function executeMergeClaim(
             : `PR #${prNumber} mergeableState=behind`,
       )
     }
+  } else {
+    const reason = 'ActionGateway 未配置 PullRequestStateGateway，无法核验当前 PR 目标分支'
+    const settled = await settleActionFailure(claim, permit, 'UNCERTAIN', reason, now)
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: reason }))
   }
 
   const taskForMerge = await getManagedActionTask(claim.intent.task_id)
@@ -1378,6 +1390,17 @@ async function reconcileMergeClaim(
       makeError('PROTOCOL_ERROR', '无法证明原合并尝试是同步直合；保留只读回查'),
       recordHint,
     )
+  }
+  const targetError =
+    pr.value.state === 'open'
+      ? openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch)
+      : null
+  if (targetError !== null) {
+    if (targetError.kind !== 'STALE_EVIDENCE')
+      return unknownObservation(claim, targetError, recordHint)
+    const failed = await markReconciledFailure(claim, targetError.detail, now)
+    if (!failed.ok) return failed
+    return ok(result(claim, failed.value.status, { error: targetError.detail }))
   }
   if (pr.value.state === 'open' && pr.value.headSha === claim.intent.head_sha) {
     const retried = await markReconciledRetry(
