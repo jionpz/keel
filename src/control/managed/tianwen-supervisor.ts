@@ -265,6 +265,8 @@ export async function tickTianwenSupervisor(
     }
     // 由 action gateway 继续有界回查。未消费选中回执时，不把其他动作或等待送入诊断。
     if (candidate.anomaly === 'uncertain_action' && deps.actionDeps !== undefined) continue
+    // 锁内不能证实旧心跳候选仍异常时，留给下次扫描，不据旧标签诊断。
+    if (candidate.anomaly === 'heartbeat_only_stall') continue
 
     // Step C2: 对存量 WAITING_HUMAN 进行策略/事实变更或定期重检查
     if (candidate.anomaly === 'recheck_waiting_human') {
