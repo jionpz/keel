@@ -257,15 +257,25 @@ async function readWaitingHumanNoticeState(
                 WHERE res.request_id=r.id AND res.request_revision=r.revision
                   AND res.disposition IN ('human_confirmed','delegated')
               ) AS has_solved,
-              EXISTS (
-                SELECT 1 FROM managed_ticket_task t
-                JOIN managed_workflow_node n ON n.ticket_task_id=t.id
-                JOIN managed_workflow w ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
-                WHERE t.id=r.managed_ticket_task_id AND t.repo_id=r.repo_id
-                  AND t.status='WAITING_HUMAN'
-                  AND t.pending_decision_id=r.id AND t.pending_decision_revision=r.revision
-                  AND w.id=$2 AND w.repo_id=$4
-                  AND w.status NOT IN ('DONE','CANCELLED','FAILED')
+              (
+                (r.managed_ticket_task_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM managed_ticket_task t
+                  JOIN managed_workflow_node n ON n.ticket_task_id=t.id
+                  JOIN managed_workflow w ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
+                  WHERE t.id=r.managed_ticket_task_id AND t.repo_id=r.repo_id
+                    AND t.status='WAITING_HUMAN'
+                    AND t.pending_decision_id=r.id AND t.pending_decision_revision=r.revision
+                    AND w.id=$2 AND w.repo_id=$4
+                    AND w.status NOT IN ('DONE','CANCELLED','FAILED')
+                ))
+                OR (r.managed_ticket_task_id IS NULL AND r.node_id = ('root:' || $2::text) AND EXISTS (
+                  SELECT 1 FROM managed_workflow w
+                  WHERE w.id=$2 AND w.repo_id=$4 AND w.status='WAITING_HUMAN'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM managed_decision_request r2
+                      WHERE r2.id=r.id AND r2.revision > r.revision
+                    )
+                ))
               ) AS is_current
        FROM managed_decision_request r
        WHERE r.id=$1 AND r.revision=$3`,

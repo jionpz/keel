@@ -375,7 +375,7 @@ export async function recoverFailedPrChecks(
       if (
         isBehindPr &&
         candidate.task.status === 'PR_CHECKS_FAILED' &&
-        candidate.task.attempts < candidate.task.max_attempts
+        (preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts)
       ) {
         if (previewTarget.reobserve_deadline_at !== null) {
           const worktree = await validateCheckWorktree(candidate.task, previewTarget)
@@ -881,14 +881,18 @@ export async function recoverFailedPrChecks(
     const willRework =
       behindSyncedOutcome === null &&
       (preflightHighAutonomy || candidate.ciReworkCount < limit) &&
-      candidate.task.attempts < candidate.task.max_attempts
-    if (willRework) {
+      (preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts)
+    const canProbePureConflictSync =
+      behindSyncedOutcome === null &&
+      previewTarget.failure_kind === 'PR_CONFLICT' &&
+      (preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts)
+    if (willRework || canProbePureConflictSync) {
       const worktree = await validateCheckWorktree(candidate.task, previewTarget)
       if (!worktree.ok) return worktree
     }
 
     let syncedOutcome: MergeBranchSyncResult | null = behindSyncedOutcome
-    if (willRework && previewTarget.failure_kind === 'PR_CONFLICT') {
+    if ((willRework || canProbePureConflictSync) && previewTarget.failure_kind === 'PR_CONFLICT') {
       const authorized = await asRole('keel_control', (c) =>
         checkAuthorizationAvailable(c, previewTarget, candidate.task.control_generation, nowFn()),
       )
@@ -902,7 +906,9 @@ export async function recoverFailedPrChecks(
         headBranch: previewTarget.head_branch,
       })
       if (!synced.ok) return synced
-      syncedOutcome = synced.value
+      if (synced.value.status === 'synced' || willRework) {
+        syncedOutcome = synced.value
+      }
     }
 
     return await asRole('keel_control', async (c) => {
@@ -1040,9 +1046,7 @@ export async function recoverFailedPrChecks(
       }
 
       const canContinueCiRework = highAutonomy
-        ? budgetVerdict.allowed &&
-          (pureMechanicalSync || (ciProgress?.progressed ?? false)) &&
-          task.attempts < task.max_attempts
+        ? budgetVerdict.allowed && (pureMechanicalSync || (ciProgress?.progressed ?? false))
         : (ciReworkCount < limit || pureMechanicalSync) && task.attempts < task.max_attempts
       const effectiveLimit = highAutonomy ? Math.max(limit, ciReworkCount + 1) : limit
 

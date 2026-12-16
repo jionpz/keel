@@ -297,7 +297,7 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
       rounds: 2,
       attempts: 5,
       high: true,
-      reason: 'PR_REWORK_LIMIT',
+      reason: null,
     },
     { label: 'owner budget', rounds: 1, attempts: 2, high: true, reason: 'OWNER_BUDGET_EXHAUSTED' },
     {
@@ -310,10 +310,13 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
   ])('#589 达到 maxRounds 上限与其他外部 review 原因各自归档（$label）', async (scenario) => {
     const ctx = await seedManagedPrTask({ status: 'PR_READY', prReworkCount: scenario.rounds })
     await asOwner(async (c) => {
-      await c.query('UPDATE managed_ticket_task SET attempts=$2 WHERE id=$1', [
-        ctx.taskId,
-        scenario.attempts,
-      ])
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET attempts=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) || '{"pr_decision_approval":{"request_id":"req-old","head_sha":"old"}}'::jsonb
+         WHERE id=$1`,
+        [ctx.taskId, scenario.attempts],
+      )
       if (scenario.high)
         await c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [ctx.repoId])
     })
@@ -363,8 +366,10 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
           pending_decision_id: string | null
           last_error: string | null
           pr_rework_count: number
+          max_attempts: number
+          handoff: { pr_decision_approval?: unknown }
         }>(
-          'SELECT status, pending_decision_id, last_error, pr_rework_count FROM managed_ticket_task WHERE id=$1',
+          'SELECT status, pending_decision_id, last_error, pr_rework_count, max_attempts, handoff FROM managed_ticket_task WHERE id=$1',
           [ctx.taskId],
         )
       ).rows[0],
@@ -394,6 +399,10 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
         pending_decision_id: null,
         pr_rework_count: scenario.rounds + 1,
       })
+      if (scenario.high) {
+        expect(state.task?.max_attempts).toBeGreaterThan(scenario.attempts)
+      }
+      expect(state.task?.handoff.pr_decision_approval).toBeUndefined()
       expect(state.decisions).toEqual([])
       expect(state.writebacks).toEqual([])
     } else {

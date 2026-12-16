@@ -7582,11 +7582,19 @@ describe('managed ingress remote mirror baseline', () => {
                WHERE workflow_id=$2 AND status<>'ARCHIVED') AS active_nodes`,
               [older.repoId, older.workflowId],
             )
-            expect(facts.rows).toEqual([{ requests: 0, notices: 0, active_nodes: 0 }])
-            expect(drained).toBe(0)
-            expect(create).not.toHaveBeenCalled()
+            expect(facts.rows).toEqual([
+              reobserve
+                ? { requests: 0, notices: 0, active_nodes: 0 }
+                : { requests: 1, notices: 1, active_nodes: 0 },
+            ])
+            expect(drained).toBe(reobserve ? 0 : 1)
+            expect(create).toHaveBeenCalledTimes(reobserve ? 0 : 1)
             const claimed = await claimManagedWorkflow(due, older.workflowId)
-            expect(claimed?.workflow).toMatchObject({ id: older.workflowId, status: 'RUNNING' })
+            if (reobserve) {
+              expect(claimed?.workflow).toMatchObject({ id: older.workflowId, status: 'RUNNING' })
+            } else {
+              expect(claimed).toBeNull()
+            }
             expect(frozenContext).toBeDefined()
             console.info(
               JSON.stringify({
@@ -7688,9 +7696,14 @@ describe('managed ingress remote mirror baseline', () => {
     )
   }, 50_000)
 
-  async function seedStalledRootForDiagnosis(now: string, ownerDeadline?: string) {
+  async function seedStalledRootForDiagnosis(
+    now: string,
+    ownerDeadline?: string,
+    externalIssue?: string,
+  ) {
     const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
       completionTarget: 'branch_ready',
+      ...(externalIssue === undefined ? {} : { externalIssue }),
     })
     await asOwner((c) =>
       c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [seeded.repoId]),
@@ -8199,5 +8212,223 @@ describe('managed ingress remote mirror baseline', () => {
       ok: true,
       value: { workflowId: seededLegacy.workflowId, status: 'DONE' },
     })
+  }, 60_000)
+
+  it('#593 全归档根级真实业务升级绑定根 DecisionRequest、单次触达、无答禁绕开且答后重验或取消', async () => {
+    const now = '2026-12-11T10:00:00.000Z'
+    const root1 = await seedStalledRootForDiagnosis(now, undefined, 'acme/root-esc#5931')
+    await asOwner((c) =>
+      c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [root1.repoId]),
+    )
+
+    const ownerEscalationDecision: TianwenDecision = {
+      ...root1.decision,
+      recommendation: 'defer',
+      operator_summary: '根交付前需由所有者确认报表兼容格式',
+      rationale: '当前没有项目授权默认值，必须由所有者二选一',
+      alternatives: ['保留 CSV 兼容层', '全量切换 JSON 输出'],
+      missing_authority: ['未授权变更既有报表消费契约'],
+      supervision_plan: {
+        fault_class: 'business_or_redline_stop',
+        root_cause_code: 'root.verify.owner_contract_choice',
+        diagnosis: '全归档根验证命中真实外部契约选择',
+        recommended_action: 'escalate_human',
+        expected_effect: '绑定根 DecisionRequest 并等待所有者明确选择',
+        rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+        rollback_method: '保留当前归档提交',
+        owner_escalation: {
+          kind: 'business_tradeoff',
+          question: '全归档根交付保留 CSV 兼容还是切换 JSON？',
+          options: ['保留 CSV 兼容', '全量切换 JSON'],
+          why_owner_needed: '跨下游契约破坏需所有者确认',
+        },
+      },
+    }
+
+    const escalated = await tickTianwenSupervisor(
+      {
+        now: () => now,
+        decide: async () => ({
+          ok: true,
+          value: { output: ownerEscalationDecision, usage: ZERO_USAGE },
+        }),
+      },
+      { repoId: root1.repoId },
+    )
+    expect(escalated).toMatchObject({
+      ok: true,
+      value: { workflowId: root1.workflowId, action: 'root_strategy_escalate_human' },
+    })
+
+    const afterEscalation = await asOwner(async (c) => ({
+      wf: (
+        await c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+          root1.workflowId,
+        ])
+      ).rows[0],
+      reqs: (
+        await c.query<{
+          id: string
+          revision: number
+          status: string
+          managed_ticket_task_id: string | null
+          node_id: string | null
+          question: string
+        }>(
+          'SELECT id, revision, status, managed_ticket_task_id, node_id, question FROM managed_decision_request WHERE project_id=$1 ORDER BY created_at',
+          [root1.repoId],
+        )
+      ).rows,
+    }))
+    expect(afterEscalation.wf?.status).toBe('WAITING_HUMAN')
+    expect(afterEscalation.reqs).toEqual([
+      expect.objectContaining({
+        revision: 1,
+        status: 'WAITING_HUMAN',
+        managed_ticket_task_id: null,
+        node_id: `root:${root1.workflowId}`,
+        question: '全归档根交付保留 CSV 兼容还是切换 JSON？',
+      }),
+    ])
+    const firstRootReq = afterEscalation.reqs[0]
+    if (firstRootReq === undefined) throw new Error('missing root decision request')
+    const req1Id = firstRootReq.id
+
+    const ownerComments: string[] = []
+    const issueGw = {
+      createIssueComment: async (_remote: string, _num: number, body: string) => {
+        ownerComments.push(body)
+        return ok({ id: ownerComments.length + 100, body, author: 'keel-bot', createdAt: now })
+      },
+      closeIssue: async () => ok(undefined),
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      issueActor: async () => ok('keel-bot'),
+    }
+    expect(
+      await drainIssueWriteback(issueGw, now, { workflowId: root1.workflowId }),
+    ).toBeGreaterThanOrEqual(1)
+    expect(await drainIssueWriteback(issueGw, now, { workflowId: root1.workflowId })).toBe(0)
+    const rootWaitingComments = ownerComments.filter((body) => body.includes(req1Id))
+    expect(rootWaitingComments).toHaveLength(1)
+    expect(rootWaitingComments[0]).toContain('全归档根交付保留 CSV 兼容还是切换 JSON？')
+
+    // 未答复前，worklfow 调度的 tick 严禁重新认领或绕开 root_verify
+    let blockedVerifyCalls = 0
+    const verifyRootHook = async () => {
+      blockedVerifyCalls += 1
+      return ok(undefined)
+    }
+    const blockedPassWorker: ManagedWorkflowWorker = {
+      ...root1.worker,
+      verifyRootIntegration: verifyRootHook,
+    }
+    const blockedTick = await tickManagedWorkflow(blockedPassWorker, root1.workflowId, {
+      inlineTicket: false,
+      now,
+    })
+    expect(blockedTick).toEqual(ok(null))
+    expect(blockedVerifyCalls).toBe(0)
+
+    // 直接调用 reconcileWorkflowRootDelivery (含 deferPassedSettlement: true) 也不得绕过未决根决策
+    const syntheticClaimWf = (
+      await asOwner((c) =>
+        c.query('SELECT * FROM managed_workflow WHERE id=$1', [root1.workflowId]),
+      )
+    ).rows[0]
+    if (syntheticClaimWf === undefined) throw new Error('missing workflow row for direct claim')
+    const directReconcile = await reconcileWorkflowRootDelivery(
+      { workflow: syntheticClaimWf as never, token: randomUUID(), attempt: 1 },
+      fixtureRoutePackage({ completionTarget: 'branch_ready' }),
+      {
+        deferPassedSettlement: true,
+        verifyRootIntegration: verifyRootHook,
+        now,
+      },
+    )
+    expect(directReconcile).toEqual(
+      ok({
+        kind: 'blocked',
+        code: 'ROOT_DECISION_PENDING',
+        detail: expect.stringContaining('根级人工决策尚未答复'),
+      }),
+    )
+    expect(blockedVerifyCalls).toBe(0)
+
+    // 错误 revision 必败 NOT_FOUND
+    const wrongRev = await answerManagedTicketDecision(req1Id, 99, 'option-1', now)
+    expect(wrongRev).toMatchObject({ ok: false, error: { kind: 'NOT_FOUND' } })
+
+    // 正确 revision 答复 option-1 恢复 READY，随后重新执行 verifyRootIntegration 并归档 DONE
+    const answered = await answerManagedTicketDecision(req1Id, 1, 'option-1', now)
+    expect(answered.ok).toBe(true)
+    const resumedWf = await asOwner((c) =>
+      c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+        root1.workflowId,
+      ]),
+    )
+    expect(resumedWf.rows[0]?.status).toBe('READY')
+
+    const doneSeq = await tickUntil(
+      root1.workflowId,
+      blockedPassWorker,
+      (r) => r.status === 'DONE',
+      10,
+      { now },
+    )
+    expect(doneSeq.at(-1)?.status).toBe('DONE')
+    expect(blockedVerifyCalls).toBe(1)
+
+    // 负向对照：第二个全归档根的 owner_escalation.options 自带「停止/取消」选项 -> 自动归类 stop_and_wait，答复 option-2 直接 CANCELLED
+    const root2 = await seedStalledRootForDiagnosis(now)
+    const root2Decision: TianwenDecision = {
+      ...ownerEscalationDecision,
+      basis_refs: root2.decision.basis_refs,
+      supervision_plan: {
+        fault_class: 'business_or_redline_stop',
+        root_cause_code: 'root.verify.owner_contract_choice',
+        diagnosis: '全归档根验证命中真实外部契约选择',
+        recommended_action: 'escalate_human',
+        expected_effect: '绑定根 DecisionRequest 并等待所有者明确选择',
+        rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+        rollback_method: '保留当前归档提交',
+        owner_escalation: {
+          kind: 'business_tradeoff',
+          question: '全归档根交付保留 CSV 兼容还是取消本次交付？',
+          options: ['继续验证根交付', '停止并取消本次交付'],
+          why_owner_needed: '跨下游契约破坏需所有者确认',
+        },
+      },
+    }
+    const esc2 = await tickTianwenSupervisor(
+      {
+        now: () => now,
+        decide: async () => ({
+          ok: true,
+          value: {
+            output: root2Decision,
+            usage: ZERO_USAGE,
+          },
+        }),
+      },
+      { repoId: root2.repoId },
+    )
+    expect(esc2.ok).toBe(true)
+    const req2 = await asOwner((c) =>
+      c.query<{ id: string }>(
+        "SELECT id FROM managed_decision_request WHERE project_id=$1 AND managed_ticket_task_id IS NULL AND status='WAITING_HUMAN'",
+        [root2.repoId],
+      ),
+    )
+    expect(req2.rows).toHaveLength(1)
+    const secondRootReq = req2.rows[0]
+    if (secondRootReq === undefined) throw new Error('missing second root decision request')
+    const stopped = await answerManagedTicketDecision(secondRootReq.id, 1, 'option-2', now)
+    expect(stopped.ok).toBe(true)
+    const cancelledWf = await asOwner((c) =>
+      c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+        root2.workflowId,
+      ]),
+    )
+    expect(cancelledWf.rows[0]?.status).toBe('CANCELLED')
   }, 60_000)
 })

@@ -404,6 +404,13 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
             WHERE n.workflow_id=${alias}.id
               AND n.graph_version=${alias}.current_graph_version
               AND n.status='WAITING_HUMAN'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_decision_request dr
+            WHERE dr.project_id=${alias}.repo_id
+              AND dr.managed_ticket_task_id IS NULL
+              AND dr.node_id = 'root:' || ${alias}.id::text
+              AND dr.status IN ('OPEN','PROCESSING','WAITING_HUMAN')
           ))
       OR (${alias}.status = 'WAITING_GATEWAY'
           AND ${alias}.current_graph_version > 0

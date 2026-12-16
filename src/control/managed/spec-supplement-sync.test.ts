@@ -20,6 +20,7 @@ import { drainIssueWriteback } from '../issue-writeback.js'
 import { parseTrustedSpecAuthorsFlag, sanitizeIssueBodyForSpec } from '../trusted-comments.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { revokeDelegationPolicy } from './decision-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { queryWorkflowObligationLedger } from './requirement-obligations.js'
 import {
   selectActiveSpecSupplementsForContext,
@@ -105,14 +106,30 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
   })
 
   it.each([
-    { label: 'configured rounds', limit: 1, attempts: 2, reason: 'PR_REWORK_LIMIT' },
-    { label: 'local attempts', limit: 5, attempts: 5, reason: 'ATTEMPT_LIMIT' },
-    { label: 'owner budget', limit: undefined, attempts: 2, reason: 'OWNER_BUDGET_EXHAUSTED' },
+    {
+      label: 'configured rounds',
+      limit: 1,
+      attempts: 2,
+      reason: 'PR_REWORK_LIMIT' as string | null,
+    },
+    { label: 'local attempts', limit: 5, attempts: 5, reason: 'ATTEMPT_LIMIT' as string | null },
+    {
+      label: 'high-autonomy local attempts',
+      limit: undefined,
+      attempts: 5,
+      reason: null as string | null,
+    },
+    {
+      label: 'owner budget',
+      limit: undefined,
+      attempts: 2,
+      reason: 'OWNER_BUDGET_EXHAUSTED' as string | null,
+    },
     {
       label: 'withdrawn authority',
       limit: undefined,
       attempts: 2,
-      reason: '委托策略已被所有者撤销',
+      reason: '委托策略已被所有者撤销' as string | null,
     },
   ])(
     '覆盖建单 intake、PR 前增量注入 + 回拨 execute、PR 后触发返工及只增不改与权限边界；#589 已有规范限制请求只追加有效提醒（$label）',
@@ -140,7 +157,8 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         await git(localRepo, 'push', '-u', 'origin', 'main')
 
         // 为 remote_mirror 建一个与真实 bare mirror 一致的镜像目录（或走现有 ticket context 测试）
-        const routePkg = fixtureRoutePackage({ completionTarget: 'pr_ready' })
+        const targetMode = scenario.reason === null ? 'merged' : 'pr_ready'
+        const routePkg = fixtureRoutePackage({ completionTarget: targetMode })
         await writeFile(routePkgPath, JSON.stringify(routePkg))
 
         await asOwner((c) =>
@@ -243,7 +261,7 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         const ticketPkgPath = join(base, 'ticket-package.json')
         await writeFile(
           ticketPkgPath,
-          JSON.stringify(fixtureTicketPackage({ completionTarget: 'pr_ready' })),
+          JSON.stringify(fixtureTicketPackage({ completionTarget: targetMode })),
         )
         const createdTicket = await createManagedTicketTask(repoId, ticketPkgPath, wtPath)
         if (!createdTicket.ok) {
@@ -510,6 +528,88 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
             `UPDATE managed_ticket_task SET status='PR_READY', current_stage='land', attempts=$2, max_attempts=5 WHERE id=$1`,
             [ticketTaskId, scenario.attempts],
           )
+          if (scenario.reason === null) {
+            const intentId2 = randomUUID()
+            const permitId2 = randomUUID()
+            const prHeadSha2 = 'b'.repeat(40)
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object(
+                 'pull_request',
+                 jsonb_build_object('number', 15, 'url', $2::text, 'head_sha', $3::text),
+                 'pr_decision_approval',
+                 jsonb_build_object('request_id', $4::text, 'request_revision', 1, 'resolution_id', $5::text, 'digest', $6::text, 'pr_number', 15, 'head_sha', $3::text),
+                 'external_pr_review',
+                 jsonb_build_object('pr_number', 15, 'head_sha', $3::text, 'status', 'clean', 'verdict', 'clean')
+               )
+               WHERE id=$1`,
+              [
+                ticketTaskId,
+                `${remoteUrl}/pull/15`,
+                prHeadSha2,
+                randomUUID(),
+                randomUUID(),
+                '4'.repeat(64),
+              ],
+            )
+            await c.query(
+              `INSERT INTO managed_action_intent(
+               id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+               head_sha, diff_digest, environment, reversibility, affected_resources, pr_title, pr_body, idempotency_key
+             ) VALUES ($1, $2, $3, $3, 'push_and_pr', $4, 'main', 'ai/t6-ticket', $5, $6, 'production', 'reversible', '["repo"]'::jsonb, 'title', 'body', $7)`,
+              [
+                intentId2,
+                ticketTaskId,
+                repoId,
+                remoteUrl,
+                prHeadSha2,
+                diffHex,
+                `intent:${intentId2}`,
+              ],
+            )
+            await c.query(
+              `INSERT INTO managed_execution_permit(
+               id, action_intent_id, project_id, repo_id, action, authorization_kind,
+               authorization_id, authorization_version, authorization_rule_id, authorization_digest,
+               authorization_epoch, task_control_generation, budget, expected_sha, diff_digest, target_digest,
+               required_checks, environment, idempotency_key, issued_at, expires_at
+             ) VALUES ($1, $2, $3, $3, 'push_and_pr', 'delegation_policy', $4, 1, 'r1', $5, 0, 1, '{}'::jsonb, $6, $7, $8, '["CI"]'::jsonb, 'production', $9, $10, '2026-12-05T00:00:00.000Z')`,
+              [
+                permitId2,
+                intentId2,
+                repoId,
+                policyId,
+                '1'.repeat(64),
+                prHeadSha2,
+                diffHex,
+                '2'.repeat(64),
+                `permit:${permitId2}`,
+                '2026-12-03T12:12:20.000Z',
+              ],
+            )
+            await c.query(
+              `INSERT INTO managed_check_target(
+               id, action_intent_id, permit_id, task_id, project_id, repo_id, remote_url,
+               base_branch, head_branch, head_sha, diff_digest, authorization_id, authorization_version,
+               pr_number, pr_url, required_checks, status, evidence_digest, deadline_at, created_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $5, $6, 'main', 'ai/t6-ticket', $7, $8, $9, 1, 15, $10, '["CI"]'::jsonb, 'READY', $11, '2026-12-05T00:00:00.000Z', $12)`,
+              [
+                randomUUID(),
+                intentId2,
+                permitId2,
+                ticketTaskId,
+                repoId,
+                remoteUrl,
+                prHeadSha2,
+                diffHex,
+                policyId,
+                `${remoteUrl}/pull/15`,
+                '3'.repeat(64),
+                '2026-12-03T12:12:20.000Z',
+              ],
+            )
+          }
         })
         const limits = scenario.limit === undefined ? {} : { maxPrReworkRounds: scenario.limit }
         if (scenario.limit === undefined) {
@@ -544,6 +644,84 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
           '2026-12-03T12:14:00.000Z',
           limits,
         )
+        if (scenario.reason === null) {
+          expect(limitSync.applied).toEqual([
+            {
+              workflowId: wfRow?.id,
+              issueNumber: 88,
+              sourceKind: 'comment',
+              commentId: 207,
+              author: 'maintainer1',
+              phase: 'post_pr_rework',
+              outcome: 'applied',
+            },
+          ])
+          if (wfRow === undefined) throw new Error('缺少回写 workflow')
+          const continued = await asOwner(async (c) => ({
+            task: (
+              await c.query<{
+                status: string
+                current_stage: string
+                pending_decision_id: string | null
+                pr_rework_count: number
+                max_attempts: number
+                handoff: {
+                  pr_decision_approval?: unknown
+                  external_pr_review?: unknown
+                  pr_rework?: { head_sha?: string }
+                }
+              }>(
+                'SELECT status, current_stage, pending_decision_id, pr_rework_count, max_attempts, handoff FROM managed_ticket_task WHERE id = $1',
+                [ticketTaskId],
+              )
+            ).rows[0],
+            decisions: (
+              await c.query<{ id: string }>(
+                "SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'",
+                [ticketTaskId],
+              )
+            ).rows,
+            notices: (
+              await c.query<{ id: string }>(
+                "SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+                [wfRow.id],
+              )
+            ).rows,
+          }))
+          expect(continued.task).toMatchObject({
+            status: 'READY',
+            current_stage: 'execute',
+            pending_decision_id: null,
+            pr_rework_count: 2,
+          })
+          expect(continued.task?.max_attempts).toBeGreaterThanOrEqual(9)
+          expect(continued.task?.handoff.pr_decision_approval).toBeUndefined()
+          expect(continued.task?.handoff.external_pr_review).toBeUndefined()
+          expect(continued.task?.handoff.pr_rework?.head_sha).toBe('b'.repeat(40))
+          expect(continued.decisions).toEqual([])
+          expect(continued.notices).toEqual([])
+          // 即使被错误置回 PR_READY/merged，旧 READY check target 与已失效批准也严禁进入 merge_pr
+          await asOwner((c) =>
+            c.query(
+              `UPDATE managed_ticket_task
+               SET status='PR_READY'
+               WHERE id=$1`,
+              [ticketTaskId],
+            ),
+          )
+          const mergeEval = await evaluateAndQueueMergeForReadyTicket({ taskId: ticketTaskId })
+          expect(mergeEval).toMatchObject({
+            ok: true,
+            value: [{ taskId: ticketTaskId, outcome: 'SKIPPED', reasons: ['STALE_CHECK_TARGET'] }],
+          })
+          const mergeIntents = await asOwner((c) =>
+            c.query("SELECT id FROM managed_action_intent WHERE task_id=$1 AND action='merge_pr'", [
+              ticketTaskId,
+            ]),
+          )
+          expect(mergeIntents.rows).toEqual([])
+          return
+        }
         expect(limitSync.applied).toEqual([
           {
             workflowId: wfRow?.id,

@@ -107,6 +107,7 @@ import {
 } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
 import {
+  isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
   syncWorkflowOnTaskResumeInTx,
@@ -314,7 +315,10 @@ export function checkSupervisorRunnableProposalShape(
 ): Result<void> {
   if (
     decision.recommendation === 'reject' ||
-    (decision.recommendation === 'defer' && decision.answer_option_id === undefined)
+    (decision.recommendation === 'defer' &&
+      decision.supervision_plan === undefined &&
+      decision.answer_option_id === undefined &&
+      (decision.missing_authority.length > 0 || decision.unresolved_conflicts.length > 0))
   ) {
     return ok(undefined)
   }
@@ -525,6 +529,49 @@ export async function executeApprovedSupervisorActionInTx(
       await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     }
     const reason = !resolved.ok ? resolved.error.detail : resolved.value.rationale
+    const hasOwnerBoundary =
+      offeredPlan?.fault_class === 'business_or_redline_stop' ||
+      offeredPlan?.recommended_action === 'escalate_human' ||
+      decision.unresolved_conflicts.length > 0 ||
+      decision.missing_authority.some((item) => item.trim().length > 0) ||
+      (resolved.ok && resolved.value.disposition === 'denied') ||
+      (!resolved.ok &&
+        ['PERMISSION_DENIED', 'AUTH_FAILED', 'BUDGET_EXCEEDED'].includes(resolved.error.kind))
+    const hasActiveSupervisorDelegation = delegatedSupervisorRules.length > 0
+    if (!hasOwnerBoundary && hasActiveSupervisorDelegation) {
+      // 有效监督授权下遇到结构格式、选项错配或陈旧依据等技术拒绝：直接撤销临时请求并退回 PAUSED，绝不制造本人卡
+      await c.query(
+        `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+         WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+        [currentReq.id, currentReq.revision, settleTime],
+      )
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      const nextGenRejected = Number(locked.control_generation) + 1
+      const restoredError = prepared.originalError ?? locked.last_error
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGenRejected, restoredError, settleTime],
+      )
+      await isolateWorkflowNodeOnNonBusinessExitInTx(
+        c,
+        locked.id,
+        restoredError ?? reason,
+        settleTime,
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
+        requestId: currentReq.id,
+        revision: currentReq.revision,
+        reason: 'technical_proposal_rejected_no_owner_escalation',
+        detail: reason,
+        escalated: false,
+      })
+      await recordRoundUsageIfNeeded()
+      return { kind: 'rejected', status: 'PAUSED', detail: reason }
+    }
     const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
       request: currentReq,
       reason,

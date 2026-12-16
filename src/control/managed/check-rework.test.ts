@@ -477,8 +477,8 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       high: true,
       limit: undefined,
       attempts: true,
-      status: 'PAUSED',
-      code: 'ATTEMPT_LIMIT',
+      status: 'READY',
+      code: null,
     },
     {
       label: 'owner attempt max',
@@ -737,7 +737,7 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
   })
 
   it.each([undefined, 0] as const)(
-    'PR_CONFLICT 无冲突时：默认同步后从 verify 重走，#589 零 CI 轮次上游拦截（%s） (#351)',
+    'PR_CONFLICT 无冲突时：默认与零 CI 轮次（ciReworkLimit=%s）均先探测纯基线同步并从 verify 重走 (#351/#593)',
     async (ciReworkLimit) => {
       const seeded = await setupRepoAndTask()
       const pullRequests = new TrackingPullRequestGateway()
@@ -771,27 +771,6 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
 
       // 第一轮 tick 自动调用 recoverFailedPrChecks 同步基线并置回 READY/verify
       const recoveredTick = await tickManagedTicket(worker, seeded.taskId)
-      if (ciReworkLimit === 0) {
-        expect(recoveredTick).toEqual({
-          ok: true,
-          value: { taskId: seeded.taskId, status: 'WAITING_HUMAN', stage: 'land' },
-        })
-        expect(await git(seeded.root, 'rev-parse', 'HEAD')).toBe(sha1)
-        const task = await getManagedTicket(seeded.taskId)
-        expect(task).toMatchObject({
-          ok: true,
-          value: { last_error: expect.stringContaining('CI_REWORK_LIMIT') },
-        })
-        const syncReceipt = await asOwner((c) =>
-          c.query(
-            "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedBranchSyncReverifyRequested'",
-            [seeded.taskId],
-          ),
-        )
-        expect(syncReceipt.rows).toEqual([])
-        expect(pullRequests.calls).toHaveLength(1)
-        return
-      }
       expect(recoveredTick).toEqual({
         ok: true,
         value: { taskId: seeded.taskId, status: 'READY', stage: 'land' },
@@ -801,6 +780,13 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       expect(syncedTask.ok && syncedTask.value.current_stage).toBe('verify')
       const syncedHead = await git(seeded.root, 'rev-parse', 'HEAD')
       expect(syncedHead).not.toBe(sha1)
+      const cleanNotices = await asOwner((c) =>
+        c.query<{ id: string }>(
+          "SELECT id FROM issue_delivery WHERE repo_id=$1 AND event_name='waiting_human'",
+          [seeded.repoId],
+        ),
+      )
+      expect(cleanNotices.rows).toEqual([])
 
       // 后续 verify -> review -> land 顺利推进，不报 WORKTREE_DRIFT
       const nextSha = await driveTicketToGateway(seeded.taskId, worker)
@@ -823,6 +809,67 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       expect(finalTask.ok && finalTask.value.status).toBe('PR_READY')
     },
   )
+
+  it('PR_CONFLICT 存在真实文件冲突且 ciReworkLimit=0 时中止同步探测并升级 WAITING_HUMAN (CI_REWORK_LIMIT) (#593)', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({
+      root: seeded.root,
+      baseline: seeded.baseline,
+      ciReworkLimit: 0,
+    })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+
+    await git(seeded.root, 'push', seeded.remote, 'main:main')
+    const upstream = await mkdtemp(join(tmpdir(), 'keel-pr-conflict-real-'))
+    await run('git', ['clone', '--branch', 'main', seeded.remote, upstream])
+    await git(upstream, 'config', 'user.name', 'Upstream')
+    await git(upstream, 'config', 'user.email', 'upstream@example.test')
+    await writeFile(join(upstream, 'app.ts'), 'export const value = 99\n')
+    await git(upstream, 'add', '-A')
+    await git(upstream, 'commit', '-m', 'upstream conflict on app.ts')
+    await git(upstream, 'push', 'origin', 'HEAD:main')
+
+    checks.bySha.set(sha1, [])
+    checks.patchBySha.set(sha1, { prMergeable: false, prMergeableState: 'dirty' })
+    const failed = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(failed.ok && failed.value?.status).toBe('FAILED')
+    expect(failed.ok && failed.value?.error).toContain('PR_CONFLICT:')
+
+    const recoveredTick = await tickManagedTicket(worker, seeded.taskId)
+    expect(recoveredTick).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'WAITING_HUMAN', stage: 'land' },
+    })
+    expect(await git(seeded.root, 'rev-parse', 'HEAD')).toBe(sha1)
+    const task = await getManagedTicket(seeded.taskId)
+    expect(task).toMatchObject({
+      ok: true,
+      value: { last_error: expect.stringContaining('CI_REWORK_LIMIT') },
+    })
+    const audit = await asOwner(async (c) => ({
+      syncReceipts: (
+        await c.query(
+          "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedBranchSyncReverifyRequested'",
+          [seeded.taskId],
+        )
+      ).rows,
+      decisions: (
+        await c.query<{ status: string; action_category: string }>(
+          'SELECT status,action_category FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [seeded.taskId],
+        )
+      ).rows,
+    }))
+    expect(audit.syncReceipts).toEqual([])
+    expect(audit.decisions).toEqual([
+      { status: 'WAITING_HUMAN', action_category: 'ticket.ci.rework-limit' },
+    ])
+  })
 
   it('PR_CONFLICT 存在真实文件冲突时退回 execute 离线合并基线，且上游越界文件不触发 SCOPE_VIOLATION (#351)', async () => {
     const seeded = await setupRepoAndTask()

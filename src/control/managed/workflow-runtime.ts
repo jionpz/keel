@@ -1540,6 +1540,25 @@ export async function tickManagedWorkflow(
       claim.workflow.current_graph_version,
     )
     if (latestNodes.length > 0 && latestNodes.every((node) => node.status === 'ARCHIVED')) {
+      const pendingRootReq = await asRole(
+        'keel_control',
+        async (c) =>
+          (
+            await c.query<{ exists: boolean }>(
+              `SELECT EXISTS(
+               SELECT 1 FROM managed_decision_request
+               WHERE project_id=$1
+                 AND managed_ticket_task_id IS NULL
+                 AND node_id=$2
+                 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')
+             ) AS exists`,
+              [claim.workflow.repo_id, `root:${claim.workflow.id}`],
+            )
+          ).rows[0]?.exists,
+      )
+      if (pendingRootReq === true) {
+        return finish('WAITING_HUMAN', action, claim.workflow.last_error, extra)
+      }
       const guardedRoot = await withManagedWorkflowHeartbeat(
         claim,
         managedExecutionLeaseSeconds(worker.maxRunMs),
