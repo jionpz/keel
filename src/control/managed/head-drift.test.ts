@@ -1058,8 +1058,11 @@ describe('head-drift deterministic re-verification (#361)', () => {
   })
 
   it('#589 基线：合法 PR 换头禁止旧归档，稳定后冷却仍不读取 PR', async () => {
-    async function prepare() {
-      const env = await setupWorkflowRepo({ completionTarget: 'pr_ready' })
+    async function prepare(protectedPath?: string) {
+      const env = await setupWorkflowRepo({
+        completionTarget: 'pr_ready',
+        ...(protectedPath === undefined ? {} : { protectedPaths: [protectedPath] }),
+      })
       const worker = makeWorkflowWorker(env.controller)
       const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
       const pushed = await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
@@ -1077,7 +1080,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
         baseDir: env.base,
         bareRemote: env.remote,
         headBranch: env.controller.headBranch,
-        filePath: 'src/from-trusted-reviewer.ts',
+        filePath: protectedPath ?? 'src/from-trusted-reviewer.ts',
         content: 'export const verifiedScope = true\n',
       })
       env.controller.provenance.set(b, {
@@ -1093,7 +1096,9 @@ describe('head-drift deterministic re-verification (#361)', () => {
       return { env, worker, taskId, a, b }
     }
     const left = await prepare()
+    const bareRefsBeforeArchive = await git(left.env.seed, 'ls-remote', 'origin')
     const archived = await tickManagedWorkflow(left.worker, left.env.workflowId)
+    expect(archived.ok).toBe(true)
     expect(archived.ok && archived.value?.status).not.toBe('DONE')
     const failures = await asOwner((c) =>
       c.query<{ reason: string }>(
@@ -1102,12 +1107,125 @@ describe('head-drift deterministic re-verification (#361)', () => {
         [left.env.workflowId],
       ),
     )
-    expect(failures.rows).toEqual([{ reason: expect.stringContaining('head 已变化或无法核实') }])
-    expect(await getManagedTicket(left.taskId)).toMatchObject({
+    expect(failures.rows).toEqual([])
+    const rebound = await getManagedTicket(left.taskId)
+    expect(rebound).toMatchObject({
       ok: true,
-      value: { status: 'PR_READY' },
+      value: { status: 'READY', current_stage: 'verify', handoff: { head_sha: left.b } },
     })
+    if (!rebound.ok) throw new Error(rebound.error.detail)
+    expect(rebound.value.handoff).not.toHaveProperty('check_gate')
     expect(left.env.controller.mergeCalls).toHaveLength(0)
+    expect(await git(left.env.seed, 'ls-remote', 'origin')).toBe(bareRefsBeforeArchive)
+
+    for (const change of ['pr_identity', 'git_head'] as const) {
+      const mismatched = await prepare()
+      const readCurrent = mismatched.env.controller.getPullRequest.bind(mismatched.env.controller)
+      const wrongPull = vi
+        .spyOn(mismatched.env.controller, 'getPullRequest')
+        .mockImplementation(async (input) => {
+          const observed = await readCurrent(input)
+          if (!observed.ok) return observed
+          return ok({
+            ...observed.value,
+            ...(change === 'pr_identity'
+              ? { number: observed.value.number + 1 }
+              : { headSha: 'f'.repeat(40) }),
+          })
+        })
+      try {
+        const before = await git(mismatched.env.seed, 'ls-remote', 'origin')
+        const rejected = await tickManagedWorkflow(mismatched.worker, mismatched.env.workflowId)
+        expect(rejected).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+        const ticket = await getManagedTicket(mismatched.taskId)
+        expect(ticket).toMatchObject({
+          ok: true,
+          value: { status: 'PR_READY', handoff: { head_sha: mismatched.a } },
+        })
+        if (!ticket.ok) throw new Error(ticket.error.detail)
+        expect(await git(ticket.value.worktree_path, 'rev-parse', 'HEAD')).toBe(mismatched.a)
+        expect(await git(mismatched.env.seed, 'ls-remote', 'origin')).toBe(before)
+        expect(mismatched.env.controller.mergeCalls).toHaveLength(0)
+      } finally {
+        wrongPull.mockRestore()
+      }
+    }
+
+    for (const change of ['lease', 'check_target'] as const) {
+      const stale = await prepare()
+      const inspect = stale.env.controller.inspectCommit.bind(stale.env.controller)
+      let changed = false
+      const duringInspection = vi
+        .spyOn(stale.env.controller, 'inspectCommit')
+        .mockImplementation(async (input) => {
+          const inspected = await inspect(input)
+          if (input.sha === stale.b && !changed) {
+            await asOwner((c) =>
+              change === 'lease'
+                ? c.query(
+                    `UPDATE managed_workflow SET lease_token=$2, lease_until=clock_timestamp()+interval '2 minutes'
+                     WHERE id=$1 AND status='RUNNING'`,
+                    [stale.env.workflowId, randomUUID()],
+                  )
+                : c.query(
+                    `UPDATE managed_ticket_task
+                     SET handoff=jsonb_set(handoff,'{check_gate,target_id}',to_jsonb($2::text),false)
+                     WHERE id=$1 AND status='PR_READY'`,
+                    [stale.taskId, randomUUID()],
+                  ),
+            )
+            changed = true
+          }
+          return inspected
+        })
+      try {
+        const before = await git(stale.env.seed, 'ls-remote', 'origin')
+        const rejected = await tickManagedWorkflow(stale.worker, stale.env.workflowId)
+        expect(changed).toBe(true)
+        expect(rejected.ok && rejected.value?.status).not.toBe('DONE')
+        const ticket = await getManagedTicket(stale.taskId)
+        expect(ticket).toMatchObject({
+          ok: true,
+          value: { status: 'PR_READY', handoff: { head_sha: stale.a } },
+        })
+        if (!ticket.ok) throw new Error(ticket.error.detail)
+        expect(await git(ticket.value.worktree_path, 'rev-parse', 'HEAD')).toBe(stale.a)
+        const adopted = await asOwner((c) =>
+          c.query(
+            `SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedHeadDriftAdopted'`,
+            [stale.taskId],
+          ),
+        )
+        expect(adopted.rowCount).toBe(0)
+        expect(await git(stale.env.seed, 'ls-remote', 'origin')).toBe(before)
+        expect(stale.env.controller.mergeCalls).toHaveLength(0)
+      } finally {
+        duringInspection.mockRestore()
+      }
+    }
+
+    const protectedFile = await prepare('src/protected-archive-case.ts')
+    const refsBeforeRejection = await git(protectedFile.env.seed, 'ls-remote', 'origin')
+    const protectedResult = await tickManagedWorkflow(
+      protectedFile.worker,
+      protectedFile.env.workflowId,
+    )
+    expect(protectedResult.ok && protectedResult.value?.status).not.toBe('DONE')
+    const untouched = await getManagedTicket(protectedFile.taskId)
+    expect(untouched).toMatchObject({
+      ok: true,
+      value: { status: 'PR_READY', handoff: { head_sha: protectedFile.a } },
+    })
+    if (!untouched.ok) throw new Error(untouched.error.detail)
+    expect(await git(untouched.value.worktree_path, 'rev-parse', 'HEAD')).toBe(protectedFile.a)
+    expect(protectedFile.env.controller.mergeCalls).toHaveLength(0)
+    expect(await git(protectedFile.env.seed, 'ls-remote', 'origin')).toBe(refsBeforeRejection)
+    const decisionRequests = await asOwner((c) =>
+      c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [
+        protectedFile.taskId,
+      ]),
+    )
+    expect(decisionRequests.rowCount).toBe(0)
 
     const right = await prepare()
     const outcome = await reconcileTicketHeadDrift({

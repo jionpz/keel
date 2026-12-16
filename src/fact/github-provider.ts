@@ -205,6 +205,7 @@ function githubRateLimitFact(
   status: 403 | 429,
   headers: Headers,
   now: number,
+  requireExactRetryAfterDate = false,
 ): GitHubRateLimitFact | undefined {
   const after = headers.get('retry-after')
   const exhausted = headers.get('x-ratelimit-remaining') === '0'
@@ -221,13 +222,25 @@ function githubRateLimitFact(
         : after.endsWith(' GMT')
           ? future(Date.parse(after))
           : undefined
+  const confirmedRetryAfter =
+    requireExactRetryAfterDate &&
+    after !== null &&
+    !/^\d+$/.test(after) &&
+    (after.length !== 29 ||
+      retryAfter === undefined ||
+      new Date(retryAfter).toUTCString() !== after)
+      ? undefined
+      : retryAfter
   const quotaReset =
     exhausted && reset !== null && /^\d+$/.test(reset) ? future(Number(reset) * 1000) : undefined
-  if (quotaReset !== undefined && (retryAfter === undefined || quotaReset > retryAfter)) {
+  if (
+    quotaReset !== undefined &&
+    (confirmedRetryAfter === undefined || quotaReset > confirmedRetryAfter)
+  ) {
     return { provider: 'github', status, notBeforeMs: quotaReset, basis: 'quota_reset' }
   }
-  if (retryAfter !== undefined) {
-    return { provider: 'github', status, notBeforeMs: retryAfter, basis: 'retry_after' }
+  if (confirmedRetryAfter !== undefined) {
+    return { provider: 'github', status, notBeforeMs: confirmedRetryAfter, basis: 'retry_after' }
   }
   return {
     provider: 'github',
@@ -767,6 +780,7 @@ export class GitHubProvider
       body?: unknown
       allowStatuses?: readonly number[]
       reconciliationObservation?: true
+      queueInspection?: true
       commentDeadline?: IssueCommentSendDeadline
       prCreationDispatch?: PrCreationDispatchControl & { readonly target: PrCreationDispatchTarget }
     } = {},
@@ -902,7 +916,7 @@ export class GitHubProvider
     // 先处理明确限流的响应，不能让临时不可查变成「远端能力不支持」。
     if (res.status === 403 || res.status === 429) {
       const now = Date.now()
-      const rateLimit = githubRateLimitFact(res.status, res.headers, now)
+      const rateLimit = githubRateLimitFact(res.status, res.headers, now, init.queueInspection)
       if (rateLimit !== undefined) {
         if (readKey !== undefined) {
           for (const [key, current] of this.readLimits) {
@@ -1495,12 +1509,27 @@ export class GitHubProvider
 
     const response = await this.request(parsed.value, '/graphql', {
       method: 'POST',
+      queueInspection: true,
       body: {
         query: PULL_REQUEST_MERGE_QUEUE_QUERY,
         variables: { owner, repo, number: input.number },
       },
     })
-    if (!response.ok || response.value.status !== 200) return unavailable('query_unavailable')
+    if (!response.ok) {
+      const limit = response.error.rateLimit
+      if (limit !== undefined && (limit.status === 429 || limit.basis !== 'fallback')) {
+        const retryNotBefore =
+          limit.basis === 'fallback' ? undefined : new Date(limit.notBeforeMs).toISOString()
+        return ok(
+          unavailablePullRequestMergeQueue(repository, input.number, {
+            reason: 'rate_limited',
+            ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
+          }),
+        )
+      }
+      return unavailable('query_unavailable')
+    }
+    if (response.value.status !== 200) return unavailable('query_unavailable')
     const observed = parsePullRequestMergeQueue(response.value.json, {
       repository,
       slug,
