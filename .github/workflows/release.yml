@@ -63,11 +63,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
-      image: ubuntu:22.04
+      image: mirror.gcr.io/library/ubuntu:22.04
 
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: keel
           POSTGRES_PASSWORD: keel
@@ -119,7 +119,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: keel
           POSTGRES_PASSWORD: keel
