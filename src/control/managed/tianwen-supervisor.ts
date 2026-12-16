@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
@@ -187,9 +188,14 @@ export async function tickTianwenSupervisor(
   }
 
   // Step A2: 自适应冷却调度、跨任务依赖等待与受控重规划子工作流对账（#377）
+  const pullRequestStates =
+    deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
   const adaptiveWaitOutcome = await reconcileReplanAndAdaptiveWaits(nowFn(), {
     ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
     ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+    ...(pullRequestStates === undefined
+      ? {}
+      : { pullRequestStates: pullRequestStates as PullRequestStateGateway }),
   })
   if (adaptiveWaitOutcome !== null) {
     return ok({

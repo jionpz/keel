@@ -34,6 +34,7 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { reconcileReplanAndAdaptiveWaits } from './adaptive-rescue-store.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
@@ -586,7 +587,7 @@ beforeEach(async () => {
 afterAll(closePool)
 
 describe('head-drift deterministic re-verification (#361)', () => {
-  it('#589 基线：同一时限到期，监督代次栅栏阻住仍有效授权的自动重观测', async () => {
+  it('#592 同一时限到期，监督代次栅栏不再阻住有效授权，重签许可后安全重观测，撤权与错误绑定仍阻断', async () => {
     const observeAt = '2026-11-11T00:06:00.000Z'
     const inspect = async (taskId: string, now: string) => {
       const row = await asOwner(
@@ -684,6 +685,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
       status: 'READY',
     })
 
+    // 监督器超时 CHECKING 导致 control_generation=1 > permit_generation=0：现行授权有效时重签当前许可并重观测
     const supervisor = await prepare()
     expect(supervisor.due).toBe(gateway.due)
     expect(
@@ -713,18 +715,35 @@ describe('head-drift deterministic re-verification (#361)', () => {
       }),
     ).toMatchObject({
       ok: true,
-      value: { status: 'WAITING_HUMAN' },
+      value: { status: 'CHECKING' },
     })
-    expect(await inspect(supervisor.taskId, supervisor.due)).toMatchObject({
-      task_status: 'WAITING_HUMAN',
+    const reboundSupervisor = await inspect(supervisor.taskId, supervisor.due)
+    expect(reboundSupervisor).toMatchObject({
+      task_status: 'CHECKING',
+      check_status: 'CHECKING',
       policy_active: true,
-      reobserve_deadline_at: null,
-      request_status: 'WAITING_HUMAN',
-      last_error: expect.stringContaining('AUTHORIZATION_UNAVAILABLE'),
+      permit_status: 'CONSUMED',
+      reobserve_deadline_at: expect.any(Date),
+      request_status: null,
     })
-    expect(supervisor.env.controller.mergeCalls).toHaveLength(0)
+    expect(Number(reboundSupervisor.generation)).toBe(Number(reboundSupervisor.permit_generation))
+    supervisor.env.controller.greenShas.add(supervisor.before.head_sha)
+    expect(await runCheckPass(supervisor.env.controller, supervisor.due)).toMatchObject({
+      status: 'READY',
+    })
 
-    // 只有委托撤销，不改变检查或任务代次。这不是上一组的许可代次错配。
+    // 数据库触发器 0054 负向对照：拒绝把 check_target 重绑到同代旧许可或错头许可
+    await expect(
+      asOwner((c) =>
+        c.query(`UPDATE managed_check_target SET permit_id=$2, updated_at=$3 WHERE task_id=$1`, [
+          supervisor.taskId,
+          randomUUID(),
+          supervisor.due,
+        ]),
+      ),
+    ).rejects.toThrow()
+
+    // 只有委托撤销：继续升级人工 WAITING_HUMAN，绝不调用 checks 或 merge
     const revoked = await prepare()
     expect(await runCheckPass(revoked.env.controller, revoked.due)).toMatchObject({
       status: 'FAILED',
@@ -739,9 +758,6 @@ describe('head-drift deterministic re-verification (#361)', () => {
     ).toMatchObject({ ok: true })
     const beforeRevokedRecovery = await inspect(revoked.taskId, revoked.due)
     expect(beforeRevokedRecovery.policy_active).toBe(false)
-    expect(Number(beforeRevokedRecovery.generation)).toBe(
-      Number(beforeRevokedRecovery.permit_generation),
-    )
     expect(
       await recoverFailedPrChecks({
         taskId: revoked.taskId,
@@ -760,10 +776,9 @@ describe('head-drift deterministic re-verification (#361)', () => {
     })
     expect(revoked.env.controller.mergeCalls).toHaveLength(0)
 
-    // 未观察过检查的 PR_OPENED 到期走另一条路，不能假设留在 CHECKING 的恢复可消费它。
+    // PR_OPENED 超时暂停也进入统一检查恢复入口：有效授权恢复为 PR_OPENED 后可全绿通过，撤权升级人工
     const unopenedChecks = await prepare(false)
     expect(unopenedChecks.due).toBe(gateway.due)
-    const unopenedRead = vi.spyOn(unopenedChecks.env.controller, 'observeRequiredChecks')
     expect(
       await tickTianwenSupervisor(
         { now: () => unopenedChecks.due, pullRequestStates: unopenedChecks.env.controller },
@@ -773,25 +788,77 @@ describe('head-drift deterministic re-verification (#361)', () => {
       ok: true,
       value: { action: 'timeout_stale_check_target', status: 'PAUSED' },
     })
-    const unopened = await inspect(unopenedChecks.taskId, unopenedChecks.due)
-    expect(unopened).toMatchObject({
+    expect(await inspect(unopenedChecks.taskId, unopenedChecks.due)).toMatchObject({
       task_status: 'PAUSED',
       check_status: 'FAILED',
       failure_kind: 'CHECK_TIMEOUT',
       policy_active: true,
-      reobserve_deadline_at: null,
-      request_status: null,
     })
-    expect(Number(unopened.generation)).toBe(Number(unopened.permit_generation) + 1)
-    unopenedChecks.env.controller.greenShas.add(unopened.head_sha)
     expect(
-      await recoverFailedPrChecks({
-        taskId: unopenedChecks.taskId,
-        now: () => unopenedChecks.due,
-        pullRequestStates: unopenedChecks.env.controller,
-      }),
-    ).toEqual({ ok: true, value: null })
-    expect(unopenedRead).not.toHaveBeenCalled()
+      await tickTianwenSupervisor(
+        { now: () => unopenedChecks.due, pullRequestStates: unopenedChecks.env.controller },
+        { taskId: unopenedChecks.taskId },
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { action: 'auto_reobserve_checks', status: 'PR_OPENED' },
+    })
+    const resumedUnopened = await inspect(unopenedChecks.taskId, unopenedChecks.due)
+    expect(resumedUnopened).toMatchObject({
+      task_status: 'PR_OPENED',
+      check_status: 'PENDING',
+      reobserve_deadline_at: expect.any(Date),
+    })
+    expect(Number(resumedUnopened.generation)).toBe(Number(resumedUnopened.permit_generation))
+    // 若一次性重观测窗口已用完并再次陷入 PAUSED(CHECK_TIMEOUT:)，不得静默 return ok(null) 卡死
+    const exhaustedPaused = await prepare(false)
+    await asOwner((c) =>
+      c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [
+        exhaustedPaused.env.repoId,
+      ]),
+    )
+    expect(
+      await tickTianwenSupervisor(
+        { now: () => exhaustedPaused.due, pullRequestStates: exhaustedPaused.env.controller },
+        { taskId: exhaustedPaused.taskId },
+      ),
+    ).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+    expect(
+      await tickTianwenSupervisor(
+        { now: () => exhaustedPaused.due, pullRequestStates: exhaustedPaused.env.controller },
+        { taskId: exhaustedPaused.taskId },
+      ),
+    ).toMatchObject({ ok: true, value: { action: 'auto_reobserve_checks', status: 'PR_OPENED' } })
+    const consumedReobserve = await inspect(exhaustedPaused.taskId, exhaustedPaused.due)
+    expect(consumedReobserve.reobserve_deadline_at).not.toBeNull()
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_check_target SET status='FAILED', failure_kind='CHECK_TIMEOUT', last_error='timeout after reobserve', lease_token=NULL, lease_until=NULL WHERE task_id=$1",
+        [exhaustedPaused.taskId],
+      ),
+    )
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET status='PAUSED', last_error='CHECK_TIMEOUT: timeout after reobserve' WHERE id=$1",
+        [exhaustedPaused.taskId],
+      ),
+    )
+    const secondExhausted = await recoverFailedPrChecks({
+      taskId: exhaustedPaused.taskId,
+      now: () => exhaustedPaused.due,
+      pullRequestStates: exhaustedPaused.env.controller,
+    })
+    expect(secondExhausted).toMatchObject({
+      ok: true,
+      value: { taskId: exhaustedPaused.taskId, status: 'PAUSED' },
+    })
+    expect((await inspect(exhaustedPaused.taskId, exhaustedPaused.due)).last_error).toContain(
+      'CHECK_REOBSERVE_EXHAUSTED:',
+    )
+    unopenedChecks.env.controller.greenShas.add(unopenedChecks.before.head_sha)
+    expect(await runCheckPass(unopenedChecks.env.controller, unopenedChecks.due)).toMatchObject({
+      status: 'READY',
+    })
 
     // 同一可信 SHA 的重观测机会自然耗尽，真实授权与代次仍可用；区分技术策略和硬拒绝。
     const exhausted = await prepare()
@@ -1057,7 +1124,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
     expect(checkGreen?.status).toBe('READY')
   })
 
-  it('#589 基线：合法 PR 换头禁止旧归档，稳定后冷却仍不读取 PR', async () => {
+  it('#592 合法 PR 换头禁止旧归档，冷却到期后只读重观测稳定头并重验', async () => {
     async function prepare(protectedPath?: string) {
       const env = await setupWorkflowRepo({
         completionTarget: 'pr_ready',
@@ -1336,8 +1403,11 @@ describe('head-drift deterministic re-verification (#361)', () => {
     ).toBe(false)
     const readOnDueTime = vi.spyOn(right.env.controller, 'getPullRequest')
     try {
-      // A 在真实控制事务观测后还原；该夹具没有并发竞争，生产终态原样另有已冻结回归。
+      // 负向对照 1（仅在事务回滚内运行，不改动磁盘工作树）：若到期时 PR 读取暂态失败，则延长冷却保持 PAUSED。
       await rollbackControlProbe(async () => {
+        readOnDueTime.mockResolvedValueOnce(
+          err(makeError('HARNESS_UNAVAILABLE', 'transient cooldown read failure')),
+        )
         const next = await tickTianwenSupervisor(
           { pullRequestStates: right.env.controller, now: () => due },
           { taskId: right.taskId },
@@ -1346,56 +1416,47 @@ describe('head-drift deterministic re-verification (#361)', () => {
           ok: true,
           value: { action: 'non_business_exit_failed', status: 'FAILED' },
         })
-        expect(await getManagedTicket(right.taskId)).toMatchObject({
-          ok: true,
-          value: { status: 'FAILED' },
-        })
+        expect(readOnDueTime).toHaveBeenCalledOnce()
       })
-      expect(readOnDueTime).not.toHaveBeenCalled()
-      expect(await getManagedTicket(right.taskId)).toEqual(afterTruePause)
-      expect(await git(afterTruePause.value.worktree_path, 'rev-parse', 'HEAD')).toBe(
-        originalLocalHead,
-      )
-      expect(await git(right.env.seed, 'ls-remote', 'origin')).toBe(bareRefs)
+      readOnDueTime.mockClear()
 
-      // B 在同一到期快照用真实只读 PR 入口取得当前 tuple，再走归档现有的受控移头重验入口。
-      // 仅重新授权本地重验，绝不使用旧检查或上次许可执行交付。
-      const observed = await right.env.controller.getPullRequest({
-        repoId: oldTarget.repo_id,
-        remoteUrl: oldTarget.remote_url,
-        number: oldTarget.pr_number,
+      // 负向对照 2：若到期前委托策略已撤销，监督器先读真实 PR，但在授权复核阶段 fail-closed 升级 WAITING_HUMAN，绝不改写本地工作树 HEAD。
+      await rollbackControlProbe(async () => {
+        const [activePol] = await listDelegationPolicies(right.env.repoId)
+        if (activePol === undefined) throw new Error('missing active policy')
+        const rev = await revokeDelegationPolicy(activePol.id, 'owner-test', 'revoked', due)
+        if (!rev.ok) throw rev.error
+        const next = await tickTianwenSupervisor(
+          { pullRequestStates: right.env.controller, now: () => due },
+          { taskId: right.taskId },
+        )
+        expect(next).toMatchObject({
+          ok: true,
+          value: { action: 'head_drift_cooldown_escalated', status: 'WAITING_HUMAN' },
+        })
+        expect(await git(afterTruePause.value.worktree_path, 'rev-parse', 'HEAD')).toBe(
+          originalLocalHead,
+        )
+        expect(await git(right.env.seed, 'ls-remote', 'origin')).toBe(bareRefs)
       })
-      expect(observed).toMatchObject({
-        ok: true,
-        value: {
-          number: oldTarget.pr_number,
-          url: oldTarget.pr_url,
-          state: 'open',
-          merged: false,
-          baseBranch: oldTarget.base_branch,
-          headBranch: oldTarget.head_branch,
-          headSha: stableHead,
-        },
-      })
-      expect(readOnDueTime).toHaveBeenCalledOnce()
-      const restored = await reconcileTicketHeadDrift({
-        taskId: right.taskId,
-        remoteUrl: oldTarget.remote_url,
-        baseBranch: oldTarget.base_branch,
-        headBranch: oldTarget.head_branch,
-        prNumber: oldTarget.pr_number,
-        trigger: 'archive_pr_ready',
-        pullRequestStates: right.env.controller,
-        now: due,
-      })
+      readOnDueTime.mockClear()
+      expect(await getManagedTicket(right.taskId)).toEqual(afterTruePause)
+
+      // 正向路径：冷却到期后 tickTianwenSupervisor 自动重读 PR，发现已稳定至 stableHead，安全采纳并重验。
+      const restored = await tickTianwenSupervisor(
+        { pullRequestStates: right.env.controller, now: () => due },
+        { taskId: right.taskId },
+      )
       expect(restored).toMatchObject({
         ok: true,
-        value: { outcome: 'adopted_reverify', headSha: stableHead, nextStage: 'verify' },
+        value: { action: 'head_drift_cooldown_adopted_reverify', status: 'READY' },
       })
+      expect(readOnDueTime).toHaveBeenCalledOnce()
       const current = await getManagedTicket(right.taskId)
       if (!current.ok) throw current.error
       expect(current.value).toMatchObject({ status: 'READY', current_stage: 'verify' })
       expect(current.value.handoff).not.toHaveProperty('check_gate')
+      expect(readNonBusinessExitState(current.value.handoff)).toBeNull()
       expect(await git(current.value.worktree_path, 'rev-parse', 'HEAD')).toBe(stableHead)
       expect(
         (await listCheckEvidence({ taskId: right.taskId })).some(
@@ -1626,9 +1687,9 @@ describe('head-drift deterministic re-verification (#361)', () => {
     { mode: 'dirty-local', reason: 'WORKTREE_DIRTY' },
     { mode: 'withdrawn-authority', reason: 'AUTHORIZATION_CHANGED' },
     { mode: 'configured-zero-rounds', reason: 'HEAD_DRIFT_LIMIT' },
-    { mode: 'owner-root-attempt-limit', reason: 'HEAD_DRIFT_LIMIT' },
+    { mode: 'owner-root-attempt-limit', reason: 'OWNER_BUDGET_EXHAUSTED' },
   ])(
-    '#589 同一合法新远端 HEAD，脏现场、撤权和技术轮次分别举证（$mode）',
+    '#592 同一合法新远端 HEAD，脏现场、撤权、所有者根预算与技术轮次分别举证（$mode）',
     async ({ mode, reason }) => {
       const env = await setupWorkflowRepo({ completionTarget: 'merged' })
       if (mode === 'owner-root-attempt-limit') {
@@ -1717,21 +1778,42 @@ describe('head-drift deterministic re-verification (#361)', () => {
       } else if (mode === 'owner-root-attempt-limit') {
         expect(await git(local, 'rev-parse', 'HEAD')).toBe(lastHead)
         expect(decisions.rows).toEqual([])
-        expect(await getManagedTicket(taskId)).toMatchObject({
+        const pausedBudget = await getManagedTicket(taskId)
+        expect(pausedBudget).toMatchObject({
           ok: true,
           value: {
-            last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED'),
+            status: 'PAUSED',
+            last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED:'),
             pending_decision_id: null,
             handoff: {
-              supervision: {
-                non_business_exit: {
-                  code: 'HEAD_DRIFT_LIMIT',
-                  next_retry_at: expect.any(String),
-                },
+              head_drift_rejection: {
+                reason: 'OWNER_BUDGET_EXHAUSTED',
+                observed_head_sha: newHeadSha,
               },
             },
           },
         })
+        if (pausedBudget.ok) {
+          expect(readNonBusinessExitState(pausedBudget.value.handoff)).toBeNull()
+        }
+        // 所有者调高总尝试上限后，确定性自动重跑头漂移采纳并恢复 READY/verify
+        const raised = await publishHighAutonomyPolicy({
+          projectId: env.repoId,
+          owner: 'owner-test',
+          now: '2026-11-11T00:08:00.000Z',
+          maxAttempts: 20,
+        })
+        if (!raised.ok) throw new Error(raised.error.detail)
+        const woke = await reconcileReplanAndAdaptiveWaits('2026-11-11T00:08:00.000Z', {
+          taskId,
+          pullRequestStates: env.controller,
+        })
+        expect(woke).not.toBeNull()
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'READY', current_stage: 'verify' },
+        })
+        expect(await git(local, 'rev-parse', 'HEAD')).toBe(newHeadSha)
       } else {
         expect(await git(local, 'rev-parse', 'HEAD')).toBe(lastHead)
         expect(await getManagedTicket(taskId)).toMatchObject({

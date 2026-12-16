@@ -42,10 +42,10 @@ function windowFixture(
   sql.exec(`CREATE TABLE managed_action_outbox (
     id TEXT PRIMARY KEY, action_intent_id TEXT NOT NULL, status TEXT NOT NULL,
     updated_at TEXT, created_at TEXT, next_attempt_at TEXT,
-    fence INTEGER NOT NULL, attempts INTEGER NOT NULL, permit_id TEXT, last_error TEXT
+    fence INTEGER NOT NULL, attempts INTEGER NOT NULL, permit_id TEXT, last_error TEXT, result TEXT
   )`)
   const put = sql.prepare(`INSERT INTO managed_action_outbox VALUES
-    (?,?,'UNCERTAIN',?,?,NULL,3,1,?,?)`)
+    (?,?,'UNCERTAIN',?,?,NULL,3,1,?,?,NULL)`)
   for (let n = 1; n <= unreadable + 1; n++) {
     const id = String(n).padStart(2, '0')
     const time = n > unreadable ? LATER_ARRIVAL : INITIAL
@@ -63,9 +63,50 @@ function windowFixture(
             .all(id),
         }
       }
+      if (
+        query.includes('UPDATE managed_action_outbox') &&
+        query.includes('SET result=COALESCE(result')
+      ) {
+        const outboxId = params[1] ?? null
+        const intentId = params[2] ?? null
+        const attempts = params[3] ?? null
+        const fence = params[4] ?? null
+        const existing = sql
+          .prepare(
+            "SELECT * FROM managed_action_outbox WHERE id=? AND status='UNCERTAIN' AND action_intent_id=? AND attempts=? AND fence=?",
+          )
+          .get(outboxId, intentId, attempts, fence) as Record<string, SQLInputValue> | undefined
+        if (!existing || (existing.permit_id ?? null) !== (params[5] ?? null)) {
+          return { rows: [] }
+        }
+        const existingResult =
+          typeof existing.result === 'string'
+            ? (JSON.parse(existing.result) as Record<string, unknown>)
+            : null
+        const expectedResult =
+          typeof params[6] === 'string' ? (JSON.parse(params[6]) as Record<string, unknown>) : null
+        if (JSON.stringify(existingResult) !== JSON.stringify(expectedResult)) {
+          return { rows: [] }
+        }
+        const merged = {
+          ...(existingResult ?? {}),
+          ...(JSON.parse(String(params[0])) as Record<string, unknown>),
+        }
+        sql
+          .prepare('UPDATE managed_action_outbox SET result=? WHERE id=?')
+          .run(JSON.stringify(merged), outboxId)
+        return { rows: [{ ...existing, result: merged }] }
+      }
       if (query.includes('FROM managed_action_outbox')) {
         expect(params.at(-1)).toBe(20)
-        return { rows: sql.prepare(query).all(named) }
+        const rows = sql.prepare(query).all(named) as Record<string, unknown>[]
+        return {
+          rows: rows.map((row) =>
+            typeof row.result === 'string'
+              ? { ...row, result: JSON.parse(row.result) as unknown }
+              : row,
+          ),
+        }
       }
       if (query.includes('UPDATE managed_action_outbox SET next_attempt_at')) {
         return { rowCount: sql.prepare(query).run(named).changes }

@@ -9,7 +9,7 @@
  * v0.1 的 GitHub 实现：`src/fact/github-provider.ts`。
  */
 
-import type { Result } from './errors.js'
+import type { ExternalOperationalFact, Result } from './errors.js'
 
 export interface PullRequestStateInput {
   readonly repoId: string
@@ -86,6 +86,79 @@ export interface MergeIntegrationCapability {
   readonly reason: string
 }
 
+export interface PullRequestMergeQueueInput extends PullRequestStateInput {
+  /** 仅由调用方的已绑定检查目标提供，不接受模型指定的 SHA 或分支。 */
+  readonly expected?: { readonly headSha: string; readonly baseBranch: string }
+  /** 只读队列探测遇到 HTTP/传输失败时透出规范化运行事实（不改变返回值形状）。 */
+  readonly onUnavailableFact?: (fact: ExternalOperationalFact) => void
+}
+
+export const MERGE_QUEUE_ENTRY_STATES = [
+  'AWAITING_CHECKS',
+  'LOCKED',
+  'MERGEABLE',
+  'QUEUED',
+  'UNMERGEABLE',
+] as const
+
+export type MergeQueueEntryState = (typeof MERGE_QUEUE_ENTRY_STATES)[number]
+
+export const MERGE_QUEUE_ROLLUP_STATES = [
+  'ERROR',
+  'EXPECTED',
+  'FAILURE',
+  'PENDING',
+  'SUCCESS',
+] as const
+
+export type MergeQueueRollupState = (typeof MERGE_QUEUE_ROLLUP_STATES)[number]
+
+export interface MergeGroupCheckSummary {
+  readonly kind: 'check_run' | 'status_context'
+  readonly name: string
+  readonly status: string
+  readonly conclusion: string | null
+}
+
+export type MergeGroupObservation =
+  | {
+      readonly state: 'observed'
+      readonly headCommitOid: string
+      readonly baseCommitOid?: string
+      readonly position?: number
+      readonly rollupState?: MergeQueueRollupState
+      readonly checks: readonly MergeGroupCheckSummary[]
+      readonly checksTruncated: boolean
+    }
+  | {
+      readonly state: 'group_unknown'
+      readonly reason: 'no_exact_group_binding' | 'query_field_unavailable'
+    }
+
+export type PullRequestMergeQueueSnapshot = {
+  readonly repository: string
+  readonly number: number
+  readonly mergeGroup: MergeGroupObservation
+} & (
+  | {
+      readonly state: 'observed'
+      readonly headSha: string
+      readonly baseBranch: string
+      readonly branchCapability: 'enabled' | 'disabled' | 'unknown'
+      readonly membership:
+        | { readonly state: 'queued'; readonly entryState: MergeQueueEntryState | 'unknown' }
+        | { readonly state: 'not_queued' | 'unknown' }
+    }
+  | ({
+      readonly state: 'unavailable'
+      readonly branchCapability: 'unknown'
+      readonly membership: { readonly state: 'unknown' }
+    } & (
+      | { readonly reason: 'unsupported_endpoint' | 'query_unavailable' | 'incomplete_response' }
+      | { readonly reason: 'rate_limited'; readonly retryNotBefore?: string }
+    ))
+)
+
 export interface PullRequestStateGateway {
   /** 返回绑定请求仓库与 PR 编号的外部事实；身份无法核实时返回错误。 */
   getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>>
@@ -94,4 +167,7 @@ export interface PullRequestStateGateway {
   probeMergeIntegrationCapability?(
     input: MergeIntegrationCapabilityInput,
   ): Promise<Result<MergeIntegrationCapability>>
+  readPullRequestMergeQueue?(
+    input: PullRequestMergeQueueInput,
+  ): Promise<Result<PullRequestMergeQueueSnapshot>>
 }

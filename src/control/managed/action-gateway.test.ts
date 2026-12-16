@@ -19,21 +19,28 @@ import type {
   ManagedActionGatewayResult,
   ManagedActionOutboxRecord,
 } from '../../contracts/managed.js'
+import type {
+  PullRequestMergeQueueSnapshot,
+  PullRequestStateGateway,
+} from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitHubProvider } from '../../fact/github-provider.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileAction,
   reconcileUncertainActions,
+  reconcileUncertainActionsDetailed,
   runActionGatewayOnce,
 } from './action-gateway.js'
 import { actionTargetDigest, validateActionIntent } from './action-protocol.js'
 import {
+  blockAction,
   claimActionOutbox,
   enqueueActionIntent,
   executionPermitAvailable,
@@ -43,6 +50,7 @@ import {
   issuePermit,
   listUncertainActions,
   markActionExecuting,
+  settleActionFailure,
   settleActionSuccess,
 } from './action-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
@@ -138,6 +146,7 @@ async function seedAction(
     readonly mockRemoteUrl?: string
     readonly policyDeadline?: string
     readonly projectDecisionDeadline?: string
+    readonly completionTarget?: 'pr_ready' | 'merged'
   } = {},
 ): Promise<Seeded> {
   const base = await mkdtemp(join(tmpdir(), 'keel-action-'))
@@ -162,7 +171,17 @@ async function seedAction(
     ),
   )
   const packagePath = join(base, 'ticket-package.json')
-  await writeFile(packagePath, JSON.stringify(fixtureTicketPackage({ ticketId: 'JT-02D' })))
+  await writeFile(
+    packagePath,
+    JSON.stringify(
+      fixtureTicketPackage({
+        ticketId: 'JT-02D',
+        ...(options.completionTarget === undefined
+          ? {}
+          : { completionTarget: options.completionTarget }),
+      }),
+    ),
+  )
   const created = await createManagedTicketTask(repoId, packagePath, root)
   if (!created.ok) throw new Error(created.error.detail)
   const baseline = await git(root, 'rev-parse', 'HEAD')
@@ -2032,8 +2051,8 @@ describe('managed action gateway', () => {
     },
   )
 
-  it.each(['无成功回执', '同头回执', '仅历史目标'] as const)(
-    '#589 基线：孤立网关按真实回执结算，但历史检查不等于当前绑定（%s）',
+  it.each(['无成功回执', '同头回执', '同头撤权', '仅历史目标'] as const)(
+    '#592 孤立网关按真实回执重签当前许可并重建绑定，撤权或无回执安全暂停（%s）',
     async (evidence) => {
       const seed = await seedAction()
       try {
@@ -2107,7 +2126,7 @@ describe('managed action gateway', () => {
               requireResult(await runActionGatewayOnce(deps(gitPush, pullRequests, LATER))),
             ).toMatchObject({ outboxId: second.outboxId, status: 'SUCCEEDED' })
             expect(await initialChecks()).toContain(currentHead)
-            // 仅模拟导入/投影不一致：正常网关同事务结算，不把删掉自己的模拟当前目标当作真实崩溃复现。
+            // 仅模拟导入/投影不一致：删掉当前头 target 保留旧 target，触发监督器重建。
             const removed = await asOwner((c) =>
               c.query('DELETE FROM managed_check_target WHERE task_id=$1 AND head_sha=$2', [
                 seed.taskId,
@@ -2118,25 +2137,34 @@ describe('managed action gateway', () => {
             expect(await initialChecks()).toEqual([seed.head])
           }
         }
+        if (evidence === '同头撤权') {
+          const rev = await revokeDelegationPolicy(seed.policyId, 'owner-test', 'revoked', now)
+          if (!rev.ok) throw rev.error
+        }
         const providerCalls = pullRequests.calls
-        // 当前已存在的 store 事实不动，只制造待结算任务投影来触发监督器的真实消费者。
         await asOwner((c) =>
           c.query(
             "UPDATE managed_ticket_task SET status='WAITING_GATEWAY',updated_at=$2 WHERE id=$1",
             [seed.taskId, NOW],
           ),
         )
+        const pausedCase = evidence === '无成功回执' || evidence === '同头撤权'
         expect(await tick()).toMatchObject(
-          evidence === '无成功回执'
+          pausedCase
             ? { action: 'pause_orphaned_gateway', status: 'PAUSED' }
             : { action: 'sync_orphaned_gateway_pr_opened', status: 'PR_OPENED' },
         )
         expect(pullRequests.calls).toBe(providerCalls)
         const current = await getManagedTicket(seed.taskId)
         if (!current.ok) throw current.error
-        if (evidence === '无成功回执') {
+        const checks = vi.fn<RequiredCheckGateway['observeRequiredChecks']>(async () =>
+          err(makeError('PROTOCOL_ERROR', '夹具禁止真实外部检查')),
+        )
+        if (pausedCase) {
           expect(current.value.last_error).toContain('ORPHANED_GATEWAY_WAIT:')
           expect(await tick()).toBeNull()
+          await runCheckGatewayOnce({ checks: { observeRequiredChecks: checks }, now: () => now })
+          expect(checks).not.toHaveBeenCalled()
         } else {
           const remoteFact = await gitPush.inspect({
             worktreePath: seed.root,
@@ -2144,39 +2172,57 @@ describe('managed action gateway', () => {
             headBranch: 'ai/ticket-gateway',
           })
           expect(remoteFact).toMatchObject({ ok: true, value: { headSha: currentHead } })
-          const checks = vi.fn<RequiredCheckGateway['observeRequiredChecks']>(async () =>
-            err(makeError('PROTOCOL_ERROR', '夹具禁止真实外部检查')),
+          const generations = await asOwner(
+            async (c) =>
+              (
+                await c.query<{
+                  head_sha: string
+                  status: string
+                  permit: number
+                  current: number
+                  policy_active: boolean
+                }>(
+                  `SELECT ct.head_sha, ct.status, p.task_control_generation::int AS permit,
+                          t.control_generation::int AS current,
+                          managed_action_policy_available(p.authorization_id,p.project_id,p.authorization_version,$2) AS policy_active
+                   FROM managed_check_target ct JOIN managed_execution_permit p ON p.id=ct.permit_id
+                   JOIN managed_ticket_task t ON t.id=ct.task_id
+                   WHERE t.id=$1
+                   ORDER BY ct.created_at ASC`,
+                  [seed.taskId, now],
+                )
+              ).rows,
           )
+          if (evidence === '同头回执') {
+            expect(generations).toEqual([
+              {
+                head_sha: currentHead,
+                status: 'PENDING',
+                permit: 1,
+                current: 1,
+                policy_active: true,
+              },
+            ])
+          } else {
+            expect(generations).toEqual([
+              { head_sha: seed.head, status: 'FAILED', permit: 0, current: 1, policy_active: true },
+              {
+                head_sha: currentHead,
+                status: 'PENDING',
+                permit: 1,
+                current: 1,
+                policy_active: true,
+              },
+            ])
+          }
           const check = await runCheckGatewayOnce({
             checks: { observeRequiredChecks: checks },
             now: () => now,
           })
           expect(check.ok).toBe(true)
-          if (evidence === '同头回执') {
-            expect(check).toMatchObject({
-              ok: true,
-              value: {
-                taskId: seed.taskId,
-                headSha: currentHead,
-                status: 'FAILED',
-                error: '授权策略已撤销、替代或过期',
-              },
-            })
-            const generations = await asOwner(
-              async (c) =>
-                (
-                  await c.query<{ permit: number; current: number; policy_active: boolean }>(
-                    `SELECT p.task_control_generation::int AS permit,t.control_generation AS current,
-                        managed_action_policy_available(p.authorization_id,p.project_id,p.authorization_version,$2) AS policy_active
-                   FROM managed_check_target ct JOIN managed_execution_permit p ON p.id=ct.permit_id
-                   JOIN managed_ticket_task t ON t.id=ct.task_id WHERE t.id=$1`,
-                    [seed.taskId, now],
-                  )
-                ).rows,
-            )
-            expect(generations).toEqual([{ permit: 0, current: 1, policy_active: true }])
-          }
-          expect(checks).not.toHaveBeenCalled()
+          expect(checks).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ expectedHeadSha: currentHead }),
+          )
           const after = await getManagedTicket(seed.taskId)
           if (!after.ok) throw after.error
           expect(after.value.status).not.toBe('PR_READY')
@@ -2444,5 +2490,775 @@ describe('managed action gateway', () => {
     expect(revokedRec.ok && revokedRec.value.status).toBe('FAILED')
     const outboxAfterRevoke = await getActionOutbox(revokedSeed.outboxId)
     expect(outboxAfterRevoke?.status).toBe('FAILED')
+  })
+
+  it('#592/#590 共享原生合并队列 UNCERTAIN 对账：queued 持有可唤醒等待，not_queued/限流/权限区分事实', async () => {
+    const seed = await seedAction()
+    try {
+      const pushClaim = await claimActionOutbox(NOW)
+      if (pushClaim === null || pushClaim.outbox.id !== seed.outboxId) {
+        throw new Error('missing initial push claim')
+      }
+      const blockedPush = await blockAction(pushClaim, 'seeded for merge_pr mq test', NOW)
+      if (!blockedPush.ok) throw blockedPush.error
+      const mergeOutbox = await asRole('keel_control', async (c) => {
+        await c.query("UPDATE managed_ticket_task SET status='MERGING' WHERE id=$1", [seed.taskId])
+        return enqueueActionIntent(c, {
+          task_id: seed.taskId,
+          project_id: seed.repoId,
+          repo_id: seed.repoId,
+          action: 'merge_pr',
+          remote_url: seed.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: seed.head,
+          diff_digest: 'a'.repeat(64),
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+          pr_title: 'mq uncertain contract',
+          pr_body: 'body',
+          pr_number: 88,
+          merge_method: 'squash',
+          delete_branch: true,
+          review_evidence_digest: 'b'.repeat(64),
+          check_evidence_digest: 'c'.repeat(64),
+          created_at: NOW,
+        })
+      })
+      const claim = await claimActionOutbox(NOW)
+      if (claim === null || claim.outbox.id !== mergeOutbox.outboxId) {
+        throw new Error('missing merge claim')
+      }
+      const recordedMergePolicy = await recordDelegationPolicy({
+        ...policyFor(seed.repoId),
+        id: randomUUID(),
+        policy_id: 'ticket-merge',
+        rules: [
+          {
+            id: 'merge-pr',
+            decision_kinds: ['approval'],
+            actions: ['merge_pr'],
+            resource_selectors: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+            environments: ['production'],
+            reversibility: 'partially_reversible',
+            impact_limits: {
+              environments: ['production'],
+              reversibilities: ['partially_reversible'],
+              max_affected_resources: 8,
+            },
+            budget_limits: {},
+            required_evidence: [],
+            required_checks: [],
+            mode: 'delegated',
+          },
+        ],
+      } as unknown as DelegationPolicyVersion)
+      if (!recordedMergePolicy.ok) throw recordedMergePolicy.error
+      const pols = await listDelegationPolicies(seed.repoId)
+      const auth = authorizeAction(
+        {
+          project_id: seed.repoId,
+          action: 'merge_pr',
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+          attempts: 0,
+          usage: { tokens: 0, cost_usd: 0 },
+          available_evidence: ['diff', 'verify', 'review', 'checks'],
+          now: NOW,
+        },
+        pols,
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(
+        claim,
+        auth as Extract<ActionAuthorization, { ok: true }>,
+        NOW,
+      )
+      const exec = await markActionExecuting(claim, permit, NOW, 'native_merge_queue')
+      if (!exec.ok) throw exec.error
+      const failed = await settleActionFailure(claim, permit, 'UNCERTAIN', 'enqueue lost ack', NOW)
+      if (!failed.ok) throw failed.error
+
+      const queuedSnap: PullRequestMergeQueueSnapshot = {
+        repository: 'acme/widget',
+        number: 88,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'QUEUED' },
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: 'f'.repeat(40),
+          checks: [],
+          checksTruncated: false,
+        },
+      }
+      const makeStates = (
+        mqFn: NonNullable<PullRequestStateGateway['readPullRequestMergeQueue']>,
+      ): PullRequestStateGateway => ({
+        async getPullRequest(input) {
+          return ok({
+            number: input.number,
+            url: `https://example.test/pull/${input.number}`,
+            state: 'open',
+            merged: false,
+            headSha: seed.head,
+            baseBranch: 'main',
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: null,
+          })
+        },
+        readPullRequestMergeQueue: mqFn,
+      })
+      const noWrite = async (): Promise<never> => {
+        throw new Error('queued 只读观测不得重复写')
+      }
+      const qRes = await reconcileAction(
+        mergeOutbox.outboxId,
+        deps({ inspect: noWrite, push: noWrite }, { createPullRequest: noWrite }, LATER),
+      )
+      expect(qRes.ok && qRes.value.status).toBe('UNCERTAIN')
+
+      const qQueued = await reconcileAction(mergeOutbox.outboxId, {
+        push: { inspect: noWrite, push: noWrite },
+        pullRequests: { createPullRequest: noWrite },
+        pullRequestStates: makeStates(async () => ok(queuedSnap)),
+        now: () => LATER,
+      })
+      expect(qQueued).toMatchObject({
+        ok: true,
+        value: { outboxId: mergeOutbox.outboxId, status: 'UNCERTAIN' },
+      })
+      expect((await getActionOutbox(mergeOutbox.outboxId))?.result).toMatchObject({
+        merge_attempt: { mode: 'native_merge_queue' },
+        queue_observation: { state: 'queued', entry_state: 'QUEUED' },
+      })
+
+      // 限流 vs 权限拒绝 vs 暂态不可查，各自结构化留痕
+      const qRate = await reconcileAction(mergeOutbox.outboxId, {
+        push: { inspect: noWrite, push: noWrite },
+        pullRequests: { createPullRequest: noWrite },
+        pullRequestStates: makeStates(async (input) => {
+          input.onUnavailableFact?.({
+            provider: 'github',
+            category: 'rate_limited',
+            httpStatus: 403,
+            retryNotBeforeMs: Date.parse('2026-11-11T00:05:00.000Z'),
+            remoteEffectUnknown: false,
+          })
+          return ok({
+            repository: 'acme/widget',
+            number: 88,
+            state: 'unavailable',
+            reason: 'rate_limited',
+            retryNotBefore: '2026-11-11T00:05:00.000Z',
+            branchCapability: 'unknown',
+            membership: { state: 'unknown' },
+            mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+          })
+        }),
+        now: () => LATER,
+      })
+      expect(qRate.ok && qRate.value.status).toBe('UNCERTAIN')
+      expect((await getActionOutbox(mergeOutbox.outboxId))?.result).toMatchObject({
+        queue_observation: { state: 'unavailable', category: 'rate_limited' },
+        operational_fact: {
+          provider: 'github',
+          category: 'rate_limited',
+          httpStatus: 403,
+          remoteEffectUnknown: false,
+        },
+      })
+
+      const qAuth = await reconcileAction(mergeOutbox.outboxId, {
+        push: { inspect: noWrite, push: noWrite },
+        pullRequests: { createPullRequest: noWrite },
+        pullRequestStates: makeStates(async (input) => {
+          input.onUnavailableFact?.({
+            provider: 'github',
+            category: 'auth_denied',
+            httpStatus: 403,
+            remoteEffectUnknown: false,
+          })
+          return ok({
+            repository: 'acme/widget',
+            number: 88,
+            state: 'unavailable',
+            reason: 'query_unavailable',
+            branchCapability: 'unknown',
+            membership: { state: 'unknown' },
+            mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+          })
+        }),
+        now: () => LATER,
+      })
+      expect(qAuth.ok && qAuth.value.status).toBe('UNCERTAIN')
+      expect((await getActionOutbox(mergeOutbox.outboxId))?.result).toMatchObject({
+        queue_observation: { state: 'unavailable', category: 'auth_denied' },
+        operational_fact: {
+          provider: 'github',
+          category: 'auth_denied',
+          httpStatus: 403,
+          remoteEffectUnknown: false,
+        },
+      })
+
+      // 从队列移出且未合并 -> FAILED 等待重新门禁评估
+      const qNotQueued = await reconcileAction(mergeOutbox.outboxId, {
+        push: { inspect: noWrite, push: noWrite },
+        pullRequests: { createPullRequest: noWrite },
+        pullRequestStates: makeStates(async () =>
+          ok({
+            ...queuedSnap,
+            membership: { state: 'not_queued' },
+            mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+          }),
+        ),
+        now: () => LATER,
+      })
+      expect(qNotQueued).toMatchObject({
+        ok: true,
+        value: { outboxId: mergeOutbox.outboxId, status: 'FAILED' },
+      })
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('#592 reconcileUncertainActionsDetailed 返回 attempted/settled/blocked/nextObservationAt 且监督器只核销本人动作', async () => {
+    const cold = await seedAction()
+    let healthy: Awaited<ReturnType<typeof seedAction>> | null = null
+    try {
+      const real = new GitCliPushGateway(null)
+      const coldCreate = vi.fn<PullRequestGateway['createPullRequest']>(async () =>
+        err(makeError('HARNESS_UNAVAILABLE', 'cold ack lost')),
+      )
+      const coldClaim = requireResult(
+        await runActionGatewayOnce(deps(real, { createPullRequest: coldCreate }, NOW)),
+      )
+      expect(coldClaim).toMatchObject({ outboxId: cold.outboxId, status: 'UNCERTAIN' })
+
+      healthy = await seedAction()
+      const healthyRepoId = healthy.repoId
+      const remotePr = new FakePullRequests()
+      const healthyCreate = vi.fn<PullRequestGateway['createPullRequest']>(async (input) => {
+        await remotePr.createPullRequest(input)
+        return err(makeError('HARNESS_UNAVAILABLE', 'healthy ack lost'))
+      })
+      const healthyClaim = requireResult(
+        await runActionGatewayOnce(deps(real, { createPullRequest: healthyCreate }, LATER)),
+      )
+      expect(healthyClaim).toMatchObject({ outboxId: healthy.outboxId, status: 'UNCERTAIN' })
+
+      const report = await reconcileUncertainActionsDetailed({
+        push: { inspect: (i) => real.inspect(i), push: () => Promise.reject(new Error('no push')) },
+        pullRequests: {
+          createPullRequest: () => Promise.reject(new Error('no create')),
+          findExistingPullRequest: async (input) => {
+            if (input.repoId === cold.repoId || input.repoId !== healthyRepoId) {
+              return err(makeError('HARNESS_UNAVAILABLE', 'cold read down'))
+            }
+            const pr = remotePr.byBranch.get(input.headBranch)
+            return ok(pr === undefined ? null : { ...pr, created: false })
+          },
+        },
+        now: () => '2026-11-11T00:02:00.000Z',
+      })
+      expect(report).toMatchObject({
+        ok: true,
+        value: {
+          metrics: {
+            attempted: 2,
+            settled: 1,
+            blocked: 1,
+            nextObservationAt: {
+              [cold.outboxId]: '2026-11-11T00:03:00.000Z',
+            },
+          },
+        },
+      })
+      // 监督器针对 cold.taskId 运行：只核销匹配的 UNCERTAIN outbox，不会借 healthy 的回执假完成
+      const supRes = await tickTianwenSupervisor(
+        {
+          now: () => '2026-11-11T00:03:00.000Z',
+          actionDeps: {
+            push: real,
+            pullRequests: {
+              createPullRequest: () => Promise.reject(new Error('no create')),
+              findExistingPullRequest: async () =>
+                err(makeError('HARNESS_UNAVAILABLE', 'still cold')),
+            },
+          },
+        },
+        { taskId: cold.taskId },
+      )
+      expect(supRes).toMatchObject({
+        ok: true,
+        value: {
+          taskId: cold.taskId,
+          action: 'reconcile_uncertain:UNCERTAIN',
+          status: 'UNCERTAIN',
+          detail: expect.stringContaining(cold.outboxId),
+        },
+      })
+    } finally {
+      await rm(dirname(cold.root), { recursive: true, force: true })
+      if (healthy !== null) {
+        await rm(dirname(healthy.root), { recursive: true, force: true })
+      }
+    }
+  })
+
+  it.each(['clean_then_resumed', 'revoked_stays_paused'] as const)(
+    '#592 技术前置阻断在现场修复且授权有效时恢复，撤权保持 PAUSED（%s）',
+    async (arm) => {
+      const seed = await seedAction()
+      try {
+        const claim = await claimActionOutbox(NOW)
+        if (claim === null) throw new Error('missing claim')
+        const blocked = await blockAction(
+          claim,
+          'worktree 不干净，暂无法推送',
+          NOW,
+          'technical_precondition',
+        )
+        expect(blocked.ok && blocked.value.status).toBe('BLOCKED')
+        expect(blocked.ok && blocked.value.result).toMatchObject({
+          block_attribution: 'technical_precondition',
+        })
+        const dirtyFile = join(seed.root, 'temp-dirty.txt')
+        await writeFile(dirtyFile, 'dirty WIP\n')
+
+        // 未清理前，监督器保持 PAUSED 且不重排
+        const whileDirty = await tickTianwenSupervisor(
+          { now: () => LATER },
+          { taskId: seed.taskId },
+        )
+        expect(whileDirty).toEqual(ok(null))
+        expect((await getActionOutbox(seed.outboxId))?.status).toBe('BLOCKED')
+
+        await rm(dirtyFile, { force: true })
+        if (arm === 'revoked_stays_paused') {
+          const rev = await revokeDelegationPolicy(seed.policyId, 'owner-test', 'revoke', LATER)
+          if (!rev.ok) throw rev.error
+        }
+
+        const res = await tickTianwenSupervisor({ now: () => LATER }, { taskId: seed.taskId })
+        if (arm === 'clean_then_resumed') {
+          expect(res).toMatchObject({
+            ok: true,
+            value: {
+              taskId: seed.taskId,
+              action: 'recheck_gateway_technical_block',
+              status: 'WAITING_GATEWAY',
+            },
+          })
+          expect((await getActionOutbox(seed.outboxId))?.status).toBe('PENDING')
+        } else {
+          expect(res).toEqual(ok(null))
+          expect((await getActionOutbox(seed.outboxId))?.status).toBe('BLOCKED')
+          expect(await getManagedTicket(seed.taskId)).toMatchObject({
+            ok: true,
+            value: { status: 'PAUSED' },
+          })
+        }
+      } finally {
+        await rm(dirname(seed.root), { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('#592 VALID permit 下委托策略过期时 UNCERTAIN 对账拒绝重排并转 FAILED', async () => {
+    const expiredAt = LATER
+    const seed = await seedAction({ policyDeadline: expiredAt })
+    try {
+      const claim = await claimActionOutbox(NOW)
+      if (claim === null) throw new Error('missing claim')
+      const pols = await listDelegationPolicies(seed.repoId)
+      const auth = authorizeAction(actionRequestFor(seed), pols)
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claim, auth, NOW)
+      const exec = await markActionExecuting(claim, permit, NOW, 'push_and_pr')
+      if (!exec.ok) throw exec.error
+      const unc = await settleActionFailure(claim, permit, 'UNCERTAIN', 'ack lost', NOW)
+      if (!unc.ok) throw unc.error
+
+      const real = new GitCliPushGateway(null)
+      const afterPolicyExpiry = '2026-11-11T00:02:00.000Z'
+      const rec = await reconcileAction(
+        seed.outboxId,
+        deps(
+          real,
+          {
+            createPullRequest: () => Promise.reject(new Error('unused')),
+            findExistingPullRequest: async () => ok(null),
+          },
+          afterPolicyExpiry,
+        ),
+      )
+      expect(rec).toMatchObject({ ok: true, value: { outboxId: seed.outboxId, status: 'FAILED' } })
+      const ob = await getActionOutbox(seed.outboxId)
+      expect(ob?.status).toBe('FAILED')
+      expect(ob?.permit_id).toBe(permit.id)
+      expect(ob?.last_error).toContain('当前无有效委托授权')
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    'push_rearm_authorized',
+    'push_revoked_stays_paused',
+    'merge_open_rearm',
+    'merge_already_merged',
+  ] as const)('#592 gateway_same_head_fallback 按合法状态机重武装或核销（%s）', async (mode) => {
+    const seed = await seedAction({
+      completionTarget: mode.startsWith('merge_') ? 'merged' : 'pr_ready',
+    })
+    try {
+      const real = new GitCliPushGateway(null)
+      const remotePr = new FakePullRequests()
+      const mergePr = vi.fn(
+        async (): Promise<Result<never>> => err(makeError('NOT_FOUND', 'unused')),
+      )
+
+      if (mode === 'push_rearm_authorized' || mode === 'push_revoked_stays_paused') {
+        const pushClaim = await claimActionOutbox(NOW)
+        if (pushClaim === null) throw new Error('missing push claim')
+        const pols = await listDelegationPolicies(seed.repoId)
+        const auth = authorizeAction(actionRequestFor(seed), pols)
+        if (!auth.ok) throw new Error(auth.reason)
+        const permit = await issuePermit(pushClaim, auth, NOW)
+        const exec = await markActionExecuting(pushClaim, permit, NOW, 'push_and_pr')
+        if (!exec.ok) throw exec.error
+        const failed = await settleActionFailure(
+          pushClaim,
+          permit,
+          'FAILED',
+          'gateway push conflict',
+          NOW,
+        )
+        if (!failed.ok) throw failed.error
+        await remotePr.createPullRequest({
+          headBranch: 'ai/ticket-gateway',
+          baseBranch: 'main',
+        } as never)
+        await asOwner((c) =>
+          c.query(
+            `UPDATE managed_ticket_task
+               SET status='PAUSED',
+                   last_error='ACTION_FAILED: same head fallback',
+                   handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb
+               WHERE id=$1`,
+            [
+              seed.taskId,
+              JSON.stringify({
+                gateway_same_head_fallback: {
+                  outbox_id: seed.outboxId,
+                  intent_id: failed.value.action_intent_id,
+                  head_sha: seed.head,
+                  recorded_at: NOW,
+                },
+              }),
+            ],
+          ),
+        )
+        if (mode === 'push_revoked_stays_paused') {
+          const rev = await revokeDelegationPolicy(seed.policyId, 'owner-test', 'revoked', LATER)
+          if (!rev.ok) throw rev.error
+        }
+
+        const pushSpy = vi.fn(real.push.bind(real))
+        const supRes = await tickTianwenSupervisor(
+          {
+            now: () => LATER,
+            actionDeps: {
+              push: { inspect: real.inspect.bind(real), push: pushSpy },
+              pullRequests: {
+                createPullRequest: remotePr.createPullRequest.bind(remotePr),
+                findExistingPullRequest: async () =>
+                  ok(remotePr.byBranch.get('ai/ticket-gateway') ?? null),
+              },
+            },
+          },
+          { taskId: seed.taskId },
+        )
+        if (mode === 'push_revoked_stays_paused') {
+          expect(supRes).toEqual(ok(null))
+          expect((await getActionOutbox(seed.outboxId))?.status).toBe('FAILED')
+          expect((await getManagedTicket(seed.taskId)).ok).toBe(true)
+          return
+        }
+
+        expect(supRes).toMatchObject({
+          ok: true,
+          value: {
+            taskId: seed.taskId,
+            action: 'rearm_same_head_gateway',
+            status: 'WAITING_GATEWAY',
+          },
+        })
+        expect(pushSpy).not.toHaveBeenCalled()
+        expect((await getActionOutbox(seed.outboxId))?.status).toBe('PENDING')
+
+        const executed = requireResult(
+          await runActionGatewayOnce(
+            deps(
+              real,
+              {
+                createPullRequest: remotePr.createPullRequest.bind(remotePr),
+                findExistingPullRequest: async () => {
+                  const existing = remotePr.byBranch.get('ai/ticket-gateway')
+                  return ok(existing === undefined ? null : { ...existing, created: false })
+                },
+              },
+              LATER,
+            ),
+          ),
+        )
+        expect(executed).toMatchObject({ outboxId: seed.outboxId, status: 'SUCCEEDED' })
+        expect(await getManagedTicket(seed.taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'PR_OPENED' },
+        })
+        return
+      }
+
+      // merge_pr arms: complete initial push_and_pr & checks -> PR_READY, then enqueue merge_pr -> FAILED + PAUSED
+      const pushExec = requireResult(await runActionGatewayOnce(deps(real, remotePr, NOW)))
+      expect(pushExec.status).toBe('SUCCEEDED')
+      const tRow = (
+        await asOwner((c) =>
+          c.query<{ package_digest: string; baseline_commit: string }>(
+            'SELECT package_digest, baseline_commit FROM managed_ticket_task WHERE id=$1',
+            [seed.taskId],
+          ),
+        )
+      ).rows[0]
+      if (!tRow) throw new Error('missing task')
+      const realDiff = await diffDigest(seed.root, tRow.baseline_commit, seed.head)
+      if (!realDiff.ok) throw new Error(realDiff.error.detail)
+      const reviewResult = { review: { findings: [] } }
+      const reviewEvidence = { git: { diff_digest: realDiff.value } }
+      const reviewOutputDigest = sha256CanonicalJson(reviewResult)
+      const reviewDigest = sha256CanonicalJson(reviewEvidence)
+      await asOwner(async (c) => {
+        await c.query(
+          `UPDATE managed_check_target
+             SET status='CHECKING', updated_at=$2
+             WHERE task_id=$1 AND head_sha=$3`,
+          [seed.taskId, NOW, seed.head],
+        )
+        await c.query(
+          `UPDATE managed_check_target
+             SET status='READY', evidence_digest=$2, updated_at=$3
+             WHERE task_id=$1 AND head_sha=$4`,
+          [seed.taskId, 'e'.repeat(64), NOW, seed.head],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+               id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+               input_digest,output_commit,output_digest,evidence_digest,result,evidence,started_at,ended_at
+             ) VALUES($1,$2,'review',1,'SUCCEEDED',$3,$4,$5,$6,$5,$7,$8,$9::jsonb,$10::jsonb,$11,$11)`,
+          [
+            randomUUID(),
+            seed.taskId,
+            tRow.package_digest,
+            tRow.baseline_commit,
+            seed.head,
+            realDiff.value,
+            reviewOutputDigest,
+            reviewDigest,
+            JSON.stringify(reviewResult),
+            JSON.stringify(reviewEvidence),
+            NOW,
+          ],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task
+             SET status='PR_READY', current_stage='land',
+                 handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb, updated_at=$3
+             WHERE id=$1`,
+          [
+            seed.taskId,
+            JSON.stringify({
+              head_sha: seed.head,
+              diff_digest: realDiff.value,
+              pull_request: { number: 1, url: 'https://example.test/pull/1', created: false },
+              check_gate: { evidence_digest: 'e'.repeat(64), head_sha: seed.head },
+              review_gate: { evidence_digest: reviewDigest, head_sha: seed.head },
+            }),
+            NOW,
+          ],
+        )
+      })
+      const recordedMergePolicy = await recordDelegationPolicy({
+        ...policyFor(seed.repoId),
+        id: randomUUID(),
+        policy_id: 'ticket-merge-fallback',
+        rules: [
+          {
+            id: 'merge-pr',
+            decision_kinds: ['approval'],
+            actions: ['merge_pr'],
+            resource_selectors: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+            environments: ['production'],
+            reversibility: 'partially_reversible',
+            impact_limits: {
+              environments: ['production'],
+              reversibilities: ['partially_reversible'],
+              max_affected_resources: 8,
+            },
+            budget_limits: {},
+            required_evidence: [],
+            required_checks: [],
+            mode: 'delegated',
+          },
+        ],
+      } as unknown as DelegationPolicyVersion)
+      if (!recordedMergePolicy.ok) throw recordedMergePolicy.error
+
+      const mergeOutbox = await asRole('keel_control', async (c) => {
+        await c.query("UPDATE managed_ticket_task SET status='MERGING' WHERE id=$1", [seed.taskId])
+        return enqueueActionIntent(c, {
+          task_id: seed.taskId,
+          project_id: seed.repoId,
+          repo_id: seed.repoId,
+          action: 'merge_pr',
+          remote_url: seed.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: seed.head,
+          diff_digest: realDiff.value,
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+          pr_title: 'merge fallback test',
+          pr_body: 'body',
+          pr_number: 1,
+          merge_method: 'squash',
+          delete_branch: false,
+          review_evidence_digest: reviewDigest,
+          check_evidence_digest: 'e'.repeat(64),
+          created_at: NOW,
+        })
+      })
+      const mergeClaim = await claimActionOutbox(NOW)
+      if (mergeClaim === null || mergeClaim.outbox.id !== mergeOutbox.outboxId) {
+        throw new Error('missing merge claim')
+      }
+      const pols = await listDelegationPolicies(seed.repoId)
+      const mergeAuth = authorizeAction(
+        {
+          project_id: seed.repoId,
+          action: 'merge_pr',
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+          attempts: 0,
+          usage: { tokens: 0, cost_usd: 0 },
+          available_evidence: ['diff', 'verify', 'review', 'checks'],
+          now: NOW,
+        },
+        pols,
+      )
+      if (!mergeAuth.ok) throw new Error(mergeAuth.reason)
+      const mergePermit = await issuePermit(
+        mergeClaim,
+        mergeAuth as Extract<ActionAuthorization, { ok: true }>,
+        NOW,
+      )
+      const execMerge = await markActionExecuting(mergeClaim, mergePermit, NOW, 'legacy_direct')
+      if (!execMerge.ok) throw execMerge.error
+      const failedMerge = await settleActionFailure(
+        mergeClaim,
+        mergePermit,
+        'FAILED',
+        'merge fallback',
+        NOW,
+      )
+      if (!failedMerge.ok) throw failedMerge.error
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+             SET status='PAUSED',
+                 last_error='ACTION_FAILED: merge fallback',
+                 handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb
+             WHERE id=$1`,
+          [
+            seed.taskId,
+            JSON.stringify({
+              gateway_same_head_fallback: {
+                outbox_id: mergeOutbox.outboxId,
+                intent_id: mergeOutbox.intentId,
+                head_sha: seed.head,
+                recorded_at: NOW,
+              },
+            }),
+          ],
+        ),
+      )
+
+      const prStates: PullRequestStateGateway = {
+        getPullRequest: async () =>
+          ok({
+            number: 1,
+            url: 'https://example.test/pull/1',
+            state: mode === 'merge_already_merged' ? 'closed' : 'open',
+            merged: mode === 'merge_already_merged',
+            mergedAt: mode === 'merge_already_merged' ? NOW : null,
+            mergeSha: mode === 'merge_already_merged' ? 'f'.repeat(40) : null,
+            closedAt: mode === 'merge_already_merged' ? NOW : null,
+            ...(mode === 'merge_already_merged' ? { mergeCommitSha: 'f'.repeat(40) } : {}),
+            headSha: seed.head,
+            baseBranch: 'main',
+            mergeable: true,
+            mergeableState: 'clean',
+          }),
+      }
+
+      const supMergeRes = await tickTianwenSupervisor(
+        {
+          now: () => LATER,
+          pullRequestStates: prStates,
+          actionDeps: {
+            push: real,
+            pullRequests: remotePr,
+            pullRequestStates: prStates,
+            pullRequestMerge: { mergePullRequest: mergePr },
+          },
+        },
+        { taskId: seed.taskId },
+      )
+
+      if (mode === 'merge_already_merged') {
+        expect(supMergeRes).toMatchObject({
+          ok: true,
+          value: {
+            taskId: seed.taskId,
+            action: 'settle_same_head_merged',
+            status: 'MERGED',
+          },
+        })
+        expect((await getActionOutbox(mergeOutbox.outboxId))?.status).toBe('SUCCEEDED')
+        expect(mergePr).not.toHaveBeenCalled()
+      } else {
+        expect(supMergeRes).toMatchObject({
+          ok: true,
+          value: {
+            taskId: seed.taskId,
+            action: 'rearm_same_head_merge',
+            status: 'MERGING',
+          },
+        })
+        expect((await getActionOutbox(mergeOutbox.outboxId))?.status).toBe('PENDING')
+      }
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
   })
 })

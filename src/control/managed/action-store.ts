@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
+import {
+  type ExternalOperationalFact,
+  err,
+  type KeelError,
+  makeError,
+  ok,
+  type Result,
+} from '../../contracts/errors.js'
 import type { GitPushResult } from '../../contracts/git-push.js'
 import type {
   ManagedActionKind,
@@ -24,18 +31,27 @@ import type {
   MergeMethod,
 } from '../../shared/redline-policy.js'
 import { normalizeTrustedSpecAuthors } from '../trusted-comments.js'
-import type { ActionAuthorization } from './action-authorization.js'
+import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
-import { insertCheckTarget } from './check-store.js'
+import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
+import {
+  checkAuthorizationAvailable,
+  insertCheckTarget,
+  lockCheckTargetForRecovery,
+  type ManagedCheckTargetRecord,
+} from './check-store.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import {
   type ActionDispatchMode,
   canStartLegacyDirectMerge,
+  canStartNativeMergeQueueAttempt,
   isKnownDirectMergeAttempt,
   legacyDirectAttempt,
+  nativeMergeQueueAttempt,
 } from './merge-attempt-mode.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import { listDelegationPoliciesInTx } from './policy-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   lockWorkflowForTaskResumeInTx,
@@ -337,7 +353,9 @@ async function tryRearmBlockedAutonomousMergeInTx(
     )
   ).rows[0]
   const canRearmBlocked =
-    existing !== undefined && existing.outbox_status === 'BLOCKED' && resolutionId === null
+    existing !== undefined &&
+    (existing.outbox_status === 'BLOCKED' || existing.outbox_status === 'FAILED') &&
+    resolutionId === null
   const canRearmLostSlot =
     existing !== undefined &&
     existing.outbox_status === 'BLOCKED' &&
@@ -966,21 +984,328 @@ export async function getExecutionPermit(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+export type GatewayBlockAttribution = 'technical_precondition' | 'authority_or_budget'
+
+async function isDecisionAuthorityValidInTx(
+  c: PoolClient,
+  input: {
+    readonly projectId: string
+    readonly taskId: string
+    readonly decision: NonNullable<ManagedActionIntent['decision']>
+    readonly now: string
+  },
+): Promise<boolean> {
+  const validDecision = (
+    await c.query<{ valid: boolean }>(
+      `SELECT (
+         NOT EXISTS (
+           SELECT 1 FROM jsonb_array_elements(res.authority_refs) AS a(value)
+           LEFT JOIN managed_project_decision pd
+             ON a.value->>'kind' = 'project_decision'
+            AND pd.id = (a.value->>'id')::uuid
+            AND pd.project_id = $1
+            AND pd.version = (a.value->>'version')::int
+            AND pd.revoked_at IS NULL
+            AND pd.superseded_by IS NULL
+            AND pd.valid_from <= $6::timestamptz
+            AND (pd.valid_until IS NULL OR pd.valid_until > $6::timestamptz)
+           LEFT JOIN managed_delegation_policy dp
+             ON a.value->>'kind' = 'delegation_policy'
+            AND dp.id = (a.value->>'id')::uuid
+            AND dp.project_id = $1
+            AND dp.version = (a.value->>'version')::int
+            AND dp.revoked_at IS NULL
+            AND dp.superseded_by IS NULL
+            AND dp.valid_from <= $6::timestamptz
+            AND (dp.valid_until IS NULL OR dp.valid_until > $6::timestamptz)
+           WHERE pd.id IS NULL AND dp.id IS NULL
+         )
+       ) AS valid
+       FROM managed_decision_request req
+       JOIN managed_decision_resolution res
+         ON res.id = $4
+        AND res.request_id = req.id
+        AND res.request_revision = req.revision
+       WHERE req.id = $2
+         AND req.revision = $3
+         AND req.project_id = $1
+         AND req.managed_ticket_task_id = $7
+         AND req.status = 'RESOLVED'
+         AND res.input_digest = req.input_digest
+         AND res.context_digest = $5
+         AND res.disposition IN ('delegated', 'human_confirmed')
+       LIMIT 1`,
+      [
+        input.projectId,
+        input.decision.request_id,
+        input.decision.request_revision,
+        input.decision.resolution_id,
+        input.decision.digest,
+        input.now,
+        input.taskId,
+      ],
+    )
+  ).rows[0]?.valid
+  return validDecision === true
+}
+
+async function authorizeCurrentGenerationActionInTx(
+  c: PoolClient,
+  input: {
+    readonly task: Pick<ManagedTicketTask, 'id' | 'repo_id' | 'status' | 'last_error'>
+    readonly intent: ManagedActionIntent
+    readonly action: ManagedActionIntent['action']
+    readonly attempts: number
+    readonly now: string
+  },
+): Promise<Extract<ActionAuthorization, { ok: true }> | null> {
+  const { task, intent, action, attempts, now } = input
+  if (
+    task.status === 'CANCELLED' ||
+    task.status === 'DONE' ||
+    task.status === 'FAILED' ||
+    isManualPauseError(task.last_error) ||
+    (await hasManualPauseEventInTx(c, task.id))
+  ) {
+    return null
+  }
+  const repo = await getRepoBinding(intent.repo_id, c)
+  if (
+    repo === null ||
+    repo.remote_url !== intent.remote_url ||
+    repo.default_branch !== intent.base_branch
+  ) {
+    return null
+  }
+  const policies = await listDelegationPoliciesInTx(c, intent.project_id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+    taskId: task.id,
+    now,
+  })
+  const availableEvidence = await readTaskAvailableEvidence(c, {
+    taskId: task.id,
+    headSha: intent.head_sha,
+    diffDigest: intent.diff_digest,
+  })
+  const decision = authorizeAction(
+    {
+      project_id: intent.project_id,
+      action,
+      environment: intent.environment,
+      reversibility: intent.reversibility,
+      affected_resources: intent.affected_resources,
+      ...(intent.project_required_checks === undefined
+        ? {}
+        : { project_required_checks: intent.project_required_checks }),
+      attempts,
+      usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
+      available_evidence: availableEvidence,
+      now,
+    },
+    policies,
+  )
+  if (!decision.ok) return null
+
+  const policyAvailable = (
+    await c.query<{ available: boolean }>(
+      'SELECT managed_action_policy_available($1,$2,$3,$4::timestamptz) AS available',
+      [decision.policy_id, intent.project_id, decision.policy_version, now],
+    )
+  ).rows[0]?.available
+  if (policyAvailable !== true) return null
+
+  if (
+    intent.decision !== undefined &&
+    !(await isDecisionAuthorityValidInTx(c, {
+      projectId: intent.project_id,
+      taskId: task.id,
+      decision: intent.decision,
+      now,
+    }))
+  ) {
+    return null
+  }
+  return decision
+}
+
+/** 仅执行现行代次与授权的只读校验，不签发或消费 permit（供预检使用）。 */
+export async function canReissueCheckPermitForCurrentGenerationInTx(
+  c: PoolClient,
+  input: {
+    readonly task: Pick<ManagedTicketTask, 'id' | 'repo_id' | 'status' | 'last_error'>
+    readonly intent: ManagedActionIntent
+    readonly now: string
+  },
+): Promise<boolean> {
+  const decision = await authorizeCurrentGenerationActionInTx(c, {
+    task: input.task,
+    intent: input.intent,
+    action: 'push_and_pr',
+    attempts: 0,
+    now: input.now,
+  })
+  return decision !== null
+}
+
+export async function reissueConsumedCheckPermitForCurrentGenerationInTx(
+  c: PoolClient,
+  input: {
+    readonly task: Pick<
+      ManagedTicketTask,
+      'id' | 'repo_id' | 'status' | 'last_error' | 'control_generation'
+    >
+    readonly intent: ManagedActionIntent
+    readonly expectedControlGeneration: number
+    readonly now: string
+  },
+): Promise<ManagedExecutionPermit | null> {
+  const { task, intent, expectedControlGeneration, now } = input
+  const decision = await authorizeCurrentGenerationActionInTx(c, {
+    task,
+    intent,
+    action: 'push_and_pr',
+    attempts: 0,
+    now,
+  })
+  if (decision === null) return null
+
+  const epochRow = await c.query<{ epoch: string | number }>(
+    'SELECT managed_project_authorization_epoch_lock($1) AS epoch',
+    [intent.project_id],
+  )
+  const authorizationEpoch = Number(epochRow.rows[0]?.epoch)
+  if (!Number.isSafeInteger(authorizationEpoch) || authorizationEpoch < 0) return null
+
+  const permitId = randomUUID()
+  const expiresAt = new Date(Date.parse(now) + 300_000).toISOString()
+  await c.query(
+    `INSERT INTO managed_execution_permit(
+       id,action_intent_id,project_id,repo_id,action,authorization_kind,
+       authorization_id,authorization_version,authorization_rule_id,authorization_digest,
+       authorization_epoch,task_control_generation,budget,
+       decision_request_id,decision_request_revision,decision_resolution_id,decision_digest,
+       expected_sha,diff_digest,target_digest,required_checks,environment,
+       idempotency_key,issued_at,expires_at
+     ) VALUES(
+       $1,$2,$3,$4,$5,'delegation_policy',$6,$7,$8,$9,$10,$11,$12::jsonb,
+       $13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21,$22,$23,$24
+     )`,
+    [
+      permitId,
+      intent.id,
+      intent.project_id,
+      intent.repo_id,
+      'push_and_pr',
+      decision.policy_id,
+      decision.policy_version,
+      decision.rule_id,
+      decision.digest,
+      authorizationEpoch,
+      expectedControlGeneration,
+      JSON.stringify(decision.budget),
+      intent.decision?.request_id ?? null,
+      intent.decision?.request_revision ?? null,
+      intent.decision?.resolution_id ?? null,
+      intent.decision?.digest ?? null,
+      intent.head_sha,
+      intent.diff_digest,
+      actionTargetDigest(intent),
+      JSON.stringify(decision.required_checks),
+      intent.environment,
+      `permit:rebind:${intent.id}:${randomUUID()}`,
+      now,
+      expiresAt,
+    ],
+  )
+  const consumed = (
+    await c.query<Record<string, unknown>>(
+      `UPDATE managed_execution_permit SET status='CONSUMED'
+       WHERE id=$1 AND status='VALID'
+       RETURNING *`,
+      [permitId],
+    )
+  ).rows[0]
+  return consumed === undefined ? null : permitRow(consumed)
+}
+
+export async function rebindCheckTargetPermitIfNeededInTx(
+  c: PoolClient,
+  task: Pick<ManagedTicketTask, 'id' | 'repo_id' | 'status' | 'last_error' | 'control_generation'>,
+  target: ManagedCheckTargetRecord,
+  now: string,
+): Promise<{
+  readonly target: ManagedCheckTargetRecord
+  readonly rebound: boolean
+}> {
+  if (await checkAuthorizationAvailable(c, target, task.control_generation, now)) {
+    return { target, rebound: false }
+  }
+  const oldPermit = await getExecutionPermit(target.permit_id, c)
+  const intent = await getActionIntent(target.action_intent_id, c)
+  if (
+    oldPermit === null ||
+    intent === null ||
+    Number(task.control_generation) <= oldPermit.task_control_generation ||
+    intent.head_sha !== target.head_sha ||
+    intent.diff_digest !== target.diff_digest
+  ) {
+    return { target, rebound: false }
+  }
+  const newPermit = await reissueConsumedCheckPermitForCurrentGenerationInTx(c, {
+    task,
+    intent,
+    expectedControlGeneration: Number(task.control_generation),
+    now,
+  })
+  if (newPermit === null) {
+    return { target, rebound: false }
+  }
+  await c.query(
+    `UPDATE managed_check_target
+     SET permit_id=$2,
+         authorization_id=$3,
+         authorization_version=$4,
+         required_checks=$5::jsonb,
+         updated_at=$6
+     WHERE id=$1`,
+    [
+      target.id,
+      newPermit.id,
+      newPermit.authorization.id,
+      newPermit.authorization.version,
+      JSON.stringify(newPermit.required_checks),
+      now,
+    ],
+  )
+  const reloaded = await lockCheckTargetForRecovery(c, target.id)
+  return { target: reloaded ?? target, rebound: true }
+}
+
 export async function markActionExecuting(
   claim: ManagedActionOutboxClaim,
   permit: ManagedExecutionPermit,
   now: string,
   dispatchMode: ActionDispatchMode,
 ): Promise<Result<ManagedActionOutboxRecord>> {
-  const action = dispatchMode === 'legacy_direct' ? 'merge_pr' : 'push_and_pr'
+  const action =
+    dispatchMode === 'legacy_direct' || dispatchMode === 'native_merge_queue'
+      ? 'merge_pr'
+      : 'push_and_pr'
   if (claim.intent.action !== action || permit.action_intent_id !== claim.intent.id) {
     return err(makeError('PROTOCOL_ERROR', '执行通道、意图与许可不匹配'))
   }
   if (dispatchMode === 'legacy_direct' && !canStartLegacyDirectMerge(claim, permit)) {
     return err(makeError('PROTOCOL_ERROR', '同步直合必须保留已知尝试模式并取得新的执行许可'))
   }
+  if (dispatchMode === 'native_merge_queue' && !canStartNativeMergeQueueAttempt(claim, permit)) {
+    return err(makeError('PROTOCOL_ERROR', '原生合并队列必须绑定当前尝试并取得新的执行许可'))
+  }
   const attempt =
-    dispatchMode === 'legacy_direct' ? JSON.stringify(legacyDirectAttempt(permit)) : null
+    dispatchMode === 'legacy_direct'
+      ? JSON.stringify(legacyDirectAttempt(permit))
+      : dispatchMode === 'native_merge_queue'
+        ? JSON.stringify(nativeMergeQueueAttempt(permit))
+        : null
   return asRole('keel_control', async (c) => {
     const available = await c.query<{ available: boolean }>(
       `SELECT managed_execution_permit_available($1,$2::timestamptz) AS available`,
@@ -1015,7 +1340,14 @@ export async function blockAction(
   claim: ManagedActionOutboxClaim,
   reason: string,
   now: string,
+  attribution?: GatewayBlockAttribution,
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const effectiveAttribution: GatewayBlockAttribution =
+    attribution ??
+    (reason.includes('PullRequestMergeGateway') || reason.includes('worktree 不干净')
+      ? 'technical_precondition'
+      : 'authority_or_budget')
+  const resultPatch = JSON.stringify({ block_attribution: effectiveAttribution })
   return asRole('keel_control', async (c) => {
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='BLOCKED',last_error=$2,lease_token=NULL,
@@ -1026,6 +1358,15 @@ export async function blockAction(
     )
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox lease 已过期或被其他 gateway 替代'))
+    const withAttribution = (
+      await c.query<Record<string, unknown>>(
+        `UPDATE managed_action_outbox
+         SET result=COALESCE(result,'{}'::jsonb) || $2::jsonb
+         WHERE id=$1
+         RETURNING *`,
+        [claim.outbox.id, resultPatch],
+      )
+    ).rows[0]
     if (claim.intent.action === 'merge_pr') {
       const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
       await releaseMergeQueueSlotInTx(c, {
@@ -1038,11 +1379,33 @@ export async function blockAction(
       })
     }
     await pauseActionTaskIfInGatewayInTx(c, claim.intent.task_id, `ACTION_BLOCKED: ${reason}`, now)
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb
+       WHERE id=$1 AND status='PAUSED' AND last_error=$3`,
+      [
+        claim.intent.task_id,
+        JSON.stringify({
+          gateway_pause: {
+            kind: 'blocked',
+            attribution: effectiveAttribution,
+            reason: reason.slice(0, 500),
+            outbox_id: claim.outbox.id,
+            intent_id: claim.intent.id,
+            action: claim.intent.action,
+            head_sha: claim.intent.head_sha,
+            recorded_at: now,
+          },
+        }),
+        `ACTION_BLOCKED: ${reason}`,
+      ],
+    )
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionBlocked', {
       outboxId: claim.outbox.id,
       reason,
+      attribution: effectiveAttribution,
     })
-    return ok(outboxRow(updated.rows[0]))
+    return ok(outboxRow(withAttribution ?? updated.rows[0]))
   })
 }
 
@@ -1153,15 +1516,41 @@ export async function settleActionFailure(
   status: 'FAILED' | 'UNCERTAIN',
   error: string,
   now: string,
-  options: { readonly pauseTask?: boolean } = {},
+  options: {
+    readonly pauseTask?: boolean
+    readonly operationalFact?: ExternalOperationalFact
+    readonly nextAttemptAt?: string
+  } = {},
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const factPatch =
+    options.operationalFact === undefined
+      ? null
+      : JSON.stringify({ operational_fact: options.operationalFact })
+  const nextAttemptAt =
+    status === 'UNCERTAIN' &&
+    options.nextAttemptAt !== undefined &&
+    Number.isFinite(Date.parse(options.nextAttemptAt))
+      ? options.nextAttemptAt
+      : null
   return asRole('keel_control', async (c) => {
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status=$2,last_error=$3,lease_token=NULL,
-         lease_until=NULL,updated_at=$1
+         lease_until=NULL,
+         next_attempt_at=CASE WHEN $7::timestamptz IS NULL THEN next_attempt_at ELSE $7::timestamptz END,
+         result=CASE WHEN $8::jsonb IS NULL THEN result ELSE COALESCE(result, '{}'::jsonb) || $8::jsonb END,
+         updated_at=$1
        WHERE id=$4 AND status='EXECUTING' AND permit_id=$5 AND fence=$6
        RETURNING *`,
-      [now, status, error, claim.outbox.id, permit.id, permit.fencing_token],
+      [
+        now,
+        status,
+        error,
+        claim.outbox.id,
+        permit.id,
+        permit.fencing_token,
+        nextAttemptAt,
+        factPatch,
+      ],
     )
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox fence 不匹配，拒绝写入失败结果'))
@@ -1195,6 +1584,9 @@ export async function settleActionFailure(
       outboxId: claim.outbox.id,
       permitId: permit.id,
       error,
+      ...(options.operationalFact === undefined
+        ? {}
+        : { operationalFact: options.operationalFact }),
     })
     return ok(outboxRow(updated.rows[0]))
   })
@@ -1235,6 +1627,89 @@ export async function deferUncertainObservation(
       [nextAt, claim.outbox.id, claim.outbox.fence, claim.outbox.attempts],
     ),
   )
+}
+
+/** 只读对账记录远端分支已推提交或原生队列在队观察；保持 UNCERTAIN 尝试代次与许可边界不变。 */
+export async function recordUncertainObservationPatch(
+  claim: ManagedActionOutboxClaim,
+  patch: Readonly<Record<string, unknown>>,
+): Promise<ManagedActionOutboxClaim> {
+  const attempt = matchUncertainAttempt(claim, 2)
+  const updated = await asRole('keel_control', async (c) => {
+    const row = (
+      await c.query<Record<string, unknown>>(
+        `UPDATE managed_action_outbox
+         SET result=COALESCE(result, '{}'::jsonb) || $1::jsonb
+         WHERE ${attempt.predicate}
+         RETURNING *`,
+        [JSON.stringify(patch), ...attempt.values],
+      )
+    ).rows[0]
+    return row === undefined ? null : outboxRow(row)
+  })
+  return updated === null ? claim : { ...claim, outbox: updated }
+}
+
+export async function hasLiveAuthorityForReconcileInTx(
+  c: PoolClient,
+  claim: ManagedActionOutboxClaim,
+  now: string,
+): Promise<boolean> {
+  const repo = await getRepoBinding(claim.intent.repo_id, c)
+  if (
+    repo === null ||
+    repo.remote_url !== claim.intent.remote_url ||
+    repo.default_branch !== claim.intent.base_branch
+  ) {
+    return false
+  }
+  const policies = await listDelegationPoliciesInTx(c, claim.intent.project_id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+    taskId: claim.intent.task_id,
+    now,
+  })
+  const availableEvidence = await readTaskAvailableEvidence(c, {
+    taskId: claim.intent.task_id,
+    headSha: claim.intent.head_sha,
+    diffDigest: claim.intent.diff_digest,
+  })
+  const decision = authorizeAction(
+    {
+      project_id: claim.intent.project_id,
+      action: claim.intent.action,
+      environment: claim.intent.environment,
+      reversibility: claim.intent.reversibility,
+      affected_resources: claim.intent.affected_resources,
+      ...(claim.intent.project_required_checks === undefined
+        ? {}
+        : { project_required_checks: claim.intent.project_required_checks }),
+      attempts: claim.outbox.attempts,
+      usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
+      available_evidence: availableEvidence,
+      now,
+    },
+    policies,
+  )
+  if (!decision.ok) return false
+  const policyAvailable = (
+    await c.query<{ available: boolean }>(
+      'SELECT managed_action_policy_available($1,$2,$3,$4::timestamptz) AS available',
+      [decision.policy_id, claim.intent.project_id, decision.policy_version, now],
+    )
+  ).rows[0]?.available
+  if (policyAvailable !== true) return false
+  if (
+    claim.intent.decision !== undefined &&
+    !(await isDecisionAuthorityValidInTx(c, {
+      projectId: claim.intent.project_id,
+      taskId: claim.intent.task_id,
+      decision: claim.intent.decision,
+      now,
+    }))
+  ) {
+    return false
+  }
+  return true
 }
 
 /** 严格按 workflow -> task 顺序加锁，防止 UNCERTAIN 恢复与工作流协调器交叉锁序死锁。 */
@@ -1325,8 +1800,12 @@ export async function markReconciledRetry(
   return asRole('keel_control', async (c) => {
     await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const taskRow = (
-      await c.query<{ status: ManagedTicketStatus; last_error: string | null }>(
-        'SELECT status,last_error FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+      await c.query<{
+        status: ManagedTicketStatus
+        last_error: string | null
+        control_generation: string | number
+      }>(
+        'SELECT status,last_error,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
         [claim.intent.task_id],
       )
     ).rows[0]
@@ -1338,10 +1817,15 @@ export async function markReconciledRetry(
         taskRow.last_error,
         claim.outbox.permit_id,
       )
-      if (boundary.controlled) {
+      const activeAuthorityCoversRetry = !boundary.controlled
+        ? await hasLiveAuthorityForReconcileInTx(c, claim, now)
+        : false
+      if (boundary.controlled || !activeAuthorityCoversRetry) {
         const stopReason = boundary.policyRevoked
           ? '授权策略已撤销，停止自动重排 UNCERTAIN 动作'
-          : '任务处于人工控制或许可已撤销状态，停止自动重排 UNCERTAIN 动作'
+          : !activeAuthorityCoversRetry
+            ? '原执行许可已过期或控制代次已变化，且当前无有效委托授权或预算，停止自动重排 UNCERTAIN 动作'
+            : '任务处于人工控制或许可已撤销状态，停止自动重排 UNCERTAIN 动作'
         const halted = await c.query<Record<string, unknown>>(
           `UPDATE managed_action_outbox SET status='FAILED',last_error=$2,lease_token=NULL,
              lease_until=NULL,updated_at=$1
@@ -1447,7 +1931,7 @@ export function isStaleUncertainSettlement(error: KeelError): boolean {
 }
 
 /** 异步观察只能结算被选中的尝试；回查时间或展示错误不构成尝试身份。 */
-export function matchUncertainAttempt(claim: ManagedActionOutboxClaim, first: 3 | 5) {
+export function matchUncertainAttempt(claim: ManagedActionOutboxClaim, first: 2 | 3 | 5) {
   const { intent, outbox } = claim
   return {
     predicate: `id=$${first} AND status='UNCERTAIN'

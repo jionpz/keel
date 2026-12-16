@@ -3019,3 +3019,261 @@ describe('mergePullRequest / updatePullRequestBranch / deleteBranch / mergeableS
     expect(errRes.ok).toBe(false)
   })
 })
+
+describe('#592 外部失败保留真实 operationalFact', () => {
+  function providerWith(token = 'ghp_secretToken1234567890abcdef') {
+    return new GitHubProvider({
+      apiRoot: baseUrl,
+      fetchFn: (input, init) => http.fetch(input, init),
+      token,
+    })
+  }
+
+  it('区分 401/403 权限拒绝、403/429 限流（含 retryNotBeforeMs）、404、409、422 与 5xx，并严格脱敏 secret', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/11'), () => ({
+      status: 401,
+      json: { message: 'Bad credentials for ghp_secretToken1234567890abcdef' },
+    }))
+    const r401 = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 11,
+    })
+    expect(r401.ok).toBe(false)
+    if (!r401.ok) {
+      expect(r401.error.kind).toBe('AUTH_FAILED')
+      expect(r401.error.operationalFact).toMatchObject({
+        provider: 'github',
+        category: 'auth_denied',
+        httpStatus: 401,
+        method: 'GET',
+        remoteEffectUnknown: false,
+      })
+      expect(r401.error.detail).not.toContain('ghp_secretToken')
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/12'), () => ({
+      status: 403,
+      json: { message: 'Resource not accessible by integration' },
+    }))
+    const r403Auth = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 12,
+    })
+    expect(r403Auth.ok).toBe(false)
+    if (!r403Auth.ok) {
+      expect(r403Auth.error.kind).toBe('AUTH_FAILED')
+      expect(r403Auth.error.rateLimit).toBeUndefined()
+      expect(r403Auth.error.operationalFact?.category).toBe('auth_denied')
+      expect(r403Auth.error.operationalFact?.httpStatus).toBe(403)
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/13'), () => ({
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+      json: { message: 'API rate limit exceeded' },
+    }))
+    const r403Limit = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 13,
+    })
+    expect(r403Limit.ok).toBe(false)
+    if (!r403Limit.ok) {
+      expect(r403Limit.error.kind).toBe('HARNESS_UNAVAILABLE')
+      expect(r403Limit.error.operationalFact?.category).toBe('rate_limited')
+      expect(r403Limit.error.operationalFact?.httpStatus).toBe(403)
+      expect(r403Limit.error.operationalFact?.retryNotBeforeMs).toBe(1800000000 * 1000)
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/14'), () => ({
+      status: 429,
+      headers: { 'retry-after': '90' },
+      json: { message: 'Too Many Requests' },
+    }))
+    const r429 = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 14,
+    })
+    expect(r429.ok).toBe(false)
+    if (!r429.ok) {
+      expect(r429.error.kind).toBe('HARNESS_UNAVAILABLE')
+      expect(r429.error.operationalFact?.category).toBe('rate_limited')
+      expect(r429.error.operationalFact?.httpStatus).toBe(429)
+      expect(r429.error.operationalFact?.retryNotBeforeMs).toEqual(expect.any(Number))
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/15'), () => ({
+      status: 404,
+      json: { message: 'Not Found' },
+    }))
+    const r404 = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 15,
+    })
+    expect(r404.ok).toBe(false)
+    if (!r404.ok) {
+      expect(r404.error.kind).toBe('NOT_FOUND')
+      expect(r404.error.operationalFact?.category).toBe('resource_not_found_or_hidden')
+    }
+
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/16'), () => ({
+      status: 503,
+      json: { message: 'Service Unavailable' },
+    }))
+    const r503 = await providerWith().getPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 16,
+    })
+    expect(r503.ok).toBe(false)
+    if (!r503.ok) {
+      expect(r503.error.kind).toBe('HARNESS_UNAVAILABLE')
+      expect(r503.error.operationalFact?.category).toBe('transient_unavailable')
+    }
+  })
+
+  it('区分写接口 409 冲突、422 参数校验、网络断开（远端未知）、本地发送前拒签及 Merge Queue 不可查事实', async () => {
+    const sha = 'a'.repeat(40)
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls?'), () => ({ status: 200, json: [] }))
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), () => ({
+      status: 409,
+      json: { message: 'Head sha race conflict' },
+    }))
+    const conflictPr = await providerWith().createPullRequest(
+      {
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        baseBranch: 'main',
+        headBranch: 'ai/t-409',
+        expectedHeadSha: sha,
+        title: 'fix: test',
+        body: 'body',
+      },
+      { checkCurrentAuthority: async () => ok(undefined) },
+    )
+    expect(conflictPr.ok).toBe(false)
+    if (!conflictPr.ok) {
+      expect(conflictPr.error.kind).toBe('CONFLICT')
+      expect(conflictPr.error.operationalFact).toMatchObject({
+        category: 'conflict_or_rule_change',
+        httpStatus: 409,
+        method: 'POST',
+      })
+    }
+
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), () => ({
+      status: 422,
+      json: { message: 'Validation Failed: No commits between main and ai/t-422' },
+    }))
+    const schemaPr = await providerWith().createPullRequest(
+      {
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        baseBranch: 'main',
+        headBranch: 'ai/t-422',
+        expectedHeadSha: sha,
+        title: 'fix: test',
+        body: 'body',
+      },
+      { checkCurrentAuthority: async () => ok(undefined) },
+    )
+    expect(schemaPr.ok).toBe(false)
+    if (!schemaPr.ok) {
+      expect(schemaPr.error.kind).toBe('SCHEMA_VIOLATION')
+      expect(schemaPr.error.operationalFact?.category).toBe('validation_rejected')
+      expect(schemaPr.error.operationalFact?.httpStatus).toBe(422)
+    }
+
+    const netProvider = new GitHubProvider({
+      apiRoot: baseUrl,
+      token: 'ghp_secretToken1234567890abcdef',
+      fetchFn: async (input, init) => {
+        if ((init?.method ?? 'GET') === 'POST') {
+          throw new Error('socket hang up ghp_secretToken1234567890abcdef')
+        }
+        return http.fetch(input, init)
+      },
+    })
+    const lostPost = await netProvider.createPullRequest(
+      {
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        baseBranch: 'main',
+        headBranch: 'ai/t-net',
+        expectedHeadSha: sha,
+        title: 'fix: net',
+        body: 'body',
+      },
+      { checkCurrentAuthority: async () => ok(undefined) },
+    )
+    expect(lostPost.ok).toBe(false)
+    if (!lostPost.ok) {
+      expect(lostPost.error.kind).toBe('HARNESS_UNAVAILABLE')
+      expect(lostPost.error.operationalFact).toMatchObject({
+        category: 'transport_ambiguous',
+        method: 'POST',
+        remoteEffectUnknown: true,
+      })
+      expect(lostPost.error.detail).not.toContain('ghp_secretToken')
+    }
+
+    const deniedDispatch = await providerWith().createPullRequest(
+      {
+        repoId: 'r1',
+        remoteUrl: REMOTE,
+        baseBranch: 'main',
+        headBranch: 'ai/t-deny',
+        expectedHeadSha: sha,
+        title: 'fix: deny',
+        body: 'body',
+      },
+      {
+        checkCurrentAuthority: async () => ({
+          ok: false,
+          error: { kind: 'CONFLICT', detail: 'synthetic revoked authority', retryable: false },
+        }),
+      },
+    )
+    expect(deniedDispatch.ok).toBe(false)
+    if (!deniedDispatch.ok) {
+      expect(deniedDispatch.error.kind).toBe('PR_DISPATCH_DENIED')
+      expect(deniedDispatch.error.operationalFact?.category).toBe('dispatch_denied_before_send')
+      expect(deniedDispatch.error.operationalFact?.remoteEffectUnknown).toBe(false)
+    }
+
+    const mqProvider = new GitHubProvider({
+      token: 'ghp_secretToken1234567890abcdef',
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset': '1800000000',
+          },
+        }),
+    })
+    let mqFact: unknown
+    const mq = await mqProvider.readPullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 19,
+      onUnavailableFact: (fact) => {
+        mqFact = fact
+      },
+    })
+    expect(mq.ok).toBe(true)
+    if (mq.ok && mq.value.state === 'unavailable') {
+      expect(mq.value.reason).toBe('rate_limited')
+    }
+    expect(mqFact).toMatchObject({
+      category: 'rate_limited',
+      httpStatus: 403,
+      method: 'POST',
+    })
+  })
+})

@@ -793,6 +793,14 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     guardText:
       '合并队列槽位租约已过期转移给其他任务；不扣减预算，保留已有评审与人工批准证据安全回队',
   },
+  {
+    id: 'MT-067',
+    from: 'PAUSED',
+    trigger: 'ReconcilePrReady',
+    to: 'PR_READY',
+    guardText:
+      '暂态远端读取或门禁恢复且当前提交 READY 检查与授权绑定仍有效，恢复 PR_READY 重走合并门禁',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']

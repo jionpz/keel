@@ -57,6 +57,7 @@ import {
 } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { recordDelegationPolicy } from './policy-store.js'
 import { reconcileStopRuleCatalog } from './stop-rule-catalog.js'
 import { tryDeterministicRecovery } from './supervisor-deterministic.js'
 import { selectAnomalyCandidates } from './supervisor-scanner.js'
@@ -1139,6 +1140,208 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       await addPendingTarget(absent, 5892)
       expect(await tick(absent)).toBeNull()
       expect(await snapshot(absent)).toEqual(paused)
+    },
+  )
+
+  it.each(['active_policy', 'revoked_policy'] as const)(
+    '#592 MISSING_CHECK_TARGET 仅当存在已验证 push_and_pr 回执与开放 PR 且现行授权有效时才重建目标（%s）',
+    async (arm) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-592-missing-target-'))
+      try {
+        const fixture = await initGitFixture(dir)
+        await git(fixture.root, 'checkout', '-b', 'ai/rebuild-check')
+        const baseline = await git(fixture.root, 'rev-parse', 'HEAD')
+        await writeFile(join(fixture.root, 'feature.ts'), 'export const feature = 1\n')
+        await git(fixture.root, 'add', '-A')
+        await git(fixture.root, 'commit', '-m', 'feat: missing target')
+        const headSha = await git(fixture.root, 'rev-parse', 'HEAD')
+        await git(fixture.root, 'push', fixture.remote, 'ai/rebuild-check')
+        const diff = await diffDigest(fixture.root, baseline, headSha)
+        if (!diff.ok) throw new Error(diff.error.detail)
+
+        const { repoId, digest } = await seedRawRepoAndPackage()
+        await asOwner((c) =>
+          c.query('UPDATE repo SET remote_url=$2, local_path=$3 WHERE id=$1', [
+            repoId,
+            `file://${fixture.remote}`,
+            fixture.root,
+          ]),
+        )
+        const policyId = randomUUID()
+        const recPol = await recordDelegationPolicy({
+          schema_version: '1.0',
+          id: policyId,
+          policy_id: 'missing-target-delivery',
+          project_id: repoId,
+          version: 1,
+          approved_by_owner: 'owner-test',
+          approved_at: '2026-11-01T00:00:00.000Z',
+          valid_from: '2026-11-01T00:00:00.000Z',
+          rules: [
+            {
+              id: 'allow-push',
+              decision_kinds: ['approval'],
+              actions: ['push_and_pr'],
+              environments: ['production'],
+              reversibility: 'reversible',
+              resource_selectors: [
+                `file://${fixture.remote}`,
+                'branch:ai/rebuild-check',
+                'base:main',
+              ],
+              mode: 'delegated',
+              budget_limits: { max_attempts: 4, max_tokens: 100_000, max_cost_usd: 10 },
+              required_checks: ['ci/verify'],
+              required_evidence: [],
+              impact_limits: {
+                environments: ['production'],
+                reversibilities: ['reversible'],
+                max_affected_resources: 5,
+              },
+            },
+          ],
+          created_at: '2026-11-01T00:00:00.000Z',
+        })
+        if (!recPol.ok) throw new Error(recPol.error.detail)
+
+        const taskId = await insertRawTask({
+          repoId,
+          digest,
+          status: 'WAITING_GATEWAY',
+          baselineCommit: baseline,
+          worktreePath: fixture.root,
+          createdAt: '2026-12-07T10:00:00.000Z',
+          updatedAt: '2026-12-07T10:00:00.000Z',
+        })
+        const intentId = randomUUID()
+        const outboxId = randomUUID()
+        const permitId = randomUUID()
+        await asOwner(async (c) => {
+          await c.query(
+            `INSERT INTO managed_action_intent(
+               id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
+               head_sha,diff_digest,environment,reversibility,affected_resources,
+               pr_title,pr_body,idempotency_key,created_at
+             ) VALUES($1,$2,$3,$3,'push_and_pr',$4,'main','ai/rebuild-check',$5,$6,'production','reversible',$7::jsonb,'feat: pr','body',$8,$9)`,
+            [
+              intentId,
+              taskId,
+              repoId,
+              `file://${fixture.remote}`,
+              headSha,
+              diff.value,
+              JSON.stringify([`file://${fixture.remote}`, 'branch:ai/rebuild-check', 'base:main']),
+              `idemp-${intentId}`,
+              '2026-12-07T10:00:00.000Z',
+            ],
+          )
+          await c.query(
+            `INSERT INTO managed_execution_permit(
+               id,action_intent_id,project_id,repo_id,action,authorization_kind,authorization_id,
+               authorization_version,authorization_rule_id,authorization_digest,authorization_epoch,
+               task_control_generation,budget,expected_sha,diff_digest,target_digest,required_checks,
+               environment,status,fencing_token,idempotency_key,issued_at,expires_at
+             ) VALUES($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'allow-push',$5,0,0,$6::jsonb,$7,$8,$9,$10::jsonb,'production','CONSUMED',1,$11,$12,$13)`,
+            [
+              permitId,
+              intentId,
+              repoId,
+              policyId,
+              sha256Text('pol'),
+              JSON.stringify({ max_attempts: 4 }),
+              headSha,
+              diff.value,
+              sha256Text('target'),
+              JSON.stringify(['ci/verify']),
+              `permit-${permitId}`,
+              '2026-12-07T10:00:00.000Z',
+              '2026-12-07T13:00:00.000Z',
+            ],
+          )
+          await c.query(
+            `INSERT INTO managed_action_outbox(
+               id,action_intent_id,status,permit_id,fence,attempts,remote_kind,remote_id,remote_url,result,created_at,updated_at
+             ) VALUES($1,$2,'SUCCEEDED',$3,1,1,'pull_request','91','https://example.test/pr/91',$4::jsonb,$5,$5)`,
+            [
+              outboxId,
+              intentId,
+              permitId,
+              JSON.stringify({
+                pull_request: { number: 91, url: 'https://example.test/pr/91', created: true },
+              }),
+              '2026-12-07T10:00:00.000Z',
+            ],
+          )
+          await c.query(
+            `UPDATE managed_ticket_task SET status='PR_OPENED', updated_at='2026-12-07T10:00:00.000Z' WHERE id=$1`,
+            [taskId],
+          )
+        })
+
+        // 首先由监督器因缺失 check target 转为 PAUSED (MISSING_CHECK_TARGET:)
+        const pausedRes = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+        expect(pausedRes).toMatchObject({
+          ok: true,
+          value: { action: 'pause_missing_check_target', status: 'PAUSED' },
+        })
+
+        if (arm === 'revoked_policy') {
+          const rev = await revokeDelegationPolicy(
+            policyId,
+            'owner-test',
+            'revoke before rebuild',
+            NOW,
+          )
+          if (!rev.ok) throw rev.error
+        }
+
+        const prGateway: PullRequestStateGateway = {
+          async getPullRequest(input) {
+            return ok({
+              number: input.number,
+              url: `https://example.test/pr/${input.number}`,
+              state: 'open',
+              merged: false,
+              headSha,
+              baseBranch: 'main',
+              mergedAt: null,
+              mergeSha: null,
+              closedAt: null,
+            })
+          },
+        }
+        const rebuilt = await tickTianwenSupervisor(
+          { now: () => NOW, pullRequestStates: prGateway },
+          { taskId },
+        )
+        if (arm === 'active_policy') {
+          expect(rebuilt).toMatchObject({
+            ok: true,
+            value: { action: 'rebuild_missing_check_target', status: 'PR_OPENED' },
+          })
+          const targetCount = (
+            await asOwner((c) =>
+              c.query<{ cnt: number }>(
+                'SELECT count(*)::int AS cnt FROM managed_check_target WHERE task_id=$1',
+                [taskId],
+              ),
+            )
+          ).rows[0]?.cnt
+          expect(targetCount).toBe(1)
+        } else {
+          expect(rebuilt).toEqual(ok(null))
+          const taskRow = (
+            await asOwner((c) =>
+              c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
+                taskId,
+              ]),
+            )
+          ).rows[0]
+          expect(taskRow?.status).toBe('PAUSED')
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
     },
   )
 

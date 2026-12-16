@@ -1,43 +1,26 @@
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
-import type { PullRequestStateInput } from '../contracts/pull-request-state.js'
+import {
+  MERGE_QUEUE_ENTRY_STATES,
+  MERGE_QUEUE_ROLLUP_STATES,
+  type MergeGroupCheckSummary,
+  type MergeGroupObservation,
+  type PullRequestMergeQueueInput,
+  type PullRequestMergeQueueSnapshot,
+} from '../contracts/pull-request-state.js'
 
-export interface PullRequestMergeQueueInput extends PullRequestStateInput {
-  /** 仅由调用方的已绑定检查目标提供，不接受模型指定的 SHA 或分支。 */
-  readonly expected?: { readonly headSha: string; readonly baseBranch: string }
+export type {
+  MergeGroupCheckSummary,
+  MergeGroupObservation,
+  PullRequestMergeQueueInput,
+  PullRequestMergeQueueSnapshot,
 }
 
-const ENTRY_STATES = ['AWAITING_CHECKS', 'LOCKED', 'MERGEABLE', 'QUEUED', 'UNMERGEABLE'] as const
-type EntryState = (typeof ENTRY_STATES)[number]
-
-const ROLLUP_STATES = ['ERROR', 'EXPECTED', 'FAILURE', 'PENDING', 'SUCCESS'] as const
-type RollupState = (typeof ROLLUP_STATES)[number]
-
-export interface MergeGroupCheckSummary {
-  readonly kind: 'check_run' | 'status_context'
-  readonly name: string
-  readonly status: string
-  readonly conclusion: string | null
-}
-
-export type MergeGroupObservation =
-  | {
-      readonly state: 'observed'
-      readonly headCommitOid: string
-      readonly baseCommitOid?: string
-      readonly position?: number
-      readonly rollupState?: RollupState
-      readonly checks: readonly MergeGroupCheckSummary[]
-      readonly checksTruncated: boolean
-    }
-  | {
-      readonly state: 'group_unknown'
-      readonly reason: 'no_exact_group_binding' | 'query_field_unavailable'
-    }
-
-type BranchCapability = 'enabled' | 'disabled' | 'unknown'
-type QueueMembership =
-  | { readonly state: 'queued'; readonly entryState: EntryState | 'unknown' }
-  | { readonly state: 'not_queued' | 'unknown' }
+const ENTRY_STATES = MERGE_QUEUE_ENTRY_STATES
+const ROLLUP_STATES = MERGE_QUEUE_ROLLUP_STATES
+type QueueMembership = Extract<
+  PullRequestMergeQueueSnapshot,
+  { readonly state: 'observed' }
+>['membership']
 
 type UnavailableReason = 'unsupported_endpoint' | 'query_unavailable' | 'incomplete_response'
 type Throttled = {
@@ -50,22 +33,6 @@ type MergeQueueTarget = {
   readonly number: number
   readonly mergeGroup: MergeGroupObservation
 }
-
-export type PullRequestMergeQueueSnapshot = MergeQueueTarget &
-  (
-    | {
-        readonly state: 'observed'
-        readonly headSha: string
-        readonly baseBranch: string
-        readonly branchCapability: BranchCapability
-        readonly membership: QueueMembership
-      }
-    | ({
-        readonly state: 'unavailable'
-        readonly branchCapability: 'unknown'
-        readonly membership: { readonly state: 'unknown' }
-      } & ({ readonly reason: UnavailableReason } | Throttled))
-  )
 
 // 文档化的 PR 级基础字段；用于旧版 GraphQL schema 字段不可用时安全回退。
 export const PULL_REQUEST_MERGE_QUEUE_QUERY = /* GraphQL */ `

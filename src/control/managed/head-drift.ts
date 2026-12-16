@@ -84,11 +84,13 @@ export type HeadDriftTrigger =
   | 'merge_pr'
   | 'push_and_pr'
   | 'archive_pr_ready'
+  | 'supervisor_cooldown'
   | 'local_stage'
 
 export type HeadDriftRejectionReason =
   | 'WORKTREE_DIRTY'
   | 'AUTHORIZATION_CHANGED'
+  | 'OWNER_BUDGET_EXHAUSTED'
   | 'NON_FAST_FORWARD'
   | 'UNSUPPORTED_MERGE'
   | 'UNTRUSTED_COMMIT_SOURCE'
@@ -148,7 +150,7 @@ export type ReconcileHeadDriftResult =
   | {
       readonly outcome: 'paused_cooldown'
       readonly status: 'PAUSED'
-      readonly reason: 'HEAD_DRIFT_LIMIT'
+      readonly reason: 'HEAD_DRIFT_LIMIT' | 'OWNER_BUDGET_EXHAUSTED'
       readonly detail: string
     }
 
@@ -221,6 +223,16 @@ function buildHandoffAfterHeadDrift(
   delete base.merge_sync_conflict
   delete base.infra_backoff
   delete base.head_drift_rejection
+  delete base.owner_budget_head_drift
+  if (!('supervision' in patch)) {
+    const sup = objectRecord(base.supervision)
+    const exit = objectRecord(sup?.non_business_exit)
+    if (sup !== null && exit?.code === 'HEAD_DRIFT_LIMIT') {
+      const nextSup = { ...sup }
+      delete nextSup.non_business_exit
+      base.supervision = nextSup
+    }
+  }
   return { ...base, ...patch }
 }
 
@@ -617,6 +629,105 @@ function resolvePauseTransitionTrigger(
   }
 }
 
+async function pauseHeadDriftOwnerBudgetInTx(input: {
+  readonly c: PoolClient
+  readonly task: ManagedTicketTask
+  readonly detail: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+  readonly headBranch: string
+  readonly localHeadSha: string | null
+  readonly observedHeadSha: string | null
+  readonly prNumber?: number
+  readonly targetId?: string
+  readonly trigger: HeadDriftTrigger
+  readonly now: string
+}): Promise<Result<Extract<ReconcileHeadDriftResult, { readonly outcome: 'paused_cooldown' }>>> {
+  const { c } = input
+  const lockedTask = (
+    await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+      input.task.id,
+    ])
+  ).rows[0]
+  if (lockedTask === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+  if (lockedTask.status !== 'PAUSED') {
+    const pauseTrigger = resolvePauseTransitionTrigger(lockedTask.status)
+    if (pauseTrigger === null) {
+      return err(
+        makeError('CONFLICT', `ticket task 当前状态 ${lockedTask.status} 不允许转为 PAUSED`),
+      )
+    }
+    await revokeTaskActionsAndTargetsInTx(
+      c,
+      lockedTask.id,
+      'PR_HEAD_DRIFT',
+      input.detail,
+      input.now,
+    )
+    assertManagedTicketStatusTransition(lockedTask.status, 'PAUSED', pauseTrigger)
+  }
+  const existingSup = objectRecord(objectRecord(lockedTask.handoff)?.supervision) ?? {}
+  const { non_business_exit: _clearedNonBusiness, ...restSup } = existingSup
+  const handoff = buildHandoffAfterHeadDrift(lockedTask.handoff, {
+    head_drift_rejection: {
+      reason: 'OWNER_BUDGET_EXHAUSTED',
+      detail: input.detail,
+      trigger: input.trigger,
+      remote_url: input.remoteUrl,
+      base_branch: input.baseBranch,
+      head_branch: input.headBranch,
+      local_head_sha: input.localHeadSha,
+      observed_head_sha: input.observedHeadSha,
+      pr_number: input.prNumber ?? null,
+      target_id: input.targetId ?? null,
+      rejected_at: input.now,
+    },
+    ...(Object.keys(restSup).length === 0 ? {} : { supervision: restSup }),
+  })
+  if (Object.keys(restSup).length === 0) {
+    delete (handoff as Record<string, unknown>).supervision
+  }
+  const lastError = input.detail.slice(0, 2000)
+  await c.query(
+    `UPDATE managed_ticket_task
+     SET status='PAUSED',
+         pending_decision_id=NULL,
+         pending_decision_revision=NULL,
+         control_generation=control_generation+1,
+         handoff=$2::jsonb,
+         lease_token=NULL,
+         lease_until=NULL,
+         last_error=$3,
+         updated_at=$4
+     WHERE id=$1`,
+    [lockedTask.id, JSON.stringify(handoff), lastError, input.now],
+  )
+  await isolateWorkflowNodeOnNonBusinessExitInTx(c, lockedTask.id, lastError, input.now)
+  await ticketEvent(c, lockedTask.id, 'ManagedTicketPaused', {
+    code: 'OWNER_BUDGET_EXHAUSTED',
+    detail: input.detail,
+    ownerOnly: true,
+    ownerBudgetExhausted: true,
+  })
+  await ticketEvent(c, lockedTask.id, 'ManagedHeadDriftRejected', {
+    reason: 'OWNER_BUDGET_EXHAUSTED',
+    detail: input.detail,
+    trigger: input.trigger,
+    localHeadSha: input.localHeadSha,
+    observedHeadSha: input.observedHeadSha,
+    prNumber: input.prNumber ?? null,
+    targetId: input.targetId ?? null,
+    ownerOnly: true,
+    ownerBudgetExhausted: true,
+  })
+  return ok({
+    outcome: 'paused_cooldown',
+    status: 'PAUSED',
+    reason: 'OWNER_BUDGET_EXHAUSTED',
+    detail: input.detail,
+  })
+}
+
 async function rejectHeadDriftInTx(input: {
   readonly c: PoolClient
   readonly task: ManagedTicketTask
@@ -690,6 +801,13 @@ async function rejectHeadDriftInTx(input: {
             local_head_sha: input.localHeadSha,
             observed_head_sha: input.observedHeadSha,
             pr_number: input.prNumber ?? null,
+            target_id: input.targetId ?? null,
+            head_branch:
+              lockedTask.handoff &&
+              typeof lockedTask.handoff === 'object' &&
+              'head_branch' in lockedTask.handoff
+                ? lockedTask.handoff.head_branch
+                : null,
             rejected_at: input.now,
           },
           supervision: {
@@ -731,6 +849,14 @@ async function rejectHeadDriftInTx(input: {
           ownerOnly: false,
           nextRetryAt,
         })
+        return ok({
+          outcome: 'paused_cooldown',
+          status: 'PAUSED',
+          reason: 'HEAD_DRIFT_LIMIT',
+          detail: input.detail,
+        })
+      }
+      if (lockedTask.status === 'PAUSED' && input.trigger === 'supervisor_cooldown') {
         return ok({
           outcome: 'paused_cooldown',
           status: 'PAUSED',
@@ -1672,12 +1798,29 @@ export async function reconcileTicketHeadDrift(
       }),
     )
     if (!budgetCheck.allowed) {
+      if (budgetCheck.code !== 'PERMISSION_DENIED') {
+        return runRemoteHeadRejection(input, task, (c) =>
+          pauseHeadDriftOwnerBudgetInTx({
+            c,
+            task,
+            detail: budgetCheck.detail,
+            remoteUrl: input.remoteUrl,
+            baseBranch: input.baseBranch,
+            headBranch: input.headBranch,
+            localHeadSha,
+            observedHeadSha: drift.remoteHeadSha,
+            ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
+            ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+            trigger: input.trigger,
+            now,
+          }),
+        )
+      }
       return runRemoteHeadRejection(input, task, (c) =>
         rejectHeadDriftInTx({
           c,
           task,
-          reason:
-            budgetCheck.code === 'PERMISSION_DENIED' ? 'AUTHORIZATION_CHANGED' : 'HEAD_DRIFT_LIMIT',
+          reason: 'AUTHORIZATION_CHANGED',
           detail: budgetCheck.detail,
           localHeadSha,
           observedHeadSha: drift.remoteHeadSha,

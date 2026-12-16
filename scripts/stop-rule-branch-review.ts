@@ -27,7 +27,6 @@ import {
   supervisorBudgetBoundaryFixture,
   TECHNICAL_ADMISSION_PRODUCER_IDS,
   technicalAdmissionFixture,
-  uncertainSelectionFixture,
   upgradeDrainFixture,
 } from './stop-rule-producers.js'
 
@@ -138,8 +137,8 @@ export const STOP_REVIEW_SOURCE = {
 
 const headDriftFixture = {
   file: 'src/control/managed/head-drift.test.ts',
-  selector: '基线：合法 PR 换头禁止旧归档，稳定后冷却仍不读取 PR',
-  coverage: 'baseline_characterization',
+  selector: '合法 PR 换头禁止旧归档，冷却到期后只读重观测稳定头并重验',
+  coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
 const supervisorPreflightFixture = {
@@ -468,7 +467,7 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:d474844b6a5e30dab7b277e3ece02f47c509e42f95595976a1eb4166c8e8630a',
+      'branch-v1:ac7a4533f8c9a3c765d880660c791959020d4cd5c38b0a63c50956c929ef6595',
       'branch-v1:ea8d8130fb8707ab92bb310e1a986e8598446a060c047642a34d65a98e11f8a7',
     ],
   },
@@ -556,13 +555,15 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     },
     source_refs: [
       'src/control/managed/head-drift.ts:719-731',
-      'src/control/managed/head-drift.ts:807-853',
+      'src/control/managed/head-drift.ts:807-863',
       'src/control/managed/head-drift.ts:729',
       'src/control/managed/head-drift.ts:852',
+      'src/control/managed/head-drift.ts:861',
     ],
     confidence: 'static_traced',
     branch_ids: [
       'branch-v1:e0337d49f5a44c5c1484fbe4c7215e319dbdac640dcf8bd5b0ca4e5a2189a9f7',
+      'branch-v1:d61d4cfca3275b929f432b47bad645a175cf747270e9023507beb5917e61b084',
       'branch-v1:9cb88455e609951b3f160aa7605a6437f98c96827d9b98bb8e02e7d53cfef021',
     ],
   },
@@ -3283,6 +3284,175 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     confidence: 'static_traced',
     branch_ids: ['branch-v1:7b5241514ee9f0dd8775afad537dff292cb7baf60294d58c5fa709b6dc4c78e3'],
   },
+  {
+    classification: 'hard',
+    owner_ticket: 592,
+    rule_id: 'SR-010',
+    rationale:
+      'CHECK_TIMEOUT 重签恢复前复核委托策略仍撤销或授权失效，按人工边界升级 WAITING_HUMAN，不复用旧许可。',
+    fixture: checkTimeoutFixture,
+    wake: {
+      kind: 'linked',
+      detail: '所有者批准恢复决策或重建有效委托策略并提升控制代次后重观测。',
+    },
+    source_refs: [
+      'src/control/managed/check-rework.ts:518-600',
+      'src/control/managed/check-rework.ts:562',
+      'src/control/managed/check-rework.ts:568',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:b4f922291be71d1b47cc36ecb24f9827069474ce65e3dbc4d34f67c43818363a',
+      'branch-v1:9a9deb98f11df99288afb6f1548929c9d5909f7499fe4a054cc34fcca56fb4c0',
+    ],
+  },
+  {
+    classification: 'soft',
+    owner_ticket: 592,
+    rule_id: 'SR-010',
+    rationale:
+      '高自治模式下 PAUSED(CHECK_TIMEOUT) 二次重观测耗尽时转入 CHECK_REOBSERVE_EXHAUSTED 冷却等待，不再返回 null 静默卡死。',
+    fixture: checkTimeoutFixture,
+    wake: {
+      kind: 'linked',
+      detail:
+        '记录 non_business_exit.next_retry_at；到期后监督器按当前授权重观测 checks 或在远端变更时重排。',
+    },
+    source_refs: [
+      'src/control/managed/check-rework.ts:603-665',
+      'src/control/managed/check-rework.ts:631',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:2cc17d478aa0fd792bbb740346b2ab0c280fd48e2848835b890d41e414f4ffee'],
+  },
+  {
+    classification: 'hard',
+    owner_ticket: 592,
+    rule_id: 'BASE-ORPHANED-GATEWAY',
+    rationale:
+      '按最新 head_sha 补齐或续建检查目标时，将旧 head_sha 仍处于 PENDING/CHECKING 的陈旧目标标记为 PR_HEAD_DRIFT。',
+    fixture: orphanGatewayReceiptFixture,
+    wake: {
+      kind: 'linked',
+      detail: '仅淘汰历史 HEAD 的旧目标，不阻塞当前 head_sha 检查目标正常执行与结算。',
+    },
+    source_refs: [
+      'src/control/managed/check-store.ts:606-646',
+      'src/control/managed/check-store.ts:619',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:991df11cb53ac4163d7e2115ff4b409687f014bb3ecbeb0e23c535c34d9e6e43'],
+  },
+  {
+    classification: 'hard',
+    owner_ticket: 592,
+    rule_id: 'SR-016',
+    rationale:
+      '高自治 PR 换头触发所有者显式根预算上限时以 OWNER_BUDGET_EXHAUSTED 暂停，保留现场且不伪装成技术冷却或私自突破额度。',
+    producer_ids: ['DRIFT-OWNER-ROOT-BUDGET-FLOW'],
+    fixture: driftCauseFixture,
+    wake: {
+      kind: 'linked',
+      detail:
+        '所有者调高总尝试/预算上限后，由 reconcileReplanAndAdaptiveWaits 自动复验并采纳远端稳定 HEAD。',
+    },
+    source_refs: [
+      'src/control/managed/head-drift.ts:650-733',
+      'src/control/managed/adaptive-rescue-store.ts:1647-1730',
+      'src/control/managed/head-drift.ts:671',
+      'src/control/managed/head-drift.ts:696',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:1ae526549be334ed6d0e4e34d5958f2e29c0f2c705ef8eed776e52c7131eb433',
+      'branch-v1:7f9f49f076d203717f7f2059406126f61f58fd40b4a53219c6a600721caf53b2',
+    ],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 592,
+    rule_id: 'SR-016',
+    rationale: '返回 OWNER_BUDGET_EXHAUSTED 暂停结果收据，不产生独立停止门。',
+    fixture: driftCauseFixture,
+    wake: {
+      kind: 'not_applicable',
+      detail: '实际唤醒由所有者上调预算后的确定性恢复消费执行。',
+    },
+    source_refs: [
+      'src/control/managed/head-drift.ts:695-733',
+      'src/control/managed/head-drift.ts:729',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:7ad4e151d5fa1e11d3f0797e5fd8e339d94f6184652a89554debd13fa0a8f056'],
+  },
+  {
+    classification: 'soft',
+    owner_ticket: 592,
+    rule_id: 'BASE-PR-READY-STALLED',
+    rationale:
+      'PR_READY_STALLED 在复核入队阶段仍遇到可恢复暂态错误时写入指数退避下次重试时刻，有界暂停而不丢失现场。',
+    fixture: stalledPrReadyFixture,
+    wake: {
+      kind: 'linked',
+      detail:
+        '写入 handoff.pr_ready_stalled.next_retry_at；到期后 tickTianwenSupervisor 自动重读 PR 与当前授权并重排合并。',
+    },
+    source_refs: [
+      'src/control/managed/supervisor-paused-recovery.ts:660-715',
+      'src/control/managed/supervisor-paused-recovery.ts:679',
+      'src/control/managed/supervisor-paused-recovery.ts:685',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:e7ebb1192b7324f7fbc98c2510858d45531d5974eca1cf38f50eec6c07de05e1',
+      'branch-v1:6bd9b354ec487201b0be0d9aef7702b1441640fa38667d03bff70d4450d568fb',
+    ],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 592,
+    rule_id: 'BASE-PR-READY-STALLED',
+    rationale: '返回 PR_READY_STALLED 退避延后或再次退避收据，与退避写入同源。',
+    fixture: stalledPrReadyFixture,
+    wake: {
+      kind: 'not_applicable',
+      detail: '由 pr_ready_stalled.next_retry_at 到期重评承接，不新增暂停门。',
+    },
+    source_refs: [
+      'src/control/managed/supervisor-paused-recovery.ts:397-413',
+      'src/control/managed/supervisor-paused-recovery.ts:515-548',
+      'src/control/managed/supervisor-paused-recovery.ts:410',
+      'src/control/managed/supervisor-paused-recovery.ts:545',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:227ffc1170fd41266f618269c49399aacacc1a030081ee70cf99dc0d0164f2dd',
+      'branch-v1:13bf4bcb9e0664a2f051c30c0bb4660c14b1a0b1dbb9f5b41987b7e20dd38841',
+    ],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 592,
+    rule_id: 'BASE-HEAD-DRIFT-COOLDOWN',
+    rationale:
+      'head drift 冷却到期只读重观测遇到 Retry-After 限流延后或授权校验失败转 WAITING_HUMAN 时返回监督回执。',
+    fixture: headDriftFixture,
+    wake: {
+      kind: 'not_applicable',
+      detail:
+        '状态持久化分别在延后更新和 reconcileTicketHeadDrift 授权升级事务内完成，不新增独立停止门。',
+    },
+    source_refs: [
+      'src/control/managed/supervisor-paused-recovery.ts:1165-1228',
+      'src/control/managed/supervisor-paused-recovery.ts:1189',
+      'src/control/managed/supervisor-paused-recovery.ts:1224',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:896aafc4f4663427fafa2826a414563869d620914ecb57d23f681e8da287bdcb',
+      'branch-v1:a92a085dae30580b76a426836416450d2ac78a3929226e37523b073ccbb80cdd',
+    ],
+  },
 ]
 
 interface ManualStopRuleGap {
@@ -3299,12 +3469,6 @@ interface ManualStopRuleGap {
 const rootStopEvidenceFixture = {
   file: 'src/control/managed/workflow-runtime.test.ts',
   selector: '根诊断冷却到期不饿死独立根',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-const orphanMergeReceiptFixture = {
-  file: 'src/control/managed/merge-gateway.test.ts',
-  selector: '孤立 MERGING 消费同一合并回执',
   coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
@@ -3398,22 +3562,8 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     ],
     rationale:
       '当前 HEAD 是必要边界；归档遇合法新 HEAD 可阻断而不触发重新验证，已有受控核验入口不能冒充归档自动调用。',
-    fixture: headDriftFixture,
+    fixture: { ...headDriftFixture, coverage: 'baseline_characterization' },
     next_fixture: '下游使归档也走同绑定受控重验；对照越界/无证变化，旧检查不得冒充完成。',
-  },
-  {
-    id: 'head-drift-cooldown-no-reobserve',
-    owner_ticket: 592,
-    rule_id: 'BASE-HEAD-DRIFT-COOLDOWN',
-    source_refs: [
-      'src/control/managed/head-drift.ts:649-719',
-      'src/control/managed/supervisor-deterministic.ts:1549-1617',
-    ],
-    rationale:
-      '同一实际到期快照：A 基线零 PR 读取并终止，B 在隔离夹具读同绑定稳定 HEAD，再由现有受控入口接纳和独立 verify；不复用旧许可/检查。',
-    fixture: { ...headDriftFixture, coverage: 'paired_inputs' },
-    next_fixture:
-      '下游把有界的现行事实读回接进实际到期消费并精确处理持续漂移、读不可用、权限变化，不能把实验调用当上线。',
   },
   {
     id: 'native-merge-capability-vs-dispatch',
@@ -3437,41 +3587,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       '隔离 provider 给 native capability 与真实远端状态分离输入，另造 20 忙 1 健康，验证正确事实绑定、继续和不重复。',
   },
   {
-    id: 'provider-errors-retain-operational-facts',
-    owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    source_refs: [
-      'src/fact/github-provider.ts:796-837',
-      'src/control/managed/action-gateway.ts:626-630',
-      'src/control/managed/action-gateway.ts:897-901',
-      'src/control/managed/action-gateway.ts:1062-1077',
-    ],
-    rationale:
-      '明确拒绝、带可重试线索的暂态错误与远端可能已生效不能同算一个 halt；现有保留的错误事实与精确 wake 有缺口。',
-    fixture: {
-      file: 'src/fact/github-provider.test.ts',
-      selector: '的观察错误分类为|限流持续',
-      coverage: 'paired_inputs',
-    },
-    next_fixture:
-      '用模拟 provider 对照授权拒绝、限流、响应丢失但已提交；验证不重复外部写、当前事实复查与独立仓连续。',
-  },
-  {
-    id: 'supervisor-check-timeout-current-binding',
-    owner_ticket: 592,
-    rule_id: 'SR-010',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:751-855',
-      'src/control/managed/check-rework.ts:188-218',
-      'src/control/managed/check-store.ts:197-211',
-    ],
-    rationale:
-      '已知 CHECKING 结算提高代次后不能沿用旧许可；同样仍有有效授权并不证明已重建。PR_OPENED 到期时暂停也没有被该恢复入口接纳。',
-    fixture: checkTimeoutFixture,
-    next_fixture:
-      '下游从两个真实状态以当前明确许可和同绑定 CI 事实安全恢复；已经撤权、租约失效和晚到旧结果必须继续被拦。',
-  },
-  {
     id: 'check-reobserve-outreach-necessity',
     owner_ticket: 593,
     rule_id: 'BASE-CHECK-REOBSERVE-OUTREACH',
@@ -3484,21 +3599,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: checkTimeoutFixture,
     next_fixture:
       '对照已授权技术续推与需要本人决定的撤权/业务路径，保留未观察到的仓/基线/其他许可失效变体；区分请求与实际通知。',
-  },
-  {
-    id: 'missing-check-target-late-binding',
-    owner_ticket: 592,
-    rule_id: 'BASE-MISSING-CHECK-TARGET',
-    source_refs: [
-      'src/control/managed/liveness-policy.ts:839-873',
-      'src/control/managed/supervisor-deterministic.ts:655-701',
-      'src/control/managed/check-store.ts:197-211',
-    ],
-    rationale:
-      '缺失关联时的有界暂停已可独立复验。模拟后补 PENDING 行并没有证明同一任务恢复，或任何旧许可仍有效。',
-    fixture: missingCheckLinkFixture,
-    next_fixture:
-      '通过真实对账、安全更新代次和绑定补建目标；比较当前合法、陈旧、撤权及无成功检查，不能凭后补记录完成。',
   },
   {
     id: 'orphan-decision-recovery-capability',
@@ -3534,52 +3634,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       '精确修订对照仅覆盖 R1 被替代且 R2 实质变化待答；下游仍须实现持久绑定并区分同义换版、旧委托作废及并发换版，不得将历史答复套用于新请求。',
   },
   {
-    id: 'gateway-current-head-fallback-rearm',
-    owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    source_refs: [
-      'src/control/managed/action-gateway.ts:122-139',
-      'src/control/managed/action-gateway.ts:941-960',
-      'src/control/managed/action-gateway.ts:1131-1162',
-      'src/control/managed/action-gateway.ts:1514-1527',
-    ],
-    rationale:
-      '真实同头重读进入技术暂停；人工暂停原样保留、健康仓继续，FAILED 不进入 UNCERTAIN 对账。未证明新的可控恢复与合并调用方。',
-    fixture: gatewaySameHeadFixture,
-    next_fixture:
-      '在当前合法授权和已确认失败的同一任务上有界地复查、重建意图或收敛；保留人工暂停及合并保护，并排除重复动作。',
-  },
-  {
-    id: 'orphan-gateway-receipt-current-binding',
-    owner_ticket: 592,
-    rule_id: 'BASE-ORPHANED-GATEWAY',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:164-274',
-      'src/control/managed/check-gateway.ts:128-146',
-      'src/control/managed/check-store.ts:197-211',
-    ],
-    rationale:
-      '原样 push 补齐 PR_OPENED 与独立的 MERGING 结算分开。同一合法合并回执与合并证据同现才走 MERGED；缺任一即暂停，监督器未重发。原 push 夹具中的历史检查行仍不证明当前 head。',
-    fixture: orphanMergeReceiptFixture,
-    next_fixture:
-      '在原 push 夹具和合并夹具之外，验证当前精确动作/HEAD、撤权和历史错配重建合法证据，不接受旧许可，不把投影导入视为真实崩溃。',
-  },
-  {
-    id: 'uncertain-supervisor-receipt-identity',
-    owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:79-117',
-      'src/control/managed/action-gateway.ts:1514-1527',
-      'src/control/managed/action-store.ts:1132-1149',
-    ],
-    rationale:
-      '20+1 原始选窗下，同一健康 task 被监督 tick 选中，但只有 20 条同一故障仓的记录被实际读取；回执引用健康 outbox，其持久状态未推进。',
-    fixture: uncertainSelectionFixture,
-    next_fixture:
-      '收据层匹配真实已核销的 task/outbox 和持久结果；未被读取保留未观测，并用同一选择窗口验证有界公平。',
-  },
-  {
     id: 'merge-sync-paused-new-base-wake',
     owner_ticket: 590,
     rule_id: 'SR-007',
@@ -3592,20 +3646,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: mergeBaseHistoryFixture,
     next_fixture:
       '有界重读真实当前 PR/base，允许仍合法且有进展的任务；持续重复、新撤权与无当前检查证明不得伪造通过。',
-  },
-  {
-    id: 'pr-ready-stalled-technical-recheck',
-    owner_ticket: 592,
-    rule_id: 'BASE-PR-READY-STALLED',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:859-915',
-      'src/control/managed/merge-controller.ts:738-921',
-    ],
-    rationale:
-      '真实复评错误与合法入队、同仓槽忙区分。读取恢复在暂停前可入队，已落技术暂停后普通 tick 未证实重新消费。',
-    fixture: stalledPrReadyFixture,
-    next_fixture:
-      '为可信的新事实提供绑定的技术恢复或重观测，保持未提交内容、并发槽、当前检查和授权边界。',
   },
   {
     id: 'expired-lease-cleaned-worktree-recheck',
@@ -3695,38 +3735,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       '在独立测试中核对真正旧服务重新持锁与健康、全部应该保留的未完租约、以及同候选隔离时需要的重新授权。',
   },
   {
-    id: 'gateway-distinct-technical-and-authority-recheck',
-    owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    source_refs: [
-      'src/control/managed/action-gateway.ts:155-207',
-      'src/control/managed/action-gateway.ts:779-853',
-      'src/control/managed/action-gateway.ts:1105-1207',
-      'src/control/managed/action-store.ts:943-975',
-    ],
-    rationale:
-      '实际 BLOCKED 无许可、dirty 技术阻塞、适配器缺失、撤权、已拒与回执丢失不同。共享 PAUSED 输出不提供真实重新派发路径或授权。',
-    fixture: gatewayPauseCauseFixture,
-    next_fixture:
-      '对照修复技术配置后同一来源重校和真实撤权；旧作用范围/分支与耗尽额度不可由重试获得授权。不将尚未动态覆盖的前后许可变动混同。',
-  },
-  {
-    id: 'gateway-uncertain-fact-and-no-new-effects',
-    owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    source_refs: [
-      'src/control/managed/action-gateway.ts:626-629',
-      'src/control/managed/action-gateway.ts:1131-1181',
-      'src/control/managed/action-gateway.ts:1353-1511',
-      'src/control/managed/action-store.ts:1079-1122',
-    ],
-    rationale:
-      '合成实际本地效果和丢失应答只得到 UNCERTAIN，普通执行没有重新派发。消费者是否仅核验原效果、在什么权限下可以完成后续动作必须单独复查。',
-    fixture: gatewayPauseCauseFixture,
-    next_fixture:
-      '仅隔离假提供方对照已有合法效果与真实权限变化、无效果与无法读取；不得采用失效授权，不面向真实项目复现，不把 UNKNOWN 强行记失败或成功。',
-  },
-  {
     id: 'supervisor-inherited-cap-terminal-recoverability',
     owner_ticket: 594,
     rule_id: 'BASE-TIANWEN-ADAPTIVE-EXHAUSTION',
@@ -3740,21 +3748,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: inheritedRescueFixture,
     next_fixture:
       '对照真实旧阶段和在途权限、预算提升后的复验以及仍有安全替代路线；不把继承值或所有者期限误认为无路径。独立兄弟必须可运行。',
-  },
-  {
-    id: 'head-drift-root-cap-vs-technical-recheck',
-    owner_ticket: 592,
-    rule_id: 'SR-010',
-    source_refs: [
-      'src/control/managed/head-drift.ts:1377-1434',
-      'src/control/managed/head-drift.ts:1578-1660',
-      'src/control/managed/supervisor-deterministic.ts:1549-1617',
-    ],
-    rationale:
-      '当前合法 HEAD、脏现场、真实撤权和技术次数已经成对观察；真实高自治根额度被投影为 HEAD_DRIFT_LIMIT 技术冷却，不能误报自动恢复。',
-    fixture: driftCauseFixture,
-    next_fixture:
-      '按实际根额度志愿变化、合法工作树恢复与稳定远端分别复查；保留当前范围、来源检查和撤权。未观察到的非字面来源仍不得当作现行规则被消融。',
   },
   {
     id: 'technical-stage-paused-current-facts-consumers',

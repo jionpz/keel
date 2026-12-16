@@ -1,4 +1,11 @@
-import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
+import {
+  type ExternalOperationalFact,
+  err,
+  type KeelError,
+  makeError,
+  ok,
+  type Result,
+} from '../../contracts/errors.js'
 import type { PullRequestGateway, PullRequestMergeGateway } from '../../contracts/git-provider.js'
 import type { GitPushGateway } from '../../contracts/git-push.js'
 import type {
@@ -40,6 +47,7 @@ import {
   executionPermitAvailable,
   executionPermitCanDispatch,
   expireExecutingActions,
+  type GatewayBlockAttribution,
   getActionIntent,
   getActionOutbox,
   getActionOutboxMergeSlotBinding,
@@ -54,6 +62,7 @@ import {
   markReconciledRetry,
   markReconciledSuccess,
   recordActionPushSucceeded,
+  recordUncertainObservationPatch,
   requeueMergeTaskOnLostSlot,
   settleActionFailure,
   settleActionSuccess,
@@ -62,7 +71,11 @@ import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './bu
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
-import { type ActionDispatchMode, isKnownDirectMergeAttempt } from './merge-attempt-mode.js'
+import {
+  type ActionDispatchMode,
+  isKnownDirectMergeAttempt,
+  isKnownNativeMergeQueueAttempt,
+} from './merge-attempt-mode.js'
 import {
   downgradeMergeClaimOnRedline,
   evaluateTaskGovernanceForHead,
@@ -113,6 +126,10 @@ function stateGatewayFor(deps: {
     : undefined
 }
 
+export function hasConfiguredMergeGateway(deps?: ManagedActionGatewayDeps): boolean {
+  return deps !== undefined && mergeGatewayFor(deps) !== undefined
+}
+
 function mergeGatewayFor(deps: ManagedActionGatewayDeps): PullRequestMergeGateway | undefined {
   if (deps.pullRequestMerge !== undefined) return deps.pullRequestMerge
   const candidate = deps.pullRequests as Partial<PullRequestMergeGateway>
@@ -145,6 +162,12 @@ async function pauseGatewayTaskFallback(
   taskId: string,
   detail: string,
   now: string,
+  fallbackContext?: {
+    readonly outboxId: string
+    readonly intentId: string
+    readonly action: string
+    readonly headSha: string
+  },
 ): Promise<void> {
   await asRole('keel_control', async (c) => {
     const row = (
@@ -154,11 +177,83 @@ async function pauseGatewayTaskFallback(
       )
     ).rows[0]
     if (row === undefined || (row.status !== 'WAITING_GATEWAY' && row.status !== 'MERGING')) return
+    let resolvedFallback = fallbackContext
+    if (resolvedFallback === undefined) {
+      const fallbackRow = (
+        await c.query<{
+          outbox_id: string
+          intent_id: string
+          action: string
+          head_sha: string
+        }>(
+          `SELECT o.id AS outbox_id, i.id AS intent_id, i.action, i.head_sha
+           FROM managed_action_outbox o
+           JOIN managed_action_intent i ON i.id = o.action_intent_id
+           WHERE i.task_id=$1 AND o.status='FAILED'
+           ORDER BY o.updated_at DESC, o.created_at DESC
+           LIMIT 1`,
+          [taskId],
+        )
+      ).rows[0]
+      if (fallbackRow !== undefined) {
+        resolvedFallback = {
+          outboxId: fallbackRow.outbox_id,
+          intentId: fallbackRow.intent_id,
+          action: fallbackRow.action,
+          headSha: fallbackRow.head_sha,
+        }
+      }
+    }
     await c.query(
       `UPDATE managed_ticket_task SET status='PAUSED', last_error=$2, updated_at=$1 WHERE id=$3`,
       [now, `ACTION_FAILED: ${detail}`, taskId],
     )
+    if (resolvedFallback !== undefined) {
+      await c.query(
+        `UPDATE managed_ticket_task SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb WHERE id=$1`,
+        [
+          taskId,
+          JSON.stringify({
+            gateway_same_head_fallback: {
+              outbox_id: resolvedFallback.outboxId,
+              intent_id: resolvedFallback.intentId,
+              action: resolvedFallback.action,
+              head_sha: resolvedFallback.headSha,
+              detail: detail.slice(0, 500),
+              recorded_at: now,
+            },
+          }),
+        ],
+      )
+    }
   })
+}
+
+function failureSettlementOptions(
+  error: KeelError,
+  now: string,
+  extra: { readonly pauseTask?: boolean } = {},
+): {
+  readonly pauseTask?: boolean
+  readonly operationalFact?: ExternalOperationalFact
+  readonly nextAttemptAt?: string
+} {
+  const hintMs = error.rateLimit?.notBeforeMs ?? error.operationalFact?.retryNotBeforeMs
+  const nowMs = Date.parse(now)
+  const validFutureHint =
+    error.kind === 'HARNESS_UNAVAILABLE' &&
+    hintMs !== undefined &&
+    Number.isSafeInteger(hintMs) &&
+    Number.isFinite(nowMs) &&
+    hintMs > nowMs &&
+    hintMs - nowMs <= 24 * 60 * 60_000
+      ? new Date(hintMs).toISOString()
+      : undefined
+  return {
+    ...extra,
+    ...(error.operationalFact === undefined ? {} : { operationalFact: error.operationalFact }),
+    ...(validFutureHint === undefined ? {} : { nextAttemptAt: validFutureHint }),
+  }
 }
 
 function result(
@@ -802,7 +897,11 @@ async function acquireExecutingPermit(
         return { ok: false, response: ok(result(claim, 'BLOCKED', { error: valid.error.detail })) }
       }
     }
-    const blocked = await blockAction(claim, valid.error.detail, now)
+    const blockAttribution: GatewayBlockAttribution =
+      valid.error.kind === 'WORKSPACE_ERROR' || valid.error.kind === 'HARNESS_UNAVAILABLE'
+        ? 'technical_precondition'
+        : 'authority_or_budget'
+    const blocked = await blockAction(claim, valid.error.detail, now, blockAttribution)
     if (!blocked.ok) return { ok: false, response: blocked }
     return {
       ok: false,
@@ -955,7 +1054,14 @@ async function executeMergeClaim(
     })
     if (!pr.ok) {
       const status = definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
-      const settled = await settleActionFailure(claim, permit, status, pr.error.detail, now)
+      const settled = await settleActionFailure(
+        claim,
+        permit,
+        status,
+        pr.error.detail,
+        now,
+        failureSettlementOptions(pr.error, now),
+      )
       if (!settled.ok) return settled
       return ok(result(claim, settled.value.status, { error: pr.error.detail }))
     }
@@ -1113,7 +1219,14 @@ async function executeMergeClaim(
       return handleMergeBranchBehind(claim, permit, worktreePath, now, merged.error.detail)
     }
     const status = definiteFailure(merged.error.kind) ? 'FAILED' : 'UNCERTAIN'
-    const settled = await settleActionFailure(claim, permit, status, merged.error.detail, now)
+    const settled = await settleActionFailure(
+      claim,
+      permit,
+      status,
+      merged.error.detail,
+      now,
+      failureSettlementOptions(merged.error, now),
+    )
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: merged.error.detail }))
   }
@@ -1272,6 +1385,7 @@ async function executeClaim(
       status,
       pr.error.detail,
       localDenial ? clock(deps) : now,
+      failureSettlementOptions(pr.error, localDenial ? clock(deps) : now),
     )
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: pr.error.detail }))
@@ -1301,11 +1415,11 @@ export async function runActionGatewayOnce(
 
 type RecordObservationHint = (notBeforeMs: number) => void
 
-function unknownObservation(
+async function unknownObservation(
   claim: ManagedActionOutboxClaim,
   error: KeelError,
   recordHint?: RecordObservationHint,
-): Result<ManagedActionGatewayResult> {
+): Promise<Result<ManagedActionGatewayResult>> {
   const hint = error.rateLimit?.notBeforeMs
   if (
     error.kind === 'HARNESS_UNAVAILABLE' &&
@@ -1316,7 +1430,13 @@ function unknownObservation(
   ) {
     recordHint?.(hint)
   }
-  return ok(result(claim, 'UNCERTAIN', { error: error.detail }))
+  const targetClaim =
+    error.operationalFact === undefined
+      ? claim
+      : await recordUncertainObservationPatch(claim, {
+          operational_fact: error.operationalFact,
+        })
+  return ok(result(targetClaim, 'UNCERTAIN', { error: error.detail }))
 }
 
 async function reconcileMergeClaim(
@@ -1385,6 +1505,128 @@ async function reconcileMergeClaim(
     return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
   }
   if (!isKnownDirectMergeAttempt(claim)) {
+    if (
+      pr.value.state === 'open' &&
+      pr.value.headSha === claim.intent.head_sha &&
+      openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch) === null &&
+      typeof stateGw.readPullRequestMergeQueue === 'function'
+    ) {
+      let queueUnavailableFact: ExternalOperationalFact | undefined
+      const mq = await stateGw.readPullRequestMergeQueue({
+        repoId: claim.intent.repo_id,
+        remoteUrl: claim.intent.remote_url,
+        number: prNumber,
+        reconciliationObservation: true,
+        expected: {
+          headSha: claim.intent.head_sha,
+          baseBranch: claim.intent.base_branch,
+        },
+        onUnavailableFact: (fact) => {
+          queueUnavailableFact = fact
+        },
+      })
+      if (!mq.ok) {
+        return unknownObservation(claim, mq.error, recordHint)
+      }
+      if (mq.value.state === 'observed' && mq.value.membership.state === 'queued') {
+        const observedClaim = await recordUncertainObservationPatch(claim, {
+          queue_observation: {
+            state: 'queued',
+            entry_state: mq.value.membership.entryState,
+            merge_group_state: mq.value.mergeGroup.state,
+            head_sha: mq.value.headSha,
+            base_branch: mq.value.baseBranch,
+            observed_at: now,
+          },
+        })
+        return ok(
+          result(observedClaim, 'UNCERTAIN', {
+            error: `PR #${prNumber} 仍在 GitHub Merge Queue（${mq.value.membership.entryState}），持有可唤醒等待`,
+          }),
+        )
+      }
+      if (
+        mq.value.state === 'observed' &&
+        mq.value.membership.state === 'not_queued' &&
+        isKnownNativeMergeQueueAttempt(claim)
+      ) {
+        const failed = await markReconciledFailure(
+          claim,
+          `PR #${prNumber} 已从 GitHub Merge Queue 移出且尚未合并，需重新评估门禁与队列状态`,
+          now,
+        )
+        if (!failed.ok) return failed
+        return ok(
+          result(
+            claim,
+            failed.value.status,
+            failed.value.last_error === null ? {} : { error: failed.value.last_error },
+          ),
+        )
+      }
+      if (mq.value.state === 'unavailable') {
+        if (mq.value.reason === 'rate_limited') {
+          const retryMs = mq.value.retryNotBefore ? Date.parse(mq.value.retryNotBefore) : Number.NaN
+          const rateErr: KeelError = {
+            ...makeError(
+              'HARNESS_UNAVAILABLE',
+              `PR #${prNumber} Merge Queue 回查限流，保持只读等待`,
+            ),
+            ...(Number.isFinite(retryMs)
+              ? {
+                  rateLimit: {
+                    provider: 'github',
+                    status: queueUnavailableFact?.httpStatus === 429 ? 429 : 403,
+                    basis: 'retry_after',
+                    notBeforeMs: retryMs,
+                  },
+                }
+              : {}),
+            operationalFact: {
+              provider: 'github',
+              category: 'rate_limited',
+              ...(queueUnavailableFact?.httpStatus === undefined
+                ? {}
+                : { httpStatus: queueUnavailableFact.httpStatus }),
+              ...(Number.isFinite(retryMs) ? { retryNotBeforeMs: retryMs } : {}),
+              remoteEffectUnknown: false,
+            },
+          }
+          const observedClaim = await recordUncertainObservationPatch(claim, {
+            queue_observation: {
+              state: 'unavailable',
+              reason: 'rate_limited',
+              category: 'rate_limited',
+              ...(mq.value.retryNotBefore === undefined
+                ? {}
+                : { retry_not_before: mq.value.retryNotBefore }),
+              observed_at: now,
+            },
+          })
+          return unknownObservation(observedClaim, rateErr, recordHint)
+        }
+        const category = queueUnavailableFact?.category ?? 'transient_unavailable'
+        const unavailableErr: KeelError = {
+          ...makeError(
+            category === 'auth_denied' ? 'AUTH_FAILED' : 'HARNESS_UNAVAILABLE',
+            `PR #${prNumber} Merge Queue 状态暂不可查（${mq.value.reason}）`,
+          ),
+          ...(queueUnavailableFact === undefined ? {} : { operationalFact: queueUnavailableFact }),
+        }
+        const observedClaim = await recordUncertainObservationPatch(claim, {
+          queue_observation: {
+            state: 'unavailable',
+            reason: mq.value.reason,
+            category,
+            ...(queueUnavailableFact?.httpStatus === undefined
+              ? {}
+              : { http_status: queueUnavailableFact.httpStatus }),
+            observed_at: now,
+          },
+        })
+        return unknownObservation(observedClaim, unavailableErr, recordHint)
+      }
+    }
     return unknownObservation(
       claim,
       makeError('PROTOCOL_ERROR', '无法证明原合并尝试是同步直合；保留只读回查'),
@@ -1556,13 +1798,20 @@ async function reconcileClaim(
     return ok(result(claim, retried.value.status))
   }
   if (inspect.value.headSha === claim.intent.head_sha) {
+    const observedClaim = await recordUncertainObservationPatch(claim, {
+      observed_push: {
+        head_sha: inspect.value.headSha,
+        head_branch: claim.intent.head_branch,
+        observed_at: now,
+      },
+    })
     const retried = await markReconciledRetry(
-      claim,
-      '远端已是同一 head 且未找到对应 PR；仅重排，由执行网关核验当前授权并新签许可',
+      observedClaim,
+      '远端已是同一 head 且未找到对应 PR；只读确认推送并校验当前授权与代次边界后重排',
       now,
     )
     if (!retried.ok) return retried
-    return ok(result(claim, retried.value.status))
+    return ok(result(observedClaim, retried.value.status))
   }
   const knownParentShas = await listKnownBranchPushHeadShas(
     claim.intent.task_id,
@@ -1608,15 +1857,32 @@ async function reconcileClaim(
   )
 }
 
-export async function reconcileUncertainActions(
+export interface UncertainReconcileMetrics {
+  readonly attempted: number
+  readonly settled: number
+  readonly blocked: number
+  readonly nextObservationAt: Readonly<Record<string, string>>
+}
+
+export interface UncertainReconcileReport {
+  readonly results: readonly ManagedActionGatewayResult[]
+  readonly metrics: UncertainReconcileMetrics
+}
+
+export async function reconcileUncertainActionsDetailed(
   deps: ManagedActionGatewayDeps,
   shouldStop?: () => boolean,
-): Promise<Result<readonly ManagedActionGatewayResult[]>> {
+): Promise<Result<UncertainReconcileReport>> {
   const now = clock(deps)
   const uncertain = await listUncertainActions(now)
   const results: ManagedActionGatewayResult[] = []
+  let attempted = 0
+  let settled = 0
+  let blocked = 0
+  const nextObservationAt: Record<string, string> = {}
   for (const claim of uncertain) {
     if (shouldStop?.()) break
+    attempted += 1
     let remoteNotBefore = Number.NEGATIVE_INFINITY
     const reconciled = await reconcileClaim(claim, deps, now, (hint) => {
       remoteNotBefore = Math.max(remoteNotBefore, hint)
@@ -1626,17 +1892,37 @@ export async function reconcileUncertainActions(
       return reconciled
     }
     if (reconciled.value.status === 'UNCERTAIN') {
+      blocked += 1
       const nextAt = new Date(
         Math.max(
           Date.parse(clock(deps)) + MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS,
           remoteNotBefore,
         ),
       ).toISOString()
+      nextObservationAt[claim.outbox.id] = nextAt
       await deferUncertainObservation(claim, nextAt)
+    } else {
+      settled += 1
     }
     results.push(reconciled.value)
   }
-  return ok(results)
+  return ok({
+    results,
+    metrics: {
+      attempted,
+      settled,
+      blocked,
+      nextObservationAt,
+    },
+  })
+}
+
+export async function reconcileUncertainActions(
+  deps: ManagedActionGatewayDeps,
+  shouldStop?: () => boolean,
+): Promise<Result<readonly ManagedActionGatewayResult[]>> {
+  const detailed = await reconcileUncertainActionsDetailed(deps, shouldStop)
+  return detailed.ok ? ok(detailed.value.results) : detailed
 }
 
 export async function reconcileAction(
