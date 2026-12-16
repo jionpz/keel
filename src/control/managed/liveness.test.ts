@@ -1443,61 +1443,93 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
     },
   )
 
-  it.each(['仅心跳', '扫描后有效进展'] as const)(
-    '#589 扫描后同一租约的有效进展与空转对照（%s）',
-    async (arm) => {
-      const { repoId, digest } = await seedRawRepoAndPackage()
-      const start = '2026-12-07T10:00:00.000Z'
-      const taskId = await insertRawTask({ repoId, digest, createdAt: start })
-      const claim = await claimManagedTicketTask(start, taskId, 1_800)
-      if (claim === null) throw new Error('隔离夹具未取得租约')
-      const stageId = randomUUID()
-      await asOwner(async (c) => {
-        await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
-          taskId,
-          start,
-        ])
-        await c.query(
-          `INSERT INTO managed_ticket_stage(
+  it.each([
+    '仅心跳',
+    '定制阈值内仅心跳',
+    '扫描后有效进展',
+    '扫描后有效进展但 worker 时间滞后',
+    '仅有旧进展但 worker 时间超前',
+  ] as const)('#594 扫描后当前进展：扫描后同一租约的有效进展与空转对照（%s）', async (arm) => {
+    const { repoId, digest } = await seedRawRepoAndPackage()
+    const customThreshold = arm === '定制阈值内仅心跳'
+    const start = customThreshold ? '2026-12-07T11:56:00.000Z' : '2026-12-07T10:00:00.000Z'
+    const activePolicy = await publishHighAutonomyPolicy({
+      projectId: repoId,
+      owner: 'owner-fixture',
+      now: '2026-12-07T08:00:00.000Z',
+      maxAttempts: 4,
+    })
+    if (!activePolicy.ok) throw activePolicy.error
+    const taskId = await insertRawTask({ repoId, digest, createdAt: start })
+    const claim = await claimManagedTicketTask(start, taskId, 1_800)
+    if (claim?.budgetReservationId == null) throw new Error('隔离夹具未取得同一租约的预算预留')
+    const stageId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
+        taskId,
+        start,
+      ])
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
              id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,started_at
            ) VALUES($1,$2,'execute',1,'RUNNING',$3,$4,$4,$3,$5)`,
-          [stageId, taskId, digest, '0'.repeat(40), start],
-        )
-      })
+        [stageId, taskId, digest, '0'.repeat(40), start],
+      )
+    })
 
-      const recordProgress = (kind: 'heartbeat' | 'tool_use', at: string) =>
-        withManagedTicketClaim(claim, async (c) => {
-          const inserted = await c.query(
-            `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+    const recordProgress = (kind: 'heartbeat' | 'tool_use', at: string, observedAt = at) =>
+      withManagedTicketClaim(claim, async (c) => {
+        const inserted = await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
              VALUES($1,'ManagedTicketProgress',$2::jsonb,$3)`,
-            [taskId, JSON.stringify({ kind, stageId, observedAt: at }), at],
-          )
-          return inserted.rowCount
-        })
-      expect(await recordProgress('heartbeat', '2026-12-07T11:57:00.000Z')).toEqual(ok(1))
-
-      const deps = { now: () => NOW }
-      const scope = { taskId }
-      const {
-        candidates: [captured],
-      } = await asRole('keel_control', (c) => selectAnomalyCandidates(c, deps, scope))
-      if (captured === undefined) throw new Error('没有捕获到异常扫描')
-      expect(captured).toMatchObject({
-        anomaly: 'heartbeat_only_stall',
-        task: { id: taskId, lease_token: claim.token, control_generation: 0 },
-        liveness: { last_meaningful_progress_at: start },
+          [taskId, JSON.stringify({ kind, stageId, observedAt }), at],
+        )
+        return inserted.rowCount
       })
+    expect(await recordProgress('heartbeat', '2026-12-07T11:57:00.000Z')).toEqual(ok(1))
+    const reportedAhead = arm === '仅有旧进展但 worker 时间超前'
+    if (reportedAhead) {
+      expect(await recordProgress('tool_use', start, '2026-12-07T12:20:00.000Z')).toEqual(ok(1))
+    }
 
-      if (arm === '扫描后有效进展') {
-        expect(await recordProgress('tool_use', '2026-12-07T11:58:00.000Z')).toEqual(ok(1))
-        expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
-        expect(await getManagedTicket(taskId)).toMatchObject({
-          ok: true,
-          value: { status: 'RUNNING', lease_token: claim.token, control_generation: 0 },
-        })
-      }
+    const deps = {
+      now: () => NOW,
+      ...(customThreshold ? { livenessThresholds: { runningNoProgressMs: 180_000 } } : {}),
+    }
+    const scope = { taskId }
+    const {
+      candidates: [captured],
+    } = await asRole('keel_control', (c) => selectAnomalyCandidates(c, deps, scope))
+    if (captured === undefined) throw new Error('没有捕获到异常扫描')
+    expect(captured).toMatchObject({
+      anomaly: 'heartbeat_only_stall',
+      task: { id: taskId, lease_token: claim.token, control_generation: 0 },
+      liveness: { last_meaningful_progress_at: start },
+    })
 
-      const observed = await tryDeterministicRecovery(captured, sha256Text(taskId), deps)
+    const progressed = arm.startsWith('扫描后有效进展')
+    if (progressed) {
+      const at = '2026-12-07T11:58:00.000Z'
+      const reportedAt = arm === '扫描后有效进展但 worker 时间滞后' ? start : at
+      expect(await recordProgress('tool_use', at, reportedAt)).toEqual(ok(1))
+      expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'RUNNING', lease_token: claim.token, control_generation: 0 },
+      })
+    }
+
+    const observed = await tryDeterministicRecovery(captured, sha256Text(taskId), deps)
+    const callback = vi.fn(async () => true)
+    if (progressed) {
+      expect(observed).toBeNull()
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'RUNNING', lease_token: claim.token, control_generation: 0 },
+      })
+      expect(await withManagedTicketClaim(claim, callback)).toEqual(ok(true))
+      expect(callback).toHaveBeenCalledOnce()
+    } else {
       expect(observed).toMatchObject({
         taskId,
         action: 'fence_heartbeat_only_stall',
@@ -1507,28 +1539,126 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         ok: true,
         value: { status: 'PAUSED', lease_token: null, control_generation: 1 },
       })
-      expect(await withManagedTicketClaim(claim, async () => true)).toMatchObject({
+      expect(await withManagedTicketClaim(claim, callback)).toMatchObject({
         ok: false,
         error: { kind: 'CONFLICT' },
       })
-      const receipts = await asOwner(async (c) => ({
-        progress: (
-          await c.query<{ kind: string }>(
-            `SELECT payload->>'kind' AS kind FROM managed_ticket_event
+      expect(callback).not.toHaveBeenCalled()
+    }
+    expect(await tryDeterministicRecovery(captured, sha256Text(taskId), deps)).toBeNull()
+    const receipts = await asOwner(async (c) => ({
+      progress: (
+        await c.query<{ kind: string }>(
+          `SELECT payload->>'kind' AS kind FROM managed_ticket_event
              WHERE task_id=$1 AND type='ManagedTicketProgress' ORDER BY seq`,
-            [taskId],
-          )
-        ).rows.map(({ kind }) => kind),
-        stage: (
-          await c.query<{ status: string }>('SELECT status FROM managed_ticket_stage WHERE id=$1', [
-            stageId,
+          [taskId],
+        )
+      ).rows.map(({ kind }) => kind),
+      stage: (
+        await c.query<{ status: string }>('SELECT status FROM managed_ticket_stage WHERE id=$1', [
+          stageId,
+        ])
+      ).rows[0]?.status,
+      settledReservations: (
+        await c.query<{ reservation: string }>(
+          `SELECT payload->>'reservationId' AS reservation FROM managed_ticket_event
+             WHERE task_id=$1 AND type='ManagedBudgetSettled' ORDER BY seq`,
+          [taskId],
+        )
+      ).rows.map((row) => row.reservation),
+    }))
+    expect(receipts.progress).toEqual(
+      progressed || reportedAhead ? ['heartbeat', 'tool_use'] : ['heartbeat'],
+    )
+    expect(receipts.stage).toBe(progressed ? 'RUNNING' : 'FAILED')
+    if (progressed) expect(receipts.settledReservations).toEqual([])
+  })
+
+  it.each(['ticket_lease', 'outbox_lease'] as const)(
+    '#594 陈旧心跳候选不抢占更新后的租约异常（%s）',
+    async (boundary) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const start = '2026-12-07T10:00:00.000Z'
+      const expiresAt = '2026-12-07T12:01:00.000Z'
+      const afterExpiry = '2026-12-07T12:02:00.000Z'
+      const taskId = await insertRawTask({ repoId, digest, createdAt: start })
+      const claim = await claimManagedTicketTask(start, taskId, 1_800)
+      if (claim === null) throw new Error('隔离夹具未取得实际租约')
+      await asOwner(async (c) => {
+        await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
+          taskId,
+          start,
+        ])
+        if (boundary === 'ticket_lease') {
+          await c.query('UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1', [
+            taskId,
+            expiresAt,
           ])
-        ).rows[0]?.status,
-      }))
-      expect(receipts).toEqual({
-        progress: arm === '仅心跳' ? ['heartbeat'] : ['heartbeat', 'tool_use'],
-        stage: 'FAILED',
+          return
+        }
+        const intentId = randomUUID()
+        await c.query(
+          `INSERT INTO managed_action_intent(
+             id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+             head_sha, diff_digest, environment, reversibility, affected_resources,
+             pr_title, pr_body, idempotency_key
+           ) VALUES($1,$2,$3,$3,'push_and_pr',$4,'main','ai/test-heartbeat',$5,$6,
+             'production','reversible','["branch:ai/test-heartbeat"]'::jsonb,
+             'isolated fixture','isolated fixture',$7)`,
+          [
+            intentId,
+            taskId,
+            repoId,
+            'https://example.test/test.git',
+            'a'.repeat(40),
+            'b'.repeat(64),
+            intentId,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_action_outbox(
+             id, action_intent_id, status, lease_token, lease_until, attempts, created_at, updated_at
+           ) VALUES($1,$2,'EXECUTING',$3,$4,1,$5,$5)`,
+          [randomUUID(), intentId, randomUUID(), expiresAt, start],
+        )
       })
+      const {
+        candidates: [before],
+      } = await asRole('keel_control', (c) =>
+        selectAnomalyCandidates(c, { now: () => NOW }, { taskId }),
+      )
+      expect(before?.anomaly).toBe('heartbeat_only_stall')
+
+      // 三次预同步、候选扫描、确定性分支入口都使用原时刻；锁内重查时才越过租约边界。
+      let nowReads = 0
+      const decide = vi.fn(async (): Promise<never> => {
+        throw new Error('已失效的心跳候选不得启动诊断')
+      })
+      expect(
+        await tickTianwenSupervisor(
+          { now: () => (++nowReads <= 5 ? NOW : afterExpiry), decide },
+          { taskId },
+        ),
+      ).toEqual(ok(null))
+      expect(nowReads).toBeGreaterThan(5)
+      expect(decide).not.toHaveBeenCalled()
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: {
+          status: 'RUNNING',
+          lease_token: claim.token,
+          control_generation: 0,
+          pending_decision_id: null,
+        },
+      })
+      const {
+        candidates: [after],
+      } = await asRole('keel_control', (c) =>
+        selectAnomalyCandidates(c, { now: () => afterExpiry }, { taskId }),
+      )
+      expect(after?.anomaly).toBe(
+        boundary === 'ticket_lease' ? 'expired_lease_stall' : 'uncertain_action',
+      )
     },
   )
 

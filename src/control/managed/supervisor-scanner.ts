@@ -266,6 +266,89 @@ export async function computeSqlEpochTagInTx(
   return row?.tag ?? null
 }
 
+// 扫描与锁内复查共用持久记录的事实；不使用 worker 随事件上报的时钟。
+const lastMeaningfulProgressSql = `GREATEST(
+          t.created_at,
+          st.last_stage_at,
+          ev.last_meaningful_event_at,
+          ct.last_observed_at,
+          ob.last_succeeded_at
+        )`
+const lastSucceededActionSql = `MAX(o.updated_at) FILTER (WHERE o.status = 'SUCCEEDED')`
+const hasUncertainOutboxSql = `bool_or(o.status = 'UNCERTAIN')`
+
+function hasExpiredExecutingOutboxSql(now: '$2::timestamptz' | 'p.ref_now'): string {
+  return `bool_or(o.status = 'EXECUTING' AND o.lease_until <= ${now})`
+}
+const latestCheckTargetJoin = `LEFT JOIN LATERAL (
+        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
+        FROM managed_check_target
+        WHERE task_id = t.id
+        ORDER BY updated_at DESC
+        LIMIT 1
+      ) ct ON true`
+const latestStageProgressJoin = `LEFT JOIN LATERAL (
+        SELECT MAX(COALESCE(ended_at, started_at)) AS last_stage_at
+        FROM managed_ticket_stage
+        WHERE task_id = t.id
+      ) st ON true`
+
+function progressEventJoin(eventTypes: '$4' | '$12'): string {
+  return `LEFT JOIN LATERAL (
+        SELECT
+          MAX(occurred_at) FILTER (
+            WHERE type = ANY(${eventTypes}::text[])
+               OR (type = 'ManagedTicketProgress'
+                   AND LOWER(COALESCE(payload->>'kind', '')) NOT IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn'))
+          ) AS last_meaningful_event_at,
+          MAX(occurred_at) FILTER (WHERE type = 'ManagedTicketProgress') AS last_heartbeat_at
+        FROM managed_ticket_event
+        WHERE task_id = t.id
+      ) ev ON true`
+}
+
+function runningProgressDueSql(progress: string, now: string, delay: '$3' | '$4'): string {
+  return `${progress} <= ${now} - (${delay}::double precision * interval '1 millisecond')`
+}
+
+export async function readHeartbeatStallForFenceInTx(
+  c: PoolClient,
+  taskId: string,
+  now: string,
+  runningNoProgressMs: number,
+) {
+  const row = (
+    await c.query<{ last_meaningful_progress_at: unknown; last_heartbeat_at: unknown }>(
+      `SELECT ${lastMeaningfulProgressSql} AS last_meaningful_progress_at, ev.last_heartbeat_at
+       FROM managed_ticket_task t
+       LEFT JOIN LATERAL (
+         SELECT
+           ${lastSucceededActionSql} AS last_succeeded_at,
+           ${hasUncertainOutboxSql} AS has_uncertain_outbox,
+           ${hasExpiredExecutingOutboxSql('$2::timestamptz')} AS has_expired_executing_outbox
+         FROM managed_action_intent i
+         JOIN managed_action_outbox o ON o.action_intent_id = i.id
+         WHERE i.task_id = t.id
+       ) ob ON true
+       ${latestCheckTargetJoin}
+       ${latestStageProgressJoin}
+       ${progressEventJoin('$4')}
+       WHERE t.id=$1 AND t.status='RUNNING' AND t.lease_token IS NOT NULL
+         AND t.lease_until > $2::timestamptz
+         AND NOT COALESCE(ob.has_uncertain_outbox, false)
+         AND NOT COALESCE(ob.has_expired_executing_outbox, false)
+         AND ${runningProgressDueSql(lastMeaningfulProgressSql, '$2::timestamptz', '$3')}`,
+      [taskId, now, runningNoProgressMs, [...MEANINGFUL_PROGRESS_EVENT_TYPES]],
+    )
+  ).rows[0]
+  return row === undefined
+    ? null
+    : {
+        lastMeaningfulProgressAt: toIsoString(row.last_meaningful_progress_at),
+        lastHeartbeatAt: toIsoString(row.last_heartbeat_at),
+      }
+}
+
 export async function selectAnomalyCandidates(
   c: PoolClient,
   deps: TianwenSupervisorDeps,
@@ -353,13 +436,7 @@ export async function selectAnomalyCandidates(
         ct.lease_until AS check_lease_until,
         ct.last_observed_at AS check_last_observed_at,
         ct.updated_at AS check_updated_at,
-        GREATEST(
-          t.created_at,
-          st.last_stage_at,
-          ev.last_meaningful_event_at,
-          ct.last_observed_at,
-          ob.last_succeeded_at
-        ) AS last_meaningful_progress_at,
+        ${lastMeaningfulProgressSql} AS last_meaningful_progress_at,
         ev.last_heartbeat_at,
         COALESCE(lp.is_manual_pause, false) AS has_manual_pause_event,
         COALESCE(dres.has_human_confirmed, false) AS has_human_confirmed,
@@ -394,8 +471,8 @@ export async function selectAnomalyCandidates(
       LEFT JOIN repo_ps ps ON ps.repo_id = t.repo_id
       LEFT JOIN LATERAL (
         SELECT
-          bool_or(o.status = 'UNCERTAIN') AS has_uncertain_outbox,
-          bool_or(o.status = 'EXECUTING' AND o.lease_until <= p.ref_now) AS has_expired_executing_outbox,
+          ${hasUncertainOutboxSql} AS has_uncertain_outbox,
+          ${hasExpiredExecutingOutboxSql('p.ref_now')} AS has_expired_executing_outbox,
           bool_or(
             o.status IN ('PENDING', 'LEASED')
             OR (o.status = 'EXECUTING' AND o.lease_until > p.ref_now)
@@ -404,7 +481,7 @@ export async function selectAnomalyCandidates(
             (o.status = 'LEASED' AND o.lease_until <= p.ref_now - ($5::double precision * interval '1 millisecond'))
             OR (o.status = 'PENDING' AND COALESCE(o.next_attempt_at, o.created_at, o.updated_at) <= p.ref_now - ($6::double precision * interval '1 millisecond'))
           ) AS has_stale_outbox,
-          MAX(o.updated_at) FILTER (WHERE o.status = 'SUCCEEDED') AS last_succeeded_at,
+          ${lastSucceededActionSql} AS last_succeeded_at,
           (ARRAY_AGG(o.status ORDER BY o.updated_at DESC, o.created_at DESC))[1] AS latest_status,
           (ARRAY_AGG(i.action ORDER BY o.updated_at DESC, o.created_at DESC))[1] AS latest_action,
           (ARRAY_AGG(o.lease_until ORDER BY o.updated_at DESC, o.created_at DESC))[1] AS latest_lease_until,
@@ -415,29 +492,9 @@ export async function selectAnomalyCandidates(
         JOIN managed_action_outbox o ON o.action_intent_id = i.id
         WHERE i.task_id = t.id
       ) ob ON true
-      LEFT JOIN LATERAL (
-        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
-        FROM managed_check_target
-        WHERE task_id = t.id
-        ORDER BY updated_at DESC
-        LIMIT 1
-      ) ct ON true
-      LEFT JOIN LATERAL (
-        SELECT MAX(COALESCE(ended_at, started_at)) AS last_stage_at
-        FROM managed_ticket_stage
-        WHERE task_id = t.id
-      ) st ON true
-      LEFT JOIN LATERAL (
-        SELECT
-          MAX(occurred_at) FILTER (
-            WHERE type = ANY($12::text[])
-               OR (type = 'ManagedTicketProgress'
-                   AND LOWER(COALESCE(payload->>'kind', '')) NOT IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn'))
-          ) AS last_meaningful_event_at,
-          MAX(occurred_at) FILTER (WHERE type = 'ManagedTicketProgress') AS last_heartbeat_at
-        FROM managed_ticket_event
-        WHERE task_id = t.id
-      ) ev ON true
+      ${latestCheckTargetJoin}
+      ${latestStageProgressJoin}
+      ${progressEventJoin('$12')}
       LEFT JOIN LATERAL (
         SELECT (e.type = 'ManagedTicketPaused' AND (e.payload IS NULL OR NOT (e.payload ? 'code') OR COALESCE(e.payload->>'code', '') = '')) AS is_manual_pause
         FROM managed_ticket_event e
@@ -569,7 +626,7 @@ export async function selectAnomalyCandidates(
             ) THEN 'waiting_human_reeval'
           WHEN status = 'RUNNING' AND (
             NOT lease_active
-            OR last_meaningful_progress_at <= ref_now - ($4::double precision * interval '1 millisecond')
+            OR ${runningProgressDueSql('last_meaningful_progress_at', 'ref_now', '$4')}
           ) THEN 'running_stall'
           WHEN status IN ('WAITING_GATEWAY', 'MERGING') AND (
             has_stale_outbox

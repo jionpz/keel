@@ -53,6 +53,7 @@ import {
   terminateTaskNonBusinessInTx,
 } from './supervisor-human-reeval.js'
 import {
+  readHeartbeatStallForFenceInTx,
   type SelectedAnomalyCandidate,
   SUPERVISOR_ACTION_CATEGORY,
   type TianwenSupervisorDeps,
@@ -378,10 +379,20 @@ export async function tryDeterministicRecovery(
       if (
         locked === undefined ||
         locked.status !== 'RUNNING' ||
-        locked.lease_token !== candidate.task.lease_token
+        isManualPauseError(locked.last_error) ||
+        locked.lease_token !== candidate.task.lease_token ||
+        Number(locked.control_generation) !== Number(candidate.task.control_generation)
       ) {
         return false
       }
+      const now = nowFn()
+      const current = await readHeartbeatStallForFenceInTx(
+        c,
+        locked.id,
+        now,
+        thresholds.runningNoProgressMs,
+      )
+      if (current === null) return false
       assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
       const nextGen = Number(locked.control_generation) + 1
       const detail = '租约持续续约或仅见纯心跳但超过阈值无有效业务进展，已围栏释放租约'
@@ -405,8 +416,8 @@ export async function tryDeterministicRecovery(
       await ticketEvent(c, locked.id, 'ManagedTicketHeartbeatStallFenced', {
         previousToken: locked.lease_token,
         controlGeneration: nextGen,
-        lastMeaningfulProgressAt: candidate.liveness.last_meaningful_progress_at,
-        lastHeartbeatAt: candidate.liveness.last_heartbeat_at,
+        lastMeaningfulProgressAt: current.lastMeaningfulProgressAt,
+        lastHeartbeatAt: current.lastHeartbeatAt,
       })
       await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
         anomaly: 'heartbeat_only_stall',
