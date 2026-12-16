@@ -3333,6 +3333,7 @@ describe('#592 外部失败保留真实 operationalFact', () => {
               repository: {
                 nameWithOwner: 'Acme/Widget',
                 pullRequest: {
+                  id: 'PR_kwDO123',
                   number: 42,
                   state: 'OPEN',
                   merged: false,
@@ -3345,6 +3346,7 @@ describe('#592 外部失败保留真实 operationalFact', () => {
           })
         }
         if (parsedBody.query.includes('KeelDequeuePullRequest')) {
+          expect(parsedBody.variables).toEqual({ id: 'PR_kwDO123' })
           return Response.json({
             data: {
               dequeuePullRequest: {
