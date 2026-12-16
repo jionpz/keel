@@ -1584,6 +1584,8 @@ export class GitHubProvider
       repoNode.nameWithOwner.toLowerCase() !== slug.toLowerCase() ||
       prNode === null ||
       prNode === undefined ||
+      typeof prNode.id !== 'string' ||
+      prNode.id.length === 0 ||
       prNode.number !== input.prNumber
     ) {
       return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
@@ -1816,6 +1818,7 @@ export class GitHubProvider
             repository(owner: $owner, name: $repo) {
               nameWithOwner
               pullRequest(number: $number) {
+                id
                 number
                 state
                 merged
@@ -1843,6 +1846,7 @@ export class GitHubProvider
         repository?: {
           nameWithOwner?: unknown
           pullRequest?: {
+            id?: unknown
             number?: unknown
             state?: unknown
             merged?: unknown
@@ -1871,6 +1875,8 @@ export class GitHubProvider
       repoNode.nameWithOwner.toLowerCase() !== slug.toLowerCase() ||
       prNode === null ||
       prNode === undefined ||
+      typeof prNode.id !== 'string' ||
+      prNode.id.length === 0 ||
       prNode.number !== input.prNumber
     ) {
       return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
@@ -1901,7 +1907,7 @@ export class GitHubProvider
             }
           }
         `,
-        variables: { id: resolvedEntryId },
+        variables: { id: prNode.id },
       },
     })
     if (!dequeueRes.ok) return dequeueRes
@@ -1910,7 +1916,10 @@ export class GitHubProvider
         makeError('WORKSPACE_ERROR', `dequeuePullRequest 返回 HTTP ${dequeueRes.value.status}`),
       )
     }
-    const dequeueJson = dequeueRes.value.json as { errors?: Array<{ message?: unknown }> } | null
+    const dequeueJson = dequeueRes.value.json as {
+      data?: { dequeuePullRequest?: { mergeQueueEntry?: { id?: unknown } | null } | null } | null
+      errors?: Array<{ message?: unknown }>
+    } | null
     if (Array.isArray(dequeueJson?.errors) && dequeueJson.errors.length > 0) {
       const msg = sanitizeCiDiagnosticText(
         dequeueJson.errors.map((e) => (typeof e?.message === 'string' ? e.message : '')).join('; '),
@@ -1919,7 +1928,12 @@ export class GitHubProvider
       )
       return err(makeError('WORKSPACE_ERROR', msg || 'GraphQL dequeuePullRequest 失败'))
     }
-    return ok({ state: 'dequeued', entryId: resolvedEntryId })
+    const returnedId = dequeueJson?.data?.dequeuePullRequest?.mergeQueueEntry?.id
+    return ok({
+      state: 'dequeued',
+      entryId:
+        typeof returnedId === 'string' && returnedId.length > 0 ? returnedId : resolvedEntryId,
+    })
   }
 
   /**
