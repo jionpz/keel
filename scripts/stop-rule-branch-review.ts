@@ -446,7 +446,7 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:dd6ee99b07acedf9ab6b487550e1086b6fdb72a94fb6fd2f7ff3ab3d06ad0d9a',
+      'branch-v1:8e17d8c10cc3ec08a115abcd2fa5aad53e14020f2e06462d5aa14e606973e5d3',
       'branch-v1:5ebd3e80e0665de222b076475f4f1284085061b2365dc027e0ca23cfbfb95488',
     ],
   },

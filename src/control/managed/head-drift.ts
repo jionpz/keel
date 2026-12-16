@@ -69,7 +69,9 @@ import {
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
+  type ManagedWorkflowClaim,
   syncManagedWorkflowStatusInTx,
+  withManagedWorkflowClaim,
 } from './workflow-store.js'
 
 const VALID_SHA = /^[a-f0-9]{40}$/
@@ -101,6 +103,11 @@ export interface ReconcileRemoteHeadDriftInput {
   readonly headBranch: string
   readonly prNumber?: number
   readonly targetId?: string
+  readonly archiveObservation?: {
+    readonly claim: ManagedWorkflowClaim
+    readonly nodeId: string
+    readonly headSha: string
+  }
   readonly trigger: HeadDriftTrigger
   readonly pullRequestStates?: PullRequestStateGateway
   readonly headDriftLimit?: number
@@ -1288,6 +1295,75 @@ async function runLockedWorkflowAction<T>(
   return asRole('keel_control', fn)
 }
 
+function runRemoteHeadRejection<T>(
+  input: ReconcileRemoteHeadDriftInput,
+  task: ManagedTicketTask,
+  fn: (c: PoolClient) => Promise<Result<T>>,
+): Promise<Result<T>> {
+  if (input.archiveObservation !== undefined)
+    return Promise.resolve(err(makeError('STALE_EVIDENCE', '归档换头无法通过受控重验，保留原门禁')))
+  return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, fn)
+}
+
+async function runRemoteHeadMutation<T>(
+  input: ReconcileRemoteHeadDriftInput,
+  task: ManagedTicketTask,
+  fn: (c: PoolClient) => Promise<Result<T>>,
+): Promise<Result<T>> {
+  const observation = input.archiveObservation
+  if (observation === undefined)
+    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, fn)
+
+  const fenced = await withManagedWorkflowClaim(
+    observation.claim,
+    async (c): Promise<Result<T>> => {
+      const moved = () => err<T>(makeError('CONFLICT', '归档换头前当前图、工单或 PR 绑定已变化'))
+      if (input.trigger !== 'archive_pr_ready' || input.targetId === undefined) return moved()
+      const current = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+          [task.id],
+        )
+      ).rows[0]
+      if (
+        current === undefined ||
+        current.repo_id !== task.repo_id ||
+        current.status !== 'PR_READY' ||
+        current.control_generation !== task.control_generation ||
+        current.baseline_commit !== task.baseline_commit ||
+        current.worktree_path !== task.worktree_path
+      )
+        return moved()
+      const node = await c.query(
+        `SELECT n.id FROM managed_workflow_node n
+       JOIN managed_workflow w ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
+       WHERE n.id=$1 AND w.id=$2 AND w.repo_id=$3 AND w.completion_target='pr_ready'
+         AND n.ticket_task_id=$4 AND n.status='PR_READY'
+       FOR UPDATE OF n`,
+        [observation.nodeId, observation.claim.workflow.id, task.repo_id, task.id],
+      )
+      if (node.rowCount !== 1) return moved()
+      const target = await lockCheckTargetForRecovery(c, input.targetId)
+      const handoff = objectRecord(current.handoff)
+      if (
+        target === null ||
+        target.status !== 'READY' ||
+        target.repo_id !== current.repo_id ||
+        target.task_id !== current.id ||
+        target.remote_url !== input.remoteUrl ||
+        target.pr_number !== input.prNumber ||
+        target.base_branch !== input.baseBranch ||
+        target.head_branch !== input.headBranch ||
+        handoff?.head_sha !== target.head_sha ||
+        objectRecord(handoff.check_gate)?.target_id !== target.id
+      )
+        return moved()
+      return fn(c)
+    },
+  )
+  return fenced.ok ? fenced.value : fenced
+}
+
 async function countHeadDriftAdopted(
   c: PoolClient,
   taskId: string,
@@ -1378,7 +1454,7 @@ export async function reconcileTicketHeadDrift(
     repoBinding.remote_url !== input.remoteUrl ||
     repoBinding.default_branch !== input.baseBranch
   ) {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1398,7 +1474,7 @@ export async function reconcileTicketHeadDrift(
     checkDeliveryAuthorizationForDrift(c, task, repoBinding, input.headBranch, input.targetId, now),
   )
   if (!authCheck.ok) {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1417,7 +1493,7 @@ export async function reconcileTicketHeadDrift(
   const worktree = await inspectTicketWorktree(task.worktree_path)
   if (!worktree.ok) return worktree
   if (!worktree.value.clean) {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1440,7 +1516,7 @@ export async function reconcileTicketHeadDrift(
       ? handoffHead
       : expectedInputCommit(task, stages)
   if (worktree.value.branch !== input.headBranch || localHeadSha !== expectedLocal) {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1465,12 +1541,21 @@ export async function reconcileTicketHeadDrift(
     previousPushedHeadSha,
   })
   if (!inspected.ok) return inspected
+  if (
+    input.archiveObservation !== undefined &&
+    (!('remoteHeadSha' in inspected.value) ||
+      inspected.value.remoteHeadSha !== input.archiveObservation.headSha)
+  ) {
+    return err(
+      makeError('STALE_EVIDENCE', '归档 PR head 已变化或无法核实，当前 Git 引用与观察不一致'),
+    )
+  }
 
   if (inspected.value.status === 'up_to_date' || inspected.value.status === 'local_ahead') {
     return ok({ outcome: 'unchanged', status: task.status })
   }
   if (inspected.value.status === 'remote_absent') {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1487,7 +1572,7 @@ export async function reconcileTicketHeadDrift(
   }
   if (inspected.value.status === 'non_fast_forward') {
     const remoteHead = inspected.value.remoteHeadSha
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1513,7 +1598,7 @@ export async function reconcileTicketHeadDrift(
   if (inspected.value.status === 'unsupported_merge') {
     const remoteHead = inspected.value.remoteHeadSha
     const detail = inspected.value.detail
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1557,7 +1642,7 @@ export async function reconcileTicketHeadDrift(
     if (verifiedCommits.transient) {
       return err(makeError('HARNESS_UNAVAILABLE', verifiedCommits.detail))
     }
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1587,7 +1672,7 @@ export async function reconcileTicketHeadDrift(
       }),
     )
     if (!budgetCheck.allowed) {
-      return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+      return runRemoteHeadRejection(input, task, (c) =>
         rejectHeadDriftInTx({
           c,
           task,
@@ -1624,7 +1709,7 @@ export async function reconcileTicketHeadDrift(
       }
     }
     if (baseOscillating || headAlreadySeen || diffOscillating) {
-      return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+      return runRemoteHeadRejection(input, task, (c) =>
         rejectHeadDriftInTx({
           c,
           task,
@@ -1642,7 +1727,7 @@ export async function reconcileTicketHeadDrift(
       )
     }
   } else if (driftStats.count >= limit) {
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    return runRemoteHeadRejection(input, task, (c) =>
       rejectHeadDriftInTx({
         c,
         task,
@@ -1658,39 +1743,78 @@ export async function reconcileTicketHeadDrift(
     )
   }
 
-  const applied = await applyVerifiedHeadDriftToWorktree({
-    worktreePath: task.worktree_path,
-    headBranch: input.headBranch,
-    localHeadSha,
-    remoteHeadSha: drift.remoteHeadSha,
-    remoteBaseSha: drift.remoteBaseSha,
-    topology: drift.topology,
-    latestSyncedBaseSha: drift.latestSyncedBaseSha,
-  })
-  if (!applied.ok) return applied
+  const applyAndPersist = async (
+    client?: PoolClient,
+  ): Promise<Result<ReconcileHeadDriftResult>> => {
+    const persist = <T>(fn: (c: PoolClient) => Promise<Result<T>>) =>
+      client === undefined
+        ? runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, fn)
+        : fn(client)
+    const applied = await applyVerifiedHeadDriftToWorktree({
+      worktreePath: task.worktree_path,
+      headBranch: input.headBranch,
+      localHeadSha,
+      remoteHeadSha: drift.remoteHeadSha,
+      remoteBaseSha: drift.remoteBaseSha,
+      topology: drift.topology,
+      latestSyncedBaseSha: drift.latestSyncedBaseSha,
+    })
+    if (!applied.ok) return applied
 
-  const nextRound = driftStats.count + 1
-  const backoffSeconds =
-    MANAGED_HEAD_DRIFT_BACKOFF_SECONDS[
-      Math.min(driftStats.count, MANAGED_HEAD_DRIFT_BACKOFF_SECONDS.length - 1)
-    ] ?? 0
+    const nextRound = driftStats.count + 1
+    const backoffSeconds =
+      MANAGED_HEAD_DRIFT_BACKOFF_SECONDS[
+        Math.min(driftStats.count, MANAGED_HEAD_DRIFT_BACKOFF_SECONDS.length - 1)
+      ] ?? 0
 
-  if (applied.value.status === 'conflict') {
-    const conflictOutcome = applied.value
-    const digest = await diffDigest(task.worktree_path, task.baseline_commit, localHeadSha)
-    if (!digest.ok) return digest
-    return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+    if (applied.value.status === 'conflict') {
+      const conflictOutcome = applied.value
+      const digest = await diffDigest(task.worktree_path, task.baseline_commit, localHeadSha)
+      if (!digest.ok) return digest
+      return persist((c) =>
+        adoptHeadDriftCommitsInTx({
+          c,
+          task,
+          workflowNode,
+          stages,
+          previousHeadSha: localHeadSha,
+          newHeadSha: localHeadSha,
+          newDiffDigest: digest.value,
+          pureBaseOnly: false,
+          baseBranch: input.baseBranch,
+          syncedBaseSha: conflictOutcome.syncedBaseSha,
+          ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
+          ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+          trigger: input.trigger,
+          round: nextRound,
+          limit: effectiveLimit,
+          backoffSeconds,
+          commits: drift.commits,
+          conflictFiles: conflictOutcome.conflictFiles,
+          now,
+        }),
+      )
+    }
+
+    const newHeadSha = applied.value.headSha
+    const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, newHeadSha)
+    if (!newDigest.ok) return newDigest
+
+    return persist((c) =>
       adoptHeadDriftCommitsInTx({
         c,
         task,
         workflowNode,
         stages,
         previousHeadSha: localHeadSha,
-        newHeadSha: localHeadSha,
-        newDiffDigest: digest.value,
-        pureBaseOnly: false,
+        newHeadSha,
+        newDiffDigest: newDigest.value,
+        pureBaseOnly: drift.pureBaseOnly,
         baseBranch: input.baseBranch,
-        syncedBaseSha: conflictOutcome.syncedBaseSha,
+        syncedBaseSha:
+          applied.value.status === 'applied'
+            ? (applied.value.syncedBaseSha ?? drift.remoteBaseSha)
+            : applied.value.syncedBaseSha,
         ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
         ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
         trigger: input.trigger,
@@ -1698,41 +1822,32 @@ export async function reconcileTicketHeadDrift(
         limit: effectiveLimit,
         backoffSeconds,
         commits: drift.commits,
-        conflictFiles: conflictOutcome.conflictFiles,
         now,
       }),
     )
   }
+  if (input.archiveObservation === undefined) return applyAndPersist()
 
-  const newHeadSha = applied.value.headSha
-  const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, newHeadSha)
-  if (!newDigest.ok) return newDigest
-
-  return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
-    adoptHeadDriftCommitsInTx({
+  return runRemoteHeadMutation(input, task, async (c) => {
+    const currentRepo = await getRepoBinding(task.repo_id, c)
+    if (
+      currentRepo === null ||
+      sha256CanonicalJson(currentRepo) !== sha256CanonicalJson(repoBinding)
+    )
+      return err(makeError('CONFLICT', '归档换头前当前登记仓库或策略已变化'))
+    const currentAuthority = await checkDeliveryAuthorizationForDrift(
       c,
       task,
-      workflowNode,
-      stages,
-      previousHeadSha: localHeadSha,
-      newHeadSha,
-      newDiffDigest: newDigest.value,
-      pureBaseOnly: drift.pureBaseOnly,
-      baseBranch: input.baseBranch,
-      syncedBaseSha:
-        applied.value.status === 'applied'
-          ? (applied.value.syncedBaseSha ?? drift.remoteBaseSha)
-          : applied.value.syncedBaseSha,
-      ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
-      ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
-      trigger: input.trigger,
-      round: nextRound,
-      limit: effectiveLimit,
-      backoffSeconds,
-      commits: drift.commits,
-      now,
-    }),
-  )
+      currentRepo,
+      input.headBranch,
+      input.targetId,
+      input.now ?? new Date().toISOString(),
+    )
+    if (!currentAuthority.ok) return err(makeError('PERMISSION_DENIED', currentAuthority.detail))
+    if (drift.topology !== 'fast_forward')
+      return err(makeError('STALE_EVIDENCE', '归档自动重验只接纳已绑定 PR 的合法快进'))
+    return applyAndPersist(c)
+  })
 }
 
 export async function reconcileLocalStageHeadDrift(
