@@ -46,7 +46,10 @@ function fixture(response: Response | Error, apiRoot = 'https://api.github.com')
   return { github: new GitHubProvider({ token: fixtureToken, apiRoot, fetchFn }), fetchFn }
 }
 
-afterEach(() => vi.unstubAllEnvs())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllEnvs()
+})
 
 describe('已注册的精确 PR 只读队列快照', () => {
   it('用固定 query 区分能力、成员、等待检查和未知分组，不回传响应文本', async () => {
@@ -152,6 +155,65 @@ describe('已注册的精确 PR 只读队列快照', () => {
     expect(JSON.stringify(result)).not.toContain(fixtureToken)
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
+
+  it.each([
+    { status: 429, headers: { 'retry-after': '12' }, reason: 'rate_limited', seconds: 12 },
+    {
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1797382819' },
+      reason: 'rate_limited',
+      seconds: 19,
+    },
+    {
+      status: 403,
+      headers: { 'retry-after': new Date(1_797_382_825_000).toUTCString() },
+      reason: 'rate_limited',
+      seconds: 25,
+    },
+    { status: 429, headers: {}, reason: 'rate_limited' },
+    { status: 429, headers: { 'retry-after': '2027-01-01 GMT' }, reason: 'rate_limited' },
+    { status: 403, headers: {}, reason: 'query_unavailable' },
+    { status: 403, headers: { 'retry-after': 'invalid' }, reason: 'query_unavailable' },
+    { status: 403, headers: { 'retry-after': '2027-01-01 GMT' }, reason: 'query_unavailable' },
+    {
+      status: 403,
+      headers: { 'retry-after': new Date(Date.UTC(10000, 0, 1)).toUTCString() },
+      reason: 'query_unavailable',
+    },
+  ])(
+    'HTTP $status 的可证实限流时间不会成为队列状态或调度',
+    async ({ status, headers, reason, seconds }) => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const requestedAt = new Date(1_797_382_800_000)
+      vi.setSystemTime(requestedAt)
+      const { github, fetchFn } = fixture(
+        Response.json(
+          { message: fixtureToken },
+          {
+            status,
+            headers: Object.fromEntries(
+              Object.entries(headers).filter(([, value]) => value !== undefined),
+            ),
+          },
+        ),
+      )
+      const output = await github.readPullRequestMergeQueue(input)
+      expect(output).toEqual({
+        ok: true,
+        value: {
+          repository: 'github.com/acme/widget',
+          number: 42,
+          ...unknown,
+          reason,
+          ...(seconds === undefined
+            ? {}
+            : { retryNotBefore: new Date(requestedAt.getTime() + seconds * 1000).toISOString() }),
+        },
+      })
+      expect(JSON.stringify(output)).not.toContain(fixtureToken)
+      expect(fetchFn).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('缺少凭据时不发请求，拒绝不准确的输入，不回退代理或 GHES', async () => {
     const fetchFn = vi.fn<typeof fetch>()

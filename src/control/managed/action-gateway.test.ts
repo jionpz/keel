@@ -41,6 +41,7 @@ import {
   getActionOutbox,
   getExecutionPermit,
   issuePermit,
+  listUncertainActions,
   markActionExecuting,
   settleActionSuccess,
 } from './action-store.js'
@@ -1317,7 +1318,7 @@ describe('managed action gateway', () => {
         reply = resolve
       })
       const oldLookup = vi.fn(() => delayed)
-      const staleRead = reconcileUncertainActions({
+      const staleRead = reconcileAction(seed.outboxId, {
         push: real,
         pullRequests: { createPullRequest: forbidden, findExistingPullRequest: oldLookup },
         now: () => LATER,
@@ -1415,6 +1416,125 @@ describe('managed action gateway', () => {
       await rm(dirname(seed.root), { recursive: true, force: true })
     }
   })
+
+  it.each(['stale_settlement', 'missing_permit'] as const)(
+    '#592 批量回查只略过陈旧终态结算：%s',
+    async (boundary) => {
+      const older = await seedAction()
+      const roots = [older.root]
+      const real = new GitCliPushGateway(null)
+      const localPush = vi.spyOn(real, 'push')
+      const forbidden = vi.fn(async (): Promise<never> => {
+        throw new Error('只读对账不得再次发起创建')
+      })
+      const initial = { push: new FlakyPush(real), pullRequests: { createPullRequest: forbidden } }
+      try {
+        expect(await runActionGatewayOnce({ ...initial, now: () => NOW })).toMatchObject({
+          ok: true,
+          value: { outboxId: older.outboxId, status: 'UNCERTAIN' },
+        })
+        const healthy = await seedAction()
+        roots.push(healthy.root)
+        expect(await runActionGatewayOnce({ ...initial, now: () => LATER })).toMatchObject({
+          ok: true,
+          value: { outboxId: healthy.outboxId, status: 'UNCERTAIN' },
+        })
+        if (boundary === 'missing_permit') {
+          await asRole('keel_control', (c) =>
+            c.query('UPDATE managed_action_outbox SET permit_id=NULL WHERE id=$1', [
+              older.outboxId,
+            ]),
+          )
+        }
+        const priorOlder = await getActionOutbox(older.outboxId)
+        const batchAt = '2026-11-11T00:02:00.000Z'
+        expect((await listUncertainActions(batchAt)).map((entry) => entry.outbox.id)).toEqual([
+          older.outboxId,
+          healthy.outboxId,
+        ])
+        const olderPR = { number: 45, url: 'https://example.test/older/pull/45', created: false }
+        const healthyPR = {
+          number: 46,
+          url: 'https://example.test/healthy/pull/46',
+          created: false,
+        }
+        const visits: string[] = []
+        let firstSettled: ManagedActionOutboxRecord | null = null
+        const read = vi.fn<NonNullable<PullRequestGateway['findExistingPullRequest']>>(
+          async (input) => {
+            visits.push(input.repoId)
+            if (input.repoId === older.repoId) {
+              expect(input.remoteUrl).toBe(older.remote)
+              expect(input.expectedHeadSha).toBe(older.head)
+              if (boundary === 'missing_permit') return ok(olderPR)
+              expect(
+                await reconcileAction(older.outboxId, {
+                  push: real,
+                  pullRequests: {
+                    createPullRequest: forbidden,
+                    findExistingPullRequest: async () => ok(olderPR),
+                  },
+                  now: () => batchAt,
+                }),
+              ).toMatchObject({ ok: true, value: { status: 'SUCCEEDED', prNumber: 45 } })
+              firstSettled = await getActionOutbox(older.outboxId)
+              return ok(olderPR)
+            }
+            expect(input.repoId).toBe(healthy.repoId)
+            expect(input.remoteUrl).toBe(healthy.remote)
+            expect(input.expectedHeadSha).toBe(healthy.head)
+            return ok(healthyPR)
+          },
+        )
+        const priorHealthy = await getActionOutbox(healthy.outboxId)
+        if (priorHealthy?.permit_id == null) throw new Error('健康仓回查需要当前许可')
+        expect(priorHealthy.status).toBe('UNCERTAIN')
+        const batch = reconcileUncertainActions({
+          push: real,
+          pullRequests: { createPullRequest: forbidden, findExistingPullRequest: read },
+          now: () => batchAt,
+        })
+        if (boundary === 'missing_permit') {
+          await expect(batch).rejects.toEqual(
+            makeError('CONFLICT', 'UNCERTAIN action 缺少 ExecutionPermit'),
+          )
+          expect(visits).toEqual([older.repoId])
+          expect(await getActionOutbox(older.outboxId)).toEqual(priorOlder)
+          expect(await getActionOutbox(healthy.outboxId)).toEqual(priorHealthy)
+          expect(await getExecutionPermit(priorHealthy.permit_id)).toMatchObject({
+            status: 'VALID',
+          })
+        } else {
+          expect(await batch).toEqual({
+            ok: true,
+            value: [
+              expect.objectContaining({
+                outboxId: healthy.outboxId,
+                status: 'SUCCEEDED',
+                prNumber: 46,
+              }),
+            ],
+          })
+          expect(visits).toEqual([older.repoId, healthy.repoId])
+          expect(firstSettled).not.toBeNull()
+          expect(await getActionOutbox(older.outboxId)).toEqual(firstSettled)
+          expect(await getActionOutbox(healthy.outboxId)).toMatchObject({
+            status: 'SUCCEEDED',
+            permit_id: priorHealthy.permit_id,
+            remote_id: '46',
+          })
+          expect(await getExecutionPermit(priorHealthy.permit_id)).toMatchObject({
+            status: 'CONSUMED',
+          })
+        }
+        expect(localPush).toHaveBeenCalledTimes(2)
+        expect(forbidden).not.toHaveBeenCalled()
+      } finally {
+        localPush.mockRestore()
+        for (const root of roots) await rm(dirname(root), { recursive: true, force: true })
+      }
+    },
+  )
 
   it('#592 typed Retry-After 单独推迟 UNCERTAIN 回查；恢复后只核销已存在 PR', async () => {
     const seed = await seedAction()

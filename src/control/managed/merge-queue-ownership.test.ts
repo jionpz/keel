@@ -910,7 +910,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       const beforeRetry = '2026-11-11T00:01:00.000Z'
       const retry = '2026-11-11T00:01:01.000Z'
       const fresh = '2026-11-11T00:01:02.000Z'
-      const staleRead = reconcileUncertainActions({
+      const staleRead = reconcileAction(outboxId, {
         ...gateway,
         now: () => beforeRetry,
         pullRequestStates: {
