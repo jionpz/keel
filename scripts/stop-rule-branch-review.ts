@@ -171,12 +171,6 @@ const existingSupplementRequestFixture = {
   coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
-const writebackRevisionFixture = {
-  file: 'src/control/managed/managed-issue-writeback.test.ts',
-  selector: '真实换版后区分旧通知与当前修订',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
 const mergeBaseHistoryFixture = {
   file: 'src/control/managed/merge-queue-integration.test.ts',
   selector: '真实 Git 基线变化分离重复、计数和合法续进',
@@ -2232,15 +2226,16 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 593,
     rule_id: 'BASE-ROOT-ESCALATION',
     rationale:
-      '技术重验暂缓及无本人事项的重复 CI 技术误升级走现行根重验；其他 defer/escalate 仍可写根 WAITING_HUMAN，未创建 DecisionRequest。',
+      '技术重验暂缓及无本人事项的重复 CI 技术误升级走现行根重验；真实业务/权限/系统性 escalate_human 绑定根 DecisionRequest 并入队单次通知，未答禁绕开。',
     wake: {
       kind: 'linked',
       detail:
-        '全 ARCHIVED 入选条件下没有 WAITING_HUMAN 子结点，实际工作流 claim 可在无回答时再进根 gate；保留真实授权。',
+        '全 ARCHIVED 入选条件下无未决根请求时才允许重新认领；存在 WAITING_HUMAN 根请求则等待答复后再进根 gate 或取消。',
     },
     source_refs: [
       'src/control/managed/workflow-root-verification.ts:2995-3022',
-      'src/control/managed/workflow-root-verification.ts:3288-3322',
+      'src/control/managed/workflow-root-verification.ts:3288-3345',
+      'src/control/managed/decision-store.ts:1322-1416',
       'src/control/managed/workflow-store.ts:395-407',
       'src/control/managed/workflow-runtime.ts:1532-1596',
       'src/control/managed/workflow-root-verification.ts:3297',
@@ -2251,6 +2246,19 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
       'branch-v1:0c8ec1e37e1b89da5f32b944a4fda21a7e32d090116134320d86798e47c4bcaa',
       'branch-v1:e6fe57bfac200b8e66179574546e84a08b89c6c6faa85dfc7c3c5868b8a4843d',
     ],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 593,
+    rule_id: 'BASE-ROOT-ESCALATION',
+    rationale: '全归档根升级持久化根级 WAITING_HUMAN DecisionRequest 并只入队 1 条通知。',
+    wake: {
+      kind: 'linked',
+      detail: '绑定根 DecisionRequest，本人答复当前 revision 后唤醒至 READY 或取消。',
+    },
+    source_refs: ['src/control/managed/decision-store.ts:1322-1416'],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:8b1f3f8cfea0465be4d2eff54c0d599aea4c43283c37dc52f2bb809f31959bc7'],
   },
   {
     classification: 'soft',
@@ -2345,6 +2353,25 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
       'branch-v1:f22471ae4bf5b483113fa958cb897e2fddf2b7ce901b1e3fbc0eb20e134c5ad8',
       'branch-v1:7b763236c5cae845c2349229aa9d32a6b066554412d388ae634b67ed310a64da',
       'branch-v1:9e4338862a1f9fcc51118b57d3dc2ffc3f5f341d7ea8308867672a6e2fd45e8f',
+    ],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 593,
+    rule_id: 'SR-006',
+    rationale:
+      '有效委托下非业务边界天问提案被拒时，不制造 owner WAITING_HUMAN 卡片，直接取消临时请求并隔离回退 PAUSED。',
+    wake: {
+      kind: 'linked',
+      detail:
+        '有效委托下非边界天问提案被拒时回退至 PAUSED 并取消临时请求，等待下轮监督或新事实重评，不制造伪造人工卡片。',
+    },
+    source_refs: ['src/control/managed/supervisor-actions.ts:523-575'],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:dcac770fde52484c60288d025ba1641a4c5d847534449a45aa232c8e5f0bf993',
+      'branch-v1:33a9a3ff6d950878c1fbd02aaa3d63bdf88b4b56dfdeb51ecbda166281acaa0b',
+      'branch-v1:72280f7e0658e46b917efa54f4398b8ae460848101842a9dfccf43a77d1e7b06',
     ],
   },
   {
@@ -3225,13 +3252,13 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     },
     source_refs: [
       'src/control/managed/spec-supplement-sync.ts:728-837',
-      'src/control/managed/spec-supplement-sync.ts:815',
-      'src/control/managed/spec-supplement-sync.ts:819',
+      'src/control/managed/spec-supplement-sync.ts:813',
+      'src/control/managed/spec-supplement-sync.ts:817',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:14ed1537eca8152a9f2915702098fc68114b83e4ff3bd3988fd9d70d5c5a0b02',
-      'branch-v1:43cf1bdbc49e0548af811dd711f6e6bf646e1d734fa1d7da384cafa965c967e6',
+      'branch-v1:0bb2cafc4db2cd7e563c7b4a127041b3ddc2c26ca6a349be18e295ee159c42d5',
+      'branch-v1:ad8c3e44972ed0d6eca8e6807915868969114a4ed0969d0dd1ec2bac1e0f6873',
     ],
   },
   {
@@ -3244,11 +3271,11 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
       detail: '相同请求的 owner 反事实需独立观察。',
     },
     source_refs: [
-      'src/control/managed/spec-supplement-sync.ts:838-843',
-      'src/control/managed/spec-supplement-sync.ts:839',
+      'src/control/managed/spec-supplement-sync.ts:836-841',
+      'src/control/managed/spec-supplement-sync.ts:837',
     ],
     confidence: 'static_traced',
-    branch_ids: ['branch-v1:aca6c83229d67cef15dcd3504790214cedaf52843bb6f8bced71a1b424190ead'],
+    branch_ids: ['branch-v1:d23365eb6527bc79ee5a10cc0056153670092d5b7472e8ce370eb8c9f3dd0c86'],
   },
   {
     classification: 'result',
@@ -3262,14 +3289,14 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
       detail: '继续依赖当前有效决定与独立的授权/PR 检查；提醒自身不改变许可。',
     },
     source_refs: [
-      'src/control/managed/spec-supplement-sync.ts:844-864',
-      'src/control/managed/spec-supplement-sync.ts:845',
-      'src/control/managed/spec-supplement-sync.ts:849',
+      'src/control/managed/spec-supplement-sync.ts:842-864',
+      'src/control/managed/spec-supplement-sync.ts:843',
+      'src/control/managed/spec-supplement-sync.ts:847',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:ce0bc7cd03a5b7c1bfc0f7f1c6332fc70f9392b7347002a1797276f28657b6db',
-      'branch-v1:60f13d437abcd9d0710d421ae963672ef91a089c778eb063b04642199db4de0a',
+      'branch-v1:f05ee70ab9900cb05290172f882a674412b298fd4cebbebc5f60c6d8fb88ff62',
+      'branch-v1:5dc71b7a9183c4f4625cb7ae55bd32d7f30a2490adc0086560b78ce4de26407c',
     ],
   },
   {
@@ -3637,12 +3664,6 @@ const dispatchedReworkAuthorizationFixture = {
   coverage: 'paired_inputs',
 } as const satisfies StopRuleFixture
 
-const parallelVerifyOwnerFixture = {
-  file: 'src/control/managed/ticket-autonomous-cycle.test.ts',
-  selector: '并行 verify 的真实取舍等待保留同头 review',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
 const permitExpiryFixture = {
   file: 'src/control/managed/action-gateway.test.ts',
   selector: '同一已签发许可在期限前可用',
@@ -3665,21 +3686,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: rootStopEvidenceFixture,
     next_fixture:
       '保留冻结基线对照；待绑定同一受控运行矩阵及独立复跑，复核不同根型的持久 wake、诊断次数、预算拒绝和同队列兄弟的进展。',
-  },
-  {
-    id: 'root-escalation-without-owner-request',
-    owner_ticket: 593,
-    rule_id: 'BASE-ROOT-ESCALATION',
-    source_refs: [
-      'src/control/managed/workflow-root-verification.ts:3288-3322',
-      'src/control/managed/workflow-store.ts:395-407',
-      'src/control/managed/workflow-runtime.ts:1532-1596',
-    ],
-    rationale:
-      '同一全归档根的技术重验与无本人事项的重复 CI 技术误升级应走 READY；带 owner-only 的提案等其余升级仍无实际根请求或通知，且可无答重新认领。',
-    fixture: rootStopEvidenceFixture,
-    next_fixture:
-      '同一真实归档图仍缺正向根级待答：须绑定真实请求和当前修订、仅触达一次、无答不得绕开、答后重新验证；不能用子阶段待答充当根证据。',
   },
   {
     id: 'supervisor-preparation-returned-error',
@@ -3711,53 +3717,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       '当前 HEAD 是必要边界；归档遇合法新 HEAD 可阻断而不触发重新验证，已有受控核验入口不能冒充归档自动调用。',
     fixture: { ...headDriftFixture, coverage: 'baseline_characterization' },
     next_fixture: '下游使归档也走同绑定受控重验；对照越界/无证变化，旧检查不得冒充完成。',
-  },
-  {
-    id: 'check-reobserve-outreach-necessity',
-    owner_ticket: 593,
-    rule_id: 'BASE-CHECK-REOBSERVE-OUTREACH',
-    source_refs: [
-      'src/control/managed/check-rework.ts:390-586',
-      'src/control/managed/supervisor-human-reeval.ts:1088-1133',
-    ],
-    rationale:
-      '登记的旧代次、撤权、内部额度用尽使用共用请求，但请求存在不证明每种情况都应打断用户。',
-    fixture: checkTimeoutFixture,
-    next_fixture:
-      '对照已授权技术续推与需要本人决定的撤权/业务路径，保留未观察到的仓/基线/其他许可失效变体；区分请求与实际通知。',
-  },
-  {
-    id: 'orphan-decision-recovery-capability',
-    owner_ticket: 593,
-    rule_id: 'BASE-ORPHAN-DECISION',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:1040-1227',
-      'src/control/managed/tianwen-supervisor.ts:255-275',
-    ],
-    rationale:
-      '同一孤立请求指针、包和权限：无诊断只暂停；有当前授权的受控技术诊断真实产生已委托结算并执行下一本地阶段，没有本人卡。真实当前请求和既有拒绝另有负例。',
-    fixture: {
-      file: 'src/control/managed/tianwen-supervisor.test.ts',
-      selector: '同一孤立人工等待',
-      coverage: 'paired_inputs',
-    },
-    next_fixture:
-      '下游保留真实本人请求、精确 revision、拒绝和授权有效性；补诊断不可用或输出过期的安全退路，不能为无合法能力的任务强行续跑。',
-  },
-  {
-    id: 'owner-notice-exact-revision-at-drain',
-    owner_ticket: 593,
-    rule_id: 'BASE-DECISION-OUTREACH',
-    source_refs: [
-      'src/control/issue-writeback.ts:562-610',
-      'src/control/managed/decision-store.ts:657-761',
-      'src/control/managed/decision-store.ts:2632-2747',
-    ],
-    rationale:
-      'R1 已替代且 R2 实质变化待答：基线实际模拟传输 [1,1]；隔离 B 让同一投递事务按行绑定精确修订，[0,1] 且重跑为 0。R2 已答控制 [0,0]，记 delivered_at 不等于触达。',
-    fixture: writebackRevisionFixture,
-    next_fixture:
-      '精确修订对照仅覆盖 R1 被替代且 R2 实质变化待答；下游仍须实现持久绑定并区分同义换版、旧委托作废及并发换版，不得将历史答复套用于新请求。',
   },
   {
     id: 'expired-lease-cleaned-worktree-recheck',
@@ -3880,38 +3839,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
       '合适证据与配置补齐、可靠继续及进程回收是不同下游问题；比较到达当前阶段的真实可继续与原权限冻结，不用拒启动代替复验。',
   },
   {
-    id: 'stage-decision-real-touch-necessity',
-    owner_ticket: 593,
-    rule_id: 'BASE-DECISION-BINDING',
-    source_refs: [
-      'src/control/managed/ticket-gates.ts:1216-1271',
-      'src/control/managed/ticket-gates.ts:1344-1449',
-      'src/control/managed/ticket-autonomous-cycle.ts:1404-1463',
-      'src/control/managed/ticket-autonomous-cycle.ts:1593-1618',
-      'src/control/managed/ticket-autonomous-cycle.ts:2047-2073',
-    ],
-    rationale:
-      '通常阶段与并行 verify 各有实际业务输入。并行同 HEAD 技术对照无请求，真正选择保留 review 并按当前请求答复才续推；重复同提交和技术抖动不能仅从 WAITING 推出问人必须。',
-    fixture: parallelVerifyOwnerFixture,
-    next_fixture:
-      '继续分别量化技术回拨、对同提交的重复 verify 和独立业务审批的真实通知；无权限继续拒绝，修订变化仍须重新绑定。',
-  },
-  {
-    id: 'ci-limit-validated-technical-resume',
-    owner_ticket: 593,
-    rule_id: 'BASE-CI-REWORK-OUTREACH',
-    source_refs: [
-      'src/control/managed/check-rework.ts:785-814',
-      'src/control/managed/check-rework.ts:1213-1258',
-      'src/control/managed/escalation-policy.ts:1199-1223',
-    ],
-    rationale:
-      '保守技术卡有明确轮次或切片原因。已验证纯同步可继续，但显式零 CI 轮次在同步前产生技术卡；不因此降低授权或把问人认定必要。',
-    fixture: ciCauseFixture,
-    next_fixture:
-      '保留实际新 HEAD、当前授权与必要检验；对照合法技术推进和确需用户的业务选择，计量真实通知次数。',
-  },
-  {
     id: 'ci-no-path-new-fact-consumer',
     owner_ticket: 594,
     rule_id: 'BASE-CI-REWORK-NO-PATH',
@@ -3924,39 +3851,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: ciCauseFixture,
     next_fixture:
       '有独立新 CI/可行替代时安全改判；额度恢复符合真实有效来源时重检，撤权仍不得写；没有进展时有界并保持其他任务可续。',
-  },
-  {
-    id: 'review-limit-owner-card-necessity',
-    owner_ticket: 593,
-    rule_id: 'BASE-PR-REVIEW-LIMIT',
-    source_refs: [
-      'src/control/managed/pr-review-poller.ts:757-823',
-      'src/control/managed/pr-review-poller.ts:959-1035',
-      'src/control/managed/escalation-policy.ts:912-930',
-    ],
-    rationale:
-      '技术轮次、内部切片和真实权限边界的等待结果可分别触发；当前统一卡片与部分轮次归因不足以证明必须询问本人。',
-    fixture: postPrReviewCausesFixture,
-    next_fixture:
-      '在合法当前审核与更新 diff 仍绑定的条件下比较有证据技术续推和真正业务/撤权分流，并区分入队卡片与实际通知；不能放宽现行审核。',
-  },
-  {
-    id: 'supplement-limit-current-spec-and-owner-necessity',
-    owner_ticket: 593,
-    rule_id: 'BASE-SPEC-SUPPLEMENT-LIMIT',
-    source_refs: [
-      'src/control/managed/spec-supplement-sync.ts:736-834',
-      'src/control/managed/pr-decision-control.ts:550-759',
-    ],
-    rationale:
-      '同一受信正文 v5、PR 绑定、授权和初始轮次，只变配置轮次 1→2：A 当前请求等待，B 安全进入 execute 且实际只收到当前正文；当期账本摘要相同。',
-    fixture: {
-      file: 'src/control/managed/spec-supplement-sync.test.ts',
-      selector: 'R4 正文修订跟进',
-      coverage: 'paired_inputs',
-    },
-    next_fixture:
-      '下游验证新规范落实以及当前合法复验才能交付；保留独立的真实额度、撤权、本地尝试和旧批准失效用例，不由技术轮次替代。',
   },
   {
     id: 'commit-config-current-semantic-revalidation',

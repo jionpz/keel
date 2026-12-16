@@ -74,7 +74,12 @@ import {
 } from './supervisor-handoff.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { moveWorkflowNodeAndSyncInTx, syncManagedWorkflowStatusInTx } from './workflow-store.js'
+import {
+  assertManagedWorkflowStatusTransition,
+  moveWorkflowNodeAndSyncInTx,
+  syncManagedWorkflowStatusInTx,
+  workflowEvent,
+} from './workflow-store.js'
 
 export {
   currentPolicies,
@@ -1273,6 +1278,133 @@ export async function openDecisionRequestForTicket(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+export interface ManagedWorkflowRootDecisionInput {
+  readonly workflowId: string
+  readonly repoId: string
+  readonly graphVersion: number
+  readonly workflowDigest: string
+  readonly decisionKey: string
+  readonly kind: DecisionRequest['kind']
+  readonly question: string
+  readonly options: readonly string[]
+  readonly option_specs?: readonly DecisionOptionLike[]
+  readonly actionCategory: string
+  readonly impact: {
+    readonly environment: 'local' | 'test' | 'staging' | 'production'
+    readonly reversibility: 'reversible' | 'partially_reversible' | 'irreversible'
+    readonly affected_resources: readonly [string, ...string[]]
+  }
+  readonly constraints?: readonly string[]
+  readonly rationale?: string
+}
+
+/** 为全归档根级升级创建版本化 WAITING_HUMAN DecisionRequest 并入队单次精确修订通知（#593）。 */
+export async function openDecisionRequestForWorkflowRootInTx(
+  c: PoolClient,
+  input: ManagedWorkflowRootDecisionInput,
+  now: string,
+): Promise<Result<DecisionRequest>> {
+  if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', 'created_at 不是合法时间'))
+  const nodeId = `root:${input.workflowId}`
+  const existing = await c.query<{ body: unknown }>(
+    `SELECT ${REQUEST_JSON} WHERE r.project_id=$1
+       AND r.managed_ticket_task_id IS NULL
+       AND r.node_id=$2
+       AND r.status IN ('OPEN','PROCESSING','WAITING_HUMAN')
+     ORDER BY r.revision DESC
+     LIMIT 1`,
+    [input.repoId, nodeId],
+  )
+  if (existing.rows[0] !== undefined) {
+    return ok(existing.rows[0].body as DecisionRequest)
+  }
+  const existingNonce = (
+    await c.query<{ cnt: string | number }>(
+      `SELECT count(*) AS cnt FROM managed_decision_request
+       WHERE project_id=$1 AND managed_ticket_task_id IS NULL AND node_id=$2`,
+      [input.repoId, nodeId],
+    )
+  ).rows[0]
+  const seq = Number(existingNonce?.cnt ?? 0) + 1
+  const idempotencyKey = `managed-root:${input.workflowId}:v${input.graphVersion}:${seq}:${input.decisionKey}`
+  const options = optionList(input.options, input.option_specs)
+  const request: DecisionRequest = {
+    schema_version: '1.0',
+    id: randomUUID(),
+    revision: 1,
+    idempotency_key: idempotencyKey,
+    project_id: input.repoId,
+    repo_id: input.repoId,
+    node_id: nodeId,
+    attempt_id: `root-v${input.graphVersion}`,
+    decision_key: input.decisionKey,
+    kind: input.kind,
+    question: input.question,
+    options,
+    constraints: [...(input.constraints ?? [])],
+    missing_information: [],
+    impact: input.impact as unknown as DecisionRequest['impact'],
+    action_category: input.actionCategory,
+    workflow_digest: input.workflowDigest,
+    input_digest: '',
+    status: 'WAITING_HUMAN',
+    created_at: now,
+  }
+  request.input_digest = decisionRequestDigest(request)
+  const checked = validateDecisionRequest(request)
+  if (!checked.ok) return checked
+  await c.query(
+    `INSERT INTO managed_decision_request(
+      id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+      node_id, attempt_id, decision_key, kind, question, options,
+      constraints, missing_information, impact, action_category, workflow_digest,
+      input_digest, status, expires_at, created_at, updated_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,
+      $14::jsonb,$15,$16,$17,$18,NULL,$19,$19
+    )`,
+    [
+      request.id,
+      request.revision,
+      request.idempotency_key,
+      request.project_id,
+      request.repo_id,
+      request.node_id,
+      request.attempt_id,
+      request.decision_key,
+      request.kind,
+      request.question,
+      JSON.stringify(request.options),
+      JSON.stringify(request.constraints),
+      JSON.stringify(request.missing_information),
+      JSON.stringify(request.impact),
+      request.action_category,
+      request.workflow_digest,
+      request.input_digest,
+      request.status,
+      request.created_at,
+    ],
+  )
+  const persisted = await requestBody(c, request.id, request.revision)
+  if (persisted === null)
+    throw makeError('NOT_FOUND', '新建 workflow root decision request 无法回读')
+  await enqueueManagedWorkflowWriteback(c, {
+    workflowId: input.workflowId,
+    event: 'waiting_human',
+    now,
+    requestId: persisted.id,
+    revision: persisted.revision,
+    decisionKey: persisted.decision_key,
+    kind: persisted.kind,
+    actionCategory: persisted.action_category,
+    impact: persisted.impact,
+    question: persisted.question,
+    options: persisted.options.map((o) => o.text),
+    ...(input.rationale === undefined ? {} : { rationale: input.rationale }),
+  })
+  return ok(persisted)
+}
+
 export type DecisionAnswerScopeMode = 'this_time_only' | 'promote_same_scope'
 
 export interface AnswerDecisionScopeOptions {
@@ -1693,8 +1825,118 @@ export async function answerManagedTicketDecision(
         if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
         const request = await requestBody(c, requestId, revision)
         if (request === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
-        if (request.managed_ticket_task_id === undefined)
-          return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
+        if (request.managed_ticket_task_id === undefined) {
+          if (request.node_id?.startsWith('root:') !== true) {
+            return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
+          }
+          const workflowId = request.node_id.slice('root:'.length)
+          const option = request.options.find((entry) => entry.id === optionId)
+          if (option === undefined) return err(makeError('SCHEMA_VIOLATION', '答案不在请求选项内'))
+          if (request.status === 'RESOLVED') {
+            const prevRes = await readDecisionResolution(requestId, revision, c)
+            const wfRow = (
+              await c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+                workflowId,
+              ])
+            ).rows[0]
+            if (
+              prevRes !== null &&
+              prevRes.disposition === 'human_confirmed' &&
+              prevRes.answer_option_id === optionId &&
+              options?.clientRequestId?.trim() &&
+              wfRow !== undefined
+            ) {
+              return ok({
+                requestId,
+                optionId,
+                taskStatus: wfRow.status === 'CANCELLED' ? 'CANCELLED' : 'READY',
+                resolution: prevRes,
+                appliedScope: 'this_time_only',
+                idempotentReplay: true,
+                promotionStatus: 'not_requested',
+              })
+            }
+          }
+          if (request.status !== 'WAITING_HUMAN') {
+            return err(
+              makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`),
+            )
+          }
+          const wfRow = (
+            await c.query<{ id: string; status: 'WAITING_HUMAN' | string }>(
+              'SELECT id, status FROM managed_workflow WHERE id=$1 FOR UPDATE',
+              [workflowId],
+            )
+          ).rows[0]
+          if (wfRow === undefined) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
+          if (wfRow.status !== 'WAITING_HUMAN') {
+            return err(makeError('CONFLICT', `managed workflow 当前是 ${wfRow.status}，不可答复`))
+          }
+          const latestReq = (
+            await c.query<{ id: string; revision: number }>(
+              `SELECT id, revision FROM managed_decision_request
+               WHERE project_id=$1 AND managed_ticket_task_id IS NULL AND node_id=$2
+                 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')
+               ORDER BY revision DESC LIMIT 1`,
+              [request.project_id, request.node_id],
+            )
+          ).rows[0]
+          if (
+            latestReq === undefined ||
+            latestReq.id !== requestId ||
+            latestReq.revision !== revision
+          ) {
+            return err(makeError('CONFLICT', 'workflow root 不在等待该决策版本'))
+          }
+          const shouldContinue = optionContinues(option, false)
+          const resolution = await insertHumanResolution(c, request, option, option.text, now)
+          const wfStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
+          assertManagedWorkflowStatusTransition(
+            wfRow.status,
+            wfStatus,
+            shouldContinue ? 'ResumeReady' : 'WorkflowCancel',
+          )
+          await c.query(
+            `UPDATE managed_workflow
+             SET status=$2, last_error=$3, lease_token=NULL, lease_until=NULL, updated_at=$4
+             WHERE id=$1`,
+            [
+              workflowId,
+              wfStatus,
+              shouldContinue ? null : `ROOT_VERIFY_STOPPED_BY_DECISION: ${option.text}`,
+              now,
+            ],
+          )
+          await c.query(
+            `UPDATE issue_delivery
+             SET delivered_at=COALESCE(delivered_at,$2)
+             WHERE managed_workflow_id=$1 AND event_name='waiting_human' AND delivered_at IS NULL`,
+            [workflowId, now],
+          )
+          await workflowEvent(c, workflowId, 'ManagedWorkflowRootDecisionAnswered', {
+            requestId,
+            revision,
+            resolutionId: resolution.id,
+            optionId,
+            optionText: option.text,
+            approvedContinue: shouldContinue,
+            workflowStatus: wfStatus,
+          })
+          await workflowEvent(c, workflowId, 'ManagedWorkflowStatusChanged', {
+            from: wfRow.status,
+            to: wfStatus,
+            action: 'root_decision_answered',
+            error: shouldContinue ? null : `ROOT_VERIFY_STOPPED_BY_DECISION: ${option.text}`,
+          })
+          return ok({
+            requestId,
+            optionId,
+            taskStatus: wfStatus,
+            resolution,
+            appliedScope: 'this_time_only',
+            promotionStatus: 'not_requested',
+          })
+        }
         if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
           return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
         if (request.action_category.startsWith('merge_pr.'))

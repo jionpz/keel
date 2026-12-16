@@ -139,7 +139,7 @@ async function resolveBoundPrForTask(
               diff_digest, evidence_digest, status
        FROM managed_check_target
        WHERE task_id=$1
-       ORDER BY (status='READY') DESC, created_at DESC
+       ORDER BY created_at DESC
        LIMIT 1`,
       [task.id],
     )
@@ -154,6 +154,11 @@ async function resolveBoundPrForTask(
         ),
       )
     }
+    const reworkedSha = objectRecord(objectRecord(task.handoff)?.pr_rework)?.head_sha
+    const checkEvidenceDigest =
+      readyTarget.status === 'READY' && reworkedSha !== readyTarget.head_sha
+        ? readyTarget.evidence_digest
+        : null
     return ok({
       prNumber: readyTarget.pr_number,
       prUrl: readyTarget.pr_url,
@@ -162,7 +167,7 @@ async function resolveBoundPrForTask(
       baseSha: readyTarget.base_sha,
       integrationTreeSha: readyTarget.integration_tree_sha,
       diffDigest: readyTarget.diff_digest,
-      checkEvidenceDigest: readyTarget.status === 'READY' ? readyTarget.evidence_digest : null,
+      checkEvidenceDigest,
     })
   }
 
@@ -1074,7 +1079,7 @@ export async function resolveManagedPrDecision(
              lease_token=NULL,
              lease_until=NULL,
              last_error=NULL,
-             handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'pr_decision_approval' - 'external_pr_review') || $4::jsonb,
              updated_at=$5
          WHERE id=$1`,
           [

@@ -54,7 +54,10 @@ import {
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
 import { listCheckEvidenceInTx } from './check-store.js'
+import { isStopDecisionOption } from './decision-applicability.js'
+import { openDecisionRequestForWorkflowRootInTx } from './decision-store.js'
 import { isManualPauseError } from './liveness-policy.js'
+import type { DecisionOptionLike } from './policy-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
   extractExplicitRepoFilePaths,
@@ -1491,6 +1494,18 @@ export async function verifyRootSettlementSnapshotInTx(
       ),
     )
   }
+  const pendingRootDecision = await c.query(
+    `SELECT 1 FROM managed_decision_request
+     WHERE project_id=$1
+       AND managed_ticket_task_id IS NULL
+       AND node_id = ('root:' || $2::text)
+       AND status IN ('OPEN', 'PROCESSING', 'WAITING_HUMAN')
+     LIMIT 1`,
+    [claim.workflow.repo_id, claim.workflow.id],
+  )
+  if (pendingRootDecision.rowCount !== 0) {
+    return err(makeError('CONFLICT', 'workflow 存在未决根级人工决策，拒绝写入根验收结算结果'))
+  }
   const ledgerQuery = await queryWorkflowObligationLedgerInTx(c, claim.workflow.id)
   if (!ledgerQuery.ok) return ledgerQuery
   if (ledgerQuery.value.ledger_revision !== snapshot.ledgerRevision) {
@@ -2287,17 +2302,37 @@ export async function reconcileWorkflowRootDelivery(
   const precheck = await asRole('keel_control', async (c) => {
     const wfRow = (
       await c.query<{
+        repo_id: string
         status: ManagedWorkflow['status']
         current_graph_version: number
         completion_target: ManagedWorkflow['completion_target']
       }>(
-        `SELECT status, current_graph_version, completion_target
+        `SELECT repo_id, status, current_graph_version, completion_target
          FROM managed_workflow WHERE id=$1`,
         [workflow.id],
       )
     ).rows[0]
     if (wfRow === undefined) {
       return { skip: false as const, error: makeError('NOT_FOUND', '找不到 managed workflow') }
+    }
+    const pendingRootDecision = await c.query(
+      `SELECT 1 FROM managed_decision_request
+       WHERE project_id=$1
+         AND managed_ticket_task_id IS NULL
+         AND node_id = ('root:' || $2::text)
+         AND status IN ('OPEN', 'PROCESSING', 'WAITING_HUMAN')
+       LIMIT 1`,
+      [wfRow.repo_id, workflow.id],
+    )
+    if (wfRow.status === 'WAITING_HUMAN' || pendingRootDecision.rowCount !== 0) {
+      return {
+        skip: false as const,
+        blocked: {
+          kind: 'blocked' as const,
+          code: 'ROOT_DECISION_PENDING',
+          detail: 'workflow 根级人工决策尚未答复，拒绝执行根验收',
+        },
+      }
     }
     const nodes = await listWorkflowNodesInTx(c, workflow.id, wfRow.current_graph_version)
     if (nodes.length === 0 || !nodes.every((n) => n.status === 'ARCHIVED')) {
@@ -2388,6 +2423,7 @@ export async function reconcileWorkflowRootDelivery(
       detail: 'workflow 仍有未归档节点',
     })
   }
+  if ('blocked' in precheck && precheck.blocked !== undefined) return ok(precheck.blocked)
   if ('error' in precheck && precheck.error !== undefined) return err(precheck.error)
   if ('idempotentReport' in precheck && precheck.idempotentReport !== undefined) {
     return ok({
@@ -3294,6 +3330,57 @@ export async function reconcileStalledRootVerificationWithTianwen(
       plan?.fault_class === 'business_or_redline_stop'
     ) {
       const reason = `ROOT_VERIFY_ESCALATED: ${guidance}`
+      const decisionKey = `root-verify.${sha256CanonicalJson({
+        workflowId: locked.id,
+        graphVersion: locked.current_graph_version,
+        rootCauseCode: plan?.root_cause_code ?? 'root.verify.escalated',
+      })}`
+      const cleanQuestion = (
+        plan?.owner_escalation?.question ??
+        decision.operator_summary ??
+        guidance
+      ).slice(0, 15000)
+      const rawOptions = plan?.owner_escalation?.options ?? []
+      const optionSpecs: DecisionOptionLike[] =
+        rawOptions.length >= 2
+          ? [
+              ...rawOptions.slice(0, 14).map((text) => ({
+                text,
+                control_effect: isStopDecisionOption(text)
+                  ? ('stop_and_wait' as const)
+                  : ('business_choice' as const),
+              })),
+              ...(rawOptions.some((text) => isStopDecisionOption(text))
+                ? []
+                : [{ text: '停止并等待人工处理', control_effect: 'stop_and_wait' as const }]),
+            ]
+          : [
+              { text: '批准并重新验证根交付', control_effect: 'approve_once' as const },
+              { text: '停止并等待人工处理', control_effect: 'stop_and_wait' as const },
+            ]
+      const openedRoot = await openDecisionRequestForWorkflowRootInTx(
+        c,
+        {
+          workflowId: locked.id,
+          repoId: locked.repo_id,
+          graphVersion: locked.current_graph_version,
+          workflowDigest: locked.package_digest,
+          decisionKey,
+          kind: plan?.owner_escalation?.kind === 'business_tradeoff' ? 'preference' : 'recovery',
+          question: cleanQuestion,
+          options: optionSpecs.map((o) => o.text),
+          option_specs: optionSpecs,
+          actionCategory: 'workflow.root.verification',
+          impact: {
+            environment: locked.completion_target === 'pr_ready' ? 'production' : 'local',
+            reversibility: 'reversible',
+            affected_resources: [`workflow:${locked.id}`],
+          },
+          rationale: reason,
+        },
+        acceptedAt,
+      )
+      if (!openedRoot.ok) return null
       assertManagedWorkflowStatusTransition('PAUSED', 'WAITING_HUMAN', 'AggregateWaitingHuman')
       await c.query(
         `UPDATE managed_workflow
@@ -3306,12 +3393,16 @@ export async function reconcileStalledRootVerificationWithTianwen(
         strategy: 'escalate_human',
         recommendedAction: recAction ?? 'escalate_human',
         repairGuidance: guidance,
+        requestId: openedRoot.value.id,
+        revision: openedRoot.value.revision,
       })
       await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
         from: 'PAUSED',
         to: 'WAITING_HUMAN',
         action: 'root_strategy_escalate_human',
         error: reason,
+        requestId: openedRoot.value.id,
+        revision: openedRoot.value.revision,
       })
       return {
         kind: 'escalated' as const,

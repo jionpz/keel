@@ -593,10 +593,7 @@ it('#589 CI 代次、委托与许可形状独立绑定；改写 SQL 或参数不
   ).toBeUndefined()
   expect(
     baseline.manual_pending.find((gap) => gap.id === 'check-reobserve-outreach-necessity'),
-  ).toMatchObject({
-    evidence: 'unobserved',
-    fixture_argv: expect.any(Array),
-  })
+  ).toBeUndefined()
 
   const checkStore = files.get(CHECK_STORE_SOURCE)
   const migration = files.get(PERMIT_CHECK_MIGRATION)
@@ -694,15 +691,7 @@ it('#589 检查缺链与孤立请求分别绑定可执行夹具，不以状态�
     )
     expect(reports).toHaveLength(2)
     expect(reports.every((row) => row.evidence === 'unobserved')).toBe(true)
-    if (ruleId === 'BASE-MISSING-CHECK-TARGET') {
-      expect(compare.manual_pending).not.toContainEqual(
-        expect.objectContaining({ rule_id: ruleId }),
-      )
-    } else {
-      expect(compare.manual_pending).toContainEqual(
-        expect.objectContaining({ rule_id: ruleId, evidence: 'unobserved' }),
-      )
-    }
+    expect(compare.manual_pending).not.toContainEqual(expect.objectContaining({ rule_id: ruleId }))
   }
   const liveness = originals.get(policy) ?? ''
   const deterministic = originals.get(supervisor) ?? ''
@@ -738,14 +727,14 @@ it('#589 复用请求的回写结果不等同新决策，版本投递缺口仍�
   const report = auditStopRuleConsumers(
     new Map(files.map((file) => [file, readFileSync(file, 'utf8')])),
   )
-  for (const prefix of ['8bde150a', '3d3eea3a', 'ce0bc7cd', '60f13d43']) {
+  for (const prefix of ['8bde150a', '3d3eea3a', 'f05ee70a', '5dc71b7a']) {
     const row = report.branches.find(({ branch_id }) => branch_id.startsWith(`branch-v1:${prefix}`))
     expect(row).toMatchObject({
       assessment: { classification: 'result', fixture_argv: expect.any(Array) },
       evidence: 'unobserved',
     })
   }
-  for (const prefix of ['2542102d', 'cb60ee08', '14ed', '43cf']) {
+  for (const prefix of ['2542102d', 'cb60ee08', '0bb2', 'ad8c']) {
     const row = report.branches.find(({ branch_id }) => branch_id.startsWith(`branch-v1:${prefix}`))
     expect(row).toMatchObject({
       assessment: { classification: 'result', producer_ids: expect.any(Array) },
@@ -756,15 +745,10 @@ it('#589 复用请求的回写结果不等同新决策，版本投递缺口仍�
   expect(report.invalid_producers).toEqual(
     expect.arrayContaining(['POST-PR-OWNER-BUDGET', 'POST-PR-WITHDRAWN-AUTHORITY']),
   )
-  expect(report.manual_pending).toContainEqual(
-    expect.objectContaining({
-      id: 'owner-notice-exact-revision-at-drain',
-      owner_ticket: 593,
-      evidence: 'unobserved',
-      fixture: expect.objectContaining({ coverage: 'paired_inputs' }),
-      fixture_argv: expect.arrayContaining(['真实换版后区分旧通知与当前修订']),
-    }),
+  expect(report.manual_pending).not.toContainEqual(
+    expect.objectContaining({ id: 'owner-notice-exact-revision-at-drain' }),
   )
+  expect(report.manual_pending.some(({ owner_ticket }) => owner_ticket === 593)).toBe(false)
 })
 
 it('#589 网关失败、孤立补投影、未读回执不是动作成功', () => {
@@ -949,8 +933,8 @@ it('#589 外审与补充请求只能绑定现行的本地限制和根权限生�
   for (const [prefix, length] of [
     ['2542102d', 5],
     ['cb60ee08', 5],
-    ['14ed1537', 4],
-    ['43cf1bdb', 4],
+    ['0bb2cafc', 4],
+    ['ad8c3e44', 4],
   ] as const) {
     const branch = base.branches.find(({ branch_id }) =>
       branch_id.startsWith(`branch-v1:${prefix}`),
@@ -988,7 +972,7 @@ it('#589 外审与补充请求只能绑定现行的本地限制和根权限生�
   expect(changedSupplement.invalid_producers).toContain('SPEC-SUPPLEMENT-CONFIGURED-ROUNDS')
   expect(changedSupplement.invalid_producers).not.toContain('SPEC-SUPPLEMENT-LOCAL-ATTEMPTS')
   expect(
-    changedSupplement.branches.find(({ branch_id }) => branch_id.startsWith('branch-v1:14ed1537'))
+    changedSupplement.branches.find(({ branch_id }) => branch_id.startsWith('branch-v1:0bb2cafc'))
       ?.assessment.classification,
   ).toBe('result')
   const changedRoot = change(

@@ -48,6 +48,47 @@ function objectRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+async function checkCurrentMergeTargetFreshInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  candidate: { readonly target_id: string; readonly head_sha: string },
+): Promise<MergeQueueDecision | null> {
+  const handoff = objectRecord(task.handoff)
+  const reworkedSha = objectRecord(handoff?.pr_rework)?.head_sha
+  const boundPrSha = objectRecord(handoff?.pull_request)?.head_sha
+  if (
+    (typeof reworkedSha === 'string' && reworkedSha === candidate.head_sha) ||
+    (typeof boundPrSha === 'string' && boundPrSha !== '' && boundPrSha !== candidate.head_sha)
+  ) {
+    return {
+      taskId: task.id,
+      outcome: 'SKIPPED',
+      reasons: ['STALE_CHECK_TARGET'],
+    }
+  }
+  const latestTarget = (
+    await c.query<{ id: string; status: string }>(
+      `SELECT id, status
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [task.id],
+    )
+  ).rows[0]
+  if (
+    latestTarget !== undefined &&
+    (latestTarget.id !== candidate.target_id || latestTarget.status !== 'READY')
+  ) {
+    return {
+      taskId: task.id,
+      outcome: 'SKIPPED',
+      reasons: ['STALE_CHECK_TARGET'],
+    }
+  }
+  return null
+}
+
 async function checkExternalPrReviewGateInTx(
   c: PoolClient,
   task: ManagedTicketTask,
@@ -771,6 +812,10 @@ export async function evaluateAndQueueMergeForReadyTicket(
             blocked: { taskId: candidate.task_id, outcome: 'SKIPPED' as const },
           }
         }
+        const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
+        if (staleTarget !== null) {
+          return { task, blocked: staleTarget }
+        }
         const blocked = await checkExternalPrReviewGateInTx(
           c,
           task,
@@ -1018,6 +1063,10 @@ export async function evaluateAndQueueMergeForReadyTicket(
             return ok({ taskId: task.id, outcome: 'SKIPPED' })
           }
 
+          const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
+          if (staleTarget !== null) {
+            return ok(staleTarget)
+          }
           const extBlocked = await checkExternalPrReviewGateInTx(
             c,
             task,

@@ -1644,4 +1644,128 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
     ).toBe(0)
     expect(commentsA).toHaveLength(commentCountBeforeDrain)
   })
+
+  it('#593 投递期并发实质换版仅外发最新修订，旧修订迟到答复被 CONFLICT 拦截且不解锁新修订', async () => {
+    const seeded = await seedWorkflow('comment', { commitPlan: true, fixedGitDate: NOW })
+    const gateway = makeGateway()
+    expect(await drainIssueWriteback(gateway.api, NOW, { workflowId: seeded.workflowId })).toBe(1)
+
+    const taskId = randomUUID()
+    const createdReq = await asOwner(async (c) => {
+      const wf = (
+        await c.query<{ package_digest: string; baseline_commit: string }>(
+          'SELECT package_digest, baseline_commit FROM managed_workflow WHERE id=$1',
+          [seeded.workflowId],
+        )
+      ).rows[0]
+      if (wf === undefined) throw new Error('missing seeded workflow')
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status
+         ) VALUES($1,$2,$3,'T-593-CONCURRENT','并发换版门禁',$4,$5,'verify','WAITING_HUMAN')`,
+        [taskId, seeded.repoId, wf.package_digest, wf.baseline_commit, `${seeded.worktreeRoot}/c`],
+      )
+      await c.query('UPDATE managed_workflow_node SET ticket_task_id=$2 WHERE workflow_id=$1', [
+        seeded.workflowId,
+        taskId,
+      ])
+      const r1 = await openDecisionRequestForTicket(
+        {
+          task_id: taskId,
+          repo_id: seeded.repoId,
+          stage: 'verify',
+          attempt: 1,
+          decision_key: 'storage.engine.choice',
+          kind: 'preference',
+          question: '批处理存储默认使用哪种引擎？',
+          options: ['SQLite', 'DuckDB'],
+          action_category: 'business_tradeoff',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['src/store.ts'],
+          },
+          workflow_digest: wf.package_digest,
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+        c,
+      )
+      if (!r1.ok) throw r1.error
+      await c.query(
+        'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+        [taskId, r1.value.id, r1.value.revision],
+      )
+      // 在 drain 发生前，发生实质选项扩展换版至 r2，同时在 outbox 中留下待发 r1 与新 r2
+      const r2 = await supersedeDecisionRequestForReevalInTx(c, {
+        requestId: r1.value.id,
+        revision: r1.value.revision,
+        now: '2026-12-04T09:05:00Z',
+        nextStatus: 'PROCESSING',
+        overrides: {
+          question: '批处理存储默认使用哪种引擎？（含 PostgreSQL）',
+          options: ['SQLite', 'DuckDB', 'PostgreSQL'],
+        },
+      })
+      if (!r2.ok) throw r2.error
+      await c.query('UPDATE managed_ticket_task SET pending_decision_revision=$2 WHERE id=$1', [
+        taskId,
+        r2.value.revision,
+      ])
+      const esc = await escalateDecisionRequestInTx(
+        c,
+        r2.value.id,
+        r2.value.revision,
+        '实质选项扩展至 3 项',
+        '2026-12-04T09:05:00Z',
+      )
+      if (!esc.ok) throw esc.error
+      return r2.value
+    })
+
+    const sentBefore = gateway.comments.length
+    const sentCount = await drainIssueWriteback(gateway.api, '2026-12-04T09:06:00Z', {
+      workflowId: seeded.workflowId,
+    })
+    expect(sentCount).toBe(1)
+    expect(gateway.comments.slice(sentBefore)).toHaveLength(1)
+    expect(gateway.comments.at(-1)?.body).toContain('PostgreSQL')
+    expect(
+      await drainIssueWriteback(gateway.api, '2026-12-04T09:06:30Z', {
+        workflowId: seeded.workflowId,
+      }),
+    ).toBe(0)
+
+    // 陈旧修订 r1 的迟到答复必须返回 CONFLICT 且保持任务在 WAITING_HUMAN
+    const staleReply = await answerManagedTicketDecision(
+      createdReq.id,
+      1,
+      'option-1',
+      '2026-12-04T09:07:00Z',
+    )
+    expect(staleReply).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+    const stillWaiting = await asOwner((c) =>
+      c.query<{ status: string; pending_decision_revision: number | null }>(
+        'SELECT status, pending_decision_revision FROM managed_ticket_task WHERE id=$1',
+        [taskId],
+      ),
+    )
+    expect(stillWaiting.rows[0]).toEqual({ status: 'WAITING_HUMAN', pending_decision_revision: 2 })
+
+    // 仅当前修订 r2 可解锁恢复 READY
+    const freshReply = await answerManagedTicketDecision(
+      createdReq.id,
+      2,
+      'option-3',
+      '2026-12-04T09:08:00Z',
+    )
+    expect(freshReply.ok).toBe(true)
+    const resumed = await asOwner((c) =>
+      c.query<{ status: string; pending_decision_id: string | null }>(
+        'SELECT status, pending_decision_id FROM managed_ticket_task WHERE id=$1',
+        [taskId],
+      ),
+    )
+    expect(resumed.rows[0]).toEqual({ status: 'READY', pending_decision_id: null })
+  })
 })

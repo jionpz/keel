@@ -33,6 +33,7 @@ import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { reconcileReplanAndAdaptiveWaits } from './adaptive-rescue-store.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
@@ -277,6 +278,7 @@ async function setupWorkflowRepo(
     readonly completionTarget?: 'pr_ready' | 'merged'
     readonly trustedSpecAuthors?: readonly string[]
     readonly protectedPaths?: readonly string[]
+    readonly externalIssue?: string
   } = {},
 ) {
   const base = await mkdtemp(join(tmpdir(), 'keel-head-drift-'))
@@ -329,6 +331,7 @@ async function setupWorkflowRepo(
   const created = await createManagedWorkflow(repoId, routePkgPath, 'test head drift', {
     scopePaths: ['src', 'docs'],
     worktreeRoot,
+    ...(options.externalIssue === undefined ? {} : { externalIssue: options.externalIssue }),
   })
   if (!created.ok) throw new Error(created.error.detail)
   const committed = await commitManagedWorkflowPlan(created.value, plan)
@@ -2279,5 +2282,189 @@ describe('head-drift deterministic re-verification (#361)', () => {
         expect(rec2.ok && rec2.value?.status).toBe('PAUSED')
       }
     }
+  })
+
+  it('#593 检查重观测耗尽区分高自治技术隔离零通知与撤权单次本人触达', async () => {
+    const observeAt = '2026-11-11T00:05:30.000Z'
+    const setupExhaustedTimeout = async () => {
+      const env = await setupWorkflowRepo({
+        completionTarget: 'pr_ready',
+        externalIssue: 'acme/reobserve#593',
+      })
+      await asOwner((c) =>
+        c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [env.repoId]),
+      )
+      const taskId = await advanceUntil(
+        env.workflowId,
+        makeWorkflowWorker(env.controller),
+        (s) => s === 'WAITING_GATEWAY',
+        10,
+      )
+      const gw = await runActionGatewayOnce({
+        push: new GitCliPushGateway(null),
+        pullRequests: env.controller,
+        now: () => '2026-11-11T00:05:00.000Z',
+        checkTimeoutMs: 60_000,
+      })
+      expect(gw.ok && gw.value?.status).toBe('SUCCEEDED')
+      const poll1 = await runCheckGatewayOnce({
+        checks: env.controller,
+        pullRequestStates: env.controller,
+        now: () => observeAt,
+      })
+      expect(poll1.ok && poll1.value?.status).toBe('CHECKING')
+      const row = await asOwner((c) =>
+        c.query<{ deadline_at: Date }>(
+          'SELECT deadline_at FROM managed_check_target WHERE task_id=$1',
+          [taskId],
+        ),
+      )
+      const deadlineAt = row.rows[0]?.deadline_at
+      if (deadlineAt === undefined) throw new Error('missing check deadline')
+      const due = new Date(deadlineAt.valueOf() + 5 * 60_000 + 1000).toISOString()
+      const timedOut = await runCheckGatewayOnce({
+        checks: env.controller,
+        pullRequestStates: env.controller,
+        now: () => due,
+      })
+      expect(timedOut.ok && timedOut.value?.status).toBe('FAILED')
+      const reobs = await recoverFailedPrChecks({
+        taskId,
+        now: () => due,
+        pullRequestStates: env.controller,
+      })
+      expect(reobs).toMatchObject({ ok: true, value: { status: 'CHECKING' } })
+      const reobsRow = await asOwner((c) =>
+        c.query<{ reobserve_deadline_at: Date | null }>(
+          'SELECT reobserve_deadline_at FROM managed_check_target WHERE task_id=$1',
+          [taskId],
+        ),
+      )
+      const reobserveAt = reobsRow.rows[0]?.reobserve_deadline_at
+      if (reobserveAt === null || reobserveAt === undefined) {
+        throw new Error('missing reobserve deadline')
+      }
+      const expiredAgain = new Date(reobserveAt.valueOf() + 1000).toISOString()
+      const timedOutAgain = await runCheckGatewayOnce({
+        checks: env.controller,
+        pullRequestStates: env.controller,
+        now: () => expiredAgain,
+      })
+      expect(timedOutAgain.ok && timedOutAgain.value?.status).toBe('FAILED')
+      return { env, taskId, expiredAgain }
+    }
+
+    // 路径 A：high_autonomy 有效授权下重观测耗尽仅技术暂停，零 DecisionRequest 与零外部评论
+    const tech = await setupExhaustedTimeout()
+    await asOwner((c) =>
+      c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [tech.env.repoId]),
+    )
+    const techRec = await recoverFailedPrChecks({
+      taskId: tech.taskId,
+      now: () => tech.expiredAgain,
+      pullRequestStates: tech.env.controller,
+    })
+    expect(techRec).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+    const makeCommentsGw = (sink: string[], baseId: number) => ({
+      createIssueComment: async (_remote: string, _num: number, body: string) => {
+        sink.push(body)
+        return ok({
+          id: baseId + sink.length,
+          body,
+          author: 'keel-bot',
+          createdAt: tech.expiredAgain,
+        })
+      },
+      closeIssue: async () => ok(undefined),
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      issueActor: async () => ok('keel-bot'),
+    })
+    const techComments: string[] = []
+    const drainedTech = await drainIssueWriteback(
+      makeCommentsGw(techComments, 1),
+      tech.expiredAgain,
+      {
+        workflowId: tech.env.workflowId,
+      },
+    )
+    expect(
+      techComments.filter((b) => b.includes('需人工') || b.includes('CHECK_REOBSERVE')),
+    ).toEqual([])
+    void drainedTech
+    const techAudit = await asOwner(async (c) => ({
+      task: (
+        await c.query<{ status: string; last_error: string | null }>(
+          'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+          [tech.taskId],
+        )
+      ).rows[0],
+      decisions: (
+        await c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [
+          tech.taskId,
+        ])
+      ).rows,
+      notices: (
+        await c.query(
+          "SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+          [tech.env.workflowId],
+        )
+      ).rows,
+    }))
+    expect(techAudit.task?.status).toBe('PAUSED')
+    expect(techAudit.task?.last_error).toContain('CHECK_REOBSERVE_EXHAUSTED')
+    expect(techAudit.decisions).toEqual([])
+    expect(techAudit.notices).toEqual([])
+
+    // 路径 B：同一耗尽边界下撤权后升级 WAITING_HUMAN，精确建 1 单并仅投递 1 次所有者通知
+    const revokedCase = await setupExhaustedTimeout()
+    const policies = await listDelegationPolicies(revokedCase.env.repoId)
+    for (const policy of policies) {
+      if (policy.revoked_at === undefined && policy.superseded_by === undefined) {
+        const rev = await revokeDelegationPolicy(
+          policy.id,
+          'owner-test',
+          'revoked for reobserve outreach',
+          revokedCase.expiredAgain,
+        )
+        expect(rev.ok).toBe(true)
+      }
+    }
+    const revokedRec = await recoverFailedPrChecks({
+      taskId: revokedCase.taskId,
+      now: () => revokedCase.expiredAgain,
+      pullRequestStates: revokedCase.env.controller,
+    })
+    expect(revokedRec).toMatchObject({ ok: true, value: { status: 'WAITING_HUMAN' } })
+    const ownerComments: string[] = []
+    const ownerGw = makeCommentsGw(ownerComments, 10)
+    const sentRevoked = await drainIssueWriteback(ownerGw, revokedCase.expiredAgain, {
+      workflowId: revokedCase.env.workflowId,
+    })
+    expect(sentRevoked).toBeGreaterThanOrEqual(1)
+    expect(
+      await drainIssueWriteback(ownerGw, revokedCase.expiredAgain, {
+        workflowId: revokedCase.env.workflowId,
+      }),
+    ).toBe(0)
+    expect(ownerComments.some((b) => b.includes('CHECK_REOBSERVE') || b.includes('需要'))).toBe(
+      true,
+    )
+    const revokedAudit = await asOwner(async (c) => ({
+      decisions: (
+        await c.query<{ status: string }>(
+          'SELECT status FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [revokedCase.taskId],
+        )
+      ).rows,
+      notices: (
+        await c.query<{ delivered_at: Date | null }>(
+          "SELECT delivered_at FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+          [revokedCase.env.workflowId],
+        )
+      ).rows,
+    }))
+    expect(revokedAudit.decisions).toEqual([{ status: 'WAITING_HUMAN' }])
+    expect(revokedAudit.notices).toHaveLength(1)
+    expect(revokedAudit.notices[0]?.delivered_at).not.toBeNull()
   })
 })

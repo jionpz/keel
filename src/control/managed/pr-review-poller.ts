@@ -801,9 +801,7 @@ export async function pollManagedPrReviewReworkDetailedOnce(
             }
           }
           const canRework = highAutonomyUnlimited
-            ? budgetVerdict.allowed &&
-              (progressVerdict?.progressed ?? false) &&
-              task.attempts < task.max_attempts
+            ? budgetVerdict.allowed && (progressVerdict?.progressed ?? false)
             : currentRound < deps.reviewRework.maxRounds && task.attempts < task.max_attempts
           const effectiveLimit = highAutonomyUnlimited
             ? Math.max(deps.reviewRework.maxRounds, currentRound + 1)
@@ -914,7 +912,7 @@ export async function pollManagedPrReviewReworkDetailedOnce(
                  lease_token=NULL,
                  lease_until=NULL,
                  last_error=NULL,
-                 handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
+                 handoff=(COALESCE(handoff,'{}'::jsonb) - 'pr_decision_approval') || $4::jsonb,
                  updated_at=$5
              WHERE id=$1`,
               [

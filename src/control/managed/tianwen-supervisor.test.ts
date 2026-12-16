@@ -51,11 +51,13 @@ import type {
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { decisionRequestDigest } from './decision-protocol.js'
 import {
+  answerManagedTicketDecision,
   listDelegationPolicies,
   openDecisionRequestForTicket,
   resolveTianwenProposalInTx,
@@ -72,7 +74,7 @@ import {
 } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import * as ticketProtocol from './ticket-protocol.js'
-import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
+import { getManagedTicket, type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, ticketEvent } from './ticket-store.js'
 import {
   createManagedWorkflow,
@@ -265,6 +267,7 @@ async function createSingleNodeTask(input: {
   readonly nodeScopes?: readonly string[]
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly executeFile?: string
+  readonly externalIssue?: string
   readonly pullRequests?: PullRequestGateway &
     PullRequestStateGateway &
     PullRequestMergeGateway &
@@ -301,6 +304,7 @@ async function createSingleNodeTask(input: {
     {
       scopePaths: [...(input.workflowScopes ?? ['src'])],
       worktreeRoot: input.worktreeRoot,
+      ...(input.externalIssue === undefined ? {} : { externalIssue: input.externalIssue }),
     },
   )
   if (!created.ok) throw new Error(created.error.detail)
@@ -2301,5 +2305,622 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(after.value.status).toBe('READY')
     const dirtyStatus = await git(after.value.worktree_path, 'status', '--porcelain')
     expect(dirtyStatus).toBe('')
+  })
+
+  it('#593 孤立人工等待诊断失败或提案格式违规闭锁至 PAUSED 零打扰，且合法待答请求原样保留', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-sup-orphan-guard-'))
+    const fixture = await initGitFixture(dir)
+    const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+    const orphanNode = await createSingleNodeTask({
+      baseDir: dir,
+      repoId,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+      title: '孤立等待闭锁任务',
+      externalIssue: 'acme/orphan#5931',
+    })
+    const validNode = await createSingleNodeTask({
+      baseDir: dir,
+      repoId,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+      title: '真实待答保护任务',
+      externalIssue: 'acme/orphan#5932',
+    })
+    await asOwner((c) => c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [repoId]))
+
+    // 真实合法待答请求（Task 2）必须始终保留，不受孤立救援或闭锁影响
+    const realReq = await openDecisionRequestForTicket(
+      {
+        task_id: validNode.taskId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'real.owner.choice',
+        kind: 'preference',
+        question: '保留真实业务选项？',
+        options: ['保留', '取消'],
+        action_category: 'business_tradeoff',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/index.ts'],
+        },
+        workflow_digest: 'a'.repeat(64),
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    if (!realReq.ok) throw new Error(realReq.error.detail)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1
+         WHERE id=$1`,
+        [validNode.taskId, realReq.value.id],
+      ),
+    )
+
+    // 场景 1：Task 1 处于孤立 WAITING_HUMAN，监督诊断返回 HARNESS_UNAVAILABLE -> 闭锁 PAUSED，零通知
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=NULL, pending_decision_revision=NULL,
+             last_error='ORPHAN_STATE'
+         WHERE id=$1`,
+        [orphanNode.taskId],
+      ),
+    )
+    const failRes = await tickTianwenSupervisor(
+      {
+        decide: async () => ({
+          ok: false,
+          error: makeError('HARNESS_UNAVAILABLE', 'model unavailable during orphan rescue'),
+          usage: ZERO_USAGE,
+        }),
+      },
+      { taskId: orphanNode.taskId },
+    )
+    expect(failRes.ok).toBe(true)
+    const afterFail = await getManagedTicket(orphanNode.taskId)
+    expect(afterFail.ok && afterFail.value.status).toBe('PAUSED')
+    expect(afterFail.ok && afterFail.value.pending_decision_id).toBeNull()
+
+    // 场景 2：再次处于孤立 WAITING_HUMAN 且天问输出畸形 defer（缺 supervision_plan 且无 missing_authority）
+    // 即使格式纠偏仍畸形，在有效委托下严禁升级制造 owner WAITING_HUMAN 卡片，只能闭锁 PAUSED
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=NULL, pending_decision_revision=NULL,
+             last_error='ORPHAN_RETRY', handoff=COALESCE(handoff, '{}'::jsonb) - 'supervision'
+         WHERE id=$1`,
+        [orphanNode.taskId],
+      ),
+    )
+    let malformedCalls = 0
+    const malformedRes = await tickTianwenSupervisor(
+      {
+        decide: async () => {
+          malformedCalls += 1
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: {
+                recommendation: 'defer',
+                operator_summary: '缺少结构化监督方案的无边界推迟',
+                rationale: '测试无授权缺失时禁止以 defer 制卡',
+                basis_refs: [{ kind: 'delegation_policy', id: policy.id, version: policy.version }],
+                assumptions: ['测试约束'],
+                alternatives: ['重跑'],
+                unresolved_conflicts: [],
+                missing_authority: [],
+                validation_plan: '无',
+                rollback_plan: '无',
+              } as unknown as TianwenDecision,
+            },
+          }
+        },
+      },
+      { taskId: orphanNode.taskId },
+    )
+    expect(malformedCalls).toBeGreaterThanOrEqual(1)
+    expect(malformedRes.ok).toBe(true)
+    expect(malformedRes.ok && malformedRes.value?.status).toBe('PAUSED')
+
+    const audit = await asOwner(async (c) => ({
+      orphanTask: (
+        await c.query<{ status: string; pending_decision_id: string | null }>(
+          'SELECT status, pending_decision_id FROM managed_ticket_task WHERE id=$1',
+          [orphanNode.taskId],
+        )
+      ).rows[0],
+      orphanReqs: (
+        await c.query(
+          "SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'",
+          [orphanNode.taskId],
+        )
+      ).rows,
+      orphanNotices: (
+        await c.query(
+          "SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+          [orphanNode.workflowId],
+        )
+      ).rows,
+      validTask: (
+        await c.query<{ status: string; pending_decision_id: string | null }>(
+          'SELECT status, pending_decision_id FROM managed_ticket_task WHERE id=$1',
+          [validNode.taskId],
+        )
+      ).rows[0],
+    }))
+    expect(audit.orphanTask).toEqual({ status: 'PAUSED', pending_decision_id: null })
+    expect(audit.orphanReqs).toEqual([])
+    expect(audit.orphanNotices).toEqual([])
+    expect(audit.validTask).toEqual({
+      status: 'WAITING_HUMAN',
+      pending_decision_id: realReq.value.id,
+    })
+  })
+
+  it('#593 跨能力联测：提案格式纠偏与检查超时重观测自愈零触达 vs 真实业务取舍单次触达', async () => {
+    // 路径 A：技术自愈全链路（畸形提案纠偏 -> reset_worktree -> 网关 push_and_pr -> CHECK_TIMEOUT 自动重观测 + 过期 SHA 护栏 -> PR_READY -> 撤权封堵），全过程 0 owner 通知
+    const dirA = await mkdtemp(join(tmpdir(), 'keel-593-cross-tech-'))
+    const fixtureA = await initGitFixture(dirA)
+    const { repoId: repoA } = await setupHighAutonomyRepo(fixtureA)
+    const publishedA = await publishHighAutonomyPolicy({
+      projectId: repoA,
+      owner: 'owner-alice',
+      now: NOW,
+      requiredChecks: ['ci/test'],
+    })
+    if (!publishedA.ok) throw new Error(publishedA.error.detail)
+    const policyA = publishedA.value
+
+    let currentHeadSha = ''
+    let observedHeadOverride: string | null = null
+    let checkConclusion: 'pending' | 'success' = 'pending'
+    let prHeadBranch = ''
+    class CrossCapPrGateway
+      implements
+        PullRequestGateway,
+        PullRequestStateGateway,
+        PullRequestMergeGateway,
+        RequiredCheckGateway
+    {
+      async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
+        prHeadBranch = input.headBranch
+        return ok({ number: 593, url: 'https://github.com/acme/cross/pull/593', created: true })
+      }
+      async observeRequiredChecks(
+        input: RequiredCheckObservationInput,
+      ): Promise<Result<RequiredCheckSnapshot>> {
+        if (input.expectedHeadSha !== undefined && currentHeadSha === '') {
+          currentHeadSha = input.expectedHeadSha
+        }
+        const reportedSha = observedHeadOverride ?? currentHeadSha
+        return ok({
+          repoId: input.repoId,
+          repo: 'acme/cross',
+          remoteUrl: input.remoteUrl,
+          prNumber: 593,
+          prUrl: 'https://github.com/acme/cross/pull/593',
+          prState: 'open',
+          prMergeable: true,
+          prMergeableState: 'clean',
+          headBranch: prHeadBranch,
+          baseBranch: 'main',
+          headSha: reportedSha,
+          observedAt: input.observedAt,
+          checks:
+            checkConclusion === 'success'
+              ? [
+                  {
+                    name: 'ci/test',
+                    source: 'check_run',
+                    conclusion: 'success',
+                    externalId: 'run-593-ok',
+                    detailsUrl: null,
+                  },
+                ]
+              : [],
+        })
+      }
+      async getPullRequest(): Promise<Result<PullRequestState>> {
+        return ok({
+          number: 593,
+          url: 'https://github.com/acme/cross/pull/593',
+          state: 'open',
+          merged: false,
+          mergedAt: null,
+          mergeSha: null,
+          closedAt: null,
+          headSha: currentHeadSha,
+          headBranch: prHeadBranch,
+          baseBranch: 'main',
+          mergeableState: 'clean',
+        })
+      }
+      async listPullRequestFiles(): Promise<Result<readonly PullRequestFile[]>> {
+        return ok([])
+      }
+      async mergePullRequest(): Promise<Result<PullRequestMergeResult>> {
+        return ok({ merged: true, sha: '9'.repeat(40), message: 'merged' })
+      }
+      async deleteBranch(): Promise<Result<boolean>> {
+        return ok(true)
+      }
+    }
+
+    const prGwA = new CrossCapPrGateway()
+    const nodeA = await createSingleNodeTask({
+      baseDir: dirA,
+      repoId: repoA,
+      root: fixtureA.root,
+      worktreeRoot: fixtureA.worktreeRoot,
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/cross#5931',
+      pullRequests: prGwA,
+    })
+    await asOwner((c) => c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [repoA]))
+
+    const initialA = await getManagedTicket(nodeA.taskId)
+    if (!initialA.ok) throw new Error(initialA.error.detail)
+    await writeFile(join(initialA.value.worktree_path, 'stale.tmp'), 'dirty worktree\n')
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='WORKSPACE_ERROR: dirty wt' WHERE id=$1`,
+        [nodeA.taskId],
+      )
+      await ticketEvent(c, nodeA.taskId, 'ManagedTicketPaused', {
+        code: 'WORKSPACE_ERROR',
+        detail: 'dirty wt',
+      })
+    })
+
+    // 天问第 1 次给出缺 supervision_plan 的畸形 defer，格式纠偏重试后给出合法 reset_worktree
+    let rescueAttempt = 0
+    const rescueRes = await tickTianwenSupervisor(
+      {
+        decide: async (input) => {
+          rescueAttempt += 1
+          if (rescueAttempt === 1) {
+            return {
+              ok: true,
+              value: {
+                usage: ZERO_USAGE,
+                output: {
+                  recommendation: 'defer',
+                  operator_summary: '首轮缺失 plan',
+                  rationale: '触发格式纠偏',
+                  basis_refs: [
+                    { kind: 'delegation_policy', id: policyA.id, version: policyA.version },
+                  ],
+                  assumptions: ['格式待纠'],
+                  alternatives: ['重置'],
+                  unresolved_conflicts: [],
+                  missing_authority: [],
+                  validation_plan: 'ok',
+                  rollback_plan: 'ok',
+                } as unknown as TianwenDecision,
+              },
+            }
+          }
+          const facts = JSON.parse(
+            input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+          ) as { request: { options: readonly { readonly id: string; readonly text: string }[] } }
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: makeSupervisorOptionDecision({
+                requestOptions: facts.request.options,
+                action: 'reset_worktree',
+                policyId: policyA.id,
+                policyVersion: policyA.version,
+                plan: {
+                  fault_class: 'worktree_anomaly',
+                  root_cause_code: 'worktree.dirty',
+                  diagnosis: '清空临时脏文件并回到 READY',
+                  expected_effect: '恢复正常执行',
+                  rescue_budget: { max_rescue_attempts: 1 },
+                  rollback_method: 'refs/keel/backups',
+                },
+              }),
+            },
+          }
+        },
+      },
+      { taskId: nodeA.taskId },
+    )
+    expect(rescueRes).toMatchObject({ ok: true, value: { kind: 'rescued', status: 'READY' } })
+    expect(rescueAttempt).toBe(2)
+
+    // 推进节点至 WAITING_GATEWAY，推送 PR 后经历 CHECK_TIMEOUT -> MT-059 自动重观测
+    const stageWorkerA: ManagedTicketWorker = {
+      harness: 'claude-code',
+      toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314,
+      async run({ stage, workspace_path, baseline_commit, input_commit }) {
+        if (stage === 'execute') {
+          await writeFile(join(workspace_path, 'src', 'feature.ts'), 'export const feature = 593\n')
+          await git(workspace_path, 'add', '-A')
+          await git(workspace_path, 'commit', '-m', 'feat: 593 cross')
+          const sha = await git(workspace_path, 'rev-parse', 'HEAD')
+          return {
+            ok: true as const,
+            value: {
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'execute' as const,
+                status: 'completed' as const,
+                summary: 'exec ok',
+                commit: sha,
+                worktree_head: sha,
+              },
+            },
+          }
+        }
+        const headSha = await git(workspace_path, 'rev-parse', 'HEAD')
+        if (stage === 'verify') {
+          return {
+            ok: true as const,
+            value: {
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'verify' as const,
+                status: 'completed' as const,
+                summary: 'verify ok',
+                worktree_head: headSha,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              },
+            },
+          }
+        }
+        if (stage === 'review') {
+          const { diffDigest } = await import('./ticket-workspace.js')
+          const d = await diffDigest(workspace_path, baseline_commit, headSha)
+          return {
+            ok: true as const,
+            value: {
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'review' as const,
+                status: 'completed' as const,
+                summary: 'review ok',
+                review: {
+                  reviewed_commit: headSha,
+                  diff_digest: d.ok ? d.value : '',
+                  findings: [],
+                },
+              },
+            },
+          }
+        }
+        const branch = await git(workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'land' as const,
+              status: 'completed' as const,
+              summary: 'land ok',
+              land: {
+                commit: input_commit,
+                branch,
+                action_intent: {
+                  kind: 'push_and_pr' as const,
+                  remote: 'origin',
+                  pr_title: 'Test Cross 593',
+                  pr_body: 'Cross-capability verification',
+                },
+              },
+            },
+          },
+        }
+      },
+    }
+    for (let i = 0; i < 4; i++) {
+      expect((await tickManagedTicket(stageWorkerA, nodeA.taskId)).ok).toBe(true)
+    }
+    const nowMs = Date.now()
+    const t0 = new Date(nowMs + 5_000).toISOString()
+    const t1 = new Date(nowMs + 10_000).toISOString()
+    const t2 = new Date(nowMs + 90_000).toISOString()
+    const t3 = new Date(nowMs + 95_000).toISOString()
+    expect(
+      await runActionGatewayOnce({
+        push: new GitCliPushGateway(null),
+        pullRequests: prGwA,
+        now: () => t0,
+        checkTimeoutMs: 60_000,
+      }),
+    ).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+    await runCheckGatewayOnce({
+      checks: prGwA,
+      pollIntervalMs: 1_000,
+      untriggeredTimeoutMs: 60_000,
+      now: () => t1,
+    })
+    const timedOut = await runCheckGatewayOnce({
+      checks: prGwA,
+      pollIntervalMs: 1_000,
+      untriggeredTimeoutMs: 60_000,
+      now: () => t2,
+    })
+    expect(timedOut.ok && timedOut.value?.status).toBe('FAILED')
+
+    const autoReobserved = await tickTianwenSupervisor(
+      { pullRequestStates: prGwA, now: () => t3 },
+      { taskId: nodeA.taskId },
+    )
+    expect(autoReobserved).toMatchObject({
+      ok: true,
+      value: { action: 'auto_reobserve_checks', status: 'CHECKING' },
+    })
+
+    // 当前 HEAD 检查通过 -> 晋级 PR_READY，且 0 owner 通知
+    checkConclusion = 'success'
+    observedHeadOverride = null
+    const freshObs = await runCheckGatewayOnce({
+      checks: prGwA,
+      pollIntervalMs: 0,
+      untriggeredTimeoutMs: 60_000,
+      now: () => new Date(nowMs + 100_000).toISOString(),
+    })
+    expect(freshObs).toMatchObject({ ok: true, value: { status: 'READY' } })
+    expect(await getManagedTicket(nodeA.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PR_READY' },
+    })
+
+    const techOwnerComments: string[] = []
+    await drainIssueWriteback(
+      {
+        createIssueComment: async (_remote, _num, body) => {
+          techOwnerComments.push(body)
+          return ok({ id: techOwnerComments.length, body, author: 'keel-bot', createdAt: t3 })
+        },
+        closeIssue: async () => ok(undefined),
+        listIssueComments: async () => ok({ comments: [], truncated: false }),
+        issueActor: async () => ok('keel-bot'),
+      },
+      new Date(nowMs + 101_000).toISOString(),
+      { workflowId: nodeA.workflowId },
+    )
+    const techWaitingNotices = await asOwner((c) =>
+      c.query(
+        "SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+        [nodeA.workflowId],
+      ),
+    )
+    expect(techWaitingNotices.rows).toEqual([])
+    expect(techOwnerComments.some((c) => c.includes('需人工'))).toBe(false)
+
+    // 负向控制：一旦所有者撤销授权，即刻阻断恢复动作
+    const rev = await revokeDelegationPolicy(
+      policyA.id,
+      'owner-alice',
+      'revoked after PR_READY',
+      new Date().toISOString(),
+    )
+    expect(rev.ok).toBe(true)
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='NEED_NEW_RUN' WHERE id=$1`,
+        [nodeA.taskId],
+      ),
+    )
+    const blockedAfterRevoke = await tickTianwenSupervisor({}, { taskId: nodeA.taskId })
+    expect(blockedAfterRevoke.ok).toBe(true)
+    const afterRevokeTask = await getManagedTicket(nodeA.taskId)
+    expect(afterRevokeTask.ok && afterRevokeTask.value.status).not.toBe('READY')
+
+    // 路径 B：同一引擎遇真实缺失权限的业务升级，精确发送 1 条通知并在所有者答复后收敛
+    const dirB = await mkdtemp(join(tmpdir(), 'keel-593-cross-biz-'))
+    const fixtureB = await initGitFixture(dirB)
+    const { repoId: repoB, policy: policyB } = await setupHighAutonomyRepo(fixtureB)
+    const nodeB = await createSingleNodeTask({
+      baseDir: dirB,
+      repoId: repoB,
+      root: fixtureB.root,
+      worktreeRoot: fixtureB.worktreeRoot,
+      title: '真实业务取舍单次触达',
+      externalIssue: 'acme/cross#5932',
+    })
+    await asOwner(async (c) => {
+      await c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [repoB])
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='API_COMPAT_DECISION' WHERE id=$1`,
+        [nodeB.taskId],
+      )
+    })
+
+    const bizEsc = await tickTianwenSupervisor(
+      {
+        decide: async (input) => {
+          const facts = JSON.parse(
+            input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+          ) as { request: { options: readonly { readonly id: string; readonly text: string }[] } }
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: makeSupervisorOptionDecision({
+                requestOptions: facts.request.options,
+                action: 'escalate_human',
+                policyId: policyB.id,
+                policyVersion: policyB.version,
+                missingAuthority: ['变更对外 REST v1 字段契约需所有者拍板'],
+                operatorSummary: '需要所有者确认 API 兼容策略',
+                plan: {
+                  fault_class: 'business_or_redline_stop',
+                  root_cause_code: 'biz.api_compat_required',
+                  diagnosis: '项目未授权破坏对外字段兼容性',
+                  expected_effect: '仅一次询问所有者后按回复继续',
+                  rescue_budget: { max_rescue_attempts: 1 },
+                  rollback_method: '保留当前 v1 字段',
+                  owner_escalation: {
+                    kind: 'business_tradeoff',
+                    question: '对外 REST v1 接口要保留旧字段别名，还是直接移除？',
+                    options: ['保留旧字段别名', '直接移除旧字段'],
+                    why_owner_needed: '涉及外部消费者兼容性承诺',
+                  },
+                },
+              }),
+            },
+          }
+        },
+      },
+      { taskId: nodeB.taskId },
+    )
+    expect(bizEsc).toMatchObject({ ok: true, value: { status: 'WAITING_HUMAN' } })
+
+    const bizComments: string[] = []
+    const bizGw = {
+      createIssueComment: async (_remote: string, _num: number, body: string) => {
+        bizComments.push(body)
+        return ok({ id: bizComments.length + 50, body, author: 'keel-bot', createdAt: NOW })
+      },
+      closeIssue: async () => ok(undefined),
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      issueActor: async () => ok('keel-bot'),
+    }
+    await drainIssueWriteback(bizGw, NOW, { workflowId: nodeB.workflowId })
+    expect(await drainIssueWriteback(bizGw, NOW, { workflowId: nodeB.workflowId })).toBe(0)
+    expect(bizComments.filter((c) => c.includes('保留旧字段别名'))).toHaveLength(1)
+
+    const bizReq = await asOwner((c) =>
+      c.query<{ id: string; revision: number }>(
+        "SELECT id, revision FROM managed_decision_request WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'",
+        [nodeB.taskId],
+      ),
+    )
+    expect(bizReq.rows).toHaveLength(1)
+    const firstBizReq = bizReq.rows[0]
+    if (firstBizReq === undefined) throw new Error('missing business decision request')
+    const bizAns = await answerManagedTicketDecision(
+      firstBizReq.id,
+      firstBizReq.revision,
+      'option-1',
+      NOW,
+    )
+    expect(bizAns.ok).toBe(true)
+    expect(await getManagedTicket(nodeB.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', pending_decision_id: null },
+    })
   })
 })

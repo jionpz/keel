@@ -742,11 +742,9 @@ async function applySingleSpecSupplement(input: {
         })
       }
       const exceedsRounds = !input.highAutonomyUnlimited && currentRound >= input.maxRounds
-      if (
-        exceedsRounds ||
-        !budgetVerdict.allowed ||
-        lockedTask.attempts >= lockedTask.max_attempts
-      ) {
+      const exceedsAttempts =
+        !input.highAutonomyUnlimited && lockedTask.attempts >= lockedTask.max_attempts
+      if (exceedsRounds || !budgetVerdict.allowed || exceedsAttempts) {
         const limitMessage = !budgetVerdict.allowed
           ? budgetVerdict.detail
           : exceedsRounds
@@ -952,7 +950,7 @@ async function applySingleSpecSupplement(input: {
              lease_token = NULL,
              lease_until = NULL,
              last_error = NULL,
-             handoff = COALESCE(handoff, '{}'::jsonb) || $4::jsonb,
+             handoff = (COALESCE(handoff, '{}'::jsonb) - 'pr_decision_approval' - 'external_pr_review') || $4::jsonb,
              updated_at = $5
          WHERE id = $1`,
         [

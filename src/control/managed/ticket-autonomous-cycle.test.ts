@@ -12,6 +12,7 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { listCheckEvidence } from './check-store.js'
@@ -1647,5 +1648,286 @@ describe('protocol 2.0 default autonomous cycle', () => {
       const stopped = await getManagedTicket(taskId)
       expect(stopped.ok && stopped.value.last_error).toContain('REWORK_LIMIT')
     }
+  })
+
+  it('#593 阶段技术可恢复失败零建单自愈与真实业务偏好单次建单触达对照', async () => {
+    // 路径 A：verify 首次可恢复失败自动返工后通过 -> DONE 且 0 DecisionRequest、0 waiting_human 外发
+    const techSeed = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/stage-touch#593',
+    })
+    await asOwner((c) =>
+      c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [techSeed.repoId]),
+    )
+    let techVerifyAttempt = 0
+    let techVersion = 0
+    const techWorker: ManagedWorkflowWorker = withObligationVerifications({
+      harness: 'pi',
+      toolInventory: workerTools,
+      plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          techVersion += 1
+          const commit = await commitFile(
+            input.workspace_path,
+            'src/tech-stage.ts',
+            `export const rev = ${techVersion}\n`,
+          )
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: `impl ${techVersion}`,
+              commit,
+              worktree_head: commit,
+            } as never,
+          })
+        }
+        const current = await head(input.workspace_path)
+        if (input.stage === 'verify') {
+          techVerifyAttempt += 1
+          const okNow = techVerifyAttempt >= 2
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: okNow ? 'verified' : 'transient lint check failed',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'pnpm test',
+                  exit_code: okNow ? 0 : 1,
+                  passed: okNow,
+                  output_digest: sha256Text(okNow ? 'pass' : 'fail-1'),
+                  output_excerpt: okNow ? 'ok' : 'lint error',
+                },
+              ],
+            } as never,
+          })
+        }
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'review',
+            status: 'completed',
+            summary: 'clean',
+            review: {
+              reviewed_commit: current,
+              diff_digest: digest.value,
+              findings: [],
+            },
+          } as never,
+        })
+      },
+    })
+    for (let i = 0; i < 6; i += 1) {
+      const res = await tickManagedWorkflow(techWorker, techSeed.workflowId, {
+        inlineTicket: true,
+      })
+      if (res.ok && res.value?.status === 'DONE') break
+    }
+    const techComments: string[] = []
+    await drainIssueWriteback(
+      {
+        createIssueComment: async (_remote, _num, body) => {
+          techComments.push(body)
+          return ok({
+            id: techComments.length,
+            body,
+            author: 'keel-bot',
+            createdAt: '2026-12-05T00:00:00Z',
+          })
+        },
+        closeIssue: async () => ok(undefined),
+        listIssueComments: async () => ok({ comments: [], truncated: false }),
+        issueActor: async () => ok('keel-bot'),
+      },
+      '2026-12-05T00:00:00Z',
+      { workflowId: techSeed.workflowId },
+    )
+    const techProj = await getManagedWorkflowProjection(techSeed.workflowId)
+    expect(techProj.ok && techProj.value.workflow.status).toBe('DONE')
+    const techDecisions = await asOwner((c) =>
+      c.query('SELECT id FROM managed_decision_request WHERE repo_id=$1', [techSeed.repoId]),
+    )
+    const techWaitingNotices = await asOwner((c) =>
+      c.query(
+        "SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+        [techSeed.workflowId],
+      ),
+    )
+    expect(techDecisions.rows).toEqual([])
+    expect(techWaitingNotices.rows).toEqual([])
+
+    // 路径 B：同仓库下 verify 遇到真实业务偏好阻断时建单并保留并行 review，单次外发 -> 答复 1 次即完成
+    const bizSeed = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/stage-touch#594',
+    })
+    await asOwner((c) =>
+      c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [bizSeed.repoId]),
+    )
+    let resolvedPreference = false
+    const bizWorker: ManagedWorkflowWorker = withObligationVerifications({
+      harness: 'pi',
+      toolInventory: workerTools,
+      plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          const commit = await commitFile(
+            input.workspace_path,
+            'src/biz-stage.ts',
+            'export const mode = "pending"\n',
+          )
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: 'impl',
+              commit,
+              worktree_head: commit,
+            } as never,
+          })
+        }
+        const current = await head(input.workspace_path)
+        if (input.stage === 'verify') {
+          if (!resolvedPreference) {
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'blocked',
+                summary: '需确认保留旧配置兼容开关还是直接切换',
+                worktree_head: current,
+                decision: {
+                  decision_key: 'biz.compat.toggle',
+                  kind: 'preference',
+                  question: '是否保留旧配置兼容开关？',
+                  options: ['保留兼容开关', '直接切换'],
+                  action_category: 'business_tradeoff',
+                  impact: {
+                    environment: 'local',
+                    reversibility: 'reversible',
+                    affected_resources: ['src/biz-stage.ts'],
+                  },
+                },
+              } as never,
+            })
+          }
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'verified after choice',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'pnpm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('pass'),
+                  output_excerpt: 'ok',
+                },
+              ],
+            } as never,
+          })
+        }
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'review',
+            status: 'completed',
+            summary: 'clean review',
+            review: {
+              reviewed_commit: current,
+              diff_digest: digest.value,
+              findings: [],
+            },
+          } as never,
+        })
+      },
+    })
+    let waitStatus: string | undefined
+    for (let i = 0; i < 4; i += 1) {
+      await tickManagedWorkflow(bizWorker, bizSeed.workflowId, {
+        inlineTicket: true,
+      })
+      const p = await getManagedWorkflowProjection(bizSeed.workflowId)
+      waitStatus = p.ok ? p.value.workflow.status : undefined
+      if (waitStatus === 'WAITING_HUMAN') break
+    }
+    expect(waitStatus).toBe('WAITING_HUMAN')
+    const projWait = await getManagedWorkflowProjection(bizSeed.workflowId)
+    const bizTaskId = projWait.ok ? projWait.value.nodes[0]?.ticket_task_id : null
+    if (!bizTaskId) throw new Error('missing biz task')
+    const reqRow = await asOwner((c) =>
+      c.query<{ id: string; revision: number }>(
+        "SELECT id, revision FROM managed_decision_request WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'",
+        [bizTaskId],
+      ),
+    )
+    expect(reqRow.rows).toHaveLength(1)
+    const stagesBefore = await listManagedTicketStages(bizTaskId)
+    expect(stagesBefore.some((s) => s.stage === 'review' && s.status === 'SUCCEEDED')).toBe(true)
+
+    const bizComments: string[] = []
+    const bizGw = {
+      createIssueComment: async (_remote: string, _num: number, body: string) => {
+        bizComments.push(body)
+        return ok({
+          id: bizComments.length + 20,
+          body,
+          author: 'keel-bot',
+          createdAt: '2026-12-05T00:01:00Z',
+        })
+      },
+      closeIssue: async () => ok(undefined),
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      issueActor: async () => ok('keel-bot'),
+    }
+    expect(
+      await drainIssueWriteback(bizGw, '2026-12-05T00:01:00Z', { workflowId: bizSeed.workflowId }),
+    ).toBeGreaterThanOrEqual(1)
+    expect(
+      await drainIssueWriteback(bizGw, '2026-12-05T00:01:30Z', { workflowId: bizSeed.workflowId }),
+    ).toBe(0)
+    expect(bizComments.filter((c) => c.includes('是否保留旧配置兼容开关'))).toHaveLength(1)
+
+    resolvedPreference = true
+    const bizReq = reqRow.rows[0]
+    if (bizReq === undefined) throw new Error('missing biz decision request')
+    const answered = await answerManagedTicketDecision(
+      bizReq.id,
+      bizReq.revision,
+      'option-1',
+      '2026-12-05T00:02:00Z',
+    )
+    expect(answered.ok).toBe(true)
+    let bizDoneStatus: string | undefined
+    for (let i = 0; i < 4; i += 1) {
+      const doneTick = await tickManagedWorkflow(bizWorker, bizSeed.workflowId, {
+        inlineTicket: true,
+      })
+      bizDoneStatus = doneTick.ok ? doneTick.value?.status : undefined
+      if (bizDoneStatus === 'DONE') break
+    }
+    expect(bizDoneStatus).toBe('DONE')
   })
 })
