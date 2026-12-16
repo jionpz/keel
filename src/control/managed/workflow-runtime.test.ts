@@ -8431,4 +8431,107 @@ describe('managed ingress remote mirror baseline', () => {
     )
     expect(cancelledWf.rows[0]?.status).toBe('CANCELLED')
   }, 60_000)
+
+  it('#594 全归档根诊断覆盖冲突与暂障前缀、策略切换上限 FAILED 与预算撤销跳过不阻断兄弟根', async () => {
+    const now = '2026-12-12T10:00:00.000Z'
+    const conflictRoot = await seedStalledRootForDiagnosis(now, undefined, 'acme/root-mat#5941')
+    const infraRoot = await seedStalledRootForDiagnosis(now, undefined, 'acme/root-mat#5942')
+    const exhaustedRoot = await seedStalledRootForDiagnosis(now, undefined, 'acme/root-mat#5943')
+    const siblingRoot = await seedStalledRootForDiagnosis(now, undefined, 'acme/root-mat#5944')
+
+    const conflictPolId = await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow SET last_error='INTEGRATION_CONFLICT_NO_PROGRESS: sync conflict', updated_at='2026-12-12T09:50:00.000Z' WHERE id=$1`,
+        [conflictRoot.workflowId],
+      )
+      await c.query(
+        `UPDATE managed_workflow SET last_error='ROOT_VERIFY_INFRA_EXHAUSTED: transient exhausted', updated_at='2026-12-12T09:51:00.000Z' WHERE id=$1`,
+        [infraRoot.workflowId],
+      )
+      await c.query(
+        `UPDATE managed_workflow SET last_error='ROOT_VERIFY_NO_PROGRESS: strategy max hit', updated_at='2026-12-12T09:52:00.000Z' WHERE id=$1`,
+        [exhaustedRoot.workflowId],
+      )
+      await c.query(
+        `UPDATE managed_workflow SET updated_at='2026-12-12T09:55:00.000Z' WHERE id=$1`,
+        [siblingRoot.workflowId],
+      )
+      for (let i = 0; i < 4; i += 1) {
+        await c.query(
+          `INSERT INTO managed_workflow_event(workflow_id, type, payload, occurred_at)
+           VALUES($1, 'ManagedWorkflowRootStrategySwitched', '{"action":"reobserve_checks"}'::jsonb, $2)`,
+          [exhaustedRoot.workflowId, now],
+        )
+      }
+      const [conflictPol] = (
+        await c.query<{ id: string }>(
+          'SELECT id FROM managed_delegation_policy WHERE project_id=$1 AND revoked_at IS NULL LIMIT 1',
+          [conflictRoot.repoId],
+        )
+      ).rows
+      return conflictPol?.id ?? null
+    })
+    if (conflictPolId !== null) {
+      await revokeDelegationPolicy(conflictPolId, 'owner-test', 'revoked root conflict', now)
+    }
+
+    // 1. 被撤权的 conflictRoot 跳过，infraRoot 冷却失败写持久退避事件
+    let failedFirst = true
+    const seenIds: string[] = []
+    const res1 = await tickTianwenSupervisor({
+      now: () => now,
+      decide: async ({ context }) => {
+        const sec = context.sections.find(({ id }) => id === 'root_verification_stall')
+        const parsed = JSON.parse(sec?.content ?? '{}') as { workflow_id?: string }
+        if (parsed.workflow_id) seenIds.push(parsed.workflow_id)
+        if (failedFirst) {
+          failedFirst = false
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'transient diagnosis failure on infraRoot'),
+            usage: ZERO_USAGE,
+          }
+        }
+        return { ok: true, value: { output: siblingRoot.decision, usage: ZERO_USAGE } }
+      },
+    })
+    expect(res1).toMatchObject({
+      ok: true,
+      value: { kind: 'cooldown', workflowId: infraRoot.workflowId, status: 'PAUSED' },
+    })
+    expect(seenIds).not.toContain(conflictRoot.workflowId)
+
+    // 2. 达到 MAX_ROOT_STRATEGY_SWITCHES (4) 的 exhaustedRoot 按预期终结为 FAILED (ROOT_VERIFY_STALLED_EXHAUSTED)
+    const res2 = await tickTianwenSupervisor({
+      now: () => now,
+      decide: async () => ({
+        ok: true,
+        value: { output: siblingRoot.decision, usage: ZERO_USAGE },
+      }),
+    })
+    expect(res2).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'escalated',
+        workflowId: exhaustedRoot.workflowId,
+        status: 'FAILED',
+        action: 'root_strategy_exhausted',
+      },
+    })
+
+    // 3. infraRoot 在冷却期内且 exhaustedRoot 已 FAILED，独立健康 siblingRoot 在下次扫描直接被救回 READY
+    const res3 = await tickTianwenSupervisor({
+      now: () => now,
+      decide: async ({ context }) => {
+        const sec = context.sections.find(({ id }) => id === 'root_verification_stall')
+        const parsed = JSON.parse(sec?.content ?? '{}') as { workflow_id?: string }
+        expect(parsed.workflow_id).toBe(siblingRoot.workflowId)
+        return { ok: true, value: { output: siblingRoot.decision, usage: ZERO_USAGE } }
+      },
+    })
+    expect(res3).toMatchObject({
+      ok: true,
+      value: { kind: 'rescued', workflowId: siblingRoot.workflowId, status: 'READY' },
+    })
+  }, 60_000)
 })

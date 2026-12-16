@@ -565,6 +565,7 @@ export interface RepoActionBinding {
   readonly elevated_review_passes: number
   readonly trusted_spec_authors: readonly string[]
   readonly commit_policy: RepoCommitPolicy
+  readonly commit_policy_error?: string | null
 }
 
 export async function getRepoBinding(
@@ -574,7 +575,8 @@ export async function getRepoBinding(
   const run = async (c: PoolClient): Promise<RepoActionBinding | null> => {
     const row = (
       await c.query<
-        Omit<RepoActionBinding, 'commit_policy' | 'trusted_spec_authors'> & Record<string, unknown>
+        Omit<RepoActionBinding, 'commit_policy' | 'commit_policy_error' | 'trusted_spec_authors'> &
+          Record<string, unknown>
       >(
         `SELECT remote_url, default_branch, default_scope_paths, autonomy_preset, merge_method, delete_branch_on_merge,
                 protected_paths, max_auto_merge_files,
@@ -602,6 +604,7 @@ export async function getRepoBinding(
       elevated_review_passes: row.elevated_review_passes,
       trusted_spec_authors: normalizeTrustedSpecAuthors(row.trusted_spec_authors),
       commit_policy: parsedPolicy.ok ? parsedPolicy.value : {},
+      commit_policy_error: parsedPolicy.ok ? null : parsedPolicy.error.detail,
     }
   }
   return client === undefined ? asRole('keel_control', run) : run(client)

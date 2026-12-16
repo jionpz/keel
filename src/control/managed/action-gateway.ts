@@ -309,6 +309,10 @@ async function revalidate(
     return err(makeError('CONFLICT', 'repo remote 已变化，拒绝使用旧 action intent'))
   if (repo.default_branch !== claim.intent.base_branch)
     return err(makeError('CONFLICT', 'repo base branch 已变化，拒绝使用旧 action intent'))
+  if (repo.commit_policy_error != null)
+    return err(
+      makeError('SCHEMA_VIOLATION', `repo commit_policy 语义配置无效：${repo.commit_policy_error}`),
+    )
   const worktree = await inspectTicketWorktree(task.worktree_path)
   if (!worktree.ok) return worktree
   if (!worktree.value.clean)

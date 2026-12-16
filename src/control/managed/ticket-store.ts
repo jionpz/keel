@@ -14,6 +14,7 @@ import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
   OWNER_BUDGET_EXHAUSTED_PREFIX,
+  readReplanBudgetInheritance,
 } from './adaptive-rescue-policy.js'
 import {
   readRepoDelegationPoliciesInTx,
@@ -181,6 +182,7 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
        WHERE status = 'PAUSED'
          AND last_error LIKE $1
          AND COALESCE(handoff->'head_drift_rejection'->>'reason', '') <> 'OWNER_BUDGET_EXHAUSTED'
+         AND COALESCE(handoff->'ci_rework_blocked'->>'reason', '') <> 'OWNER_BUDGET_EXHAUSTED'
          AND ($2::uuid IS NULL OR id = $2)
        ORDER BY updated_at ASC
        LIMIT 32`,
@@ -198,6 +200,25 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
       policiesByRepo.set(row.repo_id, policies)
     }
     const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: row.id, now })
+    const inheritance = readReplanBudgetInheritance(row.handoff)
+    const rescueHistRaw = objectRecord(row.handoff)?.supervision
+    const rescueHist = objectRecord(rescueHistRaw)?.rescue_history
+    const rescueHistoryCount = Array.isArray(rescueHist) ? rescueHist.length : 0
+    const effectiveUsage = {
+      ...usage,
+      knownAttempts: Math.max(
+        usage.knownAttempts,
+        (inheritance?.inherited_rescues ?? 0) + rescueHistoryCount,
+      ),
+      knownCostUsd: Math.max(
+        usage.knownCostUsd,
+        Number(((usage.costUsd ?? 0) + (inheritance?.inherited_cost_usd ?? 0)).toFixed(6)),
+      ),
+      knownTokens: Math.max(
+        usage.knownTokens,
+        (usage.tokens ?? 0) + (inheritance?.inherited_tokens ?? 0),
+      ),
+    }
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
@@ -207,7 +228,7 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
     ) {
       continue
     }
-    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
+    if (evaluateOwnerBudgetGate(caps, effectiveUsage, now).exhausted) continue
     const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
     if (!wfLock.ok) continue
     const parentWf = (
@@ -252,7 +273,7 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
       const remainingExplicit =
         caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
           ? null
-          : Math.max(0, caps.explicitMaxAttempts - usage.knownAttempts)
+          : Math.max(0, caps.explicitMaxAttempts - effectiveUsage.knownAttempts)
       if (remainingExplicit !== null && remainingExplicit <= 0) continue
       const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
       nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
@@ -532,7 +553,8 @@ export async function claimManagedTicketTask(
           [task.id, now],
         )
         await ticketEvent(c, task.id, 'ManagedTicketBudgetExhausted', {})
-        return null
+        if (taskId !== undefined) return null
+        continue
       }
 
       const token = randomUUID()

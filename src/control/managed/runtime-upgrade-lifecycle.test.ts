@@ -996,6 +996,149 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
       expect(readlinkSync(join(installRoot, 'current'))).toBe(
         join(installRoot, 'releases', 'v0.10.0'),
       )
+
+      // #594 排空超时后的独立恢复验证：
+      // 1) 若存在真实未完 lease（如仍有 ticket），该活动任务未被排空强行中断；
+      // 2) 当旧服务失锁后，reconcileUncertainUpgrades 识别近期排空超时并拉起当前 v0.10.0 健康服务；
+      // 3) 失败的 v0.10.1 制品被隔离（TARGET_QUARANTINED），而新授权的 v0.10.2 候选在全静止后可正常完成升级。
+      if (blocker === '仍有 ticket') {
+        expect(taskRunning).toBe(true)
+        taskRunning = false
+        lockHeld = false
+        let restartedDir: string | null = null
+        await reconcileUncertainUpgrades({
+          policyFilePath: policyFile,
+          installRoot,
+          serviceManager: 'cli',
+          checkActiveDrainState: async () => ({
+            pid: null,
+            serviceLockHeld: lockHeld,
+            lockHolderPids: [],
+            lockBackendPid: null,
+            instanceId: null,
+            activeTickets: 0,
+            activeWorkflows: 0,
+            executingOutbox: 0,
+          }),
+          startService: async ({ installDir }) => {
+            restartedDir = installDir
+            lockHeld = true
+            return { pid: 5252 }
+          },
+        })
+        expect(restartedDir).toBe(join(installRoot, 'current'))
+        expect(lockHeld).toBe(true)
+
+        // 同候选 v0.10.1 再申请准入 -> TARGET_QUARANTINED 拒绝；新候选 v0.10.2 -> 全静止后成功激活。
+        const v3Sha = sha256('systemd-fix-v3').slice(0, 40)
+        const b3 = await buildSignedBundle({
+          baseDir: releaseInbox,
+          distDir: sharedDistDir,
+          tag: 'v0.10.2',
+          version: '0.10.2',
+          commit: v3Sha,
+        })
+        const retryNow = new Date().toISOString()
+        const retryQuarantined = await asOwner((c) =>
+          enqueueRuntimeUpgradeInTx(c, {
+            idempotencyKey: `retry-q-${randomUUID()}`,
+            incidentId: inc.incidentId,
+            component: 'keel',
+            targetRepoId: inc.targetRepoId,
+            targetRepoAuthority: 'github.com/jionpz/keel',
+            fixMergeSha: fixSha,
+            fromVersion: '0.10.0',
+            fromCommit: b1.manifest.source_commit,
+            fromDigest: b1.manifest.runtime_digest,
+            toVersion: '0.10.1',
+            toCommit: fixSha,
+            toDigest: b2.manifest.runtime_digest,
+            artifactRef: b2.archivePath,
+            artifactSha256: b2.archiveSha256,
+            authorizationPolicyId: 'owner-systemd',
+            authorizationDigest: `sha256:${'a'.repeat(64)}`,
+            actor: 'test',
+            now: retryNow,
+          }),
+        )
+        const qId = retryQuarantined.kind === 'created' ? retryQuarantined.row.id : ''
+        const rejectedRow = await executeRuntimeUpgradeRun(qId, {
+          policyFilePath: policyFile,
+          installRoot,
+          now: () => retryNow,
+        })
+        expect(rejectedRow?.status).toBe('REJECTED')
+        expect(rejectedRow?.last_error).toContain('TARGET_QUARANTINED')
+
+        const incFresh = await seedIncidentForLifecycle({ fixMergeSha: v3Sha, issueNumber: 41822 })
+        const freshNow = new Date().toISOString()
+        const freshQueued = await asOwner((c) =>
+          enqueueRuntimeUpgradeInTx(c, {
+            idempotencyKey: `fresh-${randomUUID()}`,
+            incidentId: incFresh.incidentId,
+            component: 'keel',
+            targetRepoId: incFresh.targetRepoId,
+            targetRepoAuthority: 'github.com/jionpz/keel',
+            fixMergeSha: v3Sha,
+            fromVersion: '0.10.0',
+            fromCommit: b1.manifest.source_commit,
+            fromDigest: b1.manifest.runtime_digest,
+            toVersion: '0.10.2',
+            toCommit: v3Sha,
+            toDigest: b3.manifest.runtime_digest,
+            artifactRef: b3.archivePath,
+            artifactSha256: b3.archiveSha256,
+            authorizationPolicyId: 'owner-systemd',
+            authorizationDigest: `sha256:${'b'.repeat(64)}`,
+            actor: 'test',
+            now: freshNow,
+          }),
+        )
+        const freshId = freshQueued.kind === 'created' ? freshQueued.row.id : ''
+        let freshActive = b1.manifest.runtime_digest
+        let freshCommit = b1.manifest.source_commit
+        const promoted = await executeRuntimeUpgradeRun(freshId, {
+          policyFilePath: policyFile,
+          installRoot,
+          serviceManager: 'systemd',
+          systemdExec: async (args) => {
+            if (args[0] === 'show') return 'inactive'
+            if (args[0] === 'kill') lockHeld = false
+            if (args[0] === 'start') {
+              lockHeld = true
+              freshActive = b3.manifest.runtime_digest
+              freshCommit = v3Sha
+            }
+            return ''
+          },
+          checkActiveDrainState: async () => ({
+            pid: 4242,
+            serviceLockHeld: lockHeld,
+            lockHolderPids: lockHeld ? [9002] : [],
+            lockBackendPid: 9002,
+            instanceId: 'inst-fresh',
+            activeTickets: 0,
+            activeWorkflows: 0,
+            executingOutbox: 0,
+          }),
+          installArtifact: installTarballWithNodeModules,
+          runMigrations: async () => undefined,
+          probeHealth: async () => ({
+            healthy: true,
+            loadedDigest: freshActive,
+            loadedCommit: freshCommit,
+            loadedVersion: '0.10.2',
+            instanceId: 'inst-fresh',
+          }),
+          runFaultProbe: async () => ({ passed: true, summary: 'v0.10.2 ok' }),
+          drainPollIntervalMs: 10,
+          healthPollIntervalMs: 10,
+        })
+        expect(promoted?.status).toBe('APPLIED')
+        expect(readlinkSync(join(installRoot, 'current'))).toBe(
+          join(installRoot, 'releases', 'v0.10.2'),
+        )
+      }
       return
     }
     expect(installs).toBe(1)

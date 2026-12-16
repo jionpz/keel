@@ -648,6 +648,44 @@ describe('天问主动自治监督者 (#364)', () => {
     expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
     const healthy = await claimManagedTicketTask(now, healthyId)
     expect(healthy).toMatchObject({ task: { id: healthyId, status: 'RUNNING' } })
+
+    // #594 全队列扫描公平性：前置任务准备失败返回错误时，记录 fairness 并先服务健康兄弟异常任务而不饿死同仓其他异常。
+    const failingSibling = await createSingleNodeTask({ ...input, title: '准备失败负例2' })
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='PROTOCOL_ERROR: broken second', updated_at=$2 WHERE id=$1`,
+        [failingSibling.taskId, '2026-12-07T11:50:00.000Z'],
+      ),
+    )
+    const fairHealthy = await createSingleNodeTask({ ...input, title: '同仓可恢复兄弟' })
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='LEASE_EXPIRED_WORKTREE_DIRTY: cleaned sibling', updated_at=$2 WHERE id=$1`,
+        [fairHealthy.taskId, '2026-12-07T11:55:00.000Z'],
+      ),
+    )
+    const queueFault =
+      kind === 'CONTEXT_BUDGET_EXCEEDED'
+        ? vi
+            .spyOn(supervisorActions, 'buildSanitizedDiagnosisContext')
+            .mockImplementation((inp) => ({ ...ordinaryContext(inp), total_tokens: 60_001 }))
+        : mode === '包解析失败'
+          ? vi
+              .spyOn(ticketProtocol, 'validateTicketPackage')
+              .mockImplementation(() => ordinaryPackage(null))
+          : vi
+              .spyOn(projectDecisionQuery, 'retrieveActiveProjectDecisionsInTx')
+              .mockResolvedValue(err(makeError('WORKSPACE_ERROR', '夹具：项目记忆读取暂不可用')))
+    try {
+      // 第一轮扫描捕获第一个失败并继续尝试后继候选，成功救活 fairHealthy 并推进游标
+      const rescuedSibling = await tickTianwenSupervisor({ decide, now: () => now })
+      expect(rescuedSibling).toMatchObject({
+        ok: true,
+        value: { taskId: fairHealthy.taskId, status: 'READY' },
+      })
+    } finally {
+      queueFault.mockRestore()
+    }
     expect(await git(seed.remote, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(
       `refs/heads/main ${identity.input_head}`,
     )
@@ -672,25 +710,40 @@ describe('天问主动自治监督者 (#364)', () => {
 
   it.each([
     {
-      label: 'inherited supervisory cap with known root attempts below',
+      label: 'inherited supervisory cap recovers to OWNER_BUDGET_EXHAUSTED and resumes when raised',
       inherited: 4,
+      maxAttempts: 4,
       attempts: 1,
-      status: 'FAILED',
-      expectedAction: 'non_business_budget_exhausted_failed',
+      status: 'PAUSED' as const,
+      expectedAction: 'owner_budget_paused',
+      raiseAfterTo: 6,
     },
     {
       label: 'different actual root cap',
       inherited: 0,
+      maxAttempts: 4,
       attempts: 4,
-      status: 'PAUSED',
+      status: 'PAUSED' as const,
       expectedAction: 'owner_budget_paused',
+      raiseAfterTo: null,
+    },
+    {
+      label: 'non-budget fault class rescue cap exhaustion settles terminal FAILED',
+      inherited: 20,
+      maxAttempts: 50,
+      attempts: 1,
+      status: 'FAILED' as const,
+      expectedAction: 'terminate_failed',
+      raiseAfterTo: null,
     },
     {
       label: 'both ledgers below cap',
       inherited: 3,
+      maxAttempts: 4,
       attempts: 1,
-      status: 'READY',
+      status: 'READY' as const,
       expectedAction: 'rework',
+      raiseAfterTo: null,
     },
   ])('#589 监督继承次数与根实际次数分别控制终止、预算停放或可续推（$label）', async (scenario) => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-589-inherited-supervisor-'))
@@ -711,7 +764,7 @@ describe('天问主动自治监督者 (#364)', () => {
       projectId: repoId,
       owner: 'owner-alice',
       now: new Date(Date.now() - 1_000).toISOString(),
-      maxAttempts: 4,
+      maxAttempts: scenario.maxAttempts,
     })
     if (!p.ok) throw new Error(p.error.detail)
     const inherited = {
@@ -746,13 +799,19 @@ describe('天问主动自治监督者 (#364)', () => {
           usage: ZERO_USAGE,
           output: makeSupervisorOptionDecision({
             requestOptions: facts.request.options,
-            action: 'rework',
+            action: scenario.status === 'FAILED' ? 'terminate_failed' : 'rework',
             policyId: p.value.id,
             policyVersion: p.value.version,
             plan: {
               fault_class: 'stalled_execution',
-              root_cause_code: 'stage.protocol_envelope_stall',
-              diagnosis: '合成停滞，当前有独立本地修复路线',
+              root_cause_code:
+                scenario.status === 'FAILED'
+                  ? 'irrecoverable.fixture_terminal'
+                  : 'stage.protocol_envelope_stall',
+              diagnosis:
+                scenario.status === 'FAILED'
+                  ? '合成停滞经验证不可恢复，应诚实终结'
+                  : '合成停滞，当前有独立本地修复路线',
               guidance: '只在已授权本地仓中核对新结果',
               expected_effect: '切回本地 execute',
               rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 1 },
@@ -774,22 +833,13 @@ describe('天问主动自治监督者 (#364)', () => {
         action: scenario.expectedAction,
       },
     })
-    expect(decide).toHaveBeenCalledTimes(scenario.status === 'READY' ? 1 : 0)
+    expect(decide).toHaveBeenCalledTimes(scenario.status === 'PAUSED' ? 0 : 1)
     const snap = await getManagedTicket(target.taskId)
     expect(snap).toMatchObject({
       ok: true,
       value: { status: scenario.status, pending_decision_id: null },
     })
-    const budgetEvents = await asOwner((c) =>
-      c.query<{ payload: unknown }>(
-        "SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedSupervisorBudgetExhausted' ORDER BY seq",
-        [target.taskId],
-      ),
-    )
     if (scenario.status === 'FAILED') {
-      expect(budgetEvents.rows).toMatchObject([
-        { payload: { exitCondition: 'owner_attempt_cap_exceeded', status: 'FAILED' } },
-      ])
       expect(snap).toMatchObject({
         ok: true,
         value: {
@@ -809,6 +859,36 @@ describe('天问主动自治监督者 (#364)', () => {
         ok: true,
         value: { last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED') },
       })
+      if (scenario.raiseAfterTo !== null) {
+        // 未调高上限前再次扫描必须保持 PAUSED（绝不震荡唤醒）
+        expect(
+          await tickTianwenSupervisor({ decide, now: () => now }, { taskId: target.taskId }),
+        ).toEqual({ ok: true, value: null })
+        expect(decide).not.toHaveBeenCalled()
+        expect(await getManagedTicket(target.taskId)).toMatchObject({
+          ok: true,
+          value: {
+            status: 'PAUSED',
+            last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED'),
+          },
+        })
+        const raisedAt = new Date(Date.parse(now) + 1_000).toISOString()
+        const raised = await publishHighAutonomyPolicy({
+          projectId: repoId,
+          owner: 'owner-alice',
+          now: raisedAt,
+          maxAttempts: scenario.raiseAfterTo,
+        })
+        if (!raised.ok) throw new Error(raised.error.detail)
+        const woken = await tickTianwenSupervisor(
+          { decide, now: () => raisedAt },
+          { taskId: target.taskId },
+        )
+        expect(woken).toMatchObject({
+          ok: true,
+          value: { taskId: target.taskId, status: 'READY', action: 'owner_budget_resumed' },
+        })
+      }
     }
     const separate = await getManagedTicket(prior.taskId)
     expect(separate).toMatchObject({

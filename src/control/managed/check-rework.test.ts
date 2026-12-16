@@ -11,6 +11,7 @@ import type {
   PullRequestInfo,
   PullRequestInput,
 } from '../../contracts/git-provider.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type {
   RequiredCheckFact,
   RequiredCheckGateway,
@@ -33,6 +34,8 @@ import {
   recordDelegationPolicy,
   revokeDelegationPolicy,
 } from './decision-store.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
+import { pauseManagedTicket } from './ticket-control.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -583,15 +586,21 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       expect(task.value.pending_decision_id).toBeNull()
       expect(decisions.rows).toEqual([])
       if (scenario.status === 'PAUSED') {
-        expect(task.value.handoff).toMatchObject({
-          supervision: {
-            non_business_exit: {
-              attribution: 'no_feasible_path',
-              code: scenario.code,
-              next_retry_at: null,
+        if (scenario.label === 'owner attempt max') {
+          expect(task.value.handoff).toMatchObject({
+            ci_rework_blocked: { reason: 'OWNER_BUDGET_EXHAUSTED' },
+          })
+        } else {
+          expect(task.value.handoff).toMatchObject({
+            supervision: {
+              non_business_exit: {
+                attribution: 'no_feasible_path',
+                code: scenario.code,
+                next_retry_at: null,
+              },
             },
-          },
-        })
+          })
+        }
       }
     }
     expect(await recover()).toEqual({ ok: true, value: null })
@@ -1041,7 +1050,10 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     {
       const seeded = await setupRepoAndTask()
       await asOwner((c) =>
-        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+        c.query(
+          `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+          [seeded.repoId],
+        ),
       )
       const pullRequests = new TrackingPullRequestGateway()
       const checks = new DynamicChecksGateway()
@@ -1125,7 +1137,10 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     {
       const seeded = await setupRepoAndTask()
       await asOwner((c) =>
-        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+        c.query(
+          `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+          [seeded.repoId],
+        ),
       )
       const pullRequests = new TrackingPullRequestGateway()
       const checks = new DynamicChecksGateway()
@@ -1179,7 +1194,10 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     {
       const seeded = await setupRepoAndTask()
       await asOwner((c) =>
-        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+        c.query(
+          `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+          [seeded.repoId],
+        ),
       )
       const pullRequests = new TrackingPullRequestGateway()
       const checks = new DynamicChecksGateway()
@@ -1209,6 +1227,366 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       expect(revokedRes.ok && revokedRes.value?.status).toBe('PAUSED')
       const stopped = await getManagedTicket(seeded.taskId)
       expect(stopped.ok && stopped.value.last_error).toContain('撤销')
+      expect(stopped.ok ? stopped.value.handoff : null).toMatchObject({
+        ci_rework_blocked: { reason: 'PERMISSION_DENIED' },
+      })
     }
-  })
+  }, 60_000)
+
+  // 4. #594 配对新事实与预算唤醒消费者：
+  //    4a) ci_rework_blocked(OWNER_BUDGET_EXHAUSTED) 在调高所有者预算后自动唤醒重返 PR_CHECKS_FAILED -> execute(READY)；
+  it('#594 ci_rework_blocked(OWNER_BUDGET_EXHAUSTED) 在调高所有者预算后自动唤醒恢复', async () => {
+    {
+      const seeded = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(
+          `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+          [seeded.repoId],
+        ),
+      )
+      const pullRequests = new TrackingPullRequestGateway()
+      const checks = new DynamicChecksGateway()
+      const push = new GitCliPushGateway(null)
+      const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+      const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+      checks.bySha.set(sha1, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-budget-1',
+          detailsUrl: null,
+          failureSummary: 'budget limit failure 1',
+        },
+      ])
+      expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+      expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+      const cap1 = await publishHighAutonomyPolicy({
+        projectId: seeded.repoId,
+        owner: 'owner-test',
+        now: LATER,
+        maxAttempts: 1,
+      })
+      if (!cap1.ok) throw cap1.error
+      const pausedBudget = await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })
+      expect(pausedBudget).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+      const pausedTask = await getManagedTicket(seeded.taskId)
+      expect(pausedTask).toMatchObject({
+        ok: true,
+        value: {
+          status: 'PAUSED',
+          handoff: {
+            ci_rework_blocked: { reason: 'OWNER_BUDGET_EXHAUSTED' },
+          },
+        },
+      })
+      expect(
+        pausedTask.ok
+          ? (
+              pausedTask.value.handoff as {
+                supervision?: { non_business_exit?: unknown }
+              }
+            )?.supervision?.non_business_exit
+          : undefined,
+      ).toBeUndefined()
+
+      const cap5 = await publishHighAutonomyPolicy({
+        projectId: seeded.repoId,
+        owner: 'owner-test',
+        now: '2026-11-11T00:02:00.000Z',
+        maxAttempts: 5,
+      })
+      if (!cap5.ok) throw cap5.error
+      const wokeCi = await tickTianwenSupervisor(
+        { now: () => '2026-11-11T00:02:00.000Z' },
+        { taskId: seeded.taskId },
+      )
+      expect(wokeCi).toMatchObject({
+        ok: true,
+        value: { taskId: seeded.taskId, action: 'owner_budget_ci_rework_resumed', status: 'READY' },
+      })
+      expect(await getManagedTicket(seeded.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', current_stage: 'execute' },
+      })
+    }
+  }, 60_000)
+
+  //    4b) CI_REWORK_LIMIT(no_feasible_path) 若后续出现有效新 head 则恢复 READY，否则按有界终态 FAILED 退出。
+  it('#594 CI_REWORK_LIMIT(no_feasible_path) 遇新 head 恢复 READY，无新进展按有界终态 FAILED 退出', async () => {
+    {
+      const seeded = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(
+          `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+          [seeded.repoId],
+        ),
+      )
+      const pullRequests = new TrackingPullRequestGateway()
+      const checks = new DynamicChecksGateway()
+      const push = new GitCliPushGateway(null)
+      const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline, ciReworkLimit: 0 })
+      const sha = await driveTicketToGateway(seeded.taskId, worker)
+      checks.bySha.set(sha, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-no-path',
+          detailsUrl: null,
+          failureSummary: 'direct ci limit hit',
+        },
+      ])
+      expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+      expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+      const pausedNoPath = await recoverFailedPrChecks({
+        taskId: seeded.taskId,
+        ciReworkLimit: 0,
+        now: () => LATER,
+      })
+      expect(pausedNoPath).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+
+      // 4b-1: 远端 PR 推进到受信任新提交 sha2 -> 消费新事实恢复 READY(verify)，不误杀 FAILED
+      const taskSnap = await getManagedTicket(seeded.taskId)
+      if (!taskSnap.ok) throw taskSnap.error
+      await writeFile(join(seeded.root, 'app.ts'), 'export const value = 999\n')
+      await git(seeded.root, 'add', '-A')
+      await git(seeded.root, 'commit', '-m', 'fix: trusted follow-up head')
+      const sha2 = await git(seeded.root, 'rev-parse', 'HEAD')
+      await git(seeded.root, 'push', seeded.remote, `${seeded.baseline}:refs/heads/main`)
+      await git(seeded.root, 'push', seeded.remote, 'HEAD:refs/heads/ai/ci-rework')
+      await git(seeded.root, 'reset', '--hard', sha)
+      const prStates: PullRequestStateGateway = {
+        async getPullRequest(input) {
+          return ok({
+            number: input.number,
+            url: `https://github.com/acme/widget/pull/${input.number}`,
+            state: 'open',
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: null,
+            headSha: sha2,
+            baseSha: seeded.baseline,
+            headBranch: 'ai/ci-rework',
+            baseBranch: 'main',
+            mergeable: true,
+            mergeableState: 'clean',
+          })
+        },
+        async listPullRequestFiles() {
+          return ok([{ filename: 'app.ts', previousFilename: null }])
+        },
+        async inspectCommit(input) {
+          return ok({
+            sha: input.sha,
+            authorLogin: 'owner-test',
+            committerLogin: 'owner-test',
+            authorName: 'Keel Test',
+            authorEmail: 'keel@example.test',
+            authorAssociation: 'OWNER',
+            permission: 'admin',
+            verified: true,
+            parentShas: [sha],
+          })
+        },
+      }
+      const recoveredNewHead = await tickTianwenSupervisor(
+        { pullRequestStates: prStates, now: () => '2026-11-11T00:05:00.000Z' },
+        { taskId: seeded.taskId },
+      )
+      expect(
+        recoveredNewHead.ok
+          ? {
+              taskId: recoveredNewHead.value?.taskId,
+              action: recoveredNewHead.value?.action,
+              status: recoveredNewHead.value?.status,
+              detail: recoveredNewHead.value?.detail,
+            }
+          : recoveredNewHead,
+      ).toEqual({
+        taskId: seeded.taskId,
+        action: 'recover_ci_no_path_new_head',
+        status: 'READY',
+        detail: expect.any(String),
+      })
+      expect(await getManagedTicket(seeded.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', current_stage: 'verify' },
+      })
+
+      // 4b-2: 对照负例——无任何新事实（远端仍停留在旧 sha）时按有界终态 FAILED 退出
+      const seededStale = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
+          seededStale.repoId,
+        ]),
+      )
+      const pullRequestsStale = new TrackingPullRequestGateway()
+      const checksStale = new DynamicChecksGateway()
+      const pushStale = new GitCliPushGateway(null)
+      const workerStale = makeWorker({
+        root: seededStale.root,
+        baseline: seededStale.baseline,
+        ciReworkLimit: 0,
+      })
+      const shaStale = await driveTicketToGateway(seededStale.taskId, workerStale)
+      await git(
+        seededStale.root,
+        'push',
+        seededStale.remote,
+        `${seededStale.baseline}:refs/heads/main`,
+      )
+      checksStale.bySha.set(shaStale, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-stale-no-path',
+          detailsUrl: null,
+          failureSummary: 'direct ci limit stale',
+        },
+      ])
+      expect(
+        (
+          await runActionGatewayOnce({
+            push: pushStale,
+            pullRequests: pullRequestsStale,
+            now: () => NOW,
+          })
+        ).ok,
+      ).toBe(true)
+      expect((await runCheckGatewayOnce({ checks: checksStale, now: () => LATER })).ok).toBe(true)
+      expect(
+        await recoverFailedPrChecks({
+          taskId: seededStale.taskId,
+          ciReworkLimit: 0,
+          now: () => LATER,
+        }),
+      ).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+      const terminalNoPath = await tickTianwenSupervisor(
+        {
+          pullRequestStates: {
+            ...prStates,
+            async getPullRequest(input) {
+              const base = await prStates.getPullRequest(input)
+              return base.ok ? ok({ ...base.value, headSha: shaStale }) : base
+            },
+          },
+          now: () => '2026-11-11T00:05:00.000Z',
+        },
+        { taskId: seededStale.taskId },
+      )
+      expect(terminalNoPath).toMatchObject({
+        ok: true,
+        value: { taskId: seededStale.taskId, action: 'non_business_exit_failed', status: 'FAILED' },
+      })
+    }
+  }, 60_000)
+
+  it('#594 CI_REWORK_LIMIT 远端探测窗口内人工暂停不被覆盖', async () => {
+    const seededRace = await setupRepoAndTask()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE repo SET autonomy_preset='high_autonomy', default_scope_paths='["app.ts"]'::jsonb WHERE id=$1`,
+        [seededRace.repoId],
+      ),
+    )
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({
+      root: seededRace.root,
+      baseline: seededRace.baseline,
+      ciReworkLimit: 0,
+    })
+    const sha1 = await driveTicketToGateway(seededRace.taskId, worker)
+    checks.bySha.set(sha1, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'run-race-no-path',
+        detailsUrl: null,
+        failureSummary: 'direct ci limit race',
+      },
+    ])
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+    expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+    expect(
+      await recoverFailedPrChecks({
+        taskId: seededRace.taskId,
+        ciReworkLimit: 0,
+        now: () => LATER,
+      }),
+    ).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+
+    await writeFile(join(seededRace.root, 'app.ts'), 'export const value = 777\n')
+    await git(seededRace.root, 'add', '-A')
+    await git(seededRace.root, 'commit', '-m', 'fix: remote commit during manual pause race')
+    const sha2 = await git(seededRace.root, 'rev-parse', 'HEAD')
+    await git(seededRace.root, 'push', seededRace.remote, `${seededRace.baseline}:refs/heads/main`)
+    await git(seededRace.root, 'push', seededRace.remote, 'HEAD:refs/heads/ai/ci-rework')
+    await git(seededRace.root, 'reset', '--hard', sha1)
+
+    let pausedDuringPoll = false
+    const racePrStates: PullRequestStateGateway = {
+      async getPullRequest(input) {
+        if (!pausedDuringPoll) {
+          pausedDuringPoll = true
+          const paused = await pauseManagedTicket(
+            seededRace.taskId,
+            'operator paused during poll',
+            '2026-11-11T00:05:00.000Z',
+          )
+          if (!paused.ok) throw paused.error
+        }
+        return ok({
+          number: input.number,
+          url: `https://github.com/acme/widget/pull/${input.number}`,
+          state: 'open',
+          merged: false,
+          mergedAt: null,
+          mergeSha: null,
+          closedAt: null,
+          headSha: sha2,
+          baseSha: seededRace.baseline,
+          headBranch: 'ai/ci-rework',
+          baseBranch: 'main',
+          mergeable: true,
+          mergeableState: 'clean',
+        })
+      },
+      async listPullRequestFiles() {
+        return ok([{ filename: 'app.ts', previousFilename: null }])
+      },
+      async inspectCommit(input) {
+        return ok({
+          sha: input.sha,
+          authorLogin: 'owner-test',
+          committerLogin: 'owner-test',
+          authorName: 'Keel Test',
+          authorEmail: 'keel@example.test',
+          authorAssociation: 'OWNER',
+          permission: 'admin',
+          verified: true,
+          parentShas: [sha1],
+        })
+      },
+    }
+
+    const tickRes = await tickTianwenSupervisor(
+      { pullRequestStates: racePrStates, now: () => '2026-11-11T00:05:00.000Z' },
+      { taskId: seededRace.taskId },
+    )
+    expect(tickRes).toEqual({ ok: true, value: null })
+    expect(await getManagedTicket(seededRace.taskId)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'PAUSED',
+        last_error: expect.stringContaining('operator paused during poll'),
+      },
+    })
+  }, 60_000)
 })

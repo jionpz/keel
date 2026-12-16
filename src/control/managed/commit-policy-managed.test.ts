@@ -314,7 +314,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     await setTemplate(null, null, null)
     const absent = await getRepoBinding(repoId)
     expect(absent?.commit_policy).toEqual({})
-    // 独立记录当前读取缺口。不调用 push/merge，不预设无效配置能交付。
+    expect(absent?.commit_policy_error).toBeNull()
     const saved = await setTemplate('literal', types, scopes)
     expect(saved.rowCount).toBe(1)
     const malformed = (
@@ -327,9 +327,11 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     expect(malformed).toMatchObject({ commit_message_template: 'literal' })
     expect(commitPolicyFromRow(malformed).ok).toBe(false)
     const invalidBinding = await getRepoBinding(repoId)
-    expect(invalidBinding).toEqual(absent)
+    expect(invalidBinding?.commit_policy).toEqual({})
+    expect(invalidBinding?.commit_policy_error).toBeTruthy()
     await setTemplate(validTemplate, types, scopes)
     const correctedFixture = await getRepoBinding(repoId)
+    expect(correctedFixture?.commit_policy_error).toBeNull()
     expect(correctedFixture?.commit_policy).toMatchObject({
       commit_message_template: validTemplate,
       commit_types: types,
@@ -340,11 +342,170 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
         fixture: 'invalid-stored-commit-policy-action-binding-read-v1',
         shape_accepted_by_sql: true,
         semantic_parser_rejected: true,
-        current_binding_collapses_to_absent: true,
+        invalid_binding_exposes_error: true,
         valid_control_visible: true,
         runtime_effect_attempted: false,
       }),
     )
+
+    // #594 配对动作门实证：未配置与合法更正可推进，已存语义错误模板在动作门直接 fail-closed 阻断且不触发远端写。
+    const {
+      createManagedTicketTask: createCommitPolicyTask,
+      getManagedTicket: getCommitPolicyTask,
+    } = await import('./ticket-runtime.js')
+    const { enqueueActionIntent: enqueueCommitAction } = await import('./action-store.js')
+    const { diffDigest: computeCommitDiff } = await import('./ticket-workspace.js')
+    const { fixtureTicketPackage: makeCommitPkg } = await import(
+      '../../test-support/ticket-test-utils.js'
+    )
+    const gwBase = await mkdtemp(join(tmpdir(), 'keel-594-commit-gw-'))
+    const gwRemote = join(gwBase, 'remote.git')
+    const gwRoot = join(gwBase, 'repo')
+    await run('git', ['init', '--bare', gwRemote])
+    await run('git', ['--git-dir', gwRemote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+    await run('git', ['init', '-b', 'main', gwRoot])
+    await git(gwRoot, 'config', 'user.name', 'Keel Test')
+    await git(gwRoot, 'config', 'user.email', 'keel@example.test')
+    await writeFile(join(gwRoot, 'README.md'), '# gw\n')
+    await git(gwRoot, 'add', '-A')
+    await git(gwRoot, 'commit', '-m', 'init')
+    const gwBaseSha = await git(gwRoot, 'rev-parse', 'HEAD')
+    await git(gwRoot, 'push', '-u', gwRemote, 'main')
+    await git(gwRoot, 'checkout', '-b', 'ai/cp-594')
+    await asOwner((c) =>
+      c.query('UPDATE repo SET remote_url=$2, local_path=$3 WHERE id=$1', [
+        repoId,
+        `file://${gwRemote}`,
+        gwRoot,
+      ]),
+    )
+    await setTemplate(null, null, null)
+    const gwPkgPath = join(gwBase, 'pkg.json')
+    await writeFile(gwPkgPath, JSON.stringify(makeCommitPkg({ ticketId: 'JT-CP-594' })))
+    const createdTask = await createCommitPolicyTask(repoId, gwPkgPath, gwRoot)
+    if (!createdTask.ok) throw createdTask.error
+    await writeFile(join(gwRoot, 'feature.ts'), 'export const cp = 1\n')
+    await git(gwRoot, 'add', '-A')
+    await git(gwRoot, 'commit', '-m', 'feat(fixture): add feature')
+    const gwHeadSha = await git(gwRoot, 'rev-parse', 'HEAD')
+    const gwDiff = await computeCommitDiff(gwRoot, gwBaseSha, gwHeadSha)
+    if (!gwDiff.ok) throw gwDiff.error
+    const policyRes = await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'pol-cp-594',
+      version: 1,
+      approved_by_owner: 'owner-cp',
+      created_at: '2026-12-01T00:00:00.000Z',
+      project_id: repoId,
+      valid_from: '2026-12-01T00:00:00.000Z',
+      approved_at: '2026-12-01T00:00:00.000Z',
+      rules: [
+        {
+          id: 'r-cp-594',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 4,
+          },
+          budget_limits: { max_attempts: 5 },
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+        },
+      ],
+    })
+    if (!policyRes.ok) throw policyRes.error
+    let prCalls = 0
+    const prGw: PullRequestGateway = {
+      async createPullRequest() {
+        prCalls += 1
+        return ok({ number: prCalls, url: `https://example.test/pr/${prCalls}`, created: true })
+      },
+    }
+    const pushGw = new GitCliPushGateway(null)
+    // Case A: 已存语义无效模板 ('literal') -> 动作门 BLOCKED 且零外部写
+    await setTemplate('literal', types, scopes)
+    await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [
+        createdTask.value,
+      ])
+      await enqueueCommitAction(c, {
+        task_id: createdTask.value,
+        project_id: repoId,
+        repo_id: repoId,
+        remote_url: `file://${gwRemote}`,
+        base_branch: 'main',
+        head_branch: 'ai/cp-594',
+        head_sha: gwHeadSha,
+        diff_digest: gwDiff.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [`file://${gwRemote}`, 'branch:ai/cp-594', 'base:main'],
+        pr_title: 'feat(fixture): invalid cfg test',
+        pr_body: 'body',
+        created_at: NOW,
+      })
+    })
+    const invalidGwRes = await runActionGatewayOnce({
+      push: pushGw,
+      pullRequests: prGw,
+      now: () => NOW,
+    })
+    expect(invalidGwRes).toMatchObject({ ok: true, value: { status: 'BLOCKED' } })
+    expect(prCalls).toBe(0)
+    expect(await getCommitPolicyTask(createdTask.value)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', last_error: expect.stringContaining('ACTION_BLOCKED:') },
+    })
+
+    // Case B: 修正为合法模板并恢复 WAITING_GATEWAY 后重新入队 -> 动作门放行并成功创建 PR
+    await setTemplate(format, types, scopes)
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET status='READY', control_generation=control_generation+1, last_error=NULL WHERE id=$1`,
+        [createdTask.value],
+      )
+    })
+    await writeFile(join(gwRoot, 'feature.ts'), 'export const cp = 2\n')
+    await git(gwRoot, 'add', '-A')
+    await git(gwRoot, 'commit', '-m', 'feat(fixture): valid feature')
+    const gwHeadSha2 = await git(gwRoot, 'rev-parse', 'HEAD')
+    const gwDiff2 = await computeCommitDiff(gwRoot, gwBaseSha, gwHeadSha2)
+    if (!gwDiff2.ok) throw gwDiff2.error
+    await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [
+        createdTask.value,
+      ])
+      await enqueueCommitAction(c, {
+        task_id: createdTask.value,
+        project_id: repoId,
+        repo_id: repoId,
+        remote_url: `file://${gwRemote}`,
+        base_branch: 'main',
+        head_branch: 'ai/cp-594',
+        head_sha: gwHeadSha2,
+        diff_digest: gwDiff2.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [`file://${gwRemote}`, 'branch:ai/cp-594', 'base:main'],
+        pr_title: 'feat(fixture): valid cfg test',
+        pr_body: 'body',
+        created_at: '2026-12-08T12:01:00.000Z',
+      })
+    })
+    const validGwRes = await runActionGatewayOnce({
+      push: pushGw,
+      pullRequests: prGw,
+      now: () => '2026-12-08T12:01:00.000Z',
+    })
+    expect(validGwRes).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+    expect(prCalls).toBe(1)
   })
 
   it('execute 注入 commit_author 并拦截违规提交触发 COMMIT_POLICY_VIOLATION 返工；合入时按模板渲染 commitTitle 与 commitMessage', async () => {

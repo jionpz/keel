@@ -53,6 +53,37 @@ export interface StaticStopRuleGroup extends StaticStopRuleAssessment {
   readonly branch_ids: readonly string[]
 }
 
+/** 独立于代码扫描签名。已归为 result 的字面锚点，不能把对应未观测的行为证据带成通过。 */
+const rootStopEvidenceFixture = {
+  file: 'src/control/managed/workflow-runtime.test.ts',
+  selector: '根诊断冷却到期不饿死独立根',
+  coverage: 'paired_inputs',
+} as const satisfies StopRuleFixture
+
+const lateProgressDuringRecoveryFixture = {
+  file: 'src/control/managed/liveness.test.ts',
+  selector: '扫描后同一租约的有效进展与空转对照',
+  coverage: 'paired_inputs',
+} as const satisfies StopRuleFixture
+
+const newReasonDuringRecoveryFixture = {
+  file: 'src/control/managed/liveness.test.ts',
+  selector: '扫描后同码的新冷却原因',
+  coverage: 'paired_inputs',
+} as const satisfies StopRuleFixture
+
+const dispatchedReworkAuthorizationFixture = {
+  file: 'src/control/managed/ticket-runtime.test.ts',
+  selector: '定向返工已派发但开阶段前',
+  coverage: 'paired_inputs',
+} as const satisfies StopRuleFixture
+
+const permitExpiryFixture = {
+  file: 'src/control/managed/action-gateway.test.ts',
+  selector: '同一已签发许可在期限前可用',
+  coverage: 'paired_inputs',
+} as const satisfies StopRuleFixture
+
 /** R2 / R3 审计 JSON 保留冻结来源；有变更的现行绑定另行复核，不回写原始运行证据。 */
 export const STOP_REVIEW_SOURCE = {
   base_commit: 'b2d6ed3849722f06f01f51859f566355506a4381',
@@ -919,19 +950,21 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     rationale: '明确 owner 预算耗尽不同于内部切片、模型配额；不扩大授权。',
     wake: {
       kind: 'linked',
-      detail: 'owner 同意的预算/授权变化后重做 admission。',
+      detail:
+        'owner 同意的预算/授权变化后由 wakeOwnerBudgetExhaustedTasksInTx 与 reconcileReplanAndAdaptiveWaits 重做 admission。',
     },
+    fixture: inheritedRescueFixture,
     source_refs: [
       'src/control/managed/tianwen-supervisor.ts:539-570',
-      'src/control/managed/tianwen-supervisor.ts:551',
-      'src/control/managed/tianwen-supervisor.ts:558',
-      'src/control/managed/tianwen-supervisor.ts:562',
+      'src/control/managed/tianwen-supervisor.ts:577',
+      'src/control/managed/tianwen-supervisor.ts:592',
+      'src/control/managed/tianwen-supervisor.ts:596',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:755fe435a4e00856fa4b7b6755ea54e510efa9beacc72148bfc3239c2b277746',
-      'branch-v1:1f3b5be5db8bdc98157e4bb433c5e5ebc56425be63448de96321c20c4f0e86a8',
-      'branch-v1:651bdf8e77d4ae3fea2ae5b096303c3bda66351fcf2a5e5cb5605ca992ab22c0',
+      'branch-v1:c0a9312022f72b3eef0d9caad92516c61270ab121173a5271033b27910f9e872',
+      'branch-v1:6d5c7c8561231e78e147e5fccbb40b2903a8f8f1ebe58948fec1df9a4bbcb0a4',
+      'branch-v1:b5d44e4c2fdf1ca85d527cfabbcafe3802f80304fb2b457266351dfa3981d12d',
     ],
   },
   {
@@ -944,13 +977,13 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
       detail: '原预算保护不变。',
     },
     source_refs: [
-      'src/control/managed/tianwen-supervisor.ts:539-592',
-      'src/control/managed/tianwen-supervisor.ts:592',
+      'src/control/managed/tianwen-supervisor.ts:539-626',
+      'src/control/managed/tianwen-supervisor.ts:626',
       'src/control/managed/tianwen-supervisor.ts:942',
     ],
     confidence: 'static_traced',
     branch_ids: [
-      'branch-v1:5ca994980919cda3461e57ea31035ce4ff1c03f59a8655ec6bad25826bdeb1c9',
+      'branch-v1:5dc60e6528b35dd99fdd33cf7e6856212fab13452103443dc2e05299c7588b88',
       'branch-v1:7813a0a72b4e4db7b9d51128ada07ab2fe053f1245bc63d0fb950c15356f927b',
     ],
   },
@@ -1308,10 +1341,12 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'result',
     owner_ticket: 594,
     rule_id: 'BASE-LIVENESS-FENCE',
-    rationale: '仅把该 RUNNING stage 标成已失效尝试，暂停和释放租约来自上游 stall fence。',
+    rationale:
+      '仅把该 RUNNING stage 标成已失效尝试并结算 dispatch 预留，暂停和释放租约来自上游 stall fence。',
+    fixture: lateProgressDuringRecoveryFixture,
     wake: {
       kind: 'not_applicable',
-      detail: '不代表原单终止或持有者自动重领。',
+      detail: '不代表原单终止或持有者自动重领，仅释放受阻租约的预算预留。',
     },
     source_refs: [
       'src/control/managed/supervisor-deterministic.ts:297-319',
@@ -1319,6 +1354,33 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     ],
     confidence: 'static_traced',
     branch_ids: ['branch-v1:4159c204eb22d5b2a0e5163b3fc6813e4578f9e0b4820c6cb169830182dc0333'],
+  },
+  {
+    classification: 'hard',
+    owner_ticket: 594,
+    rule_id: 'SR-016',
+    rationale:
+      'high_autonomy 下无论失租 RUNNING 还是 READY 触及所有者明确尝试上限或总预算，均按 OWNER_BUDGET_EXHAUSTED 可恢复暂停（结算旧预留），禁止伪造 conservative 终态 FAILED 堵死后续预算扩容。',
+    fixture: supervisorBudgetBoundaryFixture,
+    wake: {
+      kind: 'linked',
+      detail:
+        '所有者调高预算上限后由 wakeOwnerBudgetExhaustedTasksInTx / reconcileReplanAndAdaptiveWaits 自动唤醒恢复 READY。',
+    },
+    source_refs: [
+      'src/control/managed/supervisor-deterministic.ts:511-615',
+      'src/control/managed/supervisor-deterministic.ts:767-835',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:ed738c06882d4027c17ca42946b7fd3cce4407ac136428f86b4120788eab6e8b',
+      'branch-v1:cafd7e8b202c790691baeab7c9ddad6a57cd8b210ceb8875753f795283fe24c9',
+      'branch-v1:296bb364e07590a9e4bd4174d77769d0f912b35e9422e9d4a56d3fc06490b8e5',
+      'branch-v1:d79c44f02117865698cc11f4a8a040407ccb45cfc99f48bd376b42ea4123b2ce',
+      'branch-v1:d004143252c88e73ff81be2b49e7d987f1ebdef376cdb04a77daaa6808eeed61',
+      'branch-v1:febb70f6945529a417037f6afb342bf74617b809e43d5a8d43818f3704510283',
+      'branch-v1:bc2733f93dbe92eaa58c31becb3dd335f86e8f1bf9f6e77b2424420479a9c652',
+    ],
   },
   {
     classification: 'result',
@@ -1588,7 +1650,8 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'result',
     owner_ticket: 594,
     rule_id: 'BASE-NONBUSINESS-TERMINAL',
-    rationale: '非业务终结后的 FAILED 回执，文案里的预算/计入分母不是此分支的独立证据。',
+    rationale: '非业务终结后的 FAILED 回执，锁内按完整当前归因、冷却截止、控制代次与新事实复核。',
+    fixture: newReasonDuringRecoveryFixture,
     wake: {
       kind: 'not_applicable',
       detail: '与已写终态和原单分母关联，不作为预算门。',
@@ -2206,9 +2269,10 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 594,
     rule_id: 'BASE-ROOT-COOLDOWN',
     rationale: 'kind=cooldown 返回值是结果；真正的退避来自当前暂停的持久事件及下次重试时刻。',
+    fixture: rootStopEvidenceFixture,
     wake: {
       kind: 'not_applicable',
-      detail: '消费端按持久截止重新排队；不能以 cooldown 状态回执代替此处的因果证据。',
+      detail: '消费端按持久截止重新排队并跳过冷却中根、保持兄弟根进展与策略上限终结。',
     },
     source_refs: [
       'src/control/managed/workflow-root-verification.ts:3166-3204',
@@ -2690,7 +2754,9 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'result',
     owner_ticket: 594,
     rule_id: 'BASE-TECHNICAL-PAUSE',
-    rationale: '通用 PAUSED writer 结果，不增加门禁。',
+    rationale:
+      '通用 PAUSED writer 结果，不增加门禁；返工入场及写入器退出复核另有当前代次与决定校验。',
+    fixture: dispatchedReworkAuthorizationFixture,
     wake: {
       kind: 'not_applicable',
       detail: '触发及唤醒按具体调用判定。',
@@ -3080,12 +3146,13 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 594,
     rule_id: 'BASE-CI-REWORK-NO-PATH',
     rationale:
-      '已拆开真实根额度与撤权、CI 轮次、切片、重复无进展与纯机械同步；共用 PAUSED 独立列为状态结果，不把 retry_condition 或次数当作运行时可唤醒证明。',
+      '已拆开真实根额度与撤权、CI 轮次、切片、重复无进展与纯机械同步；所有者额度暂停写 ci_rework_blocked 并可在加额后唤醒，CI_REWORK_LIMIT 可在出现有效 READY 检查或远端新头时恢复。',
     producer_ids: CI_NO_PATH_PRODUCER_IDS,
     fixture: ciCauseFixture,
     wake: {
-      kind: 'unknown',
-      detail: '仍需独立证明更新后的授权/技术证据能被消费者实际采用；当前 next_retry_at 为 null。',
+      kind: 'not_applicable',
+      detail:
+        '状态结果条目；实际恢复分别由 reconcileReplanAndAdaptiveWaits 与 tryRecoverPausedCiNoPathOnNewFacts 执行。',
     },
     source_refs: [
       'src/control/managed/check-rework.ts:1139-1192',
@@ -3114,6 +3181,21 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     ],
     confidence: 'static_traced',
     branch_ids: ['branch-v1:73d75ea485e69dad73be8aeaa17f45bbe00f172024e589b31af063af463ee805'],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 594,
+    rule_id: 'BASE-CI-REWORK-NO-PATH',
+    rationale:
+      'CI_REWORK_LIMIT(no_feasible_path) 在恢复探测到远端 PR 新 commit 时转由 reconcileTicketHeadDrift 处理，若授权无效则由后者开单并透传 WAITING_HUMAN 回执。',
+    fixture: ciCauseFixture,
+    wake: {
+      kind: 'not_applicable',
+      detail: '实际 WAITING_HUMAN 与通知绑定在 head-drift 事务内，此分支仅透传结果。',
+    },
+    source_refs: ['src/control/managed/supervisor-paused-recovery.ts:1325-1345'],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:99225781bfc7f5517c19cc475dbf013577fd4375d2ac4f54b79257f8ab52815e'],
   },
   {
     classification: 'result',
@@ -3322,6 +3404,7 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     rule_id: 'BASE-AUTHORITY-DECISION-TUPLE',
     rationale:
       '独立约束要求 decision 元组全部为空（无需请求路径）或完整。完整不等于实际授权；同 revision、digest、权限/代次由当前代码/数据库进一步验证。',
+    fixture: permitExpiryFixture,
     wake: {
       kind: 'not_applicable',
       detail: '只接受当前有效、新绑定的意图。整条 constraint 不包含 FK。',
@@ -3639,258 +3722,4 @@ interface ManualStopRuleGap {
   readonly fixture?: StopRuleFixture
 }
 
-/** 独立于代码扫描签名。已归为 result 的字面锚点，不能把对应未观测的行为证据带成通过。 */
-const rootStopEvidenceFixture = {
-  file: 'src/control/managed/workflow-runtime.test.ts',
-  selector: '根诊断冷却到期不饿死独立根',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-const lateProgressDuringRecoveryFixture = {
-  file: 'src/control/managed/liveness.test.ts',
-  selector: '扫描后同一租约的有效进展与空转对照',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-const newReasonDuringRecoveryFixture = {
-  file: 'src/control/managed/liveness.test.ts',
-  selector: '扫描后同码的新冷却原因',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-const dispatchedReworkAuthorizationFixture = {
-  file: 'src/control/managed/ticket-runtime.test.ts',
-  selector: '定向返工已派发但开阶段前',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-const permitExpiryFixture = {
-  file: 'src/control/managed/action-gateway.test.ts',
-  selector: '同一已签发许可在期限前可用',
-  coverage: 'paired_inputs',
-} as const satisfies StopRuleFixture
-
-export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
-  {
-    id: 'root-diagnosis-no-durable-cooldown',
-    owner_ticket: 594,
-    rule_id: 'BASE-ROOT-COOLDOWN',
-    source_refs: [
-      'src/control/managed/workflow-root-verification.ts:2995-3022',
-      'src/control/managed/workflow-root-verification.ts:3166-3204',
-      'src/control/managed/tianwen-supervisor.ts:213-239',
-      'src/control/service/components.ts:76-98',
-    ],
-    rationale:
-      '冻结基线存在无持久退避的早退；当前夹具隔离验证当前暂停的持久退避、重启后读取及独立根先推进，不代表剩余调度规则都已消融。',
-    fixture: rootStopEvidenceFixture,
-    next_fixture:
-      '保留冻结基线对照；待绑定同一受控运行矩阵及独立复跑，复核不同根型的持久 wake、诊断次数、预算拒绝和同队列兄弟的进展。',
-  },
-  {
-    id: 'supervisor-preparation-returned-error',
-    owner_ticket: 594,
-    rule_id: 'BASE-SUPERVISOR-CLAIM',
-    source_refs: [
-      'src/control/managed/tianwen-supervisor.ts:738-879',
-      'src/control/managed/tianwen-supervisor.ts:934-971',
-      'src/fact/db.ts:176-210',
-      'src/control/managed/supervisor-deterministic.ts:948-1016',
-    ],
-    rationale:
-      '冻结基线在准备失败时留存内部 PROCESSING/租约。当前夹具测试新准备原子退出，不等于验证了全部异常类别和公平性。',
-    fixture: supervisorPreflightFixture,
-    next_fixture:
-      '对照冻结基线与原子准备；独立复跑包/记忆错误、正常提交与过期权属，不能以未产出卡片替代权限和公平性验证。',
-  },
-  {
-    id: 'archive-moved-head-reverify',
-    owner_ticket: 594,
-    rule_id: 'SR-013',
-    source_refs: [
-      'src/control/managed/check-reconcile.ts:29-54',
-      'src/control/managed/workflow-archive.ts:817-863',
-      'src/control/managed/workflow-archive.ts:1288-1298',
-      'src/control/managed/workflow-store.ts:361-368',
-    ],
-    rationale:
-      '当前 HEAD 是必要边界；归档遇合法新 HEAD 可阻断而不触发重新验证，已有受控核验入口不能冒充归档自动调用。',
-    fixture: { ...headDriftFixture, coverage: 'baseline_characterization' },
-    next_fixture: '下游使归档也走同绑定受控重验；对照越界/无证变化，旧检查不得冒充完成。',
-  },
-  {
-    id: 'expired-lease-cleaned-worktree-recheck',
-    owner_ticket: 594,
-    rule_id: 'BASE-LEASE-RECOVERY',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:475-561',
-      'src/control/managed/supervisor-deterministic.ts:1267-1325',
-      'src/control/managed/ticket-store.ts:606-623',
-    ],
-    rationale:
-      '失租前工作区已干净可重排；不干净时暂停并保留内容，旧 worker 在两组都无法写。后来变干净未被普通 tick 自动重读。',
-    fixture: expiredWorktreeFixture,
-    next_fixture:
-      '有界新鲜现场重验、许可和工作区仍对齐方可继续，保留改动和旧回调拒绝，不能靠覆盖现场唤醒。',
-  },
-  {
-    id: 'conservative-slice-terminal-vs-authorized-alternative',
-    owner_ticket: 594,
-    rule_id: 'SR-008',
-    source_refs: [
-      'src/control/managed/ticket-store.ts:470-534',
-      'src/control/managed/tianwen-supervisor.ts:255-274',
-    ],
-    rationale:
-      '相同尚有所有者预算的切片边界，保守派发直接终态、高自治暂停；实际根预算耗尽另有独立原因。孤立的健康任务并非同任务已恢复。',
-    fixture: ownerSliceAdmissionFixture,
-    next_fixture:
-      '证明当前有合法下一策略时如何受控续进，对照真的到达所有者预算、明确撤回与无可行路径。',
-  },
-  {
-    id: 'supervisor-owner-budget-raise-after-terminal',
-    owner_ticket: 594,
-    rule_id: 'SR-008',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:348-454',
-      'src/control/managed/supervisor-deterministic.ts:568-639',
-      'src/control/managed/ticket-store.ts:171-242',
-    ],
-    rationale:
-      '两入态下真正上限和保守局部切片会落同文案 FAILED；上限提升后这个终态不会进入现有根预算唤醒，不能把保留当前授权冒充可恢复执行。',
-    fixture: supervisorBudgetBoundaryFixture,
-    next_fixture:
-      '对照实际、当前、可重验的授权恢复路径与继续被拒分支，保持旧租约与总预算栅栏；真实无可行策略才终结。',
-  },
-  {
-    id: 'heartbeat-late-meaningful-progress-and-retry',
-    owner_ticket: 594,
-    rule_id: 'BASE-LIVENESS-FENCE',
-    source_refs: [
-      'src/control/managed/liveness-policy.ts:568-617',
-      'src/control/managed/supervisor-deterministic.ts:287-343',
-      'src/control/managed/ticket-store.ts:606-628',
-    ],
-    rationale:
-      '扫描捕获纯心跳，当前租约提交真正 tool_use 后新扫描保留 RUNNING；旧快照仍会因为只校验租约而围栏。与无进展配对，两个围栏都拒旧写。',
-    fixture: lateProgressDuringRecoveryFixture,
-    next_fixture: '用锁内当前实质进展避免误围栏；真正过期仍拒旧 worker，并单独复验其预算预留释放。',
-  },
-  {
-    id: 'terminal-cooldown-and-current-path-proof',
-    owner_ticket: 594,
-    rule_id: 'BASE-NONBUSINESS-TERMINAL',
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:1329-1379',
-      'src/control/managed/supervisor-deterministic.ts:1549-1617',
-    ],
-    rationale:
-      '旧无路判定与同码新原因/未来 due 隔离比较。新扫描保留新等待，旧终止扫描锁内只核原错误码，仍写 FAILED 且抹新截止；两臂均未探测远端。',
-    fixture: newReasonDuringRecoveryFixture,
-    next_fixture:
-      '锁内按当前归因、证据、重试时间和代次重判；真实可行替代或未到期不得终结，确实无路才终结。',
-  },
-  {
-    id: 'upgrade-aborted-drain-current-service-vs-candidate-retry',
-    owner_ticket: 594,
-    rule_id: 'BASE-UPGRADE-QUIESCENCE',
-    source_refs: [
-      'src/control/managed/runtime-upgrade-executor.ts:1082-1160',
-      'src/control/managed/runtime-upgrade-executor.ts:1376-1457',
-      'src/control/managed/runtime-upgrade-store.ts:254-270',
-    ],
-    rationale:
-      '六个隔离模拟证明只有全部静止才可安装；有界中止不切换旧版本。真实旧服务健康与失败候选再次获得准入是两件事。',
-    fixture: upgradeDrainFixture,
-    next_fixture:
-      '在独立测试中核对真正旧服务重新持锁与健康、全部应该保留的未完租约、以及同候选隔离时需要的重新授权。',
-  },
-  {
-    id: 'supervisor-inherited-cap-terminal-recoverability',
-    owner_ticket: 594,
-    rule_id: 'BASE-TIANWEN-ADAPTIVE-EXHAUSTION',
-    source_refs: [
-      'src/control/managed/tianwen-supervisor.ts:512-570',
-      'src/control/managed/tianwen-supervisor.ts:603-684',
-      'src/control/managed/adaptive-rescue-policy.ts:1077-1086',
-    ],
-    rationale:
-      '已观察继承次数达到明确上限且真实根账本仍有余量时走终态。真实根预算达到时是可复验 PAUSED；继承上限或当前政策变化后的安全恢复仍待验证。',
-    fixture: inheritedRescueFixture,
-    next_fixture:
-      '对照真实旧阶段和在途权限、预算提升后的复验以及仍有安全替代路线；不把继承值或所有者期限误认为无路径。独立兄弟必须可运行。',
-  },
-  {
-    id: 'technical-stage-paused-current-facts-consumers',
-    owner_ticket: 594,
-    rule_id: 'BASE-TECHNICAL-PAUSE',
-    source_refs: [
-      'src/control/managed/ticket-gates.ts:774-790',
-      'src/control/managed/ticket-runtime.ts:228-283',
-      'src/control/managed/ticket-runtime.ts:326-415',
-      'src/control/managed/ticket-runtime.ts:723-747',
-      'src/control/managed/ticket-runtime.ts:810-823',
-      'src/control/managed/ticket-autonomous-cycle.ts:710-740',
-    ],
-    rationale:
-      '固定包/工具、当前项目绑定、验证证据、脏工作区和前序 writer 有独立入场。真实批准/派发的定向返工首次阶段还会重校当前代次和决定，两类变化分别拒启动。',
-    fixture: dispatchedReworkAuthorizationFixture,
-    next_fixture:
-      '合适证据与配置补齐、可靠继续及进程回收是不同下游问题；比较到达当前阶段的真实可继续与原权限冻结，不用拒启动代替复验。',
-  },
-  {
-    id: 'ci-no-path-new-fact-consumer',
-    owner_ticket: 594,
-    rule_id: 'BASE-CI-REWORK-NO-PATH',
-    source_refs: [
-      'src/control/managed/check-rework.ts:1139-1192',
-      'src/control/managed/supervisor-deterministic.ts:1329-1379',
-    ],
-    rationale:
-      '高自治多个实际原因使用相同无路径记录。验证有无当前唤醒事实，不把空 next_retry_at、撤权或根预算和技术失败混为一谈。',
-    fixture: ciCauseFixture,
-    next_fixture:
-      '有独立新 CI/可行替代时安全改判；额度恢复符合真实有效来源时重检，撤权仍不得写；没有进展时有界并保持其他任务可续。',
-  },
-  {
-    id: 'commit-config-current-semantic-revalidation',
-    owner_ticket: 594,
-    rule_id: 'BASE-COMMIT-INPUT-CONFIG',
-    source_refs: [
-      'migrations/1000000000023_repo-commit-policy.sql:3-26',
-      'src/shared/commit-policy.ts:57-106',
-      'src/cli/register-repo.ts:567-633',
-      'src/control/managed/action-store.ts:546-580',
-    ],
-    rationale:
-      '同一实际仓库行：合法形状的已存无效模板被语义解析拒绝，动作绑定读取却与空配置相同；合法夹具控制读回完整规范。未发起 push/merge。',
-    fixture: commitConfigBindingFixture,
-    next_fixture:
-      '#594 区分未配置、已存错误、合法更正，并在真实动作门保留当前身份和证据；本票只验证现有读取缺口，不实现放行或修复。',
-  },
-  {
-    id: 'nonliteral-sql-guards',
-    owner_ticket: 594,
-    rule_id: 'BASE-SQL-PARSER',
-    source_refs: [
-      'migrations/1000000000014_action-gateway.sql:42-52',
-      'migrations/1000000000015_required-checks.sql:67-147',
-      'migrations/1000000000019_authorization-lifecycle.sql:38-125',
-      'migrations/1000000000023_repo-commit-policy.sql:3-26',
-      'migrations/1000000000037_merge-commit-templates.sql:7-17',
-      'migrations/1000000000041_merged-status-guard.sql:6-29',
-      'migrations/1000000000043_contract-retired-tables.sql:16-200',
-      'migrations/1000000000047_merge-queue-and-base-sha.sql:8-43',
-      'src/control/managed/action-gateway.ts:163-176',
-      'src/control/managed/action-store.ts:802-939',
-      'src/control/managed/check-store.ts:197-255',
-      'src/control/managed/workflow-store.ts:229-245',
-      'src/control/managed/workflow-store.ts:745-779',
-    ],
-    rationale:
-      '活跃 SQL 的 INSERT/FK/终态和有限重观察分别绑定现有夹具。真实许可汇合多个子条件，epoch、期限、当前任务代次、决定失效各有单因子对照；模板化全局认领有同截止前后的实际入口和独立健康仓。',
-    fixture: permitExpiryFixture,
-    next_fixture:
-      '保留精确权限和证据边界。所有授权版本与引用组合、其它状态/匿名约束的变体及最终多角色因果不能沿用这组结果；实际已测 INSERT/FK/元组不重复算作未观测。',
-  },
-]
+export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = []

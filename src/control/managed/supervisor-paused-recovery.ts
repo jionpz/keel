@@ -32,6 +32,11 @@ import {
   rebindCheckTargetPermitIfNeededInTx,
   reissueConsumedCheckPermitForCurrentGenerationInTx,
 } from './action-store.js'
+import { deriveRepoOwnerBudgetCaps, evaluateOwnerBudgetGate } from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+} from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import {
   checkAuthorizationAvailable,
@@ -1138,6 +1143,240 @@ async function recoverPausedGatewaySameHeadFallback(
         status: 'MERGED',
         detail: `merge_pr 同头 fallback 只读核实 PR #${livePr.value.number} 已精确合并，收敛为 MERGED`,
       }
+    }
+  }
+  return null
+}
+
+/** 锁定停在 PAUSED 且待复核的受管任务，校验工作流锁、代次、租约与人工暂停栅栏。 */
+async function lockPausedCiNoPathTaskInTx(
+  c: PoolClient,
+  taskId: string,
+  expectedGeneration: number,
+): Promise<ManagedTicketTask | null> {
+  const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+  if (!wfLock.ok) return null
+  const locked = (
+    await c.query<ManagedTicketTask>(
+      'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+      [taskId],
+    )
+  ).rows[0]
+  if (
+    locked === undefined ||
+    locked.status !== 'PAUSED' ||
+    Number(locked.control_generation) !== Number(expectedGeneration) ||
+    locked.lease_token !== null ||
+    locked.pending_decision_id !== null ||
+    isManualPauseError(locked.last_error) ||
+    (await hasManualPauseEventInTx(c, locked.id))
+  ) {
+    return null
+  }
+  return locked
+}
+
+/** 高自治 CI_REWORK_LIMIT 停在 PAUSED(no_feasible_path) 时，终结前复核是否存在新的 READY/CHECKING 检查或远端稳定新提交。 */
+export async function tryRecoverPausedCiNoPathOnNewFacts(
+  candidate: SelectedAnomalyCandidate,
+  scannedExit: NonBusinessExitMetadata,
+  deps: TianwenSupervisorDeps,
+  nowFn: () => string,
+): Promise<TianwenSupervisorTickResult | null> {
+  const precheck = await asRole('keel_control', async (c) => {
+    const locked = await lockPausedCiNoPathTaskInTx(
+      c,
+      candidate.task.id,
+      candidate.task.control_generation,
+    )
+    if (locked === null) return null
+    const now = nowFn()
+    const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    if (
+      caps.policyRevokedWithoutActive === true ||
+      caps.budgetedPolicyRevokedWithoutActive === true ||
+      evaluateOwnerBudgetGate(caps, rootUsage, now).exhausted
+    ) {
+      return null
+    }
+    const targetRow = (
+      await c.query<{ id: string }>(
+        'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1',
+        [locked.id],
+      )
+    ).rows[0]
+    if (targetRow === undefined) return null
+    const target = await lockCheckTargetForRecovery(c, targetRow.id)
+    if (target === null) return null
+
+    const handoffObj = objectRecord(locked.handoff)
+    const handoffHead = typeof handoffObj?.head_sha === 'string' ? handoffObj.head_sha : null
+    if (
+      target.status === 'READY' &&
+      target.evidence_digest !== null &&
+      (handoffHead === null || handoffHead === target.head_sha)
+    ) {
+      const nextHandoff = JSON.parse(
+        mergeSupervisionHandoffJson(locked.handoff, {
+          clearInfraBackoff: true,
+          clearNonBusinessExit: true,
+        }),
+      ) as Record<string, unknown>
+      const resumed = await resumePausedTaskToPrReadyInTx(c, {
+        locked,
+        headSha: target.head_sha,
+        handoff: nextHandoff,
+        anomaly: 'ci_no_path_new_fact',
+        action: 'recover_ci_no_path_pr_ready',
+        now,
+      })
+      if (resumed) {
+        return {
+          kind: 'done' as const,
+          action: 'recover_ci_no_path_pr_ready',
+          status: 'PR_READY' as const,
+          detail: '发现当前提交已有有效 READY 检查证据，停止 CI 终结并恢复 PR_READY',
+        }
+      }
+      return null
+    }
+
+    if (target.status === 'PENDING' || target.status === 'CHECKING') {
+      const nextGen = Number(locked.control_generation) + 1
+      assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'ReconcilePrOpened')
+      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        clearInfraBackoff: true,
+        clearNonBusinessExit: true,
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_OPENED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=NULL, handoff=$3::jsonb, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, nextHandoff, now],
+      )
+      const rebound = await rebindCheckTargetPermitIfNeededInTx(
+        c,
+        { ...locked, control_generation: nextGen },
+        target,
+        now,
+      )
+      if (!rebound.rebound) throw new Error('PR_READY_PERMIT_REBIND_FAILED')
+      await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'ci_no_path_new_fact',
+        action: 'recover_ci_no_path_pr_opened',
+        targetId: target.id,
+        controlGeneration: nextGen,
+        code: scannedExit.code,
+      })
+      return {
+        kind: 'done' as const,
+        action: 'recover_ci_no_path_pr_opened',
+        status: 'PR_OPENED' as const,
+        detail: '发现同一提交存在待观测检查目标，停止 CI 终结并恢复 PR_OPENED 观测',
+      }
+    }
+
+    return {
+      kind: 'probe_remote' as const,
+      repoId: locked.repo_id,
+      remoteUrl: target.remote_url,
+      baseBranch: target.base_branch,
+      headBranch: target.head_branch,
+      prNumber: target.pr_number,
+      headSha: target.head_sha,
+      targetId: target.id,
+      now,
+    }
+  }).catch((err: unknown) =>
+    err instanceof Error && err.message === 'PR_READY_PERMIT_REBIND_FAILED'
+      ? null
+      : Promise.reject(err),
+  )
+
+  if (precheck === null) return null
+  if (precheck.kind === 'done') {
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: precheck.action,
+      status: precheck.status,
+      detail: precheck.detail,
+    }
+  }
+
+  const pullRequestStates = pullRequestStatesForDeps(deps)
+  if (pullRequestStates === undefined) return null
+  const livePr = await pullRequestStates
+    .getPullRequest({
+      repoId: precheck.repoId,
+      remoteUrl: precheck.remoteUrl,
+      number: precheck.prNumber,
+    })
+    .catch(() => null)
+  if (
+    livePr === null ||
+    !livePr.ok ||
+    livePr.value.state !== 'open' ||
+    livePr.value.merged ||
+    livePr.value.headSha === null ||
+    livePr.value.headSha === precheck.headSha
+  ) {
+    return null
+  }
+  const targetReadyForDrift = await asRole('keel_control', async (c) => {
+    const locked = await lockPausedCiNoPathTaskInTx(
+      c,
+      candidate.task.id,
+      candidate.task.control_generation,
+    )
+    if (locked === null) return false
+    const target = await lockCheckTargetForRecovery(c, precheck.targetId)
+    if (target === null) return false
+    const rebound = await rebindCheckTargetPermitIfNeededInTx(c, locked, target, precheck.now)
+    return (
+      rebound.rebound ||
+      (await checkAuthorizationAvailable(
+        c,
+        rebound.target,
+        locked.control_generation,
+        precheck.now,
+      ))
+    )
+  })
+  if (!targetReadyForDrift) return null
+  const reconciled = await reconcileTicketHeadDrift({
+    taskId: candidate.task.id,
+    remoteUrl: precheck.remoteUrl,
+    baseBranch: precheck.baseBranch,
+    headBranch: precheck.headBranch,
+    prNumber: precheck.prNumber,
+    targetId: precheck.targetId,
+    trigger: 'supervisor_cooldown',
+    pullRequestStates,
+    now: precheck.now,
+  })
+  if (reconciled.ok && reconciled.value.outcome === 'adopted_reverify') {
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: 'recover_ci_no_path_new_head',
+      status: 'READY',
+      detail: `发现远端 PR #${precheck.prNumber} 已推送受信新提交 ${reconciled.value.headSha.slice(0, 7)}，恢复重验`,
+    }
+  }
+  if (reconciled.ok && reconciled.value.outcome === 'rejected_waiting_human') {
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: 'recover_ci_no_path_head_escalated',
+      status: 'WAITING_HUMAN',
+      detail: reconciled.value.detail,
     }
   }
   return null
