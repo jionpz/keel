@@ -1967,19 +1967,166 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     owner_ticket: 590,
     rule_id: 'BASE-MERGE-01',
     rationale:
-      '选最新 READY 检查和无租约、无待决策、无同目标 head 动作的任务，按已同步基线优先截断；当前 HEAD 与独立门后验。',
+      '按 (repo_id, base_branch) 分区先排 branch_busy 升序与组内 ROW_NUMBER() 防饥饿选窗（20 忙 1 健康仍选中健康仓），并按已同步基线优先限 20；当前 HEAD 与独立门仍后验。',
+    fixture: {
+      file: 'src/control/managed/merge-queue-ownership.test.ts',
+      selector: '#590 候选选窗 20 忙 1 健康防饥饿',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'linked',
+      detail: 'slot 释放或队列状态变化后下轮重扫；跨 (repo_id, base_branch) 健康候选同轮即可推进。',
+    },
+    source_refs: [
+      'src/control/managed/merge-controller.ts:640-743',
+      'src/control/managed/merge-controller.ts:646',
+      'src/control/managed/merge-queue-ownership.test.ts:1701-1791',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:e23eb066a1a715932fa700daae818360aed4c7e41c71561ad7e54e0d6c8b97b8'],
+  },
+  {
+    classification: 'hard',
+    owner_ticket: 590,
+    rule_id: 'SR-016',
+    rationale:
+      '撤权或人工接管期间若观测到远端异步合入已完成，仅按事实写回 PAUSED 与 LATE_REMOTE_MERGE_AFTER_REVOCATION，不标记 MERGED 也不删分支。',
+    fixture: {
+      file: 'src/control/managed/action-gateway.test.ts',
+      selector:
+        '#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'linked',
+      detail: '需人工确认撤权边界并决定后续收口或重新授权，不会自动标记 MERGED。',
+    },
+    source_refs: [
+      'src/control/managed/action-merge-store.ts:119-170',
+      'src/control/managed/action-merge-store.ts:127',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:296465619b8a5f067c36bbe74a8226c6e7a9952e0e05c63ad17142f3aa0ee487'],
+  },
+  {
+    classification: 'soft',
+    owner_ticket: 590,
+    rule_id: 'BASE-MERGE-01',
+    rationale:
+      '原生合并队列接受入队仅代表排队而非已合入：outbox 进入 UNCERTAIN，同时释放本地 repo 槽位允许同仓兄弟并发入队并交由对账观察真实合并组结果。',
+    fixture: {
+      file: 'src/control/managed/merge-queue-ownership.test.ts',
+      selector:
+        '#590 原生合并队列自适应入队释放本地槽位允许兄弟入队，且能力元数据与 GraphQL 入队分离',
+      coverage: 'paired_inputs',
+    },
     wake: {
       kind: 'linked',
       detail:
-        'slot 或相关状态变化后下一次扫描存在，但 LIMIT 后忙锁分流仍可能使窗口外健康项饥饿，需 20+1。',
+        'reconcileUncertainActions 按 next_attempt_at 重查 PR 与 Merge Queue 状态推进或移出。',
     },
     source_refs: [
-      'src/control/managed/merge-controller.ts:640-686',
-      'src/control/managed/merge-controller.ts:738-800',
-      'src/control/managed/merge-controller.ts:645',
+      'src/control/managed/action-merge-store.ts:670-725',
+      'src/control/managed/action-merge-store.ts:687',
     ],
     confidence: 'static_traced',
-    branch_ids: ['branch-v1:809f5b62dbb840e1c7c35b726ec41e30a3325c8cc15fccc1ab8f7dbd731de9f5'],
+    branch_ids: ['branch-v1:0f100403cb01781fbaf838793b46c056f46b02b502dc811a32d716af2ed65919'],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 590,
+    rule_id: 'BASE-MERGE-01',
+    rationale:
+      '原生队列移出对账时以 EXECUTING/UNCERTAIN fence 精确结束当前 outbox 尝试为 FAILED 并释放残留槽位，具体回队/返工/暂停去向由同事务下游分支决定。',
+    fixture: {
+      file: 'src/control/managed/action-gateway.test.ts',
+      selector:
+        '#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'not_applicable',
+      detail: '同事务结束该 outbox 尝试记录，去向由后续可控/回队/红灯分支决定。',
+    },
+    source_refs: [
+      'src/control/managed/action-merge-store.ts:805-840',
+      'src/control/managed/action-merge-store.ts:815',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:0d07a1bb9fd502227655c258b474eded9a9644ac14676e9cb26fc3597835660b'],
+  },
+  {
+    classification: 'hard',
+    owner_ticket: 590,
+    rule_id: 'SR-016',
+    rationale:
+      '原生合并队列移出对账命中人工受控或授权撤权时，吊销残留 VALID 许可并将 MERGING 任务停在 PAUSED（ACTION_UNCERTAIN），阻止越权自动重入队。',
+    fixture: {
+      file: 'src/control/managed/action-gateway.test.ts',
+      selector:
+        '#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'linked',
+      detail: '撤权与人工控制仅在所有者重新授权/显式恢复并生成新现行许可后重新评估。',
+    },
+    source_refs: [
+      'src/control/managed/action-merge-store.ts:838-861',
+      'src/control/managed/action-merge-store.ts:846',
+      'src/control/managed/action-merge-store.ts:848',
+    ],
+    confidence: 'static_traced',
+    branch_ids: [
+      'branch-v1:82bafa100fc51ce48c9a6c2c4671bac5643553e75a614ba8d5c5d004d656b124',
+      'branch-v1:b5bde3b47b8aedcb7914dd97e84294c1b88ebffdc61cc9b0eb7b5aa06ecbaf74',
+    ],
+  },
+  {
+    classification: 'soft',
+    owner_ticket: 590,
+    rule_id: 'SR-010',
+    rationale:
+      '原生合并组检查红灯或必需触发器缺失导致移出时，生成或更新绑定当前许可的 FAILED check target 并转入 PR_CHECKS_FAILED（MT-069），不绕过检查直接重试合并。',
+    fixture: {
+      file: 'src/control/managed/action-gateway.test.ts',
+      selector:
+        '#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'linked',
+      detail: 'check-rework 消费绑定 FAILED check target 触发受控返工并重验当前 HEAD。',
+    },
+    source_refs: [
+      'src/control/managed/action-merge-store.ts:952-1065',
+      'src/control/managed/action-merge-store.ts:1001',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:67ebc2eae58f2363c2ff4596f84a0bbde834d56ea6bbd1b60ef03c1a944430a9'],
+  },
+  {
+    classification: 'soft',
+    owner_ticket: 590,
+    rule_id: 'BASE-MERGE-01',
+    rationale:
+      'REST PUT merge 被远端拒绝且错误明确要求 GitHub Merge Queue 时，失败旧 legacy_direct outbox、撤销旧许可并切换 integration_assurance.mode 为 native_merge_queue 回到 PR_READY。',
+    fixture: {
+      file: 'src/control/managed/action-gateway.test.ts',
+      selector:
+        '#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏',
+      coverage: 'paired_inputs',
+    },
+    wake: {
+      kind: 'linked',
+      detail: '下轮合并调度按 native_merge_queue 重新发证并执行 GraphQL 入队。',
+    },
+    source_refs: [
+      'src/control/managed/action-merge-store.ts:1069-1149',
+      'src/control/managed/action-merge-store.ts:1087',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:a0a99c4f0b859fe04568753e3c9672d26484bc2aaea67d809f1bc43bb072fc9d'],
   },
   {
     classification: 'hard',
@@ -3566,27 +3713,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     next_fixture: '下游使归档也走同绑定受控重验；对照越界/无证变化，旧检查不得冒充完成。',
   },
   {
-    id: 'native-merge-capability-vs-dispatch',
-    owner_ticket: 590,
-    rule_id: 'BASE-MERGE-01',
-    source_refs: [
-      'src/fact/github-provider.ts:3039-3106',
-      'src/control/managed/merge-controller.ts:849-873',
-      'src/control/managed/merge-controller.ts:1175-1183',
-      'src/control/managed/action-gateway.ts:1018-1030',
-      'src/control/managed/action-gateway.ts:1298-1305',
-    ],
-    rationale:
-      '基线对照同一真实入队与原生能力提示；调用仍走受控同步接口，能力元数据不是实际远端入队/成功。服务化选窗也不保证后 1 条健康工作被及时看到。',
-    fixture: {
-      file: 'src/control/managed/merge-queue-ownership.test.ts',
-      selector: '403/404 远端能力探测降级',
-      coverage: 'paired_inputs',
-    },
-    next_fixture:
-      '隔离 provider 给 native capability 与真实远端状态分离输入，另造 20 忙 1 健康，验证正确事实绑定、继续和不重复。',
-  },
-  {
     id: 'check-reobserve-outreach-necessity',
     owner_ticket: 593,
     rule_id: 'BASE-CHECK-REOBSERVE-OUTREACH',
@@ -3632,20 +3758,6 @@ export const STOP_RULE_MANUAL_PENDING: readonly ManualStopRuleGap[] = [
     fixture: writebackRevisionFixture,
     next_fixture:
       '精确修订对照仅覆盖 R1 被替代且 R2 实质变化待答；下游仍须实现持久绑定并区分同义换版、旧委托作废及并发换版，不得将历史答复套用于新请求。',
-  },
-  {
-    id: 'merge-sync-paused-new-base-wake',
-    owner_ticket: 590,
-    rule_id: 'SR-007',
-    source_refs: [
-      'src/control/managed/action-merge-store.ts:360-477',
-      'src/control/managed/liveness-policy.ts:1358-1387',
-    ],
-    rationale:
-      '真实 Git 中分开验证同基线重复和保守计数终止；合法新基线只出现于远端时，两个已经暂停的用例没有确定性重新读取。',
-    fixture: mergeBaseHistoryFixture,
-    next_fixture:
-      '有界重读真实当前 PR/base，允许仍合法且有进展的任务；持续重复、新撤权与无当前检查证明不得伪造通过。',
   },
   {
     id: 'expired-lease-cleaned-worktree-recheck',

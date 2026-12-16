@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { PullRequestMergeQueueEnqueueResult } from '../../contracts/git-provider.js'
 import type {
   ManagedActionOutboxClaim,
   ManagedActionOutboxRecord,
@@ -14,6 +16,7 @@ import {
 import type { MergeMethod } from '../../shared/redline-policy.js'
 import {
   getActionOutboxMergeSlotBinding,
+  hasLiveAuthorityForReconcileInTx,
   isTaskControlledOrRevokedOnReconcileInTx,
   lockBoundWorkflowRowForUpdateInTx,
   matchUncertainAttempt,
@@ -76,7 +79,11 @@ async function settleMergeTaskInTx(
     check_evidence_digest: claim.intent.check_evidence_digest ?? null,
     ...(reconciled ? { reconciled: true } : {}),
   }
-  const humanControlled = boundary.controlled
+  const liveAuthority =
+    boundary.controlled || !reconciled
+      ? !boundary.controlled
+      : await hasLiveAuthorityForReconcileInTx(c, claim, now)
+  const humanControlled = boundary.controlled || !liveAuthority
   if (
     !humanControlled &&
     (task.status === 'MERGING' ||
@@ -110,9 +117,28 @@ async function settleMergeTaskInTx(
       await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'PR_READY', null, now)
     }
   } else if (humanControlled) {
+    const lateRevokedPause = task.status === 'MERGING' || task.status === 'WAITING_GATEWAY'
+    const revokedMerge =
+      lateRevokedPause ||
+      boundary.policyRevoked ||
+      boundary.permitStatus === 'REVOKED' ||
+      !liveAuthority
+    if (lateRevokedPause) {
+      assertManagedTicketStatusTransition(
+        task.status,
+        'PAUSED',
+        task.status === 'MERGING' ? 'MergePrBlockedOrUncertain' : 'GatewayBlockedOrFailed',
+      )
+    }
+    const pauseError =
+      'LATE_REMOTE_MERGE_AFTER_REVOCATION: 撤权后观察到远端异步合并已完成，仅记录真实合并事实，不执行未签发的后续清理或回写'
     await c.query(
       `UPDATE managed_ticket_task
-       SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+       SET status=CASE WHEN $4::boolean THEN 'PAUSED' ELSE status END,
+           last_error=CASE WHEN $4::boolean THEN $5 ELSE last_error END,
+           lease_token=CASE WHEN $4::boolean THEN NULL ELSE lease_token END,
+           lease_until=CASE WHEN $4::boolean THEN NULL ELSE lease_until END,
+           handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
            updated_at=$1
        WHERE id=$3`,
       [
@@ -122,16 +148,24 @@ async function settleMergeTaskInTx(
           merge_gate: mergeGate,
           external_action_completed: true,
           external_action_completed_at: now,
+          ...(revokedMerge ? { late_merge_after_revocation: true } : {}),
         }),
         claim.intent.task_id,
+        lateRevokedPause,
+        pauseError,
       ],
     )
+    if (lateRevokedPause) {
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'READY', pauseError, now)
+    }
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceededWhileControlled', {
       outboxId: claim.outbox.id,
       permitId,
       mergeGate,
-      taskStatus: task.status,
-      boundary: 'remote merge completed after human control; task remains controlled',
+      taskStatus: lateRevokedPause ? 'PAUSED' : task.status,
+      boundary: revokedMerge
+        ? 'remote merge completed after authority revocation; task paused without unissued writebacks'
+        : 'remote merge completed after human control; task remains controlled',
     })
   } else {
     return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不能写入合并成功结算`))
@@ -621,5 +655,502 @@ export async function resetTaskForMergeBranchSync(
       })
     }
     return ok({ status: 'READY', syncCount: nextCount })
+  })
+}
+
+/**
+ * 原生 GitHub Merge Queue 入队受理（异步生命周期起点，绝不视作已合并）：
+ * 1) outbox 从 EXECUTING 转为 UNCERTAIN 并预约低频对账；
+ * 2) 释放本地 `(repo_id, base_branch)` 串行槽位，避免在漫长 MQ CI 期间阻塞兄弟 PR；
+ * 3) 任务保持 MERGING 并清掉 worker lease，等待 GitHub 真实 merge 或出队反馈。
+ */
+export async function recordNativeMergeQueueEnqueued(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  queue: PullRequestMergeQueueEnqueueResult,
+  nextAttemptAt: string,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  const queuePatch = {
+    queue_observation: {
+      state: 'queued',
+      entry_id: queue.entryId,
+      entry_state: queue.entryState,
+      position: queue.position,
+      head_sha: queue.headSha,
+      base_branch: queue.baseBranch,
+      observed_at: now,
+    },
+  }
+  return asRole('keel_control', async (c) => {
+    const updated = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='UNCERTAIN',
+           last_error=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           next_attempt_at=$3::timestamptz,
+           result=COALESCE(result, '{}'::jsonb) || $4::jsonb,
+           updated_at=$1::timestamptz
+       WHERE id=$5 AND status='EXECUTING' AND permit_id=$6 AND fence=$7
+       RETURNING *`,
+      [
+        now,
+        `PR #${claim.intent.pr_number ?? '?'} 已进入 GitHub Native Merge Queue（${queue.entryState}），等待队列检查与真实合并`,
+        nextAttemptAt,
+        JSON.stringify(queuePatch),
+        claim.outbox.id,
+        permit.id,
+        permit.fencing_token,
+      ],
+    )
+    if (updated.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，无法记录原生合并队列入队'))
+    }
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+    await releaseMergeQueueSlotInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+      ...(slotBinding.leaseToken !== null
+        ? { leaseToken: slotBinding.leaseToken }
+        : { holderIntentId: claim.intent.id }),
+    })
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+           lease_token=NULL,
+           lease_until=NULL,
+           updated_at=$1::timestamptz
+       WHERE id=$3`,
+      [
+        now,
+        JSON.stringify({
+          merge_queue: {
+            state: 'queued',
+            entry_id: queue.entryId,
+            entry_state: queue.entryState,
+            position: queue.position,
+            head_sha: queue.headSha,
+            base_branch: queue.baseBranch,
+            queued_at: now,
+          },
+        }),
+        claim.intent.task_id,
+      ],
+    )
+    await ticketEvent(c, claim.intent.task_id, 'ManagedMergeQueueEnqueued', {
+      outboxId: claim.outbox.id,
+      permitId: permit.id,
+      prNumber: claim.intent.pr_number ?? null,
+      headSha: queue.headSha,
+      baseBranch: queue.baseBranch,
+      entryId: queue.entryId,
+      entryState: queue.entryState,
+      position: queue.position,
+      enqueueState: queue.state,
+    })
+    return ok(outboxRow(updated.rows[0]))
+  })
+}
+
+export type NativeMergeQueueEvictionAction =
+  | {
+      readonly kind: 'requeue_pr_ready'
+      readonly reason: string
+      readonly baseSha: string | null
+    }
+  | {
+      readonly kind: 'checks_failed'
+      readonly reason: string
+      readonly triggerMissing: boolean
+      readonly failedChecks: readonly {
+        readonly name: string
+        readonly source: 'check_run' | 'commit_status' | 'none'
+        readonly conclusion: string
+        readonly detailsUrl: string | null
+        readonly summary?: string
+      }[]
+    }
+
+/**
+ * 原生合并队列移出处理：
+ * - `requeue_pr_ready`：组内前序单失败或 group SHA 变化导致的无过错移出；不重写代码、不失效既有门禁证据，回 PR_READY 重入下一轮合并队列；
+ * - `checks_failed`：merge_group 检查失败或缺失 `merge_group` 触发器；记录可操作诊断并在同一事务创建绑定当前意图/许可的 FAILED check_target，转 PR_CHECKS_FAILED 受控返工。
+ */
+export async function handleNativeMergeQueueEviction(
+  claim: ManagedActionOutboxClaim,
+  action: NativeMergeQueueEvictionAction,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  const attempt = matchUncertainAttempt(claim, 3)
+  return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
+    const taskRow = (
+      await c.query<{
+        status: ManagedTicketStatus
+        last_error: string | null
+        handoff: unknown
+        control_generation: string | number
+      }>(
+        'SELECT status,last_error,handoff,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    if (taskRow === undefined) {
+      return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+    }
+    const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+      c,
+      claim.intent.task_id,
+      taskRow.status,
+      taskRow.last_error,
+      claim.outbox.permit_id,
+    )
+    const liveAuthority = !boundary.controlled
+      ? await hasLiveAuthorityForReconcileInTx(c, claim, now)
+      : false
+
+    const updatedOutbox = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='FAILED',
+           last_error=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           updated_at=$1
+       WHERE ${attempt.predicate}
+       RETURNING *`,
+      [now, action.reason, ...attempt.values],
+    )
+    if (updatedOutbox.rows[0] === undefined) {
+      return err(staleUncertainSettlementError('出队对账选择的尝试已变化，需重新观察当前尝试'))
+    }
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+    await releaseMergeQueueSlotInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+      ...(slotBinding.leaseToken !== null
+        ? { leaseToken: slotBinding.leaseToken }
+        : { holderIntentId: claim.intent.id }),
+    })
+
+    if (boundary.controlled || !liveAuthority) {
+      if (claim.outbox.permit_id !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1 AND status='VALID'`,
+          [claim.outbox.permit_id],
+        )
+      }
+      if (taskRow.status === 'MERGING') {
+        assertManagedTicketStatusTransition(taskRow.status, 'PAUSED', 'MergePrBlockedOrUncertain')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED',last_error=$2,lease_token=NULL,lease_until=NULL,updated_at=$1
+           WHERE id=$3`,
+          [now, `ACTION_UNCERTAIN: ${action.reason}`, claim.intent.task_id],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'READY', action.reason, now)
+      }
+      await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledFailure', {
+        outboxId: claim.outbox.id,
+        error: action.reason,
+        controlledBoundary: true,
+      })
+      return ok(outboxRow(updatedOutbox.rows[0]))
+    }
+
+    if (action.kind === 'requeue_pr_ready') {
+      if (claim.outbox.permit_id !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1 AND status='VALID'`,
+          [claim.outbox.permit_id],
+        )
+      }
+      if (taskRow.status === 'MERGING') {
+        assertManagedTicketStatusTransition(taskRow.status, 'PR_READY', 'MergeQueueEvictedRequeue')
+      } else if (taskRow.status === 'PAUSED') {
+        assertManagedTicketStatusTransition(taskRow.status, 'PR_READY', 'ReconcilePrReady')
+      } else if (taskRow.status !== 'PR_READY') {
+        return err(
+          makeError('CONFLICT', `ticket task 当前是 ${taskRow.status}，无法按出队重入 PR_READY`),
+        )
+      }
+      const handoffRec =
+        typeof taskRow.handoff === 'object' && taskRow.handoff !== null
+          ? (taskRow.handoff as Record<string, unknown>)
+          : {}
+      const prevEviction =
+        typeof handoffRec.merge_queue_eviction === 'object' &&
+        handoffRec.merge_queue_eviction !== null
+          ? (handoffRec.merge_queue_eviction as Record<string, unknown>)
+          : null
+      const samePair =
+        prevEviction?.head_sha === claim.intent.head_sha &&
+        (prevEviction?.base_sha ?? null) === (action.baseSha ?? null)
+      const evictionCount =
+        samePair && typeof prevEviction?.count === 'number' ? prevEviction.count + 1 : 1
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_READY',
+             last_error=NULL,
+             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$1
+         WHERE id=$3`,
+        [
+          now,
+          JSON.stringify({
+            merge_queue_eviction: {
+              count: evictionCount,
+              head_sha: claim.intent.head_sha,
+              base_sha: action.baseSha ?? null,
+              reason: action.reason,
+              last_evicted_at: now,
+            },
+          }),
+          claim.intent.task_id,
+        ],
+      )
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'PR_READY', null, now)
+      await ticketEvent(c, claim.intent.task_id, 'ManagedMergeQueueEvictedRequeued', {
+        outboxId: claim.outbox.id,
+        headSha: claim.intent.head_sha,
+        baseSha: action.baseSha,
+        evictionCount,
+        reason: action.reason,
+      })
+      return ok(outboxRow(updatedOutbox.rows[0]))
+    }
+
+    if (claim.outbox.permit_id !== null) {
+      const permitRow = (
+        await c.query<{
+          id: string
+          expected_sha: string
+          diff_digest: string
+          authorization_id: string
+          authorization_version: number
+          required_checks: unknown
+        }>(
+          `SELECT id, expected_sha, diff_digest, authorization_id, authorization_version, required_checks
+           FROM managed_execution_permit WHERE id=$1`,
+          [claim.outbox.permit_id],
+        )
+      ).rows[0]
+      const latestPrTarget = (
+        await c.query<{ pr_number: number; pr_url: string }>(
+          `SELECT pr_number, pr_url FROM managed_check_target
+           WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+          [claim.intent.task_id],
+        )
+      ).rows[0]
+      const prNumber = claim.intent.pr_number ?? latestPrTarget?.pr_number
+      const prUrl = claim.outbox.remote_url ?? latestPrTarget?.pr_url ?? claim.intent.remote_url
+      if (permitRow !== undefined && prNumber !== undefined && prUrl.trim() !== '') {
+        const existingTarget = (
+          await c.query<{ id: string; status: string }>(
+            `SELECT id, status FROM managed_check_target WHERE action_intent_id=$1 OR permit_id=$2 LIMIT 1`,
+            [claim.intent.id, permitRow.id],
+          )
+        ).rows[0]
+        let checkTargetId = existingTarget?.id
+        if (existingTarget === undefined) {
+          checkTargetId = randomUUID()
+          const deadlineAt = new Date(Date.parse(now) + 1000).toISOString()
+          await c.query(
+            `INSERT INTO managed_check_target(
+               id,action_intent_id,permit_id,task_id,project_id,repo_id,remote_url,
+               base_branch,head_branch,head_sha,base_sha,integration_tree_sha,
+               diff_digest,authorization_id,authorization_version,
+               pr_number,pr_url,required_checks,status,next_attempt_at,deadline_at,created_at,updated_at
+             ) VALUES(
+               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,
+               'PENDING',$19::timestamptz,$20::timestamptz,$19::timestamptz,$19::timestamptz
+             )`,
+            [
+              checkTargetId,
+              claim.intent.id,
+              permitRow.id,
+              claim.intent.task_id,
+              claim.intent.project_id,
+              claim.intent.repo_id,
+              claim.intent.remote_url,
+              claim.intent.base_branch,
+              claim.intent.head_branch,
+              permitRow.expected_sha,
+              claim.intent.base_sha ?? null,
+              claim.intent.integration_tree_sha ?? null,
+              permitRow.diff_digest,
+              permitRow.authorization_id,
+              permitRow.authorization_version,
+              prNumber,
+              prUrl,
+              JSON.stringify(permitRow.required_checks ?? []),
+              now,
+              deadlineAt,
+            ],
+          )
+        }
+        if (
+          checkTargetId !== undefined &&
+          (existingTarget === undefined || existingTarget.status !== 'READY')
+        ) {
+          await c.query(
+            `UPDATE managed_check_target
+             SET status='FAILED',
+                 failure_kind=$2,
+                 last_error=$3,
+                 last_observed_at=$1::timestamptz,
+                 updated_at=$1::timestamptz
+             WHERE id=$4`,
+            [
+              now,
+              action.triggerMissing ? 'CHECK_NOT_TRIGGERED' : 'CHECK_RED',
+              action.reason,
+              checkTargetId,
+            ],
+          )
+        }
+      }
+      // 单次 merge_pr 许可已因入队 GitHub Merge Queue 消耗，将剩余 VALID 标为 CONSUMED 以保持 checkAuthorizationAvailable 契约一致
+      await c.query(
+        `UPDATE managed_execution_permit SET status='CONSUMED' WHERE id=$1 AND status='VALID'`,
+        [claim.outbox.permit_id],
+      )
+    }
+
+    if (taskRow.status === 'MERGING') {
+      assertManagedTicketStatusTransition(
+        taskRow.status,
+        'PR_CHECKS_FAILED',
+        'MergeQueueChecksFailed',
+      )
+    } else if (taskRow.status !== 'PR_CHECKS_FAILED') {
+      return err(
+        makeError('CONFLICT', `ticket task 当前是 ${taskRow.status}，无法转入 PR_CHECKS_FAILED`),
+      )
+    }
+    const failPrefix = action.triggerMissing ? 'CHECK_NOT_TRIGGERED:' : 'CHECK_FAILED:'
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='PR_CHECKS_FAILED',
+           last_error=$2,
+           handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb,
+           lease_token=NULL,
+           lease_until=NULL,
+           updated_at=$1
+       WHERE id=$4`,
+      [
+        now,
+        `${failPrefix} ${action.reason}`.slice(0, 2000),
+        JSON.stringify({
+          check_gate: {
+            pr_number: claim.intent.pr_number ?? null,
+            head_sha: claim.intent.head_sha,
+            merge_queue_evicted: true,
+            trigger_missing: action.triggerMissing,
+            failed_checks: action.failedChecks,
+            updated_at: now,
+          },
+        }),
+        claim.intent.task_id,
+      ],
+    )
+    await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'READY', action.reason, now)
+    await ticketEvent(c, claim.intent.task_id, 'ManagedMergeQueueChecksFailed', {
+      outboxId: claim.outbox.id,
+      triggerMissing: action.triggerMissing,
+      failedChecks: action.failedChecks,
+      reason: action.reason,
+    })
+    return ok(outboxRow(updatedOutbox.rows[0]))
+  })
+}
+
+/**
+ * 同步 REST PUT merge 被远端拒绝且错误明确要求使用 GitHub Merge Queue 时，
+ * 将旧 legacy_direct 尝试安全失败并适配任务能力为 native_merge_queue，回到 PR_READY 立即由新意图入队原生队列。
+ */
+export async function switchDirectMergeToNativeQueue(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  reason: string,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
+    const taskRow = (
+      await c.query<{ status: ManagedTicketStatus }>(
+        'SELECT status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    if (taskRow === undefined) {
+      return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+    }
+    const updatedOutbox = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='FAILED',
+           last_error=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           updated_at=$1
+       WHERE id=$3 AND status='EXECUTING' AND permit_id=$4 AND fence=$5
+       RETURNING *`,
+      [now, reason, claim.outbox.id, permit.id, permit.fencing_token],
+    )
+    if (updatedOutbox.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，无法切换至原生合并队列'))
+    }
+    await c.query(
+      `UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1 AND status='VALID'`,
+      [permit.id],
+    )
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+    await releaseMergeQueueSlotInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+      ...(slotBinding.leaseToken !== null
+        ? { leaseToken: slotBinding.leaseToken }
+        : { holderIntentId: claim.intent.id }),
+    })
+    if (taskRow.status === 'MERGING') {
+      assertManagedTicketStatusTransition(taskRow.status, 'PR_READY', 'MergeQueueEvictedRequeue')
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_READY',
+             last_error=NULL,
+             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$1
+         WHERE id=$3`,
+        [
+          now,
+          JSON.stringify({
+            integration_assurance: {
+              mode: 'native_merge_queue',
+              atomic_base_binding: true,
+              native_merge_queue_enabled: true,
+              strict_required_status_checks: true,
+              residual_risk: null,
+              reason,
+              probed_at: now,
+            },
+          }),
+          claim.intent.task_id,
+        ],
+      )
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'PR_READY', null, now)
+    }
+    await ticketEvent(c, claim.intent.task_id, 'ManagedMergeQueueCapabilityAdapted', {
+      outboxId: claim.outbox.id,
+      permitId: permit.id,
+      reason,
+    })
+    return ok(outboxRow(updatedOutbox.rows[0]))
   })
 }

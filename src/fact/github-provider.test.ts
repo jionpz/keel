@@ -3276,4 +3276,158 @@ describe('#592 外部失败保留真实 operationalFact', () => {
       method: 'POST',
     })
   })
+
+  it('#590 GitHubProvider.enqueuePullRequestMergeQueue 与 dequeuePullRequestMergeQueue 绑定仓/PR/base/head、禁止 jump 并区分 already_queued', async () => {
+    const headSha = '1'.repeat(40)
+    const calls: Array<{ body: { query: string; variables: Record<string, unknown> } }> = []
+    let mode: 'enqueue' | 'already_queued' | 'head_mismatch' | 'dequeue' = 'enqueue'
+
+    const provider = new GitHubProvider({
+      token: 'ghp_mq_test_token',
+      fetchFn: async (_url, init) => {
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as {
+          query: string
+          variables: Record<string, unknown>
+        }
+        calls.push({ body: parsedBody })
+        if (parsedBody.query.includes('KeelMergeQueueEnqueueLookup')) {
+          return Response.json({
+            data: {
+              repository: {
+                nameWithOwner: 'Acme/Widget',
+                pullRequest: {
+                  id: 'PR_kwDO123',
+                  number: 42,
+                  state: 'OPEN',
+                  merged: false,
+                  headRefOid: mode === 'head_mismatch' ? '2'.repeat(40) : headSha,
+                  baseRefName: 'main',
+                  isMergeQueueEnabled: true,
+                  isInMergeQueue: mode === 'already_queued',
+                  mergeQueueEntry:
+                    mode === 'already_queued'
+                      ? { id: 'MQE_existing', state: 'QUEUED', position: 2 }
+                      : null,
+                },
+              },
+            },
+          })
+        }
+        if (parsedBody.query.includes('KeelEnqueuePullRequest')) {
+          expect(parsedBody.query).not.toContain('jump')
+          expect(parsedBody.variables).toEqual({
+            pullRequestId: 'PR_kwDO123',
+            expectedHeadOid: headSha,
+          })
+          return Response.json({
+            data: {
+              enqueuePullRequest: {
+                mergeQueueEntry: { id: 'MQE_1', state: 'AWAITING_CHECKS', position: 1 },
+              },
+            },
+          })
+        }
+        if (parsedBody.query.includes('KeelMergeQueueDequeueLookup')) {
+          return Response.json({
+            data: {
+              repository: {
+                nameWithOwner: 'Acme/Widget',
+                pullRequest: {
+                  number: 42,
+                  state: 'OPEN',
+                  merged: false,
+                  headRefOid: headSha,
+                  isInMergeQueue: mode === 'dequeue',
+                  mergeQueueEntry: mode === 'dequeue' ? { id: 'MQE_1' } : null,
+                },
+              },
+            },
+          })
+        }
+        if (parsedBody.query.includes('KeelDequeuePullRequest')) {
+          return Response.json({
+            data: {
+              dequeuePullRequest: {
+                mergeQueueEntry: { id: 'MQE_1' },
+              },
+            },
+          })
+        }
+        return new Response(JSON.stringify({ message: 'unexpected query' }), { status: 400 })
+      },
+    })
+
+    const enqueued = await provider.enqueuePullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 42,
+      expectedHeadSha: headSha,
+      expectedBaseBranch: 'main',
+    })
+    expect(enqueued).toEqual(
+      ok({
+        state: 'enqueued',
+        entryId: 'MQE_1',
+        entryState: 'AWAITING_CHECKS',
+        position: 1,
+        headSha,
+        baseBranch: 'main',
+      }),
+    )
+    expect(calls).toHaveLength(2)
+
+    calls.length = 0
+    mode = 'already_queued'
+    const already = await provider.enqueuePullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 42,
+      expectedHeadSha: headSha,
+      expectedBaseBranch: 'main',
+    })
+    expect(already).toEqual(
+      ok({
+        state: 'already_queued',
+        entryId: 'MQE_existing',
+        entryState: 'QUEUED',
+        position: 2,
+        headSha,
+        baseBranch: 'main',
+      }),
+    )
+    expect(calls).toHaveLength(1)
+
+    calls.length = 0
+    mode = 'head_mismatch'
+    const mismatched = await provider.enqueuePullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 42,
+      expectedHeadSha: headSha,
+      expectedBaseBranch: 'main',
+    })
+    expect(mismatched.ok).toBe(false)
+    if (!mismatched.ok) {
+      expect(mismatched.error.kind).toBe('STALE_EVIDENCE')
+    }
+    expect(calls).toHaveLength(1)
+
+    mode = 'dequeue'
+    const dequeued = await provider.dequeuePullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 42,
+      expectedHeadSha: headSha,
+    })
+    expect(dequeued).toEqual(ok({ state: 'dequeued', entryId: 'MQE_1' }))
+
+    mode = 'enqueue'
+    const notQueued = await provider.dequeuePullRequestMergeQueue({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 42,
+      expectedHeadSha: headSha,
+    })
+    expect(notQueued).toEqual(ok({ state: 'not_queued', entryId: null }))
+  })
 })
