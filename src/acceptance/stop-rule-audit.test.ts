@@ -1174,3 +1174,46 @@ it('#589 共同网关暂停仍需单独固定权限、阶段事实与结果分�
   expect(invalidState.invalid_producers).toContain('GATEWAY-PAUSE-ONLY-EXACT-CURRENT-STATE')
   expect(invalidState.invalid_producers).not.toContain('GATEWAY-DEFINITE-OUTCOME-CLASSIFIER')
 })
+
+it('#590 原生合并队列与基线同步停机间隙已完成静态台账核销', () => {
+  const mergeController = 'src/control/managed/merge-controller.ts'
+  const mergeStore = 'src/control/managed/action-merge-store.ts'
+  const gateway = 'src/control/managed/action-gateway.ts'
+  const redline = 'src/shared/redline-policy.ts'
+  const scanned = [mergeController, mergeStore, gateway, redline]
+  const scannedSet = new Set(scanned)
+  const sources = new Map(scanned.map((file) => [file, readFileSync(file, 'utf8')]))
+  const report = auditStopRuleConsumers(sources)
+  expect(report.unregistered).toEqual([])
+  expect(report.classification_counts.pending).toBe(0)
+  for (const idPrefix of [
+    'e23eb066',
+    '29646561',
+    '0f100403',
+    '0d07a1bb',
+    '82bafa10',
+    'b5bde3b4',
+    '67ebc2ea',
+    'a0a99c4f',
+  ]) {
+    const row = report.branches.find(({ branch_id }) =>
+      branch_id.startsWith(`branch-v1:${idPrefix}`),
+    )
+    expect(row).toMatchObject({
+      disposition: 'mapped',
+      assessment: { owner_ticket: 590, confidence: 'static_traced' },
+      evidence: 'unobserved',
+    })
+  }
+  expect(report.stale_reviews.some((id) => id.startsWith('branch-v1:809f5b62'))).toBe(false)
+  for (const producer of report.producers.filter((item) =>
+    item.bindings.every((binding) => scannedSet.has(binding.file)),
+  )) {
+    expect(producer.binding).toBe('matched')
+  }
+  expect(report.manual_pending.map(({ id }) => id)).not.toContain(
+    'native-merge-capability-vs-dispatch',
+  )
+  expect(report.manual_pending.map(({ id }) => id)).not.toContain('merge-sync-paused-new-base-wake')
+  expect(report.manual_pending.some(({ owner_ticket }) => owner_ticket === 590)).toBe(false)
+})

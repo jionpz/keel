@@ -16,8 +16,14 @@ import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { syncTicketBranchWithBase } from '../../fact/git-push.js'
+import {
+  MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
+  MANAGED_PURE_BASE_SYNC_LIMIT,
+} from '../../shared/managed-limits.js'
 import { hasConfiguredMergeGateway } from './action-gateway.js'
 import {
+  canReissueCheckPermitForCurrentGenerationInTx,
   getActionIntent,
   getActionOutbox,
   getActionOutboxMergeSlotBinding,
@@ -28,6 +34,7 @@ import {
 } from './action-store.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import {
+  checkAuthorizationAvailable,
   insertCheckTarget,
   lockCheckTargetForRecovery,
   supersedeStaleCheckTargetsInTx,
@@ -43,7 +50,8 @@ import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { classifyMergedObservation } from './merge-observation.js'
-import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { mergeSupervisionHandoffJson } from './supervisor-handoff.js'
 import type {
   SelectedAnomalyCandidate,
@@ -51,9 +59,11 @@ import type {
   TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
 import { sanitizeSystemicText } from './systemic-healing-store.js'
+import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 import {
+  invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   syncWorkflowOnTaskResumeInTx,
@@ -61,6 +71,7 @@ import {
 
 const VALID_SHA = /^[a-f0-9]{40}$/
 const PR_READY_STALLED_COOLDOWN_MS = 60_000
+const MERGE_SYNC_RECOVERY_COOLDOWN_MS = 60_000
 const MAX_GATEWAY_TECHNICAL_RECHECKS = 2
 
 interface IntentCheckTargetLock {
@@ -1183,7 +1194,463 @@ export async function tryPausedTechnicalRecovery(
     return recoverPausedGatewaySameHeadFallback(candidate, deps, now)
   }
 
+  if (errText.startsWith('MERGE_SYNC_OSCILLATION:') || errText.startsWith('MERGE_SYNC_LIMIT:')) {
+    return recoverPausedMergeSyncNewBase(candidate, deps, now)
+  }
+
   return null
+}
+
+async function persistMergeSyncRecoveryCooldown(
+  taskId: string,
+  expectedGen: number,
+  observedBaseSha: string | null,
+  now: string,
+): Promise<void> {
+  const nextCheckAt = new Date(Date.parse(now) + MERGE_SYNC_RECOVERY_COOLDOWN_MS).toISOString()
+  await asRole('keel_control', (c) =>
+    c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb, updated_at=$4
+       WHERE id=$1 AND status='PAUSED' AND control_generation=$2`,
+      [
+        taskId,
+        expectedGen,
+        JSON.stringify({
+          merge_sync_recovery: {
+            last_checked_at: now,
+            last_observed_base_sha: observedBaseSha,
+            next_check_at: nextCheckAt,
+          },
+        }),
+        now,
+      ],
+    ),
+  )
+}
+
+/**
+ * SR-007 (#590)：MERGE_SYNC_OSCILLATION（及高自治 MERGE_SYNC_LIMIT）处于 PAUSED 时，
+ * 若远端实际出现未见过的合法新 base SHA、现行授权仍有效且已有绑定 current READY check 证明，
+ * 则确定性重新同步并唤醒至 READY 重验；持续重复同基线（受冷却保护）、撤权、保守超限或无当前检查证明保持 PAUSED。
+ */
+async function recoverPausedMergeSyncNewBase(
+  candidate: SelectedAnomalyCandidate,
+  deps: TianwenSupervisorDeps,
+  now: string,
+): Promise<TianwenSupervisorTickResult | null> {
+  const pullRequestStates = pullRequestStatesForDeps(deps)
+  if (pullRequestStates === undefined) return null
+
+  const errText = candidate.task.last_error ?? ''
+  const isLimitPause = errText.startsWith('MERGE_SYNC_LIMIT:')
+  const nowMs = Date.parse(now)
+
+  const preflight = await asRole('keel_control', async (c) => {
+    const task = (
+      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+        candidate.task.id,
+      ])
+    ).rows[0]
+    if (
+      task === undefined ||
+      task.status !== 'PAUSED' ||
+      Number(task.control_generation) !== Number(candidate.task.control_generation) ||
+      task.pending_decision_id !== null ||
+      isManualPauseError(task.last_error) ||
+      (await hasManualPauseEventInTx(c, task.id))
+    ) {
+      return null
+    }
+    const handoffObj = objectRecord(task.handoff) ?? {}
+    const recoveryObj = objectRecord(handoffObj.merge_sync_recovery)
+    const nextCheckMs =
+      typeof recoveryObj?.next_check_at === 'string' ? Date.parse(recoveryObj.next_check_at) : NaN
+    if (Number.isFinite(nextCheckMs) && Number.isFinite(nowMs) && nowMs < nextCheckMs) {
+      return null
+    }
+    const repo = await getRepoBinding(task.repo_id, c)
+    if (repo === null) return null
+    const highAutonomy = repo.autonomy_preset === 'high_autonomy'
+    if (isLimitPause && !highAutonomy) return null
+
+    const ctRow = (
+      await c.query<{ id: string }>(
+        `SELECT id FROM managed_check_target
+         WHERE task_id=$1 AND status='READY' AND evidence_digest IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1`,
+        [task.id],
+      )
+    ).rows[0]
+    const ct = ctRow === undefined ? null : await lockCheckTargetForRecovery(c, ctRow.id)
+    if (
+      ct === null ||
+      ct.remote_url !== repo.remote_url ||
+      ct.base_branch !== repo.default_branch
+    ) {
+      return null
+    }
+    const ctIntent = await getActionIntent(ct.action_intent_id, c)
+    if (ctIntent === null) return null
+    const authOk = await canReissueCheckPermitForCurrentGenerationInTx(c, {
+      task,
+      intent: ctIntent,
+      now,
+    })
+    const epochMatch = (
+      await c.query<{ ok: boolean }>(
+        `SELECT (p.authorization_epoch = r.authorization_epoch) AS ok
+         FROM managed_execution_permit p
+         JOIN repo r ON r.id = p.repo_id
+         WHERE p.id=$1`,
+        [ct.permit_id],
+      )
+    ).rows[0]?.ok
+    const checkAuthOk = await checkAuthorizationAvailable(c, ct, task.control_generation, now)
+    if (!authOk || (!checkAuthOk && epochMatch !== true)) return null
+    if (highAutonomy) {
+      const budget = await checkHighAutonomyRootBudgetInTx(c, {
+        taskId: task.id,
+        repoId: task.repo_id,
+        now,
+        requireActiveDelegation: true,
+      })
+      if (!budget.allowed) return null
+    }
+
+    const syncObj = objectRecord(handoffObj.merge_sync) ?? {}
+    const seenBaseShas = Array.isArray(syncObj.seen_base_shas)
+      ? syncObj.seen_base_shas.filter(
+          (sha): sha is string => typeof sha === 'string' && VALID_SHA.test(sha),
+        )
+      : []
+    const seenConflictBaseShas = Array.isArray(syncObj.seen_conflict_base_shas)
+      ? syncObj.seen_conflict_base_shas.filter(
+          (sha): sha is string => typeof sha === 'string' && VALID_SHA.test(sha),
+        )
+      : []
+    const prevPureCount = Number(syncObj.pure_base_sync_count ?? 0)
+    const prevConflictCount = Number(syncObj.conflict_sync_count ?? 0)
+    const prevCount = Number(syncObj.count ?? 0)
+    const wasConflict = syncObj.conflict === true
+    if (!highAutonomy && prevPureCount >= MANAGED_PURE_BASE_SYNC_LIMIT) {
+      return null
+    }
+
+    return {
+      task,
+      ct,
+      highAutonomy,
+      seenBaseShas,
+      seenConflictBaseShas,
+      prevPureCount,
+      prevConflictCount,
+      prevCount,
+      wasConflict,
+      prevBaseSha: typeof syncObj.base_sha === 'string' ? syncObj.base_sha : null,
+      executeCommitSha:
+        typeof syncObj.execute_commit_sha === 'string' && VALID_SHA.test(syncObj.execute_commit_sha)
+          ? syncObj.execute_commit_sha
+          : ct.head_sha,
+    }
+  })
+  if (preflight === null) return null
+
+  const pr = await pullRequestStates.getPullRequest({
+    repoId: preflight.task.repo_id,
+    remoteUrl: preflight.ct.remote_url,
+    number: preflight.ct.pr_number,
+    reconciliationObservation: true,
+  })
+  if (!pr.ok || pr.value.state !== 'open' || pr.value.merged) return null
+  if (pr.value.headSha !== preflight.ct.head_sha) return null
+  if (pr.value.baseBranch !== undefined && pr.value.baseBranch !== preflight.ct.base_branch) {
+    return null
+  }
+  const remoteBaseSha =
+    typeof pr.value.baseSha === 'string' && VALID_SHA.test(pr.value.baseSha)
+      ? pr.value.baseSha
+      : null
+  if (remoteBaseSha === null) {
+    await persistMergeSyncRecoveryCooldown(
+      preflight.task.id,
+      preflight.task.control_generation,
+      null,
+      now,
+    )
+    return null
+  }
+  const seenForMode = preflight.wasConflict
+    ? preflight.seenConflictBaseShas
+    : preflight.seenBaseShas
+  if (seenForMode.includes(remoteBaseSha) || remoteBaseSha === preflight.prevBaseSha) {
+    await persistMergeSyncRecoveryCooldown(
+      preflight.task.id,
+      preflight.task.control_generation,
+      remoteBaseSha,
+      now,
+    )
+    return null
+  }
+
+  const worktree = await inspectTicketWorktree(preflight.task.worktree_path)
+  if (!worktree.ok || !worktree.value.clean || worktree.value.branch !== preflight.ct.head_branch) {
+    return null
+  }
+
+  const syncRunner = deps.syncBranch ?? syncTicketBranchWithBase
+  const synced = await syncRunner({
+    worktreePath: preflight.task.worktree_path,
+    remoteUrl: preflight.ct.remote_url,
+    baseBranch: preflight.ct.base_branch,
+    headBranch: preflight.ct.head_branch,
+  })
+  if (!synced.ok) return null
+  if (synced.value.status === 'synced' && synced.value.baseSha !== remoteBaseSha) {
+    // 若本地 merge 期间远端已包含同一批 seen 基线，则继续按真实 sync.baseSha 去重防振荡。
+    if (seenForMode.includes(synced.value.baseSha)) {
+      await persistMergeSyncRecoveryCooldown(
+        preflight.task.id,
+        preflight.task.control_generation,
+        synced.value.baseSha,
+        now,
+      )
+      return null
+    }
+  }
+  const effectiveBaseSha =
+    synced.value.status === 'up_to_date' ? remoteBaseSha : synced.value.baseSha
+  if (
+    !preflight.highAutonomy &&
+    synced.value.status === 'conflict' &&
+    preflight.prevConflictCount + 1 > MANAGED_MERGE_CONFLICT_SYNC_LIMIT
+  ) {
+    await persistMergeSyncRecoveryCooldown(
+      preflight.task.id,
+      preflight.task.control_generation,
+      effectiveBaseSha,
+      now,
+    )
+    return null
+  }
+
+  const woke = await asRole('keel_control', async (c) => {
+    await lockWorkflowForTaskResumeInTx(c, preflight.task.id)
+    const locked = (
+      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+        preflight.task.id,
+      ])
+    ).rows[0]
+    if (
+      locked === undefined ||
+      locked.status !== 'PAUSED' ||
+      Number(locked.control_generation) !== Number(preflight.task.control_generation) ||
+      locked.pending_decision_id !== null ||
+      isManualPauseError(locked.last_error) ||
+      (await hasManualPauseEventInTx(c, locked.id))
+    ) {
+      return null
+    }
+    const ctIntent = await getActionIntent(preflight.ct.action_intent_id, c)
+    const epochMatch = (
+      await c.query<{ ok: boolean }>(
+        `SELECT (p.authorization_epoch = r.authorization_epoch) AS ok
+         FROM managed_execution_permit p
+         JOIN repo r ON r.id = p.repo_id
+         WHERE p.id=$1`,
+        [preflight.ct.permit_id],
+      )
+    ).rows[0]?.ok
+    if (
+      ctIntent === null ||
+      !(await canReissueCheckPermitForCurrentGenerationInTx(c, {
+        task: locked,
+        intent: ctIntent,
+        now,
+      })) ||
+      (!(await checkAuthorizationAvailable(c, preflight.ct, locked.control_generation, now)) &&
+        epochMatch !== true)
+    ) {
+      return null
+    }
+    if (preflight.highAutonomy) {
+      const budget = await checkHighAutonomyRootBudgetInTx(c, {
+        taskId: locked.id,
+        repoId: locked.repo_id,
+        now,
+        requireActiveDelegation: true,
+      })
+      if (!budget.allowed) return null
+    }
+
+    const nextCount = preflight.prevCount + 1
+    const isConflict = synced.value.status === 'conflict'
+    const nextPureCount = isConflict ? preflight.prevPureCount : preflight.prevPureCount + 1
+    const nextConflictCount = isConflict
+      ? preflight.prevConflictCount + 1
+      : preflight.prevConflictCount
+    const seenBaseShas = isConflict
+      ? preflight.seenBaseShas
+      : preflight.seenBaseShas.includes(effectiveBaseSha)
+        ? preflight.seenBaseShas
+        : [...preflight.seenBaseShas, effectiveBaseSha].slice(-16)
+    const seenConflictBaseShas = isConflict
+      ? preflight.seenConflictBaseShas.includes(effectiveBaseSha)
+        ? preflight.seenConflictBaseShas
+        : [...preflight.seenConflictBaseShas, effectiveBaseSha].slice(-16)
+      : preflight.seenConflictBaseShas
+    const conflictClassification = classifyMergeConflict({
+      mergeStatus: synced.value.status,
+      conflictFiles: synced.value.status === 'conflict' ? synced.value.conflictFiles : [],
+    })
+    const syncedHeadSha =
+      synced.value.status === 'synced' ? synced.value.headSha : worktree.value.head
+    const nextGen = Number(locked.control_generation) + 1
+    assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
+
+    const baseHandoff = { ...(objectRecord(locked.handoff) ?? {}) }
+    delete baseHandoff.merge_sync_recovery
+    const mergeSyncMeta = {
+      count: nextCount,
+      pure_base_sync_count: nextPureCount,
+      conflict_sync_count: nextConflictCount,
+      conflict_classification: conflictClassification,
+      base_sha: effectiveBaseSha,
+      seen_base_shas: seenBaseShas,
+      seen_conflict_base_shas: seenConflictBaseShas,
+      execute_commit_sha: preflight.executeCommitSha,
+      ...(isConflict ? {} : { synced_head_sha: syncedHeadSha }),
+      previous_head_sha: preflight.ct.head_sha,
+      conflict: isConflict,
+      synced_at: now,
+    }
+    const nextHandoff = isConflict
+      ? {
+          ...baseHandoff,
+          ...buildReworkHandoffPatch(
+            {
+              kind: 'merge_sync_conflict',
+              base_sha: effectiveBaseSha,
+              head_sha: preflight.ct.head_sha,
+              round: nextConflictCount,
+              limit: preflight.highAutonomy
+                ? Math.max(MANAGED_MERGE_CONFLICT_SYNC_LIMIT, nextConflictCount)
+                : MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
+              feedback_facts: {
+                base_branch: preflight.ct.base_branch,
+                conflict_files:
+                  synced.value.status === 'conflict' ? [...synced.value.conflictFiles] : [],
+              },
+              requested_at: now,
+            },
+            {
+              merge_sync: mergeSyncMeta,
+              merge_sync_conflict: {
+                count: nextConflictCount,
+                base_branch: preflight.ct.base_branch,
+                base_sha: effectiveBaseSha,
+                head_sha: preflight.ct.head_sha,
+                conflict_files:
+                  synced.value.status === 'conflict' ? [...synced.value.conflictFiles] : [],
+                detected_at: now,
+              },
+            },
+          ),
+        }
+      : {
+          ...baseHandoff,
+          merge_sync: mergeSyncMeta,
+        }
+
+    const workflowNode = (
+      await c.query<{ id: string; workflow_id: string }>(
+        `SELECT n.id, n.workflow_id
+         FROM managed_workflow_node n
+         JOIN managed_workflow w
+           ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.ticket_task_id=$1
+         LIMIT 1`,
+        [locked.id],
+      )
+    ).rows[0]
+    if (workflowNode !== undefined) {
+      await invalidateNodeEvidence(
+        c,
+        workflowNode.workflow_id,
+        workflowNode.id,
+        isConflict
+          ? 'merge_sync paused recovery detected new base with conflict'
+          : 'merge_sync paused recovery synced with new remote base',
+        isConflict ? ['execute', 'verify', 'review', 'land'] : ['verify', 'review', 'land'],
+      )
+      await c.query(
+        `UPDATE managed_workflow_node
+         SET status='READY', last_error=NULL, updated_at=$2
+         WHERE id=$1 AND status NOT IN ('ARCHIVED', 'CANCELLED')`,
+        [workflowNode.id, now],
+      )
+    }
+
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='READY',
+           current_stage=$2,
+           control_generation=$3,
+           max_attempts=CASE WHEN $6::boolean THEN GREATEST(max_attempts, attempts + 3) ELSE max_attempts + 1 END,
+           handoff=$4::jsonb,
+           lease_token=NULL,
+           lease_until=NULL,
+           last_error=NULL,
+           updated_at=$5
+       WHERE id=$1`,
+      [
+        locked.id,
+        isConflict ? 'execute' : 'verify',
+        nextGen,
+        JSON.stringify(nextHandoff),
+        now,
+        preflight.highAutonomy || !isConflict,
+      ],
+    )
+    await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+    await ticketEvent(
+      c,
+      locked.id,
+      isConflict ? 'ManagedMergeBranchSyncConflict' : 'ManagedMergeBranchSynced',
+      {
+        baseSha: effectiveBaseSha,
+        previousHeadSha: preflight.ct.head_sha,
+        ...(isConflict
+          ? {
+              headSha: preflight.ct.head_sha,
+              conflictFiles:
+                synced.value.status === 'conflict' ? [...synced.value.conflictFiles] : [],
+            }
+          : { syncedHeadSha }),
+        resumedFromPaused: true,
+      },
+    )
+    await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+      anomaly: isLimitPause ? 'MERGE_SYNC_LIMIT' : 'MERGE_SYNC_OSCILLATION',
+      action: 'resume_merge_sync_new_base',
+      baseSha: effectiveBaseSha,
+      targetId: preflight.ct.id,
+      controlGeneration: nextGen,
+    })
+    return {
+      action: isConflict ? 'resume_merge_sync_conflict' : 'resume_merge_sync_new_base',
+      baseSha: effectiveBaseSha,
+    }
+  })
+
+  if (woke === null) return null
+  return {
+    kind: 'deterministic_recovery',
+    taskId: candidate.task.id,
+    action: woke.action,
+    status: 'READY',
+    detail: `检测到新远端基线 ${woke.baseSha}，已在有效授权下唤醒至 READY 重验`,
+  }
 }
 
 /** HEAD_DRIFT_LIMIT 冷却到期后先只读真实 PR 状态，稳定则接纳重验，仅持续震荡/不可读时延后或终结。 */

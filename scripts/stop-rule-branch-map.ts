@@ -164,10 +164,67 @@ const groups: readonly RegistrationGroup[] = [
   {
     disposition: 'mapped',
     rationale:
-      '取每个 PR_READY 托管任务最新 READY 检查，排除待决策、租约与同 HEAD 已有合并动作；优先曾同步基线者后限 20。当前工作树 HEAD 和质量门禁由后续重验，仓/分支忙碌跳过在 LIMIT 之后。',
+      '按 (repo_id, base_branch) 分区并置 branch_busy 升序与组内 ROW_NUMBER() 防饥饿选窗（20 忙 1 健康不饿死），取最新 READY 检查且排除待决策、租约与同 HEAD 已有合并动作；当前 HEAD 与独立门仍后验。',
     rule_id: 'BASE-MERGE-01',
-    resume_signal: '核实检查、review、授权、队列回执及重扫；不能因受保护分支抢占。',
-    branch_ids: ['branch-v1:809f5b62dbb840e1c7c35b726ec41e30a3325c8cc15fccc1ab8f7dbd731de9f5'],
+    resume_signal:
+      'slot 释放或队列状态变化后下轮重扫；不同 (repo_id, base_branch) 健康候选直接可见。',
+    fixture: 'src/control/managed/merge-queue-ownership.test.ts',
+    branch_ids: ['branch-v1:e23eb066a1a715932fa700daae818360aed4c7e41c71561ad7e54e0d6c8b97b8'],
+  },
+  {
+    disposition: 'mapped',
+    rationale:
+      '撤权或受控后才观测到远端异步合入时，只转入 PAUSED 记录事实，不标记 MERGED 或删分支。',
+    rule_id: 'SR-016',
+    resume_signal: '人工核实撤权原因并重新授权，不自动恢复合并。',
+    fixture: 'src/control/managed/action-gateway.test.ts',
+    branch_ids: ['branch-v1:296465619b8a5f067c36bbe74a8226c6e7a9952e0e05c63ad17142f3aa0ee487'],
+  },
+  {
+    disposition: 'mapped',
+    rationale: '原生合并队列接受入队后转 UNCERTAIN 并释放本地槽位，交由远端队列对账。',
+    rule_id: 'BASE-MERGE-01',
+    resume_signal: 'reconcileUncertainActions 在 next_attempt_at 后对账远端队列状态。',
+    fixture: 'src/control/managed/merge-queue-ownership.test.ts',
+    branch_ids: ['branch-v1:0f100403cb01781fbaf838793b46c056f46b02b502dc811a32d716af2ed65919'],
+  },
+  {
+    disposition: 'mapped',
+    rationale:
+      '原生合并队列移出时按真实原因结算 UNCERTAIN outbox 为 FAILED，并按当前授权/检查结果路由任务。',
+    rule_id: 'BASE-MERGE-01',
+    resume_signal: '无（同事务完成去队列、放锁与任务状态路由）。',
+    fixture: 'src/control/managed/action-gateway.test.ts',
+    branch_ids: ['branch-v1:0d07a1bb9fd502227655c258b474eded9a9644ac14676e9cb26fc3597835660b'],
+  },
+  {
+    disposition: 'mapped',
+    rationale: '原生队列移出对账若命中人工受控或授权撤权，停止自动回队并进入 PAUSED。',
+    rule_id: 'SR-016',
+    resume_signal: '人工恢复与重新授权后再评估。',
+    fixture: 'src/control/managed/action-gateway.test.ts',
+    branch_ids: [
+      'branch-v1:82bafa100fc51ce48c9a6c2c4671bac5643553e75a614ba8d5c5d004d656b124',
+      'branch-v1:b5bde3b47b8aedcb7914dd97e84294c1b88ebffdc61cc9b0eb7b5aa06ecbaf74',
+    ],
+  },
+  {
+    disposition: 'mapped',
+    rationale:
+      '原生合并队列组内检查失败或缺触发器时，写入绑定 FAILED check target 并转入 PR_CHECKS_FAILED。',
+    rule_id: 'SR-010',
+    resume_signal: 'check-rework 针对新检查失败/缺触发器发起返工并产出新 HEAD 证明。',
+    fixture: 'src/control/managed/action-gateway.test.ts',
+    branch_ids: ['branch-v1:67ebc2eae58f2363c2ff4596f84a0bbde834d56ea6bbd1b60ef03c1a944430a9'],
+  },
+  {
+    disposition: 'mapped',
+    rationale:
+      'REST PUT 遭远端拒绝并要求 GitHub Merge Queue 时，失败当前尝试、切换策略为 native_merge_queue 并回到 PR_READY。',
+    rule_id: 'BASE-MERGE-01',
+    resume_signal: '下轮合并扫描按 native_merge_queue 生成新意图入队。',
+    fixture: 'src/control/managed/action-gateway.test.ts',
+    branch_ids: ['branch-v1:a0a99c4f0b859fe04568753e3c9672d26484bc2aaea67d809f1bc43bb072fc9d'],
   },
   {
     disposition: 'exempt',

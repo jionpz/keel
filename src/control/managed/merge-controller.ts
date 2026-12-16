@@ -640,51 +640,104 @@ interface ReadyMergeCandidate {
 async function listReadyMergeCandidates(
   c: PoolClient,
   taskId: string | undefined,
+  now: string,
 ): Promise<readonly ReadyMergeCandidate[]> {
   const rows = await c.query<ReadyMergeCandidate>(
-    `SELECT t.id AS task_id,
-            ct.id AS target_id,
-            ct.pr_number,
-            ct.pr_url,
-            ct.head_branch,
-            ct.base_branch,
-            ct.head_sha,
-            ct.base_sha,
-            ct.integration_tree_sha,
-            ct.diff_digest,
-            ct.remote_url,
-            ct.evidence_digest AS check_evidence_digest
-     FROM managed_ticket_task t
-     JOIN LATERAL (
-       SELECT * FROM managed_check_target ct2
-       WHERE ct2.task_id=t.id
-         AND ct2.status='READY'
-         AND ct2.evidence_digest IS NOT NULL
-       ORDER BY ct2.created_at DESC
-       LIMIT 1
-     ) ct ON true
-     WHERE ($1::uuid IS NULL OR t.id=$1)
-       AND t.status='PR_READY'
-       AND t.completion_target='merged'
-       AND t.pending_decision_id IS NULL
-       AND t.lease_token IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM managed_action_intent i
-         JOIN managed_action_outbox o ON o.action_intent_id=i.id
-         WHERE i.task_id=t.id
-           AND i.action='merge_pr'
-           AND i.head_sha=ct.head_sha
-           AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN','SUCCEEDED')
-       )
-     ORDER BY (
-       CASE
-         WHEN COALESCE((t.handoff->'merge_sync'->>'pure_base_sync_count')::int, 0) > 0 THEN 0
-         ELSE 1
-       END
+    `WITH eligible AS (
+       SELECT t.id AS task_id,
+              t.repo_id,
+              t.updated_at,
+              ct.id AS target_id,
+              ct.pr_number,
+              ct.pr_url,
+              ct.head_branch,
+              ct.base_branch,
+              ct.head_sha,
+              ct.base_sha,
+              ct.integration_tree_sha,
+              ct.diff_digest,
+              ct.remote_url,
+              ct.evidence_digest AS check_evidence_digest,
+              CASE
+                WHEN COALESCE((t.handoff->'merge_sync'->>'pure_base_sync_count')::int, 0) > 0 THEN 0
+                ELSE 1
+              END AS sync_priority,
+              (
+                EXISTS (
+                  SELECT 1 FROM managed_merge_queue_slot m
+                  WHERE m.repo_id = t.repo_id
+                    AND m.base_branch = ct.base_branch
+                    AND m.holder_task_id <> t.id
+                    AND (
+                      m.lease_until > $2::timestamptz
+                      OR (
+                        m.holder_intent_id IS NOT NULL
+                        AND EXISTS (
+                          SELECT 1 FROM managed_action_outbox o
+                          WHERE o.action_intent_id = m.holder_intent_id
+                            AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN')
+                        )
+                      )
+                    )
+                )
+                OR EXISTS (
+                  SELECT 1 FROM managed_ticket_task s
+                  WHERE s.id <> t.id
+                    AND s.repo_id = t.repo_id
+                    AND s.status IN ('READY','RUNNING','WAITING_GATEWAY','PR_OPENED','CHECKING')
+                    AND (s.handoff->'merge_sync'->>'conflict') = 'false'
+                    AND COALESCE(s.handoff->'merge_sync'->>'synced_head_sha', '') <> ''
+                    AND s.updated_at > ($2::timestamptz - interval '15 minutes')
+                    AND COALESCE(
+                      (
+                        SELECT ct2.base_branch
+                        FROM managed_check_target ct2
+                        WHERE ct2.task_id = s.id
+                        ORDER BY ct2.created_at DESC
+                        LIMIT 1
+                      ),
+                      ct.base_branch
+                    ) = ct.base_branch
+                )
+              ) AS branch_busy
+       FROM managed_ticket_task t
+       JOIN LATERAL (
+         SELECT * FROM managed_check_target ct2
+         WHERE ct2.task_id=t.id
+           AND ct2.status='READY'
+           AND ct2.evidence_digest IS NOT NULL
+         ORDER BY ct2.created_at DESC
+         LIMIT 1
+       ) ct ON true
+       WHERE ($1::uuid IS NULL OR t.id=$1)
+         AND t.status='PR_READY'
+         AND t.completion_target='merged'
+         AND t.pending_decision_id IS NULL
+         AND t.lease_token IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM managed_action_intent i
+           JOIN managed_action_outbox o ON o.action_intent_id=i.id
+           WHERE i.task_id=t.id
+             AND i.action='merge_pr'
+             AND i.head_sha=ct.head_sha
+             AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN','SUCCEEDED')
+         )
      ),
-     t.updated_at, t.id
+     ranked AS (
+       SELECT *,
+              ROW_NUMBER() OVER (
+                PARTITION BY repo_id, base_branch
+                ORDER BY sync_priority, updated_at, task_id
+              ) AS branch_rank
+       FROM eligible
+     )
+     SELECT task_id, target_id, pr_number, pr_url, head_branch, base_branch,
+            head_sha, base_sha, integration_tree_sha, diff_digest,
+            remote_url, check_evidence_digest
+     FROM ranked
+     ORDER BY branch_busy ASC, branch_rank ASC, sync_priority ASC, updated_at ASC, task_id ASC
      LIMIT 20`,
-    [taskId ?? null],
+    [taskId ?? null, now],
   )
   return rows.rows
 }
@@ -698,8 +751,9 @@ export async function evaluateAndQueueMergeForReadyTicket(
 ): Promise<Result<readonly MergeQueueDecision[]>> {
   const nowFn = options.now ?? (() => new Date().toISOString())
   try {
+    const listNow = nowFn()
     const candidates = await asRole('keel_control', (c) =>
-      listReadyMergeCandidates(c, options.taskId),
+      listReadyMergeCandidates(c, options.taskId, listNow),
     )
     const decisions: MergeQueueDecision[] = []
     const busyRepoBranches = new Map<string, 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY'>()

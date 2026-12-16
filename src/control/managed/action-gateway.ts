@@ -36,9 +36,12 @@ import {
 import { normalizeIssueReferenceKey } from '../pr-description.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
+  handleNativeMergeQueueEviction,
   markReconciledMergeSuccess,
+  recordNativeMergeQueueEnqueued,
   resetTaskForMergeBranchSync,
   settleMergeActionSuccess,
+  switchDirectMergeToNativeQueue,
 } from './action-merge-store.js'
 import {
   blockAction,
@@ -53,8 +56,10 @@ import {
   getActionOutboxMergeSlotBinding,
   getManagedActionTask,
   getRepoBinding,
+  hasLiveAuthorityForReconcileInTx,
   isStaleUncertainSettlement,
   issuePermit,
+  isTaskControlledOrRevokedOnReconcileInTx,
   listKnownBranchPushHeadShas,
   listUncertainActions,
   markActionExecuting,
@@ -104,13 +109,14 @@ export interface ManagedActionGatewayDeps {
   readonly checkTimeoutMs?: number
 }
 
-// 对账只持有读能力；新写入统一回到执行网关的许可路径。
+// 对账只持有读能力（外加幂等队列撤销接口，不持有 mergePullRequest 写合并权限）；新写入统一回到执行网关的许可路径。
 type ManagedActionReadDeps = Pick<
   ManagedActionGatewayDeps,
   'pullRequestStates' | 'checkTimeoutMs'
 > & {
   readonly push: Pick<GitPushGateway, 'inspect'>
   readonly pullRequests: Pick<PullRequestGateway, 'findExistingPullRequest'>
+  readonly pullRequestMerge?: Pick<PullRequestMergeGateway, 'dequeuePullRequestMergeQueue'>
 }
 
 const VALID_SHA = /^[a-f0-9]{40}$/
@@ -135,6 +141,18 @@ function mergeGatewayFor(deps: ManagedActionGatewayDeps): PullRequestMergeGatewa
   const candidate = deps.pullRequests as Partial<PullRequestMergeGateway>
   return typeof candidate.mergePullRequest === 'function'
     ? (candidate as PullRequestMergeGateway)
+    : undefined
+}
+
+function dequeueGatewayFor(
+  deps: ManagedActionReadDeps | ManagedActionGatewayDeps,
+): PullRequestMergeGateway['dequeuePullRequestMergeQueue'] | undefined {
+  if (typeof deps.pullRequestMerge?.dequeuePullRequestMergeQueue === 'function') {
+    return deps.pullRequestMerge.dequeuePullRequestMergeQueue.bind(deps.pullRequestMerge)
+  }
+  const candidate = deps.pullRequests as Partial<PullRequestMergeGateway>
+  return typeof candidate.dequeuePullRequestMergeQueue === 'function'
+    ? candidate.dequeuePullRequestMergeQueue.bind(candidate)
     : undefined
 }
 
@@ -830,6 +848,7 @@ async function acquireExecutingPermit(
       readonly ok: true
       readonly permit: ManagedExecutionPermit
       readonly worktreePath: string
+      readonly executingClaim: ManagedActionOutboxClaim
     }
   | { readonly ok: false; readonly response: Result<ManagedActionGatewayResult> }
 > {
@@ -956,7 +975,70 @@ async function acquireExecutingPermit(
     }
   }
 
-  return { ok: true, permit, worktreePath: afterPermit.value.worktreePath }
+  return {
+    ok: true,
+    permit,
+    worktreePath: afterPermit.value.worktreePath,
+    executingClaim: { ...claim, outbox: executing.value },
+  }
+}
+
+function isMergeQueueRequiredDetail(detail: string): boolean {
+  return /merge queue|must be made through the merge queue|added to the merge queue|via a merge queue/i.test(
+    detail,
+  )
+}
+
+function buildQueueObservationFromSnapshot(
+  mq: Extract<
+    import('../../contracts/pull-request-state.js').PullRequestMergeQueueSnapshot,
+    { readonly state: 'observed' }
+  >,
+  membershipState: 'queued' | 'not_queued',
+  entryState: string | undefined,
+  now: string,
+) {
+  const group = mq.mergeGroup
+  const failedChecks =
+    group.state === 'observed'
+      ? group.checks
+          .filter(
+            (c) =>
+              c.conclusion !== null &&
+              c.conclusion !== 'SUCCESS' &&
+              c.conclusion !== 'NEUTRAL' &&
+              c.conclusion !== 'SKIPPED',
+          )
+          .map((c) => ({
+            name: c.name,
+            kind: c.kind,
+            status: c.status,
+            conclusion: c.conclusion,
+          }))
+      : []
+  return {
+    state: membershipState,
+    ...(entryState === undefined ? {} : { entry_state: entryState }),
+    merge_group_state: group.state,
+    ...(group.state === 'observed'
+      ? {
+          merge_group_head_oid: group.headCommitOid,
+          merge_group_base_oid: group.baseCommitOid ?? null,
+          ...(group.rollupState === undefined ? {} : { rollup_state: group.rollupState }),
+          total_count: group.checks.length,
+          failed_checks: failedChecks,
+        }
+      : {}),
+    head_sha: mq.headSha,
+    base_branch: mq.baseBranch,
+    observed_at: now,
+  }
+}
+
+function nextUncertainDueAt(now: string, notBeforeMs = Number.NEGATIVE_INFINITY): string {
+  return new Date(
+    Math.max(Date.parse(now) + MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS, notBeforeMs),
+  ).toISOString()
 }
 
 async function settleExecutingMergeObservation(
@@ -1031,16 +1113,71 @@ async function executeMergeClaim(
   }
 
   const stateGw = stateGatewayFor(deps)
-  const acquired = await acquireExecutingPermit(claim, now, 'legacy_direct', stateGw)
-  if (!acquired.ok) return acquired.response
-  const { permit, worktreePath } = acquired
-
   const prNumber = claim.intent.pr_number
   const mergeMethod = claim.intent.merge_method
+  const supportsNativeEnqueue = typeof mergeGw.enqueuePullRequestMergeQueue === 'function'
+  let dispatchMode: 'legacy_direct' | 'native_merge_queue' = 'legacy_direct'
+  if (supportsNativeEnqueue) {
+    if (isKnownNativeMergeQueueAttempt(claim)) {
+      dispatchMode = 'native_merge_queue'
+    } else {
+      const taskPreview = await getManagedActionTask(claim.intent.task_id)
+      const handoffObj =
+        taskPreview !== null &&
+        typeof taskPreview.handoff === 'object' &&
+        taskPreview.handoff !== null
+          ? (taskPreview.handoff as Record<string, unknown>)
+          : null
+      const assuranceObj =
+        handoffObj !== null &&
+        typeof handoffObj.integration_assurance === 'object' &&
+        handoffObj.integration_assurance !== null
+          ? (handoffObj.integration_assurance as Record<string, unknown>)
+          : null
+      const assuranceMode = typeof assuranceObj?.mode === 'string' ? assuranceObj.mode : undefined
+      const nativeEnabled = assuranceObj?.native_merge_queue_enabled === true
+      if (nativeEnabled || assuranceMode === 'native_merge_queue') {
+        dispatchMode = 'native_merge_queue'
+      } else if (
+        (assuranceObj === null || assuranceMode === 'rest_expected_head_unverified') &&
+        prNumber !== undefined &&
+        typeof stateGw?.readPullRequestMergeQueue === 'function'
+      ) {
+        const probeSnap = await stateGw.readPullRequestMergeQueue({
+          repoId: claim.intent.repo_id,
+          remoteUrl: claim.intent.remote_url,
+          number: prNumber,
+          expected: {
+            headSha: claim.intent.head_sha,
+            baseBranch: claim.intent.base_branch,
+          },
+        })
+        if (
+          probeSnap.ok &&
+          probeSnap.value.state === 'observed' &&
+          (probeSnap.value.branchCapability === 'enabled' ||
+            probeSnap.value.membership.state === 'queued')
+        ) {
+          dispatchMode = 'native_merge_queue'
+        }
+      }
+    }
+  }
+
+  const acquired = await acquireExecutingPermit(claim, now, dispatchMode, stateGw)
+  if (!acquired.ok) return acquired.response
+  const { permit, worktreePath, executingClaim } = acquired
+
   if (prNumber === undefined || mergeMethod === undefined) {
-    const settled = await settleActionFailure(claim, permit, 'FAILED', 'merge_pr 缺少 PR 参数', now)
+    const settled = await settleActionFailure(
+      executingClaim,
+      permit,
+      'FAILED',
+      'merge_pr 缺少 PR 参数',
+      now,
+    )
     if (!settled.ok) return settled
-    return ok(result(claim, settled.value.status, { error: 'merge_pr 缺少 PR 参数' }))
+    return ok(result(executingClaim, settled.value.status, { error: 'merge_pr 缺少 PR 参数' }))
   }
 
   let prUrl: string | undefined
@@ -1055,7 +1192,7 @@ async function executeMergeClaim(
     if (!pr.ok) {
       const status = definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
       const settled = await settleActionFailure(
-        claim,
+        executingClaim,
         permit,
         status,
         pr.error.detail,
@@ -1063,29 +1200,42 @@ async function executeMergeClaim(
         failureSettlementOptions(pr.error, now),
       )
       if (!settled.ok) return settled
-      return ok(result(claim, settled.value.status, { error: pr.error.detail }))
+      return ok(result(executingClaim, settled.value.status, { error: pr.error.detail }))
     }
     prUrl = pr.value.url
     prMergeable = pr.value.mergeable
     prMergeableState = pr.value.mergeableState
     if (pr.value.merged)
-      return settleExecutingMergeObservation(claim, permit, pr.value, prNumber, mergeMethod, now)
+      return settleExecutingMergeObservation(
+        executingClaim,
+        permit,
+        pr.value,
+        prNumber,
+        mergeMethod,
+        now,
+      )
     if (pr.value.state === 'closed') {
       const detail = `PR #${prNumber} 已关闭且未合并`
-      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+      const settled = await settleActionFailure(executingClaim, permit, 'FAILED', detail, now)
       if (!settled.ok) return settled
-      return ok(result(claim, settled.value.status, { error: detail }))
+      return ok(result(executingClaim, settled.value.status, { error: detail }))
     }
     const targetError = openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch)
     if (targetError !== null) {
       const status = targetError.kind === 'STALE_EVIDENCE' ? 'FAILED' : 'UNCERTAIN'
-      const settled = await settleActionFailure(claim, permit, status, targetError.detail, now)
+      const settled = await settleActionFailure(
+        executingClaim,
+        permit,
+        status,
+        targetError.detail,
+        now,
+      )
       if (!settled.ok) return settled
-      return ok(result(claim, settled.value.status, { error: targetError.detail }))
+      return ok(result(executingClaim, settled.value.status, { error: targetError.detail }))
     }
     if (pr.value.headSha !== claim.intent.head_sha) {
       const detail = `PR #${prNumber} head SHA ${pr.value.headSha ?? '未知'} 与 intent ${claim.intent.head_sha} 不一致`
-      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now, {
+      const settled = await settleActionFailure(executingClaim, permit, 'FAILED', detail, now, {
         pauseTask: false,
       })
       if (!settled.ok) return settled
@@ -1103,36 +1253,143 @@ async function executeMergeClaim(
       if (reconciled.value.outcome === 'unchanged') {
         await pauseGatewayTaskFallback(claim.intent.task_id, detail, now)
       }
-      return ok(result(claim, settled.value.status, { error: detail }))
+      return ok(result(executingClaim, settled.value.status, { error: detail }))
     }
-    const baseShaDrifted =
-      claim.intent.base_sha !== undefined &&
-      pr.value.baseSha !== undefined &&
-      pr.value.baseSha !== null &&
-      pr.value.baseSha !== claim.intent.base_sha
-    const baseNotIntegrated =
-      pr.value.baseSha !== undefined &&
-      pr.value.baseSha !== null &&
-      VALID_SHA.test(pr.value.baseSha) &&
-      !(await isAncestor(worktreePath, pr.value.baseSha, claim.intent.head_sha))
-    if (pr.value.mergeableState === 'behind' || baseShaDrifted || baseNotIntegrated) {
-      return handleMergeBranchBehind(
-        claim,
-        permit,
-        worktreePath,
-        now,
-        baseShaDrifted
-          ? `PR #${prNumber} base SHA 从 ${claim.intent.base_sha} 漂移至 ${pr.value.baseSha}`
-          : baseNotIntegrated
-            ? `PR #${prNumber} 当前提交 ${claim.intent.head_sha} 尚未集成远端最新基线 ${pr.value.baseSha}`
-            : `PR #${prNumber} mergeableState=behind`,
-      )
+    const hasConflict = pr.value.mergeable === false || pr.value.mergeableState === 'dirty'
+    if (dispatchMode === 'native_merge_queue') {
+      if (hasConflict) {
+        return handleMergeBranchBehind(
+          executingClaim,
+          permit,
+          worktreePath,
+          now,
+          `PR #${prNumber} 在入队前存在合并冲突（mergeableState=${pr.value.mergeableState ?? 'dirty'}）`,
+        )
+      }
+    } else {
+      const baseShaDrifted =
+        claim.intent.base_sha !== undefined &&
+        pr.value.baseSha !== undefined &&
+        pr.value.baseSha !== null &&
+        pr.value.baseSha !== claim.intent.base_sha
+      const baseNotIntegrated =
+        pr.value.baseSha !== undefined &&
+        pr.value.baseSha !== null &&
+        VALID_SHA.test(pr.value.baseSha) &&
+        !(await isAncestor(worktreePath, pr.value.baseSha, claim.intent.head_sha))
+      if (pr.value.mergeableState === 'behind' || baseShaDrifted || baseNotIntegrated) {
+        return handleMergeBranchBehind(
+          executingClaim,
+          permit,
+          worktreePath,
+          now,
+          baseShaDrifted
+            ? `PR #${prNumber} base SHA 从 ${claim.intent.base_sha} 漂移至 ${pr.value.baseSha}`
+            : baseNotIntegrated
+              ? `PR #${prNumber} 当前提交 ${claim.intent.head_sha} 尚未集成远端最新基线 ${pr.value.baseSha}`
+              : `PR #${prNumber} mergeableState=behind`,
+        )
+      }
     }
   } else {
     const reason = 'ActionGateway 未配置 PullRequestStateGateway，无法核验当前 PR 目标分支'
-    const settled = await settleActionFailure(claim, permit, 'UNCERTAIN', reason, now)
+    const settled = await settleActionFailure(executingClaim, permit, 'UNCERTAIN', reason, now)
     if (!settled.ok) return settled
-    return ok(result(claim, settled.value.status, { error: reason }))
+    return ok(result(executingClaim, settled.value.status, { error: reason }))
+  }
+
+  if (dispatchMode === 'native_merge_queue' && mergeGw.enqueuePullRequestMergeQueue !== undefined) {
+    if (typeof stateGw.readPullRequestMergeQueue === 'function') {
+      const existingMq = await stateGw.readPullRequestMergeQueue({
+        repoId: claim.intent.repo_id,
+        remoteUrl: claim.intent.remote_url,
+        number: prNumber,
+        expected: {
+          headSha: claim.intent.head_sha,
+          baseBranch: claim.intent.base_branch,
+        },
+      })
+      if (
+        existingMq.ok &&
+        existingMq.value.state === 'observed' &&
+        existingMq.value.membership.state === 'queued'
+      ) {
+        const recorded = await recordNativeMergeQueueEnqueued(
+          executingClaim,
+          permit,
+          {
+            state: 'already_queued',
+            entryId: null,
+            entryState: existingMq.value.membership.entryState,
+            position: null,
+            headSha: existingMq.value.headSha,
+            baseBranch: existingMq.value.baseBranch,
+          },
+          nextUncertainDueAt(now),
+          now,
+        )
+        if (!recorded.ok) return recorded
+        return ok(
+          result(executingClaim, recorded.value.status, {
+            prNumber,
+            ...(prUrl === undefined ? {} : { prUrl }),
+          }),
+        )
+      }
+    }
+    const enq = await mergeGw.enqueuePullRequestMergeQueue({
+      repoId: claim.intent.repo_id,
+      remoteUrl: claim.intent.remote_url,
+      prNumber,
+      expectedHeadSha: claim.intent.head_sha,
+      expectedBaseBranch: claim.intent.base_branch,
+    })
+    if (!enq.ok) {
+      const afterPr = await stateGw.getPullRequest({
+        repoId: claim.intent.repo_id,
+        remoteUrl: claim.intent.remote_url,
+        number: prNumber,
+      })
+      if (afterPr.ok && afterPr.value.merged) {
+        return settleExecutingMergeObservation(
+          executingClaim,
+          permit,
+          afterPr.value,
+          prNumber,
+          mergeMethod,
+          now,
+        )
+      }
+      const definite = definiteFailure(enq.error.kind)
+      const status = definite ? 'FAILED' : 'UNCERTAIN'
+      const settled = await settleActionFailure(
+        executingClaim,
+        permit,
+        status,
+        enq.error.detail,
+        now,
+        {
+          ...(status === 'UNCERTAIN' ? { pauseTask: false } : {}),
+          ...failureSettlementOptions(enq.error, now),
+        },
+      )
+      if (!settled.ok) return settled
+      return ok(result(executingClaim, settled.value.status, { error: enq.error.detail }))
+    }
+    const recorded = await recordNativeMergeQueueEnqueued(
+      executingClaim,
+      permit,
+      enq.value,
+      nextUncertainDueAt(now),
+      now,
+    )
+    if (!recorded.ok) return recorded
+    return ok(
+      result(executingClaim, recorded.value.status, {
+        prNumber,
+        ...(prUrl === undefined ? {} : { prUrl }),
+      }),
+    )
   }
 
   const taskForMerge = await getManagedActionTask(claim.intent.task_id)
@@ -1205,6 +1462,20 @@ async function executeMergeClaim(
         if (!unsettled.ok) return unsettled
         return ok(result(claim, unsettled.value.status, { error: afterPr.error.detail }))
       }
+    }
+    if (!merged.ok && supportsNativeEnqueue && isMergeQueueRequiredDetail(merged.error.detail)) {
+      const adapted = await switchDirectMergeToNativeQueue(
+        executingClaim,
+        permit,
+        merged.error.detail,
+        now,
+      )
+      if (!adapted.ok) return adapted
+      return ok(
+        result(executingClaim, adapted.value.status, {
+          error: merged.error.detail,
+        }),
+      )
     }
     const conflictClassification = classifyMergeConflict({
       errorKind: merged.error.kind,
@@ -1504,13 +1775,15 @@ async function reconcileMergeClaim(
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
   }
-  if (!isKnownDirectMergeAttempt(claim)) {
-    if (
-      pr.value.state === 'open' &&
-      pr.value.headSha === claim.intent.head_sha &&
-      openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch) === null &&
-      typeof stateGw.readPullRequestMergeQueue === 'function'
-    ) {
+  const targetStillEligible =
+    pr.value.state === 'open' &&
+    pr.value.headSha === claim.intent.head_sha &&
+    openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch) === null
+  if (
+    !isKnownDirectMergeAttempt(claim) &&
+    (!isKnownNativeMergeQueueAttempt(claim) || targetStillEligible)
+  ) {
+    if (targetStillEligible && typeof stateGw.readPullRequestMergeQueue === 'function') {
       let queueUnavailableFact: ExternalOperationalFact | undefined
       const mq = await stateGw.readPullRequestMergeQueue({
         repoId: claim.intent.repo_id,
@@ -1530,15 +1803,96 @@ async function reconcileMergeClaim(
       }
       if (mq.value.state === 'observed' && mq.value.membership.state === 'queued') {
         const observedClaim = await recordUncertainObservationPatch(claim, {
-          queue_observation: {
-            state: 'queued',
-            entry_state: mq.value.membership.entryState,
-            merge_group_state: mq.value.mergeGroup.state,
-            head_sha: mq.value.headSha,
-            base_branch: mq.value.baseBranch,
-            observed_at: now,
-          },
+          queue_observation: buildQueueObservationFromSnapshot(
+            mq.value,
+            'queued',
+            mq.value.membership.entryState,
+            now,
+          ),
         })
+        const authorityStatus = await asRole('keel_control', async (c) => {
+          const tRow = (
+            await c.query<{
+              status: import('../../contracts/managed.js').ManagedTicketStatus
+              last_error: string | null
+            }>('SELECT status, last_error FROM managed_ticket_task WHERE id=$1', [
+              claim.intent.task_id,
+            ])
+          ).rows[0]
+          if (tRow === undefined) {
+            return { controlled: true, revoked: true }
+          }
+          const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+            c,
+            claim.intent.task_id,
+            tRow.status,
+            tRow.last_error,
+            claim.outbox.permit_id,
+          )
+          if (boundary.controlled) return { controlled: true, revoked: boundary.policyRevoked }
+          const live = await hasLiveAuthorityForReconcileInTx(c, claim, now)
+          return { controlled: false, revoked: !live }
+        })
+        if (authorityStatus.controlled || authorityStatus.revoked) {
+          const dequeueGw = dequeueGatewayFor(deps)
+          if (typeof dequeueGw === 'function') {
+            const deq = await dequeueGw({
+              repoId: claim.intent.repo_id,
+              remoteUrl: claim.intent.remote_url,
+              prNumber,
+              expectedHeadSha: claim.intent.head_sha,
+            })
+            if (deq.ok) {
+              const afterDeq = await recordUncertainObservationPatch(observedClaim, {
+                dequeue_observation: {
+                  outcome: deq.value.state,
+                  entry_id: deq.value.entryId,
+                  observed_at: now,
+                },
+              })
+              const reason = authorityStatus.revoked
+                ? `PR #${prNumber} 授权已撤销，已确认从 GitHub Merge Queue 退出（${deq.value.state}）`
+                : `PR #${prNumber} 处于受控暂停/取消，已确认从 GitHub Merge Queue 退出（${deq.value.state}）`
+              const paused = await handleNativeMergeQueueEviction(
+                afterDeq,
+                { kind: 'requeue_pr_ready', reason, baseSha: pr.value.baseSha ?? null },
+                now,
+              )
+              if (!paused.ok) return paused
+              return ok(
+                result(
+                  afterDeq,
+                  paused.value.status,
+                  paused.value.last_error === null ? {} : { error: paused.value.last_error },
+                ),
+              )
+            }
+            const unrevoked = await recordUncertainObservationPatch(observedClaim, {
+              dequeue_observation: {
+                outcome: 'remote_async_cancel_uncertain',
+                reason: deq.error.detail,
+                observed_at: now,
+              },
+            })
+            return ok(
+              result(unrevoked, 'UNCERTAIN', {
+                error: `PR #${prNumber} 授权撤销或受控后退队失败，已提交远端异步队列可能仍会执行：${deq.error.detail}`,
+              }),
+            )
+          }
+          const noDeq = await recordUncertainObservationPatch(observedClaim, {
+            dequeue_observation: {
+              outcome: 'remote_async_cancel_uncertain',
+              reason: 'merge gateway does not support dequeuePullRequestMergeQueue',
+              observed_at: now,
+            },
+          })
+          return ok(
+            result(noDeq, 'UNCERTAIN', {
+              error: `PR #${prNumber} 仍在 GitHub Merge Queue 且当前网关不支持自动退队，已提交远端异步动作可能仍完成合并，仅保持只读跟踪`,
+            }),
+          )
+        }
         return ok(
           result(observedClaim, 'UNCERTAIN', {
             error: `PR #${prNumber} 仍在 GitHub Merge Queue（${mq.value.membership.entryState}），持有可唤醒等待`,
@@ -1550,17 +1904,153 @@ async function reconcileMergeClaim(
         mq.value.membership.state === 'not_queued' &&
         isKnownNativeMergeQueueAttempt(claim)
       ) {
-        const failed = await markReconciledFailure(
-          claim,
-          `PR #${prNumber} 已从 GitHub Merge Queue 移出且尚未合并，需重新评估门禁与队列状态`,
-          now,
-        )
-        if (!failed.ok) return failed
+        const observedNotQueued = await recordUncertainObservationPatch(claim, {
+          queue_observation: buildQueueObservationFromSnapshot(
+            mq.value,
+            'not_queued',
+            undefined,
+            now,
+          ),
+        })
+        const prevObs =
+          typeof claim.outbox.result === 'object' &&
+          claim.outbox.result !== null &&
+          'queue_observation' in claim.outbox.result &&
+          typeof claim.outbox.result.queue_observation === 'object' &&
+          claim.outbox.result.queue_observation !== null
+            ? (claim.outbox.result.queue_observation as Record<string, unknown>)
+            : null
+        const prevFailedChecks = Array.isArray(prevObs?.failed_checks)
+          ? prevObs.failed_checks
+              .map((entry) => {
+                if (typeof entry !== 'object' || entry === null) return null
+                const rec = entry as Record<string, unknown>
+                if (typeof rec.name !== 'string' || typeof rec.conclusion !== 'string') return null
+                return {
+                  name: rec.name,
+                  source:
+                    rec.kind === 'status_context'
+                      ? ('commit_status' as const)
+                      : ('check_run' as const),
+                  conclusion: rec.conclusion,
+                  detailsUrl: pr.value.url,
+                }
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+          : []
+        const prevRollup =
+          typeof prevObs?.rollup_state === 'string' ? prevObs.rollup_state : undefined
+        const prevTotalCount =
+          typeof prevObs?.total_count === 'number' ? prevObs.total_count : undefined
+        const groupFailedChecks =
+          mq.value.mergeGroup.state === 'observed'
+            ? mq.value.mergeGroup.checks
+                .filter(
+                  (c) =>
+                    c.conclusion !== null &&
+                    c.conclusion !== 'SUCCESS' &&
+                    c.conclusion !== 'NEUTRAL' &&
+                    c.conclusion !== 'SKIPPED',
+                )
+                .map((c) => ({
+                  name: c.name,
+                  source:
+                    c.kind === 'status_context'
+                      ? ('commit_status' as const)
+                      : ('check_run' as const),
+                  conclusion: c.conclusion ?? 'FAILURE',
+                  detailsUrl: pr.value.url,
+                }))
+            : []
+        const mergedFailedChecks =
+          groupFailedChecks.length > 0 ? groupFailedChecks : prevFailedChecks
+        const taskRowForEvict = await getManagedActionTask(claim.intent.task_id)
+        const handoffEviction =
+          taskRowForEvict !== null &&
+          typeof taskRowForEvict.handoff === 'object' &&
+          taskRowForEvict.handoff !== null &&
+          typeof (taskRowForEvict.handoff as Record<string, unknown>).merge_queue_eviction ===
+            'object' &&
+          (taskRowForEvict.handoff as Record<string, unknown>).merge_queue_eviction !== null
+            ? ((taskRowForEvict.handoff as Record<string, unknown>).merge_queue_eviction as Record<
+                string,
+                unknown
+              >)
+            : null
+        const samePairPrevCount =
+          handoffEviction?.head_sha === claim.intent.head_sha &&
+          (handoffEviction?.base_sha ?? null) === (pr.value.baseSha ?? null) &&
+          typeof handoffEviction?.count === 'number'
+            ? handoffEviction.count
+            : 0
+        const hasConflict = pr.value.mergeable === false || pr.value.mergeableState === 'dirty'
+        const hasFailedGroupCheck =
+          mergedFailedChecks.length > 0 ||
+          prevRollup === 'FAILURE' ||
+          prevRollup === 'ERROR' ||
+          (mq.value.mergeGroup.state === 'observed' &&
+            (mq.value.mergeGroup.rollupState === 'FAILURE' ||
+              mq.value.mergeGroup.rollupState === 'ERROR'))
+        const missingMergeGroupTrigger =
+          !hasConflict &&
+          !hasFailedGroupCheck &&
+          (((prevRollup === 'EXPECTED' || prevRollup === 'PENDING') && prevTotalCount === 0) ||
+            samePairPrevCount >= 2)
+        const evictionAction: import('./action-merge-store.js').NativeMergeQueueEvictionAction =
+          hasConflict || hasFailedGroupCheck || missingMergeGroupTrigger
+            ? {
+                kind: 'checks_failed',
+                triggerMissing: missingMergeGroupTrigger,
+                failedChecks: hasConflict
+                  ? [
+                      {
+                        name: 'merge_queue_conflict',
+                        source: 'check_run',
+                        conclusion: 'FAILURE',
+                        detailsUrl: pr.value.url,
+                        summary: 'PR 与合并队列最新基线存在冲突，需解冲突并重验',
+                      },
+                    ]
+                  : missingMergeGroupTrigger
+                    ? [
+                        {
+                          name: 'merge_group_trigger_missing',
+                          source: 'check_run',
+                          conclusion: 'FAILURE',
+                          detailsUrl: pr.value.url,
+                          summary:
+                            'GitHub Merge Queue 移出 PR 且未收到 merge_group 检查结果，请检查 workflow 是否配置 on: merge_group',
+                        },
+                      ]
+                    : mergedFailedChecks.length > 0
+                      ? mergedFailedChecks
+                      : [
+                          {
+                            name: 'merge_group_checks',
+                            source: 'check_run',
+                            conclusion: prevRollup ?? 'FAILURE',
+                            detailsUrl: pr.value.url,
+                            summary: `GitHub Merge Queue merge_group 检查失败（${prevRollup ?? 'FAILURE'}）`,
+                          },
+                        ],
+                reason: hasConflict
+                  ? `PR #${prNumber} 因合并冲突从 GitHub Merge Queue 移出，转入 PR_CHECKS_FAILED 受控返工`
+                  : missingMergeGroupTrigger
+                    ? `PR #${prNumber} 因缺少 merge_group 触发器连续从 GitHub Merge Queue 移出，请检查 workflow 配置`
+                    : `PR #${prNumber} 因 merge_group 检查失败从 GitHub Merge Queue 移出，转入 PR_CHECKS_FAILED 受控返工`,
+              }
+            : {
+                kind: 'requeue_pr_ready',
+                baseSha: pr.value.baseSha ?? null,
+                reason: `PR #${prNumber} 已从 GitHub Merge Queue 移出但自身 head 与检查仍有效（组内前序失败或基线轮转），安全回 PR_READY 重新评估入队`,
+              }
+        const evicted = await handleNativeMergeQueueEviction(observedNotQueued, evictionAction, now)
+        if (!evicted.ok) return evicted
         return ok(
           result(
-            claim,
-            failed.value.status,
-            failed.value.last_error === null ? {} : { error: failed.value.last_error },
+            observedNotQueued,
+            evicted.value.status,
+            evicted.value.last_error === null ? {} : { error: evicted.value.last_error },
           ),
         )
       }
@@ -1642,6 +2132,7 @@ async function reconcileMergeClaim(
       return unknownObservation(claim, targetError, recordHint)
     const failed = await markReconciledFailure(claim, targetError.detail, now)
     if (!failed.ok) return failed
+    await pauseGatewayTaskFallback(claim.intent.task_id, targetError.detail, now)
     return ok(result(claim, failed.value.status, { error: targetError.detail }))
   }
   if (pr.value.state === 'open' && pr.value.headSha === claim.intent.head_sha) {
@@ -1684,12 +2175,10 @@ async function reconcileMergeClaim(
       ),
     )
   }
-  const failed = await markReconciledFailure(
-    claim,
-    `远端 PR #${prNumber} 状态为 ${pr.value.state}（merged=${String(pr.value.merged)}, headSha=${pr.value.headSha ?? '未知'}），不能自动重排`,
-    now,
-  )
+  const closeDetail = `远端 PR #${prNumber} 状态为 ${pr.value.state}（merged=${String(pr.value.merged)}, headSha=${pr.value.headSha ?? '未知'}），不能自动重排`
+  const failed = await markReconciledFailure(claim, closeDetail, now)
   if (!failed.ok) return failed
+  await pauseGatewayTaskFallback(claim.intent.task_id, closeDetail, now)
   return ok(
     result(
       claim,

@@ -40,6 +40,10 @@ import type {
   PullRequestInput,
   PullRequestMergeGateway,
   PullRequestMergeInput,
+  PullRequestMergeQueueDequeueInput,
+  PullRequestMergeQueueDequeueResult,
+  PullRequestMergeQueueEnqueueInput,
+  PullRequestMergeQueueEnqueueResult,
   PullRequestMergeResult,
   PullRequestUpdateBranchInput,
   PullRequestUpdateBranchResult,
@@ -1454,6 +1458,468 @@ export class GitHubProvider
       sha,
       message: message === '' ? 'Pull Request successfully merged' : message,
     })
+  }
+
+  /**
+   * 通过 GitHub 原生 GraphQL `enqueuePullRequest` 将精确绑定 repository / PR / base / head 的 PR 入队。
+   * 仅在 Canonical GitHub / GHE Cloud GraphQL 端点执行；禁用 jump/bypass；只表示入队受理而非已合并。
+   */
+  async enqueuePullRequestMergeQueue(
+    input: PullRequestMergeQueueEnqueueInput,
+  ): Promise<Result<PullRequestMergeQueueEnqueueResult>> {
+    if (!positiveId(input.prNumber) || input.prNumber > 2_147_483_647) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    }
+    const expectedHeadSha = input.expectedHeadSha.toLowerCase()
+    const expectedBaseBranch = input.expectedBaseBranch.trim()
+    if (!validHeadSha(expectedHeadSha)) {
+      return err(makeError('SCHEMA_VIOLATION', '原生合并队列入队需要完整的 40 位 expectedHeadSha'))
+    }
+    if (expectedBaseBranch === '') {
+      return err(makeError('SCHEMA_VIOLATION', '原生合并队列入队需要非空 expectedBaseBranch'))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo, origin } = parsed.value
+    const slug = `${owner}/${repo}`
+    const canonicalCloudRoot =
+      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
+    const root = this.rootFor(parsed.value)
+    if (!root.ok) return root
+    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot) {
+      return err(
+        makeError('WORKSPACE_ERROR', `目标主机 ${host} 未验证原生 GitHub GraphQL 合并队列端点`),
+      )
+    }
+
+    const secrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
+    const lookupRes = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: /* GraphQL */ `
+          query KeelMergeQueueEnqueueLookup($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) {
+              nameWithOwner
+              pullRequest(number: $number) {
+                id
+                number
+                state
+                merged
+                headRefOid
+                baseRefName
+                isMergeQueueEnabled
+                isInMergeQueue
+                mergeQueueEntry {
+                  id
+                  state
+                  position
+                }
+              }
+            }
+          }
+        `,
+        variables: { owner, repo, number: input.prNumber },
+      },
+    })
+    if (!lookupRes.ok) return lookupRes
+    if (lookupRes.value.status !== 200) {
+      return err(
+        withOperationalFact(
+          makeError(
+            'WORKSPACE_ERROR',
+            `查询 PR #${input.prNumber} GraphQL 入队前提返回 HTTP ${lookupRes.value.status}`,
+          ),
+          {
+            provider: 'github',
+            category: 'transient_unavailable',
+            httpStatus: lookupRes.value.status,
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
+    const lookupJson = lookupRes.value.json as {
+      data?: {
+        repository?: {
+          nameWithOwner?: unknown
+          pullRequest?: {
+            id?: unknown
+            number?: unknown
+            state?: unknown
+            merged?: unknown
+            headRefOid?: unknown
+            baseRefName?: unknown
+            isMergeQueueEnabled?: unknown
+            isInMergeQueue?: unknown
+            mergeQueueEntry?: {
+              id?: unknown
+              state?: unknown
+              position?: unknown
+            } | null
+          } | null
+        } | null
+      }
+      errors?: Array<{ message?: unknown }>
+    } | null
+    if (Array.isArray(lookupJson?.errors) && lookupJson.errors.length > 0) {
+      const msg = sanitizeCiDiagnosticText(
+        lookupJson.errors.map((e) => (typeof e?.message === 'string' ? e.message : '')).join('; '),
+        secrets,
+        500,
+      )
+      return err(makeError('WORKSPACE_ERROR', msg || 'GraphQL 查询 PR 入队状态失败'))
+    }
+    const repoNode = lookupJson?.data?.repository
+    const prNode = repoNode?.pullRequest
+    if (
+      repoNode === null ||
+      repoNode === undefined ||
+      typeof repoNode.nameWithOwner !== 'string' ||
+      repoNode.nameWithOwner.toLowerCase() !== slug.toLowerCase() ||
+      prNode === null ||
+      prNode === undefined ||
+      prNode.number !== input.prNumber
+    ) {
+      return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
+    }
+    if (prNode.merged === true || prNode.state !== 'OPEN') {
+      return err(
+        withOperationalFact(
+          makeError(
+            'CONFLICT',
+            `PR #${input.prNumber} 当前状态为 ${String(prNode.state ?? 'unknown')}${prNode.merged === true ? '（已合并）' : ''}，不能入队`,
+          ),
+          {
+            provider: 'github',
+            category: 'conflict_or_rule_change',
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
+    if (prNode.baseRefName !== expectedBaseBranch) {
+      return err(
+        makeError(
+          'STALE_EVIDENCE',
+          `PR #${input.prNumber} 目标分支为 ${String(prNode.baseRefName ?? '未知')}，与期望 ${expectedBaseBranch} 不一致`,
+        ),
+      )
+    }
+    const actualHead =
+      typeof prNode.headRefOid === 'string' ? prNode.headRefOid.toLowerCase() : null
+    if (actualHead !== expectedHeadSha) {
+      return err(
+        makeError(
+          'STALE_EVIDENCE',
+          `PR #${input.prNumber} head SHA ${actualHead ?? '未知'} 与期望 ${expectedHeadSha} 不一致`,
+        ),
+      )
+    }
+    if (
+      prNode.isInMergeQueue === true ||
+      (prNode.mergeQueueEntry !== null && prNode.mergeQueueEntry !== undefined)
+    ) {
+      const entry = prNode.mergeQueueEntry
+      return ok({
+        state: 'already_queued',
+        entryId: typeof entry?.id === 'string' ? entry.id : null,
+        entryState: typeof entry?.state === 'string' ? entry.state : 'QUEUED',
+        position: typeof entry?.position === 'number' ? entry.position : null,
+        headSha: expectedHeadSha,
+        baseBranch: expectedBaseBranch,
+      })
+    }
+    if (prNode.isMergeQueueEnabled === false) {
+      return err(
+        withOperationalFact(
+          makeError('CONFLICT', `分支 ${expectedBaseBranch} 未启用 GitHub Merge Queue`),
+          {
+            provider: 'github',
+            category: 'conflict_or_rule_change',
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
+    if (typeof prNode.id !== 'string' || prNode.id.length === 0) {
+      return err(makeError('PROTOCOL_ERROR', `PR #${input.prNumber} 缺少 GraphQL 节点 id`))
+    }
+
+    const enqueueRes = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: /* GraphQL */ `
+          mutation KeelEnqueuePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+            enqueuePullRequest(
+              input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid }
+            ) {
+              mergeQueueEntry {
+                id
+                state
+                position
+              }
+            }
+          }
+        `,
+        variables: {
+          pullRequestId: prNode.id,
+          expectedHeadOid: expectedHeadSha,
+        },
+      },
+    })
+    if (!enqueueRes.ok) {
+      return err({
+        ...enqueueRes.error,
+        operationalFact: {
+          ...(enqueueRes.error.operationalFact ?? {
+            provider: 'github',
+            category: 'transient_unavailable',
+          }),
+          method: 'POST',
+          targetHost: targetIdentity(parsed.value).tokenKey,
+          targetPath: '/graphql',
+          remoteEffectUnknown: true,
+        },
+      })
+    }
+    if (enqueueRes.value.status !== 200) {
+      return err(
+        withOperationalFact(
+          makeError(
+            'HARNESS_UNAVAILABLE',
+            `enqueuePullRequest 返回 HTTP ${enqueueRes.value.status}，保持只读对账`,
+          ),
+          {
+            provider: 'github',
+            category: 'transient_unavailable',
+            httpStatus: enqueueRes.value.status,
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: true,
+          },
+        ),
+      )
+    }
+    const enqueueJson = enqueueRes.value.json as {
+      data?: {
+        enqueuePullRequest?: {
+          mergeQueueEntry?: {
+            id?: unknown
+            state?: unknown
+            position?: unknown
+          } | null
+        } | null
+      }
+      errors?: Array<{ message?: unknown }>
+    } | null
+    if (Array.isArray(enqueueJson?.errors) && enqueueJson.errors.length > 0) {
+      const msg = sanitizeCiDiagnosticText(
+        enqueueJson.errors.map((e) => (typeof e?.message === 'string' ? e.message : '')).join('; '),
+        secrets,
+        500,
+      )
+      const isConflict =
+        /merge queue|already|cannot be queued|expectedhead|not open|protection|ruleset/i.test(msg)
+      return err(
+        withOperationalFact(
+          makeError(
+            isConflict ? 'CONFLICT' : 'WORKSPACE_ERROR',
+            msg || 'GraphQL enqueuePullRequest 被拒绝',
+          ),
+          {
+            provider: 'github',
+            category: isConflict ? 'conflict_or_rule_change' : 'validation_rejected',
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: false,
+          },
+        ),
+      )
+    }
+    const entry = enqueueJson?.data?.enqueuePullRequest?.mergeQueueEntry
+    if (entry === undefined || entry === null) {
+      return err(
+        withOperationalFact(
+          makeError(
+            'PROTOCOL_ERROR',
+            `PR #${input.prNumber} enqueuePullRequest 响应缺少 mergeQueueEntry`,
+          ),
+          {
+            provider: 'github',
+            category: 'protocol_invalid',
+            httpStatus: enqueueRes.value.status,
+            method: 'POST',
+            targetHost: targetIdentity(parsed.value).tokenKey,
+            targetPath: '/graphql',
+            remoteEffectUnknown: true,
+          },
+        ),
+      )
+    }
+    return ok({
+      state: 'enqueued',
+      entryId: typeof entry.id === 'string' ? entry.id : null,
+      entryState: typeof entry.state === 'string' ? entry.state : 'QUEUED',
+      position: typeof entry.position === 'number' ? entry.position : null,
+      headSha: expectedHeadSha,
+      baseBranch: expectedBaseBranch,
+    })
+  }
+
+  /**
+   * 尝试通过 GraphQL `dequeuePullRequest` 取消仍处于队列中的条目；若已移出或已合并如实返回 `not_queued`。
+   */
+  async dequeuePullRequestMergeQueue(
+    input: PullRequestMergeQueueDequeueInput,
+  ): Promise<Result<PullRequestMergeQueueDequeueResult>> {
+    if (!positiveId(input.prNumber) || input.prNumber > 2_147_483_647) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo, origin } = parsed.value
+    const slug = `${owner}/${repo}`
+    const canonicalCloudRoot =
+      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
+    const root = this.rootFor(parsed.value)
+    if (!root.ok) return root
+    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot) {
+      return err(
+        makeError('WORKSPACE_ERROR', `目标主机 ${host} 未验证原生 GitHub GraphQL 合并队列端点`),
+      )
+    }
+    const secrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
+    let resolvedEntryId =
+      typeof input.entryId === 'string' && input.entryId.length > 0 ? input.entryId : null
+    const lookupRes = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: /* GraphQL */ `
+          query KeelMergeQueueDequeueLookup($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) {
+              nameWithOwner
+              pullRequest(number: $number) {
+                number
+                state
+                merged
+                headRefOid
+                isInMergeQueue
+                mergeQueueEntry { id }
+              }
+            }
+          }
+        `,
+        variables: { owner, repo, number: input.prNumber },
+      },
+    })
+    if (!lookupRes.ok) return lookupRes
+    if (lookupRes.value.status !== 200) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `查询 PR #${input.prNumber} 队列条目返回 HTTP ${lookupRes.value.status}`,
+        ),
+      )
+    }
+    const lookupJson = lookupRes.value.json as {
+      data?: {
+        repository?: {
+          nameWithOwner?: unknown
+          pullRequest?: {
+            number?: unknown
+            state?: unknown
+            merged?: unknown
+            headRefOid?: unknown
+            isInMergeQueue?: unknown
+            mergeQueueEntry?: { id?: unknown } | null
+          } | null
+        } | null
+      }
+      errors?: Array<{ message?: unknown }>
+    } | null
+    if (Array.isArray(lookupJson?.errors) && lookupJson.errors.length > 0) {
+      const msg = sanitizeCiDiagnosticText(
+        lookupJson.errors.map((e) => (typeof e?.message === 'string' ? e.message : '')).join('; '),
+        secrets,
+        500,
+      )
+      return err(makeError('WORKSPACE_ERROR', msg || 'GraphQL 查询退队目标失败'))
+    }
+    const repoNode = lookupJson?.data?.repository
+    const prNode = repoNode?.pullRequest
+    if (
+      repoNode === null ||
+      repoNode === undefined ||
+      typeof repoNode.nameWithOwner !== 'string' ||
+      repoNode.nameWithOwner.toLowerCase() !== slug.toLowerCase() ||
+      prNode === null ||
+      prNode === undefined ||
+      prNode.number !== input.prNumber
+    ) {
+      return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
+    }
+    if (prNode.merged === true || prNode.state !== 'OPEN') {
+      return ok({ state: 'not_queued', entryId: null })
+    }
+    if (
+      input.expectedHeadSha !== undefined &&
+      typeof prNode.headRefOid === 'string' &&
+      prNode.headRefOid.toLowerCase() !== input.expectedHeadSha.toLowerCase()
+    ) {
+      return err(makeError('STALE_EVIDENCE', `PR #${input.prNumber} head SHA 已变化，拒绝退队`))
+    }
+    const liveEntryId =
+      typeof prNode.mergeQueueEntry?.id === 'string' ? prNode.mergeQueueEntry.id : null
+    if (prNode.isInMergeQueue !== true || liveEntryId === null) {
+      return ok({ state: 'not_queued', entryId: null })
+    }
+    resolvedEntryId = liveEntryId
+    const dequeueRes = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: /* GraphQL */ `
+          mutation KeelDequeuePullRequest($id: ID!) {
+            dequeuePullRequest(input: { id: $id }) {
+              mergeQueueEntry { id }
+            }
+          }
+        `,
+        variables: { id: resolvedEntryId },
+      },
+    })
+    if (!dequeueRes.ok) return dequeueRes
+    if (dequeueRes.value.status !== 200) {
+      return err(
+        makeError('WORKSPACE_ERROR', `dequeuePullRequest 返回 HTTP ${dequeueRes.value.status}`),
+      )
+    }
+    const dequeueJson = dequeueRes.value.json as { errors?: Array<{ message?: unknown }> } | null
+    if (Array.isArray(dequeueJson?.errors) && dequeueJson.errors.length > 0) {
+      const msg = sanitizeCiDiagnosticText(
+        dequeueJson.errors.map((e) => (typeof e?.message === 'string' ? e.message : '')).join('; '),
+        secrets,
+        500,
+      )
+      return err(makeError('WORKSPACE_ERROR', msg || 'GraphQL dequeuePullRequest 失败'))
+    }
+    return ok({ state: 'dequeued', entryId: resolvedEntryId })
   }
 
   /**

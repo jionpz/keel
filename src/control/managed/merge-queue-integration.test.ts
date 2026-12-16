@@ -1007,18 +1007,44 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
             ? 'MERGE_SYNC_LIMIT:'
             : 'MERGE_SYNC_OSCILLATION:',
         )
-        gateway.baseSha = await advanceBase(2)
-        const reads = vi.spyOn(gateway, 'getPullRequest')
-        const revisit = await tickTianwenSupervisor(
-          {
-            now: () => '2026-11-11T00:12:00.000Z',
-            pullRequestStates: gateway,
-          },
-          { taskId: task.taskId },
-        )
-        expect(revisit).toMatchObject({ ok: true, value: null })
-        expect(reads).not.toHaveBeenCalled()
-        expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+        if (expected === 'ManagedMergeSyncOscillationBlocked') {
+          gateway.baseSha = await advanceBase(2)
+          const wake = await tickTianwenSupervisor(
+            {
+              now: () => '2026-11-11T00:12:00.000Z',
+              pullRequestStates: gateway,
+            },
+            { taskId: task.taskId },
+          )
+          expect(wake).toMatchObject({
+            ok: true,
+            value: {
+              kind: 'deterministic_recovery',
+              taskId: task.taskId,
+              action: 'resume_merge_sync_new_base',
+              status: 'READY',
+            },
+          })
+          const woken = await getManagedTicketTask(task.taskId)
+          expect(woken).toMatchObject({
+            status: 'READY',
+            current_stage: 'verify',
+            last_error: null,
+          })
+        } else {
+          gateway.baseSha = await advanceBase(2)
+          const reads = vi.spyOn(gateway, 'getPullRequest')
+          const revisit = await tickTianwenSupervisor(
+            {
+              now: () => '2026-11-11T00:12:00.000Z',
+              pullRequestStates: gateway,
+            },
+            { taskId: task.taskId },
+          )
+          expect(revisit).toMatchObject({ ok: true, value: null })
+          expect(reads).not.toHaveBeenCalled()
+          expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+        }
       }
     },
   )
@@ -1443,4 +1469,98 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     const pausedTask = await getManagedTicketTask(t.taskId)
     expect(pausedTask?.last_error).toContain('MERGE_SYNC_OSCILLATION')
   })
+
+  it.each(['same_base_cooldown', 'revoked_authority', 'missing_check_proof'] as const)(
+    '#590 SR-007 负向护栏：MERGE_SYNC_OSCILLATION 在 %s 下保持 PAUSED 绝不伪造续进',
+    async (guardMode) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-590-sync-wake-guard-'))
+      tempDirs.push(dir)
+      const repo = await createRepoFixture({ baseDir: dir })
+      const gateway = new StubPrFullGateway(590)
+      gateway.baseSha = repo.initialBaseSha
+      const task = await driveTicketToPrReady({
+        baseDir: dir,
+        repo,
+        ticketFile: 'src/sync-guard.ts',
+        ticketContent: 'export const syncGuard = 1\n',
+        gateway,
+        ticketTitle: 'Sync wake negative guard',
+      })
+      const advanceBase = async (step: number) => {
+        await writeFile(
+          join(repo.root, 'src', 'sync-guard-base.ts'),
+          `export const guardBase = ${step}\n`,
+        )
+        await git(repo.root, 'add', 'src/sync-guard-base.ts')
+        await git(repo.root, 'commit', '-m', `advance guard base ${step}`)
+        await git(repo.root, 'push', 'origin', 'main')
+        return git(repo.root, 'rev-parse', 'HEAD')
+      }
+      const seenBase = await advanceBase(1)
+      gateway.baseSha = seenBase
+      await asOwner((c) =>
+        c.query(
+          "UPDATE managed_ticket_task SET handoff=handoff || jsonb_build_object('merge_sync',$2::jsonb) WHERE id=$1",
+          [
+            task.taskId,
+            JSON.stringify({
+              count: 1,
+              pure_base_sync_count: 1,
+              conflict_sync_count: 0,
+              seen_base_shas: [seenBase],
+            }),
+          ],
+        ),
+      )
+      const firstTick = '2026-11-11T00:02:00.000Z'
+      const blocked = await runActionGatewayOnce({
+        push: new GitCliPushGateway(null),
+        pullRequests: gateway,
+        pullRequestStates: gateway,
+        pullRequestMerge: gateway,
+        now: () => firstTick,
+      })
+      expect(blocked).toMatchObject({ ok: true, value: { status: 'FAILED' } })
+      expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+
+      if (guardMode === 'revoked_authority') {
+        gateway.baseSha = await advanceBase(2)
+        await asOwner((c) =>
+          c.query('UPDATE repo SET authorization_epoch = authorization_epoch + 1 WHERE id=$1', [
+            repo.repoId,
+          ]),
+        )
+      } else if (guardMode === 'missing_check_proof') {
+        gateway.baseSha = await advanceBase(2)
+        // 远端 head 已前进且无对应 READY check_target，禁止凭空唤醒
+        gateway.headSha = '9'.repeat(40)
+      }
+
+      const reads = vi.spyOn(gateway, 'getPullRequest')
+      const revisit1 = await tickTianwenSupervisor(
+        {
+          now: () => '2026-11-11T00:12:00.000Z',
+          pullRequestStates: gateway,
+        },
+        { taskId: task.taskId },
+      )
+      expect(revisit1).toMatchObject({ ok: true, value: null })
+      expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+
+      if (guardMode === 'same_base_cooldown') {
+        // 冷却窗口内不再重复只读远端
+        reads.mockClear()
+        const revisit2 = await tickTianwenSupervisor(
+          {
+            now: () => '2026-11-11T00:12:20.000Z',
+            pullRequestStates: gateway,
+          },
+          { taskId: task.taskId },
+        )
+        expect(revisit2).toMatchObject({ ok: true, value: null })
+        expect(reads).not.toHaveBeenCalled()
+        expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+      }
+    },
+  )
 })

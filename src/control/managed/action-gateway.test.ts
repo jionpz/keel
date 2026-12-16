@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { PullRequestGateway, PullRequestInfo } from '../../contracts/git-provider.js'
+import type {
+  PullRequestGateway,
+  PullRequestInfo,
+  PullRequestMergeGateway,
+} from '../../contracts/git-provider.js'
 import type {
   GitPushGateway,
   GitPushInput,
@@ -43,10 +47,12 @@ import {
   blockAction,
   claimActionOutbox,
   enqueueActionIntent,
+  enqueueMergeActionIntent,
   executionPermitAvailable,
   getActionIntent,
   getActionOutbox,
   getExecutionPermit,
+  getManagedActionTask,
   issuePermit,
   listUncertainActions,
   markActionExecuting,
@@ -3257,6 +3263,693 @@ describe('managed action gateway', () => {
         })
         expect((await getActionOutbox(mergeOutbox.outboxId))?.status).toBe('PENDING')
       }
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('#590 原生合并队列自适应切换、组移出分类（A 失败或缺触发器进 PR_CHECKS_FAILED、B 不重写回 PR_READY）及撤权退队与迟到合并护栏', async () => {
+    const seed = await seedAction()
+    try {
+      const real = new GitCliPushGateway(null)
+      const remotePr: PullRequestGateway = {
+        findExistingPullRequest: async () => err(makeError('NOT_FOUND', 'no pr')),
+        createPullRequest: async () =>
+          ok({ number: 90, url: 'https://example.test/pull/90', created: true }),
+      }
+      const pushed = await runActionGatewayOnce({
+        push: real,
+        pullRequests: remotePr,
+        now: () => NOW,
+      })
+      expect(pushed.ok && pushed.value?.status).toBe('SUCCEEDED')
+      const seedDiff = (
+        await asOwner((c) =>
+          c.query<{ diff_digest: string }>(
+            'SELECT diff_digest FROM managed_action_intent WHERE task_id=$1 LIMIT 1',
+            [seed.taskId],
+          ),
+        )
+      ).rows[0]?.diff_digest
+      if (seedDiff === undefined) throw new Error('missing seedDiff')
+
+      const taskMeta = (
+        await asOwner((c) =>
+          c.query<{ package_digest: string; baseline_commit: string }>(
+            'SELECT package_digest, baseline_commit FROM managed_ticket_task WHERE id=$1',
+            [seed.taskId],
+          ),
+        )
+      ).rows[0]
+      if (taskMeta === undefined) throw new Error('missing taskMeta')
+      const verifyResult = { checks: [{ name: 'test', passed: true, exit_code: 0 }] }
+      const verifyEvidence = { harness: 'codex', git: { diff_digest: seedDiff } }
+      const reviewResult = {
+        review: { reviewed_commit: seed.head, diff_digest: seedDiff, findings: [] },
+      }
+      const reviewEvidence = { harness: 'claude-code', git: { diff_digest: seedDiff } }
+      const reviewEvDigest = sha256CanonicalJson(reviewEvidence)
+      await asOwner(async (c) => {
+        for (const row of [
+          {
+            stage: 'verify',
+            res: verifyResult,
+            ev: verifyEvidence,
+            evDigest: sha256CanonicalJson(verifyEvidence),
+          },
+          {
+            stage: 'review',
+            res: reviewResult,
+            ev: reviewEvidence,
+            evDigest: reviewEvDigest,
+          },
+        ]) {
+          await c.query(
+            `INSERT INTO managed_ticket_stage(
+               id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,output_commit,
+               input_digest,output_digest,evidence_digest,result,evidence,usage,started_at,ended_at
+             ) VALUES($1,$2,$3,1,'SUCCEEDED',$4,$5,$6,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$13)`,
+            [
+              randomUUID(),
+              seed.taskId,
+              row.stage,
+              taskMeta.package_digest,
+              taskMeta.baseline_commit,
+              seed.head,
+              sha256CanonicalJson({ taskId: seed.taskId, stage: row.stage }),
+              sha256CanonicalJson(row.res),
+              row.evDigest,
+              JSON.stringify(row.res),
+              JSON.stringify(row.ev),
+              JSON.stringify({
+                tokens_in: 10,
+                tokens_out: 5,
+                cost_usd: 0.001,
+                cost_basis: 'billed',
+              }),
+              NOW,
+            ],
+          )
+        }
+        await c.query(
+          `UPDATE managed_check_target
+           SET status='CHECKING', updated_at=$2
+           WHERE task_id=$1 AND status='PENDING'`,
+          [seed.taskId, NOW],
+        )
+        await c.query(
+          `UPDATE managed_check_target
+           SET status='READY', evidence_digest=$2, updated_at=$3
+           WHERE task_id=$1 AND status='CHECKING'`,
+          [seed.taskId, 'e'.repeat(64), NOW],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PR_READY', updated_at=$2 WHERE id=$1`,
+          [seed.taskId, NOW],
+        )
+      })
+
+      await asRole('keel_control', (c) =>
+        enqueueMergeActionIntent(c, {
+          task_id: seed.taskId,
+          project_id: seed.repoId,
+          repo_id: seed.repoId,
+          remote_url: seed.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: seed.head,
+          diff_digest: seedDiff,
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'base:main'],
+          pr_title: 'Merge PR #90: native queue lifecycle',
+          pr_body: 'body',
+          pr_number: 90,
+          merge_method: 'squash',
+          delete_branch: true,
+          review_evidence_digest: reviewEvDigest,
+          check_evidence_digest: 'e'.repeat(64),
+          created_at: NOW,
+        }),
+      )
+      const mergePolicyId = randomUUID()
+      const recordedMergePolicy = await recordDelegationPolicy({
+        ...policyFor(seed.repoId),
+        id: mergePolicyId,
+        policy_id: 'ticket-merge-90',
+        rules: [
+          {
+            id: 'allow-merge-90',
+            decision_kinds: ['approval'],
+            actions: ['merge_pr'],
+            resource_selectors: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+            environments: ['production'],
+            reversibility: 'partially_reversible',
+            impact_limits: {
+              environments: ['production'],
+              reversibilities: ['partially_reversible'],
+              max_affected_resources: 8,
+            },
+            budget_limits: {},
+            required_evidence: [],
+            required_checks: [],
+            mode: 'delegated',
+          },
+        ],
+      } as unknown as DelegationPolicyVersion)
+      if (!recordedMergePolicy.ok) throw recordedMergePolicy.error
+
+      // 1. REST merge 返回必须走 merge queue 且网关具备 enqueuePullRequestMergeQueue -> 自适应切换为 PR_READY + native_merge_queue
+      const mergePr = vi.fn<PullRequestMergeGateway['mergePullRequest']>(async () =>
+        err(makeError('SCHEMA_VIOLATION', 'Changes must be made through the merge queue')),
+      )
+      const enqueueMq = vi.fn<NonNullable<PullRequestMergeGateway['enqueuePullRequestMergeQueue']>>(
+        async () =>
+          ok({
+            state: 'enqueued',
+            entryId: 'MQE_90',
+            entryState: 'AWAITING_CHECKS',
+            position: 1,
+            headSha: seed.head,
+            baseBranch: 'main',
+          }),
+      )
+      const dequeueMq = vi.fn<NonNullable<PullRequestMergeGateway['dequeuePullRequestMergeQueue']>>(
+        async () => ok({ state: 'dequeued', entryId: 'MQE_90' }),
+      )
+      const deleteBranch = vi.fn<NonNullable<PullRequestMergeGateway['deleteBranch']>>(async () =>
+        ok(true),
+      )
+
+      let mqState: PullRequestMergeQueueSnapshot = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'disabled',
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      let prMerged = false
+      let prState: 'open' | 'closed' = 'open'
+      let prMergeableState: string | null = 'clean'
+      const prStates: PullRequestStateGateway = {
+        getPullRequest: async () =>
+          ok({
+            number: 90,
+            url: 'https://example.test/pull/90',
+            state: prMerged || prState === 'closed' ? 'closed' : 'open',
+            merged: prMerged,
+            mergedAt: prMerged ? LATER : null,
+            mergeSha: prMerged ? '9'.repeat(40) : null,
+            closedAt: prMerged ? LATER : null,
+            headSha: seed.head,
+            baseBranch: 'main',
+            baseSha: taskMeta.baseline_commit,
+            mergeable: true,
+            mergeableState: prMergeableState,
+          }),
+        readPullRequestMergeQueue: async () => ok(mqState),
+      }
+      const mergeGw: PullRequestMergeGateway = {
+        mergePullRequest: mergePr,
+        enqueuePullRequestMergeQueue: enqueueMq,
+        dequeuePullRequestMergeQueue: dequeueMq,
+        deleteBranch,
+      }
+
+      const adapted = await runActionGatewayOnce({
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => NOW,
+      })
+      expect(adapted).toMatchObject({ ok: true, value: { status: 'FAILED' } })
+      expect(mergePr).toHaveBeenCalledTimes(1)
+      expect((await getManagedActionTask(seed.taskId))?.status).toBe('PR_READY')
+
+      // 2. 用切换后的 integration_assurance=native_merge_queue 重新入队，即便 mergeableState=behind 也不重写分支，直接走 GraphQL 入队并驻留 UNCERTAIN
+      prMergeableState = 'behind'
+      const mergeOutbox2 = await asRole('keel_control', (c) =>
+        enqueueMergeActionIntent(c, {
+          task_id: seed.taskId,
+          project_id: seed.repoId,
+          repo_id: seed.repoId,
+          remote_url: seed.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: seed.head,
+          diff_digest: seedDiff,
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'base:main'],
+          pr_title: 'Merge PR #90: native queue retry',
+          pr_body: 'body',
+          pr_number: 90,
+          merge_method: 'squash',
+          delete_branch: true,
+          review_evidence_digest: reviewEvDigest,
+          check_evidence_digest: 'e'.repeat(64),
+          created_at: LATER,
+        }),
+      )
+      const enqueued = await runActionGatewayOnce({
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(enqueued.ok && enqueued.value?.status).toBe('UNCERTAIN')
+      expect(enqueueMq).toHaveBeenCalledTimes(1)
+      expect(mergePr).toHaveBeenCalledTimes(1)
+
+      // 3. 在队观察到 merge_group 检查与无过错移出 -> 不重写代码回到 PR_READY
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: 'b'.repeat(40),
+          baseCommitOid: 'a'.repeat(40),
+          rollupState: 'SUCCESS',
+          checks: [
+            { kind: 'check_run', name: 'ci/group', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          ],
+          checksTruncated: false,
+        },
+      }
+      const inQueueObs = await reconcileAction(mergeOutbox2.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(inQueueObs.ok && inQueueObs.value.status).toBe('UNCERTAIN')
+
+      mqState = {
+        ...mqState,
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      const innocentEvict = await reconcileAction(mergeOutbox2.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(innocentEvict.ok && innocentEvict.value.status).toBe('FAILED')
+      const afterInnocent = await getManagedActionTask(seed.taskId)
+      expect(afterInnocent?.status).toBe('PR_READY')
+      expect(afterInnocent?.rework_count).toBe(0)
+
+      // 4. 缺失 merge_group 触发器（rollup EXPECTED 且 0 checks）移出 -> PR_CHECKS_FAILED + CHECK_NOT_TRIGGERED
+      const mergeOutbox3 = await asRole('keel_control', (c) =>
+        enqueueMergeActionIntent(c, {
+          task_id: seed.taskId,
+          project_id: seed.repoId,
+          repo_id: seed.repoId,
+          remote_url: seed.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: seed.head,
+          diff_digest: seedDiff,
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [seed.remote, 'base:main'],
+          pr_title: 'Merge PR #90: missing trigger',
+          pr_body: 'body',
+          pr_number: 90,
+          merge_method: 'squash',
+          delete_branch: true,
+          review_evidence_digest: reviewEvDigest,
+          check_evidence_digest: 'e'.repeat(64),
+          created_at: LATER,
+        }),
+      )
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      await runActionGatewayOnce({
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: 'c'.repeat(40),
+          baseCommitOid: 'a'.repeat(40),
+          rollupState: 'EXPECTED',
+          checks: [],
+          checksTruncated: false,
+        },
+      }
+      await reconcileAction(mergeOutbox3.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      mqState = {
+        ...mqState,
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      const missingTriggerEvict = await reconcileAction(mergeOutbox3.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(missingTriggerEvict.ok && missingTriggerEvict.value.status).toBe('FAILED')
+      const afterMissingTrigger = await getManagedActionTask(seed.taskId)
+      expect(afterMissingTrigger?.status).toBe('PR_CHECKS_FAILED')
+      expect(afterMissingTrigger?.last_error).toContain('CHECK_NOT_TRIGGERED:')
+      await asOwner(async (c) => {
+        const ctRow = (
+          await c.query<{ failure_kind: string | null; permit_status: string }>(
+            `SELECT ct.failure_kind, p.status AS permit_status
+             FROM managed_check_target ct
+             JOIN managed_execution_permit p ON p.id = ct.permit_id
+             WHERE ct.action_intent_id = $1`,
+            [mergeOutbox3.intentId],
+          )
+        ).rows[0]
+        expect(ctRow).toEqual({ failure_kind: 'CHECK_NOT_TRIGGERED', permit_status: 'CONSUMED' })
+      })
+
+      const enqueueAndEnterMq = async (title: string) => {
+        await asOwner((c) =>
+          c.query(`UPDATE managed_ticket_task SET status='PR_READY', updated_at=$2 WHERE id=$1`, [
+            seed.taskId,
+            LATER,
+          ]),
+        )
+        const box = await asRole('keel_control', (c) =>
+          enqueueMergeActionIntent(c, {
+            task_id: seed.taskId,
+            project_id: seed.repoId,
+            repo_id: seed.repoId,
+            remote_url: seed.remote,
+            base_branch: 'main',
+            head_branch: 'ai/ticket-gateway',
+            head_sha: seed.head,
+            diff_digest: seedDiff,
+            environment: 'production',
+            reversibility: 'partially_reversible',
+            affected_resources: [seed.remote, 'base:main'],
+            pr_title: title,
+            pr_body: 'body',
+            pr_number: 90,
+            merge_method: 'squash',
+            delete_branch: true,
+            review_evidence_digest: reviewEvDigest,
+            check_evidence_digest: 'e'.repeat(64),
+            created_at: LATER,
+          }),
+        )
+        mqState = {
+          repository: 'acme/widget',
+          number: 90,
+          state: 'observed',
+          headSha: seed.head,
+          baseBranch: 'main',
+          branchCapability: 'enabled',
+          membership: { state: 'not_queued' },
+          mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+        }
+        await runActionGatewayOnce({
+          push: real,
+          pullRequests: remotePr,
+          pullRequestStates: prStates,
+          pullRequestMerge: mergeGw,
+          now: () => LATER,
+        })
+        return box
+      }
+      const addMergePolicy = async (policyKey: string) => {
+        const polId = randomUUID()
+        const rec = await recordDelegationPolicy({
+          ...policyFor(seed.repoId),
+          id: polId,
+          policy_id: policyKey,
+          rules: [
+            {
+              id: `allow-${policyKey}`,
+              decision_kinds: ['approval'],
+              actions: ['merge_pr'],
+              resource_selectors: [seed.remote, 'branch:ai/ticket-gateway', 'base:main'],
+              environments: ['production'],
+              reversibility: 'partially_reversible',
+              impact_limits: {
+                environments: ['production'],
+                reversibilities: ['partially_reversible'],
+                max_affected_resources: 8,
+              },
+              budget_limits: {},
+              required_evidence: [],
+              required_checks: [],
+              mode: 'delegated',
+            },
+          ],
+        } as unknown as DelegationPolicyVersion)
+        if (!rec.ok) throw rec.error
+        return polId
+      }
+
+      // 4b. mergeGroup FAILURE 检查红灯移出 -> PR_CHECKS_FAILED + CHECK_FAILED + CHECK_RED + CONSUMED permit
+      const mergeOutbox3b = await enqueueAndEnterMq('Merge PR #90: mergeGroup check failure')
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: {
+          state: 'observed',
+          headCommitOid: 'c'.repeat(40),
+          baseCommitOid: 'a'.repeat(40),
+          rollupState: 'FAILURE',
+          checks: [
+            {
+              name: 'ci/merge-group',
+              kind: 'check_run',
+              conclusion: 'FAILURE',
+              status: 'COMPLETED',
+            },
+          ],
+          checksTruncated: false,
+        },
+      }
+      await reconcileAction(mergeOutbox3b.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      mqState = {
+        ...mqState,
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      const redCheckEvict = await reconcileAction(mergeOutbox3b.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(redCheckEvict.ok && redCheckEvict.value.status).toBe('FAILED')
+      const afterRedCheck = await getManagedActionTask(seed.taskId)
+      expect(afterRedCheck?.status).toBe('PR_CHECKS_FAILED')
+      expect(afterRedCheck?.last_error).toContain('CHECK_FAILED:')
+      expect(afterRedCheck?.handoff).toMatchObject({
+        check_gate: {
+          merge_queue_evicted: true,
+          trigger_missing: false,
+          failed_checks: [{ name: 'ci/merge-group', conclusion: 'FAILURE' }],
+        },
+      })
+      await asOwner(async (c) => {
+        const ctRow = (
+          await c.query<{ failure_kind: string | null; permit_status: string }>(
+            `SELECT ct.failure_kind, p.status AS permit_status
+             FROM managed_check_target ct
+             JOIN managed_execution_permit p ON p.id = ct.permit_id
+             WHERE ct.action_intent_id = $1`,
+            [mergeOutbox3b.intentId],
+          )
+        ).rows[0]
+        expect(ctRow).toEqual({ failure_kind: 'CHECK_RED', permit_status: 'CONSUMED' })
+      })
+
+      // 4c. 原生队列在途期间远端 PR 被未合并关闭（state=closed, merged=false）-> 不滞留 UNCERTAIN，结算 FAILED 且任务离开 MERGING 转 PAUSED
+      const mergeOutbox3c = await enqueueAndEnterMq('Merge PR #90: closed unmerged while queued')
+      prState = 'closed'
+      const closedUnmerged = await reconcileAction(mergeOutbox3c.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(closedUnmerged.ok && closedUnmerged.value.status).toBe('FAILED')
+      const afterClosedUnmerged = await getManagedActionTask(seed.taskId)
+      expect(afterClosedUnmerged?.status).toBe('PAUSED')
+      expect(afterClosedUnmerged?.last_error).toContain('ACTION_FAILED:')
+      prState = 'open'
+
+      // 5. 撤权后仍在队但退队确认成功（deq.ok === true）-> outbox FAILED + 记录 dequeued，且 MERGING 必须安全转入 PAUSED
+      const mergeOutbox4 = await enqueueAndEnterMq('Merge PR #90: confirmed dequeue on revocation')
+      const revokedMergePol = await revokeDelegationPolicy(
+        mergePolicyId,
+        'owner-test',
+        'revoke before confirmed dequeue',
+        LATER,
+      )
+      if (!revokedMergePol.ok) throw revokedMergePol.error
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'AWAITING_CHECKS' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      dequeueMq.mockResolvedValueOnce(
+        ok({ state: 'dequeued', entryId: 'MQE_90_DEQ', headSha: seed.head }),
+      )
+      const confirmedDeq = await reconcileAction(mergeOutbox4.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(confirmedDeq.ok && confirmedDeq.value.status).toBe('FAILED')
+      expect((await getActionOutbox(mergeOutbox4.outboxId))?.result).toMatchObject({
+        dequeue_observation: { outcome: 'dequeued', entry_id: 'MQE_90_DEQ' },
+      })
+      const afterConfirmedDeq = await getManagedActionTask(seed.taskId)
+      expect(afterConfirmedDeq?.status).toBe('PAUSED')
+      expect(afterConfirmedDeq?.last_error).toContain('ACTION_UNCERTAIN:')
+
+      // 6. 撤权后远端已 not_queued 移出 -> handleNativeMergeQueueEviction 命中受控/撤权守卫，不自动回 PR_READY，MERGING 转 PAUSED
+      const mergePolicyId2 = await addMergePolicy('ticket-merge-90-v2')
+      const mergeOutbox5 = await enqueueAndEnterMq('Merge PR #90: evicted after revocation')
+      const revokedPol2 = await revokeDelegationPolicy(
+        mergePolicyId2,
+        'owner-test',
+        'revoke before external eviction',
+        LATER,
+      )
+      if (!revokedPol2.ok) throw revokedPol2.error
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'not_queued' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      const revokedEviction = await reconcileAction(mergeOutbox5.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(revokedEviction.ok && revokedEviction.value.status).toBe('FAILED')
+      const afterRevokedEviction = await getManagedActionTask(seed.taskId)
+      expect(afterRevokedEviction?.status).toBe('PAUSED')
+      expect(afterRevokedEviction?.last_error).toContain('ACTION_UNCERTAIN:')
+
+      // 7. 撤权后仍在队但退队失败、随后远端迟到合并：先如实留痕 UNCERTAIN，迟到合入仅记 merge_gate + PAUSED，不标 MERGED、不删分支
+      const mergePolicyId3 = await addMergePolicy('ticket-merge-90-v3')
+      const mergeOutbox6 = await enqueueAndEnterMq('Merge PR #90: revoked late merge')
+      const revokedPol3 = await revokeDelegationPolicy(
+        mergePolicyId3,
+        'owner-test',
+        'revoke merge policy while queued',
+        LATER,
+      )
+      if (!revokedPol3.ok) throw revokedPol3.error
+      mqState = {
+        repository: 'acme/widget',
+        number: 90,
+        state: 'observed',
+        headSha: seed.head,
+        baseBranch: 'main',
+        branchCapability: 'enabled',
+        membership: { state: 'queued', entryState: 'LOCKED' },
+        mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+      }
+      dequeueMq.mockResolvedValueOnce(err(makeError('CONFLICT', 'already locked in merge group')))
+      const lockedDeq = await reconcileAction(mergeOutbox6.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(lockedDeq.ok && lockedDeq.value.status).toBe('UNCERTAIN')
+      expect((await getActionOutbox(mergeOutbox6.outboxId))?.result).toMatchObject({
+        dequeue_observation: { outcome: 'remote_async_cancel_uncertain' },
+      })
+
+      prMerged = true
+      const lateMerged = await reconcileAction(mergeOutbox6.outboxId, {
+        push: real,
+        pullRequests: remotePr,
+        pullRequestStates: prStates,
+        pullRequestMerge: mergeGw,
+        now: () => LATER,
+      })
+      expect(lateMerged.ok && lateMerged.value.status).toBe('SUCCEEDED')
+      const finalTask = await getManagedActionTask(seed.taskId)
+      expect(finalTask?.status).toBe('PAUSED')
+      expect(finalTask?.last_error).toContain('LATE_REMOTE_MERGE_AFTER_REVOCATION:')
+      expect(finalTask?.handoff).toMatchObject({
+        external_action_completed: true,
+        late_merge_after_revocation: true,
+        merge_gate: { pr_number: 90, branch_deleted: false },
+      })
+      expect(deleteBranch).not.toHaveBeenCalled()
     } finally {
       await rm(dirname(seed.root), { recursive: true, force: true })
     }

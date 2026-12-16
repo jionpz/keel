@@ -215,7 +215,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 | `MW-035` | `PAUSED` | `SupervisorWorkflowFailed` | `FAILED` | 自治监督确认工作流规划或系统级故障不可恢复并安全终结 |
 
-### Ticket 状态转移表（MT-001 ~ MT-066）
+### Ticket 状态转移表（MT-001 ~ MT-069）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -286,9 +286,11 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-065` | `RUNNING` | `CompleteElevatedReview` | `PR_READY` | 补跑加审通过且当前提交已有匹配 head_sha 与 diff_digest 的 READY check 及 land 证据，直接回到 PR_READY 评估合并 |
 | `MT-066` | `MERGING` | `RequeueLostMergeSlot` | `PR_READY` | 合并队列槽位租约已过期转移给其他任务；不扣减预算，保留已有评审与人工批准证据安全回队 |
 | `MT-067` | `PAUSED` | `ReconcilePrReady` | `PR_READY` | 暂态远端读取或门禁恢复且当前提交 READY 检查与授权绑定仍有效，恢复 PR_READY 重走合并门禁 |
+| `MT-068` | `MERGING` | `MergeQueueEvictedRequeue` | `PR_READY` | 原生合并队列组移出但本 PR head_sha 未变、检查与授权仍有效，不重写代码直接回 PR_READY 重新评估入队 |
+| `MT-069` | `MERGING` | `MergeQueueChecksFailed` | `PR_CHECKS_FAILED` | 原生合并队列或 merge_group 检查失败/缺失触发器，转入 PR_CHECKS_FAILED 进入受控返工 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-067`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-069`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)（历史方案与迁移过程文档已归档于 Git annotated tag `archive/legacy-v01-final`）。

@@ -129,7 +129,14 @@ const mergeGovernanceProducers = [
         '8363d96999253034525108a2ac67aa161dfe304f6645cc1787fd0bfe82026485',
       ),
     ],
-    fixtures: [fixture(mergeTest, '命中默认 protected_paths 时降级', 'directional_control')],
+    fixtures: [
+      fixture(
+        redlineTest,
+        'evaluateRedline 正确判定默认红线、文件数超限与显式清空场景',
+        'paired_inputs',
+      ),
+      fixture(mergeTest, '命中默认 protected_paths 时降级', 'directional_control'),
+    ],
   },
   {
     producer_id: 'GOV-MAX-AUTOMERGE-FILES',

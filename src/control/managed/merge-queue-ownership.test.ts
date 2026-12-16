@@ -14,10 +14,12 @@ import type {
   PullRequestInput,
   PullRequestMergeGateway,
   PullRequestMergeInput,
+  PullRequestMergeQueueEnqueueInput,
   PullRequestMergeResult,
 } from '../../contracts/git-provider.js'
 import type {
   PullRequestFile,
+  PullRequestMergeQueueSnapshot,
   PullRequestState,
   PullRequestStateGateway,
   PullRequestStateInput,
@@ -1568,5 +1570,223 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     console.info(
       `[419-BENCHMARK] completed_repoA=${totalA}/${totalA} cross_repo=${finalB?.status} cross_repo_round=${crossRepoMergedTick} total_pure_base_syncs=${totalPureBaseSyncs} conflicts=${totalConflictSyncs} max_ticket_attempts=${maxAttempts} semantic_rework=${semanticReworkCount} human_waits=${humanWaitCount} elapsed_ms=${elapsedMs}`,
     )
+  })
+
+  it('#590 原生合并队列自适应入队释放本地槽位允许兄弟入队，且能力元数据与 GraphQL 入队分离', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-590-native-dispatch-'))
+    tempDirs.push(dir)
+    const repo = await setupRepoFixture(dir, { suffix: 'mq-native' })
+    const mqQueuedPrs = new Set<number>()
+    const enqueueCalls: PullRequestMergeQueueEnqueueInput[] = []
+
+    const probe = vi.fn(async () =>
+      ok({
+        mode: 'native_merge_queue' as const,
+        atomicBaseBinding: true,
+        nativeMergeQueueEnabled: true,
+        strictRequiredStatusChecks: true,
+        residualRisk: null,
+        reason: 'isolated test confirms rulesets merge_queue',
+      }),
+    )
+    const stateGw: PullRequestStateGateway = {
+      getPullRequest: repo.hub.getPullRequest.bind(repo.hub),
+      listPullRequestFiles: repo.hub.listPullRequestFiles.bind(repo.hub),
+      probeMergeIntegrationCapability: probe,
+      readPullRequestMergeQueue: async (input) => {
+        const pr = await repo.hub.getPullRequest(input)
+        if (!pr.ok) return pr
+        const queued = mqQueuedPrs.has(input.number)
+        return ok({
+          repository: 'acme/mq-native',
+          number: input.number,
+          state: 'observed',
+          headSha: pr.value.headSha ?? '0'.repeat(40),
+          baseBranch: pr.value.baseBranch ?? 'main',
+          branchCapability: 'enabled',
+          membership: queued ? { state: 'queued', entryState: 'QUEUED' } : { state: 'not_queued' },
+          mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
+        } satisfies PullRequestMergeQueueSnapshot)
+      },
+    }
+    const mergeGw: PullRequestMergeGateway = {
+      mergePullRequest: repo.hub.mergePullRequest.bind(repo.hub),
+      deleteBranch: repo.hub.deleteBranch.bind(repo.hub),
+      enqueuePullRequestMergeQueue: async (input) => {
+        enqueueCalls.push(input)
+        mqQueuedPrs.add(input.prNumber)
+        return ok({
+          state: 'enqueued',
+          entryId: `MQE_${input.prNumber}`,
+          entryState: 'AWAITING_CHECKS',
+          position: enqueueCalls.length,
+          headSha: input.expectedHeadSha,
+          baseBranch: input.expectedBaseBranch,
+        })
+      },
+    }
+
+    const tA = await createAndDriveToPrReady(dir, repo, {
+      file: 'src/mq-a.ts',
+      content: 'export const mqA = 1\n',
+      title: 'MQ task A',
+      checkPullRequestStates: stateGw,
+    })
+    // createAndDriveToPrReady 内的 runCheckGatewayOnce 已将 A 推入 MERGING 并持有槽位，现在入队 native MQ 后释放本地槽位
+    expect((await getManagedTicketTask(tA.taskId))?.status).toBe('MERGING')
+    const gwA = await runActionGatewayOnce({
+      push: new GitCliPushGateway(null),
+      pullRequests: repo.hub,
+      pullRequestStates: stateGw,
+      pullRequestMerge: mergeGw,
+      now: () => '2026-11-11T00:01:10.000Z',
+    })
+    expect(gwA.ok && gwA.value?.status).toBe('UNCERTAIN')
+    // 绝不退回 REST direct PUT，也不将 200 enqueued 误标为 MERGED
+    expect(repo.hub.mergeCalls).toEqual([])
+    expect(enqueueCalls).toHaveLength(1)
+    expect((await getManagedTicketTask(tA.taskId))?.status).toBe('MERGING')
+    expect((await getManagedTicketTask(tA.taskId))?.lease_token).toBeNull()
+    expect(
+      await getActiveMergeQueueSlot(repo.repoId, 'main', '2026-11-11T00:01:10.000Z'),
+    ).toBeNull()
+
+    // 因为本地槽位在 A 入队 GitHub MQ 后已释放，兄弟 PR B 可以并发通过 PR_READY -> MERGING 并入队，不被 A 长期饿死
+    const tB = await createAndDriveToPrReady(dir, repo, {
+      file: 'src/mq-b.ts',
+      content: 'export const mqB = 2\n',
+      title: 'MQ task B',
+      gatewayNow: '2026-11-11T00:01:20.000Z',
+      checkPullRequestStates: stateGw,
+    })
+    expect((await getManagedTicketTask(tB.taskId))?.status).toBe('MERGING')
+    const gwB = await runActionGatewayOnce({
+      push: new GitCliPushGateway(null),
+      pullRequests: repo.hub,
+      pullRequestStates: stateGw,
+      pullRequestMerge: mergeGw,
+      now: () => '2026-11-11T00:01:30.000Z',
+    })
+    expect(gwB.ok && gwB.value?.status).toBe('UNCERTAIN')
+    expect(repo.hub.mergeCalls).toEqual([])
+    expect(enqueueCalls).toHaveLength(2)
+
+    // 真实 commit-to-bare 合并后，经对账核销 A 与 B 为 MERGED
+    const taskARow = await getManagedTicketTask(tA.taskId)
+    const taskBRow = await getManagedTicketTask(tB.taskId)
+    const aPrNum = (taskARow?.handoff as { pull_request?: { number?: number } })?.pull_request
+      ?.number
+    const bPrNum = (taskBRow?.handoff as { pull_request?: { number?: number } })?.pull_request
+      ?.number
+    if (aPrNum === undefined || bPrNum === undefined) throw new Error('missing PR numbers')
+    const recA = repo.hub.prsByNumber.get(aPrNum)
+    const recB = repo.hub.prsByNumber.get(bPrNum)
+    if (!recA || !recB) throw new Error('missing hub PR records')
+    await repo.hub.commitSquashToBare(recA, 'merge A from native MQ')
+    await repo.hub.commitSquashToBare(recB, 'merge B from native MQ')
+    mqQueuedPrs.clear()
+
+    const recon = await reconcileUncertainActions({
+      push: new GitCliPushGateway(null),
+      pullRequests: repo.hub,
+      pullRequestStates: stateGw,
+      pullRequestMerge: mergeGw,
+      now: () => '2026-11-11T00:06:00.000Z',
+    })
+    expect(recon.ok).toBe(true)
+    expect((await getManagedTicketTask(tA.taskId))?.status).toBe('MERGED')
+    expect((await getManagedTicketTask(tB.taskId))?.status).toBe('MERGED')
+  })
+
+  it('#590 候选选窗 20 忙 1 健康防饥饿：20 个同仓占锁等待中的 PR_READY 不饿死第 21 个健康仓候选', {
+    timeout: 180_000,
+  }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-590-window20-'))
+    tempDirs.push(dir)
+    const busyRepo = await setupRepoFixture(dir, { suffix: 'busy20' })
+    const healthyRepo = await setupRepoFixture(dir, { suffix: 'healthy1' })
+
+    // 制造 1 个持有 busyRepo/main 槽位的任务，并清掉其 PENDING check_target 避免被后续 runCheckGatewayOnce 顺带推进
+    const holder = await createAndDriveToPrReady(dir, busyRepo, {
+      file: 'src/busy-holder.ts',
+      content: 'export const holder = 0\n',
+      title: 'Busy holder',
+      skipChecks: true,
+    })
+    await asOwner((c) =>
+      c.query(`DELETE FROM managed_check_target WHERE task_id=$1`, [holder.taskId]),
+    )
+    const slotRes = await asOwner((c) =>
+      acquireMergeQueueSlotInTx(c, {
+        repoId: busyRepo.repoId,
+        baseBranch: 'main',
+        holderTaskId: holder.taskId,
+        holderHeadSha: 'a'.repeat(40),
+        leaseSeconds: 600,
+        now: '2026-11-11T00:00:00.000Z',
+      }),
+    )
+    expect(slotRes.acquired).toBe(true)
+
+    // 先创建 20 个较早 updated_at 且在 busyRepo 上 PR_READY 的候选任务，再创建 1 个较晚 updated_at 的健康仓候选
+    const busyTaskIds: string[] = []
+    for (let i = 1; i <= 20; i++) {
+      const busyItem = await createAndDriveToPrReady(dir, busyRepo, {
+        file: `src/busy-item-${i}.ts`,
+        content: `export const busyItem = ${i}\n`,
+        title: `Busy queued item ${i}`,
+      })
+      busyTaskIds.push(busyItem.taskId)
+    }
+
+    // 临时锁定 healthyRepo/main 槽位，避免 createAndDriveToPrReady 内的 runCheckGatewayOnce 把第 21 个健康候选提前推进到 MERGING
+    const tempHealthySlot = await asOwner((c) =>
+      acquireMergeQueueSlotInTx(c, {
+        repoId: healthyRepo.repoId,
+        baseBranch: 'main',
+        holderTaskId: holder.taskId,
+        holderHeadSha: 'b'.repeat(40),
+        leaseSeconds: 600,
+        now: '2026-11-11T00:00:00.000Z',
+      }),
+    )
+    expect(tempHealthySlot.acquired).toBe(true)
+
+    const healthy = await createAndDriveToPrReady(dir, healthyRepo, {
+      file: 'src/healthy-21st.ts',
+      content: 'export const healthy21 = true\n',
+      title: 'Healthy 21st candidate',
+    })
+    // 释放 healthyRepo 临时槽位，让 20 个 busy 候选与第 21 个健康候选一起从 PR_READY 参与候选评估
+    await asOwner((c) =>
+      c.query(`DELETE FROM managed_merge_queue_slot WHERE repo_id=$1`, [healthyRepo.repoId]),
+    )
+    expect((await getManagedTicketTask(healthy.taskId))?.status).toBe('PR_READY')
+
+    // 刻意让 busy 的 20 个 updated_at 比 healthy 更早，检验选窗不按纯 FIFO 饿死第 21 个健康任务
+    await asOwner(async (c) => {
+      for (const [idx, tid] of busyTaskIds.entries()) {
+        await c.query(`UPDATE managed_ticket_task SET updated_at=$2::timestamptz WHERE id=$1`, [
+          tid,
+          `2026-11-11T00:00:${String(idx + 1).padStart(2, '0')}.000Z`,
+        ])
+      }
+      await c.query(
+        `UPDATE managed_ticket_task SET updated_at='2026-11-11T00:05:00.000Z'::timestamptz WHERE id=$1`,
+        [healthy.taskId],
+      )
+    })
+
+    const evalAll = await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates: healthyRepo.hub,
+      now: () => '2026-11-11T00:06:00.000Z',
+    })
+    expect(evalAll.ok).toBe(true)
+    if (evalAll.ok) {
+      expect(evalAll.value).toContainEqual(
+        expect.objectContaining({ taskId: healthy.taskId, outcome: 'MERGING' }),
+      )
+    }
+    expect((await getManagedTicketTask(healthy.taskId))?.status).toBe('MERGING')
   })
 })

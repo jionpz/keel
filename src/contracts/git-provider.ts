@@ -66,6 +66,36 @@ export interface DeleteBranchInput {
   readonly branch: string
 }
 
+export interface PullRequestMergeQueueEnqueueInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+  readonly expectedHeadSha: string
+  readonly expectedBaseBranch: string
+}
+
+export interface PullRequestMergeQueueEnqueueResult {
+  readonly state: 'enqueued' | 'already_queued'
+  readonly entryId: string | null
+  readonly entryState: string
+  readonly position: number | null
+  readonly headSha: string
+  readonly baseBranch: string
+}
+
+export interface PullRequestMergeQueueDequeueInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+  readonly expectedHeadSha?: string
+  readonly entryId?: string | null
+}
+
+export interface PullRequestMergeQueueDequeueResult {
+  readonly state: 'dequeued' | 'not_queued'
+  readonly entryId: string | null
+}
+
 /**
  * 创建 PR 的网关。
  *
@@ -101,6 +131,12 @@ export interface PullRequestCloseInput {
 /** 受控 PR 合并与分支同步/清理网关。 */
 export interface PullRequestMergeGateway {
   mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>>
+  enqueuePullRequestMergeQueue?(
+    input: PullRequestMergeQueueEnqueueInput,
+  ): Promise<Result<PullRequestMergeQueueEnqueueResult>>
+  dequeuePullRequestMergeQueue?(
+    input: PullRequestMergeQueueDequeueInput,
+  ): Promise<Result<PullRequestMergeQueueDequeueResult>>
   updatePullRequestBranch?(
     input: PullRequestUpdateBranchInput,
   ): Promise<Result<PullRequestUpdateBranchResult>>

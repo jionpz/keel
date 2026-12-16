@@ -801,6 +801,21 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     guardText:
       '暂态远端读取或门禁恢复且当前提交 READY 检查与授权绑定仍有效，恢复 PR_READY 重走合并门禁',
   },
+  {
+    id: 'MT-068',
+    from: 'MERGING',
+    trigger: 'MergeQueueEvictedRequeue',
+    to: 'PR_READY',
+    guardText:
+      '原生合并队列组移出但本 PR head_sha 未变、检查与授权仍有效，不重写代码直接回 PR_READY 重新评估入队',
+  },
+  {
+    id: 'MT-069',
+    from: 'MERGING',
+    trigger: 'MergeQueueChecksFailed',
+    to: 'PR_CHECKS_FAILED',
+    guardText: '原生合并队列或 merge_group 检查失败/缺失触发器，转入 PR_CHECKS_FAILED 进入受控返工',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']
