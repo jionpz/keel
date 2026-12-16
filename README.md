@@ -78,7 +78,7 @@ keel work inspect "ticket:$TICKET_ID" --json
 
 `state` 给出 PR 是打开、关闭还是已合并。`checks` 一次返回上述状态、当前 head SHA，以及该提交上配置的必需检查和来源 ID。空检查集表示未配置必需检查。同名冲突、缺失、过期及读取失败各有独立状态。
 
-`queue` 区分 GitHub 目标分支是否启用原生队列、当前打开的 PR 是否在队列里，以及队列条目是否在等检查；不会把 PR head 或队列条目当作 merge group。服务未给出可核验对应关系时，group 一律显示 `group_unknown`。仅在已注册仓库使用已配置凭据，不改变授权、检查或合并状态。详见 [查询边界](./docs/spec/backend/github-provider.md#原生-merge-queue-只读查询)。
+`queue` 区分 GitHub 目标分支是否启用原生队列、当前打开的 PR 是否在队列里，以及队列条目是否在等检查；不会把 PR head 或队列条目当作 merge group。服务未给出可核验对应关系时，group 一律显示 `group_unknown`。已确认受限时显示 `rate_limited`；提供方给出有效时间才显示 `retryNotBefore`，不表示已安排重试。仅在已注册仓库使用已配置凭据，不改变授权、检查或合并状态。详见 [查询边界](./docs/spec/backend/github-provider.md#原生-merge-queue-只读查询)。
 
 MCP 客户端以 `keel mcp` 启动 stdio 服务，并传入与 CLI 相同的运行环境。调用 `keel_inspect_work` 时传 `{"ref":"<PR URL>","view":"checks"}`。支持结构化工具结果的客户端可直接读取 `structuredContent`，内容与 CLI 的 JSON 一致。业务错误带有 `error.reason` 和 `error.retryable`。[配对评测与复现](./scripts/inspect-eval/README.md)
 

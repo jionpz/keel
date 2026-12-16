@@ -18,7 +18,7 @@ import { inspectInput, invalidInspectInput, WORK_INSPECT_TOOL } from './work.js'
 const tool = {
   name: WORK_INSPECT_TOOL,
   description:
-    'Inspect work. PR view state gives disposition. checks includes disposition, head SHA, check runs and commit statuses. queue reads branch capability and current open PR membership, not group checks.',
+    'Inspect work. PR view state gives disposition. checks includes disposition, head SHA, check runs and commit statuses. queue reads branch capability and current open PR membership, not group checks. Confirmed throttling may include a read retry time; it does not schedule work.',
   inputSchema: ToolSchema.shape.inputSchema.parse(z.toJSONSchema(inspectInput)),
   annotations: { readOnlyHint: true },
 } satisfies Tool
