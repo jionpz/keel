@@ -43,6 +43,14 @@ export function loadManagedHarnessRouting(
   } catch {
     throw new Error(`${CONFIG_ENV} 无法读取有效的 JSON：${file}`)
   }
+  return parseManagedHarnessRouting(raw, env)
+}
+
+/** 与启动入口共享解析，验收快照只保存合法的路由字段。 */
+export function parseManagedHarnessRouting(
+  raw: unknown,
+  env: NodeJS.ProcessEnv,
+): ManagedHarnessRouting {
   const config = object(raw, '配置')
   for (const key of Object.keys(config)) {
     if (key !== 'default_harness' && key !== 'stage_harnesses')

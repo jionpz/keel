@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -37,12 +37,18 @@ import type { JstackRoutePackage } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import {
   listDelegationPolicies,
   openDecisionRequestForTicket,
+  resolveDecisionRequestByHumanInTx,
   revokeDelegationPolicy,
 } from './decision-store.js'
+import {
+  MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+  type NonBusinessExitMetadata,
+} from './escalation-policy.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
@@ -52,6 +58,8 @@ import {
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { reconcileStopRuleCatalog } from './stop-rule-catalog.js'
+import { tryDeterministicRecovery } from './supervisor-deterministic.js'
+import { selectAnomalyCandidates } from './supervisor-scanner.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -328,6 +336,8 @@ async function insertRawTask(input: {
   readonly title?: string
   readonly status?: string
   readonly stage?: string
+  readonly baselineCommit?: string
+  readonly worktreePath?: string
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly attempts?: number
   readonly maxAttempts?: number
@@ -360,8 +370,8 @@ async function insertRawTask(input: {
         input.digest,
         `T-${id.slice(0, 6)}`,
         input.title ?? `Task ${id.slice(0, 6)}`,
-        '0'.repeat(40),
-        `/tmp/keel-wt-${id}`,
+        input.baselineCommit ?? '0'.repeat(40),
+        input.worktreePath ?? `/tmp/keel-wt-${id}`,
         input.stage ?? 'execute',
         input.status ?? 'READY',
         input.completionTarget ?? 'merged',
@@ -932,6 +942,790 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
     // 供验收记录：1024 混合任务队列实测扫描上界与总收敛耗时
     expect(elapsedMs).toBeLessThan(30_000)
   })
+
+  it('#589 孤立决策指针不冒充有效人审或覆盖当前拒绝', async () => {
+    const { repoId, digest } = await seedRawRepoAndPackage()
+    const createdAt = '2026-12-07T10:00:00.000Z'
+    const seedWait = () =>
+      insertRawTask({
+        repoId,
+        digest,
+        status: 'WAITING_HUMAN',
+        leaseToken: randomUUID(),
+        leaseUntil: '2026-12-07T11:00:00.000Z',
+        createdAt,
+      })
+    const orphan = await seedWait()
+    const active = await seedWait()
+    const refused = await seedWait()
+    const bindOwnerRequest = (taskId: string) =>
+      asOwner(async (c) => {
+        const opened = await openDecisionRequestForTicket(
+          {
+            task_id: taskId,
+            repo_id: repoId,
+            stage: 'execute',
+            attempt: 1,
+            decision_key: 'liveness.owner-choice',
+            kind: 'design',
+            question: '当前业务取舍是否继续？',
+            options: ['继续', '拒绝继续'],
+            option_specs: [
+              { text: '继续', control_effect: 'business_choice' },
+              { text: '拒绝继续', control_effect: 'stop_and_wait' },
+            ],
+            action_category: 'business_tradeoff',
+            impact: {
+              environment: 'local',
+              reversibility: 'reversible',
+              affected_resources: ['file:src/owner-choice.ts'],
+            },
+            workflow_digest: digest,
+            initial_status: 'WAITING_HUMAN',
+            expires_at: '2026-12-07T14:00:00.000Z',
+          },
+          createdAt,
+          c,
+        )
+        if (!opened.ok) throw opened.error
+        await c.query(
+          'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+          [taskId, opened.value.id, opened.value.revision],
+        )
+        return opened.value
+      })
+    const activeRequest = await bindOwnerRequest(active)
+    const refusedRequest = await bindOwnerRequest(refused)
+    await asOwner((c) =>
+      resolveDecisionRequestByHumanInTx(c, {
+        requestId: refusedRequest.id,
+        revision: refusedRequest.revision,
+        optionIndex: 1,
+        rationale: '隔离夹具的当前业务拒绝',
+        now: '2026-12-07T11:54:00.000Z',
+      }),
+    )
+    const observe = (taskId: string) =>
+      asOwner(
+        async (c) =>
+          (
+            await c.query<{
+              status: string
+              generation: number
+              last_error: string | null
+              lease_token: string | null
+              pending: string | null
+              request_count: number
+              outbox_count: number
+            }>(
+              `SELECT t.status, t.control_generation::int AS generation, t.last_error, t.lease_token,
+                    t.pending_decision_id AS pending,
+                    (SELECT count(*)::int FROM managed_decision_request d WHERE d.managed_ticket_task_id=t.id) AS request_count,
+                    (SELECT count(*)::int FROM managed_action_outbox o JOIN managed_action_intent i
+                      ON i.id=o.action_intent_id WHERE i.task_id=t.id) AS outbox_count
+               FROM managed_ticket_task t WHERE t.id=$1`,
+              [taskId],
+            )
+          ).rows[0],
+      )
+    const tick = async (taskId: string) => {
+      const value = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+      if (!value.ok) throw value.error
+      return value.value
+    }
+    const activeBefore = await observe(active)
+    expect(await tick(orphan)).toMatchObject({ action: 'pause_orphaned_waiting_human' })
+    expect(await observe(orphan)).toMatchObject({
+      status: 'PAUSED',
+      generation: 1,
+      pending: null,
+      lease_token: null,
+      request_count: 0,
+      outbox_count: 0,
+      last_error: expect.stringMatching(/^ORPHANED_WAITING_HUMAN:/),
+    })
+    const pausedOrphan = await observe(orphan)
+    expect(await tick(orphan)).toBeNull()
+    expect(await observe(orphan)).toEqual(pausedOrphan)
+    await tick(active)
+    expect(activeBefore).toMatchObject({
+      status: 'WAITING_HUMAN',
+      pending: activeRequest.id,
+      request_count: 1,
+    })
+    expect(await observe(active)).toEqual(activeBefore)
+    expect(await tick(refused)).toMatchObject({ action: 'settle_answered_decision_cancelled' })
+    expect(await observe(refused)).toMatchObject({
+      status: 'CANCELLED',
+      generation: 1,
+      pending: null,
+      lease_token: null,
+      request_count: 1,
+      outbox_count: 0,
+    })
+  })
+
+  it.each(['PR_OPENED', 'CHECKING'] as const)(
+    '#589 %s 缺少检查目标的宽限期和后补目标不是通过证明',
+    async (status) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const createdAt = '2026-12-07T10:00:00.000Z'
+      const seedTask = (updatedAt: string) =>
+        insertRawTask({ repoId, digest, status, createdAt, updatedAt })
+      const absent = await seedTask(createdAt)
+      const inGrace = await seedTask('2026-12-07T11:59:59.999Z')
+      const present = await seedTask(createdAt)
+      const addPendingTarget = (taskId: string, prNumber: number) =>
+        seedCheckTargetFixture({
+          repoId,
+          taskId,
+          status: 'PENDING',
+          headBranch: 'ai/missing-check-link',
+          headSha: 'a'.repeat(40),
+          diffDigest: 'b'.repeat(64),
+          prNumber,
+          prUrl: `https://example.test/pr/${prNumber}`,
+          requiredChecks: ['ci/typecheck'],
+          deadlineAt: '2026-12-07T13:00:00.000Z',
+          createdAt,
+          updatedAt: NOW,
+        })
+      await addPendingTarget(present, 5891)
+      const tick = async (taskId: string) => {
+        const value = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+        if (!value.ok) throw value.error
+        return value.value
+      }
+      const snapshot = (taskId: string) =>
+        asOwner(
+          async (c) =>
+            (
+              await c.query<{
+                status: string
+                generation: number
+                reason: string | null
+                outboxes: number
+              }>(
+                `SELECT t.status,t.control_generation::int AS generation,t.last_error AS reason,
+                      (SELECT count(*)::int FROM managed_action_outbox o JOIN managed_action_intent i
+                        ON i.id=o.action_intent_id WHERE i.task_id=t.id) AS outboxes
+                 FROM managed_ticket_task t WHERE id=$1`,
+                [taskId],
+              )
+            ).rows[0],
+        )
+      expect(await tick(inGrace)).toBeNull()
+      expect(await tick(present)).toBeNull()
+      for (const taskId of [inGrace, present]) {
+        expect(await snapshot(taskId)).toMatchObject({
+          status,
+          generation: 0,
+          reason: null,
+          outboxes: 0,
+        })
+      }
+      expect(await tick(absent)).toMatchObject({
+        action: 'pause_missing_check_target',
+        status: 'PAUSED',
+      })
+      const paused = await snapshot(absent)
+      expect(paused).toMatchObject({
+        status: 'PAUSED',
+        generation: 1,
+        outboxes: 0,
+        reason: expect.stringMatching(/^MISSING_CHECK_TARGET:/),
+      })
+      // 模拟稍后才发现目标，但缺少当前通过证据；仅有 PENDING 行不是确定唤醒。
+      await addPendingTarget(absent, 5892)
+      expect(await tick(absent)).toBeNull()
+      expect(await snapshot(absent)).toEqual(paused)
+    },
+  )
+
+  it.each(['干净', '有未提交改动'] as const)(
+    '#589 失租恢复只接受干净或合法工作区，并拒绝旧回调（%s）',
+    async (state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-589-expired-worktree-'))
+      try {
+        const fixture = await initGitFixture(dir)
+        const expectedHead = await git(fixture.root, 'rev-parse', 'HEAD')
+        const { repoId, digest } = await seedRawRepoAndPackage()
+        const isolated = join(fixture.worktreeRoot, 'ticket')
+        await run('git', ['clone', '--no-local', fixture.remote, isolated])
+        const taskId = await insertRawTask({
+          repoId,
+          digest,
+          stage: 'verify',
+          baselineCommit: expectedHead,
+          worktreePath: isolated,
+        })
+        const claim = await claimManagedTicketTask(NOW, taskId)
+        if (claim === null) throw new Error('隔离夹具没有得到真实初始认领')
+        const path = join(isolated, 'uncommitted-operator-note.txt')
+        if (state === '有未提交改动') await writeFile(path, 'fixture WIP must be preserved\n')
+        const expired = await asOwner((c) =>
+          c.query(
+            'UPDATE managed_ticket_task SET lease_until=$3::timestamptz WHERE id=$1 AND lease_token=$2',
+            [taskId, claim.token, '2026-12-07T11:00:00.000Z'],
+          ),
+        )
+        expect(expired.rowCount).toBe(1)
+        const report = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+        if (!report.ok) throw report.error
+        const clean = state === '干净'
+        expect(report.value).toMatchObject(
+          clean
+            ? { action: 'resume_clean_expired_lease', status: 'READY' }
+            : { action: 'pause_dirty_expired_lease', status: 'PAUSED' },
+        )
+        const settled = await getManagedTicket(taskId)
+        if (!settled.ok) throw settled.error
+        expect(settled.value.control_generation).toBe(claim.task.control_generation + 1)
+        expect(settled.value.lease_token).toBeNull()
+        const oldCallback = vi.fn(async () => true)
+        expect(await withManagedTicketClaim(claim, oldCallback)).toMatchObject({
+          ok: false,
+          error: { kind: 'CONFLICT' },
+        })
+        expect(oldCallback).not.toHaveBeenCalled()
+        expect(await git(isolated, 'rev-parse', 'HEAD')).toBe(expectedHead)
+        if (!clean) {
+          expect(settled.value.last_error).toContain('LEASE_EXPIRED_WORKTREE_DIRTY:')
+          expect(await readFile(path, 'utf8')).toBe('fixture WIP must be preserved\n')
+          // 只移除夹具刚写入的文件，模拟工作区后来已整理完，不能伪造现有运行中的唤醒。
+          await rm(path)
+          expect(await git(isolated, 'status', '--porcelain')).toBe('')
+          expect(
+            await tickTianwenSupervisor({ now: () => '2026-12-07T12:06:00.000Z' }, { taskId }),
+          ).toMatchObject({ ok: true, value: null })
+          const cleanAfterPause = await getManagedTicket(taskId)
+          expect(cleanAfterPause).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.each([
+    { variant: '保守且根预算有余', high: false, cap: 4, expected: 'FAILED' },
+    { variant: '高自治且根预算有余', high: true, cap: 4, expected: 'ATTEMPT_LIMIT_REACHED' },
+    { variant: '高自治且显式根预算真耗尽', high: true, cap: 3, expected: 'OWNER_BUDGET_EXHAUSTED' },
+  ])('#589 入队时局部切片与所有者总预算分开：$variant', async ({ high, cap, expected }) => {
+    const { repoId, digest } = await seedRawRepoAndPackage()
+    if (high) {
+      await asOwner((c) =>
+        c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [repoId]),
+      )
+    }
+    const policy = await publishHighAutonomyPolicy({
+      projectId: repoId,
+      owner: 'owner-fixture',
+      now: '2026-12-07T08:00:00.000Z',
+      maxAttempts: cap,
+    })
+    if (!policy.ok) throw policy.error
+    const saturated = await insertRawTask({
+      repoId,
+      digest,
+      status: 'READY',
+      attempts: 3,
+      maxAttempts: 3,
+      createdAt: '2026-12-07T09:00:00.000Z',
+    })
+    const healthy = await insertRawTask({
+      repoId,
+      digest,
+      status: 'READY',
+      attempts: 0,
+      maxAttempts: 3,
+      createdAt: '2026-12-07T10:00:00.000Z',
+    })
+    const claim = await claimManagedTicketTask(NOW)
+    const task = await getManagedTicket(saturated)
+    if (!task.ok) throw task.error
+    expect(task.value.lease_token).toBeNull()
+    const events = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ type: string; code: string | null }>(
+            `SELECT type,payload->>'code' AS code FROM managed_ticket_event
+         WHERE task_id=$1 AND type IN ('ManagedTicketPaused','ManagedTicketBudgetExhausted')`,
+            [saturated],
+          )
+        ).rows,
+    )
+    if (expected === 'FAILED') {
+      expect(task.value).toMatchObject({
+        status: 'FAILED',
+        last_error: 'managed ticket attempt budget exhausted',
+      })
+      expect(events).toEqual([{ type: 'ManagedTicketBudgetExhausted', code: null }])
+      // 当前保守归尾提前返回；健康候选仍可在下一次真实认领推进。
+      expect(claim).toBeNull()
+      expect((await claimManagedTicketTask('2026-12-07T12:00:01.000Z'))?.task.id).toBe(healthy)
+    } else {
+      expect(task.value.status).toBe('PAUSED')
+      expect(task.value.last_error).toContain(`${expected}:`)
+      expect(events).toEqual([{ type: 'ManagedTicketPaused', code: expected }])
+      expect(claim?.task.id).toBe(healthy)
+    }
+    expect(await getManagedTicket(healthy)).toMatchObject({
+      ok: true,
+      value: { status: 'RUNNING', attempts: 1 },
+    })
+  })
+
+  const supervisorBudgetCases = (['READY', 'RUNNING'] as const).flatMap((status) => [
+    { status, high: false, cap: 4, variant: '保守且有余', expected: 'FAILED' },
+    { status, high: true, cap: 4, variant: '高自治且有余', expected: 'PAUSED' },
+    { status, high: true, cap: 3, variant: '高自治显式耗尽', expected: 'FAILED' },
+  ])
+  it.each(supervisorBudgetCases)(
+    '#589 监督结算独立区分局部切片、明确根预算与旧租约：$status $variant',
+    async ({ status, high, cap, expected }) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      if (high) {
+        await asOwner((c) =>
+          c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [repoId]),
+        )
+      }
+      const issued = await publishHighAutonomyPolicy({
+        projectId: repoId,
+        owner: 'owner-fixture',
+        now: '2026-12-07T08:00:00.000Z',
+        maxAttempts: cap,
+      })
+      if (!issued.ok) throw issued.error
+      const taskId = await insertRawTask({
+        repoId,
+        digest,
+        status: 'READY',
+        attempts: status === 'RUNNING' ? 2 : 3,
+        maxAttempts: 3,
+      })
+      const lease =
+        status === 'RUNNING'
+          ? await claimManagedTicketTask('2026-12-07T10:00:00.000Z', taskId)
+          : null
+      if (status === 'RUNNING') {
+        if (lease === null || !lease.budgetReservationId)
+          throw new Error('必须先取得真实预算预留和阶段租约')
+        await asOwner(async (c) => {
+          await c.query(
+            `INSERT INTO managed_ticket_stage(id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest)
+             VALUES($1,$2,'execute',3,'RUNNING',$3,$4,$4,$3)`,
+            [randomUUID(), taskId, digest, '0'.repeat(40)],
+          )
+          const expired = await c.query(
+            'UPDATE managed_ticket_task SET lease_until=$3::timestamptz WHERE id=$1 AND lease_token=$2',
+            [taskId, lease.token, '2026-12-07T11:00:00.000Z'],
+          )
+          expect(expired.rowCount).toBe(1)
+        })
+      }
+      const result = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+      const expectedAction =
+        status === 'READY'
+          ? expected === 'FAILED'
+            ? 'fail_budget_exhausted_ready'
+            : 'pause_slice_limit_ready'
+          : expected === 'FAILED'
+            ? 'fail_expired_lease_budget_exhausted'
+            : 'pause_slice_limit_expired_lease'
+      expect(result).toMatchObject({
+        ok: true,
+        value: { action: expectedAction, status: expected },
+      })
+      const after = await getManagedTicket(taskId)
+      if (!after.ok) throw after.error
+      expect(after.value.status).toBe(expected)
+      expect(after.value.lease_token).toBeNull()
+      expect(after.value.control_generation).toBe(1)
+      expect(after.value.last_error).toContain(
+        expected === 'PAUSED'
+          ? 'ATTEMPT_LIMIT_REACHED:'
+          : 'managed ticket attempt budget exhausted',
+      )
+      if (lease !== null) {
+        const events = await asOwner(async (c) => ({
+          settled: (
+            await c.query<{ outcome: string; reservation: string }>(
+              `SELECT payload->>'outcome' AS outcome,payload->>'reservationId' AS reservation
+             FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedBudgetSettled'`,
+              [taskId],
+            )
+          ).rows,
+          stages: (
+            await c.query<{ status: string }>(
+              'SELECT status FROM managed_ticket_stage WHERE task_id=$1',
+              [taskId],
+            )
+          ).rows,
+        }))
+        expect(events.settled).toEqual([
+          { outcome: 'lease_expired', reservation: lease.budgetReservationId },
+        ])
+        expect(events.stages).toEqual([{ status: 'FAILED' }])
+      }
+      if (high && cap === 3) {
+        const raisedAt = '2026-12-07T12:01:00.000Z'
+        const raised = await publishHighAutonomyPolicy({
+          projectId: repoId,
+          owner: 'owner-fixture',
+          now: raisedAt,
+          maxAttempts: 5,
+        })
+        if (!raised.ok) throw raised.error
+        expect(await claimManagedTicketTask(raisedAt, taskId)).toBeNull()
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'FAILED' },
+        })
+      }
+      const healthy = await insertRawTask({
+        repoId,
+        digest,
+        status: 'READY',
+        attempts: 0,
+        maxAttempts: 3,
+      })
+      expect((await claimManagedTicketTask('2026-12-07T12:02:00.000Z'))?.task.id).toBe(healthy)
+    },
+  )
+
+  it.each(['heartbeat', 'tool_use'] as const)(
+    '#589 心跳策略与当前租约写入栅栏分开（%s）',
+    async (kind) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const taskId = await insertRawTask({ repoId, digest, createdAt: '2026-12-07T10:00:00.000Z' })
+      const live = await claimManagedTicketTask('2026-12-07T10:00:00.000Z', taskId, 1_800)
+      if (live === null) throw new Error('隔离夹具没有获取可用租约')
+      const check = vi.fn(async () => true)
+      expect(await withManagedTicketClaim(live, check)).toEqual(ok(true))
+      await asOwner(async (c) => {
+        await c.query(
+          "UPDATE managed_ticket_event SET occurred_at='2026-12-07T10:00:00.000Z' WHERE task_id=$1",
+          [taskId],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+           VALUES($1,'ManagedTicketProgress',$2::jsonb,'2026-12-07T11:58:00.000Z')`,
+          [taskId, JSON.stringify({ kind, observedAt: '2026-12-07T11:58:00.000Z' })],
+        )
+      })
+      const response = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw task.error
+      const result = await withManagedTicketClaim(live, check)
+      if (kind === 'heartbeat') {
+        expect(response).toMatchObject({
+          ok: true,
+          value: { action: 'fence_heartbeat_only_stall', status: 'PAUSED' },
+        })
+        expect(task.value).toMatchObject({
+          status: 'PAUSED',
+          lease_token: null,
+          control_generation: 1,
+        })
+        expect(result).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+        expect(check).toHaveBeenCalledTimes(1)
+      } else {
+        expect(response).toMatchObject({ ok: true, value: null })
+        expect(task.value).toMatchObject({
+          status: 'RUNNING',
+          lease_token: live.token,
+          control_generation: 0,
+        })
+        expect(result).toEqual(ok(true))
+        expect(check).toHaveBeenCalledTimes(2)
+      }
+    },
+  )
+
+  it.each(['仅心跳', '扫描后有效进展'] as const)(
+    '#589 扫描后同一租约的有效进展与空转对照（%s）',
+    async (arm) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const start = '2026-12-07T10:00:00.000Z'
+      const taskId = await insertRawTask({ repoId, digest, createdAt: start })
+      const claim = await claimManagedTicketTask(start, taskId, 1_800)
+      if (claim === null) throw new Error('隔离夹具未取得租约')
+      const stageId = randomUUID()
+      await asOwner(async (c) => {
+        await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
+          taskId,
+          start,
+        ])
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,started_at
+           ) VALUES($1,$2,'execute',1,'RUNNING',$3,$4,$4,$3,$5)`,
+          [stageId, taskId, digest, '0'.repeat(40), start],
+        )
+      })
+
+      const recordProgress = (kind: 'heartbeat' | 'tool_use', at: string) =>
+        withManagedTicketClaim(claim, async (c) => {
+          const inserted = await c.query(
+            `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+             VALUES($1,'ManagedTicketProgress',$2::jsonb,$3)`,
+            [taskId, JSON.stringify({ kind, stageId, observedAt: at }), at],
+          )
+          return inserted.rowCount
+        })
+      expect(await recordProgress('heartbeat', '2026-12-07T11:57:00.000Z')).toEqual(ok(1))
+
+      const deps = { now: () => NOW }
+      const scope = { taskId }
+      const {
+        candidates: [captured],
+      } = await asRole('keel_control', (c) => selectAnomalyCandidates(c, deps, scope))
+      if (captured === undefined) throw new Error('没有捕获到异常扫描')
+      expect(captured).toMatchObject({
+        anomaly: 'heartbeat_only_stall',
+        task: { id: taskId, lease_token: claim.token, control_generation: 0 },
+        liveness: { last_meaningful_progress_at: start },
+      })
+
+      if (arm === '扫描后有效进展') {
+        expect(await recordProgress('tool_use', '2026-12-07T11:58:00.000Z')).toEqual(ok(1))
+        expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'RUNNING', lease_token: claim.token, control_generation: 0 },
+        })
+      }
+
+      const observed = await tryDeterministicRecovery(captured, sha256Text(taskId), deps)
+      expect(observed).toMatchObject({
+        taskId,
+        action: 'fence_heartbeat_only_stall',
+        status: 'PAUSED',
+      })
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED', lease_token: null, control_generation: 1 },
+      })
+      expect(await withManagedTicketClaim(claim, async () => true)).toMatchObject({
+        ok: false,
+        error: { kind: 'CONFLICT' },
+      })
+      const receipts = await asOwner(async (c) => ({
+        progress: (
+          await c.query<{ kind: string }>(
+            `SELECT payload->>'kind' AS kind FROM managed_ticket_event
+             WHERE task_id=$1 AND type='ManagedTicketProgress' ORDER BY seq`,
+            [taskId],
+          )
+        ).rows.map(({ kind }) => kind),
+        stage: (
+          await c.query<{ status: string }>('SELECT status FROM managed_ticket_stage WHERE id=$1', [
+            stageId,
+          ])
+        ).rows[0]?.status,
+      }))
+      expect(receipts).toEqual({
+        progress: arm === '仅心跳' ? ['heartbeat'] : ['heartbeat', 'tool_use'],
+        stage: 'FAILED',
+      })
+    },
+  )
+
+  it.each([
+    {
+      name: '尚未到期',
+      attribution: 'transient_resource_unavailable',
+      next: '2026-12-07T12:05:00.000Z',
+      retries: MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+      action: null,
+    },
+    {
+      name: '到期未耗尽',
+      attribution: 'transient_resource_unavailable',
+      next: '2026-12-07T11:59:00.000Z',
+      retries: 0,
+      action: 'non_business_cooldown_extend',
+    },
+    {
+      name: '到期且耗尽',
+      attribution: 'transient_resource_unavailable',
+      next: '2026-12-07T11:59:00.000Z',
+      retries: MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+      action: 'non_business_exit_failed',
+    },
+    {
+      name: '已记无可行路径',
+      attribution: 'no_feasible_path',
+      next: null,
+      retries: 0,
+      action: 'non_business_exit_failed',
+    },
+  ] as const)(
+    '#589 非业务冷却时点不等同有证据的无路可走：$name',
+    async ({ attribution, next, retries, action }) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const exit: NonBusinessExitMetadata = {
+        attribution,
+        code: 'HEAD_DRIFT_LIMIT',
+        reason: '隔离夹具的绑定远端现象',
+        retry_condition: 'remote_branch_stabilized_after_cooldown',
+        next_retry_at: next,
+        cooldown_attempts: retries,
+        exited_at: '2026-12-07T11:40:00.000Z',
+      }
+      const taskId = await insertRawTask({
+        repoId,
+        digest,
+        status: 'PAUSED',
+        lastError: `HEAD_DRIFT_LIMIT: ${exit.reason}`,
+        handoff: { supervision: { non_business_exit: exit } },
+      })
+      const providerRead = vi.fn<PullRequestStateGateway['getPullRequest']>(async () => {
+        throw new Error('隔离夹具不允许真实 provider 动作')
+      })
+      const result = await tickTianwenSupervisor(
+        { now: () => NOW, pullRequestStates: { getPullRequest: providerRead } },
+        { taskId },
+      )
+      if (!result.ok) throw result.error
+      if (action === null) expect(result.value).toBeNull()
+      else expect(result.value).toMatchObject({ action })
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw task.error
+      expect(task.value.status).toBe(action === 'non_business_exit_failed' ? 'FAILED' : 'PAUSED')
+      expect(task.value.control_generation).toBe(action === null ? 0 : 1)
+      expect(providerRead).not.toHaveBeenCalled()
+      // 真正终结或延长暂停仍不等于核验了远端，无权把时间/次数写成实质不可解证明。
+      const other = await insertRawTask({ repoId, digest, status: 'READY' })
+      expect((await claimManagedTicketTask(NOW))?.task.id).toBe(other)
+    },
+  )
+
+  const currentNonBusinessCauseArms = [
+    '原终止依据不变',
+    '同码新原因另定到期',
+    '更新为未知归因',
+    '同码新依据仍能终止',
+  ] as const
+  it.each(currentNonBusinessCauseArms)(
+    '#594 扫描后同码的新冷却原因不得冒称原终止依据（%s）',
+    async (arm) => {
+      const { repoId, digest } = await seedRawRepoAndPackage()
+      const exhausted: NonBusinessExitMetadata = {
+        attribution: 'no_feasible_path',
+        code: 'HEAD_DRIFT_LIMIT',
+        reason: '夹具原已确认路径耗尽',
+        retry_condition: 'remote_branch_stabilized_after_cooldown',
+        next_retry_at: null,
+        cooldown_attempts: MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+        exited_at: '2026-12-07T11:40:00.000Z',
+      }
+      const renewed: NonBusinessExitMetadata = {
+        ...exhausted,
+        attribution: 'transient_resource_unavailable',
+        reason: '夹具已记录远端新事实，下一次复查尚未到期',
+        next_retry_at: '2026-12-07T12:05:00.000Z',
+        cooldown_attempts: 0,
+        exited_at: '2026-12-07T11:58:00.000Z',
+      }
+      const handoff = (
+        value:
+          | NonBusinessExitMetadata
+          | (Omit<NonBusinessExitMetadata, 'attribution'> & { attribution: 'unknown' }),
+      ) => ({
+        supervision: { non_business_exit: value },
+      })
+      const oldError = `${exhausted.code}: ${exhausted.reason}`
+      const taskId = await insertRawTask({
+        repoId,
+        digest,
+        status: 'PAUSED',
+        lastError: oldError,
+        handoff: handoff(exhausted),
+      })
+      const providerRead = vi.fn<PullRequestStateGateway['getPullRequest']>(async () => {
+        throw new Error('隔离夹具不允许访问 provider')
+      })
+      const deps = { now: () => NOW, pullRequestStates: { getPullRequest: providerRead } }
+      const scope = { taskId }
+      const {
+        candidates: [captured],
+      } = await asRole('keel_control', (c) => selectAnomalyCandidates(c, deps, scope))
+      if (captured === undefined) throw new Error('没有捕获到旧冷却异常扫描')
+      expect(captured.task).toMatchObject({
+        id: taskId,
+        status: 'PAUSED',
+        control_generation: 0,
+        handoff: handoff(exhausted),
+      })
+
+      const lockedFacts = {
+        原终止依据不变: exhausted,
+        同码新原因另定到期: renewed,
+        更新为未知归因: { ...exhausted, attribution: 'unknown' },
+        同码新依据仍能终止: {
+          ...exhausted,
+          reason: '夹具下次扫描才能采用的独立终止依据',
+          exited_at: '2026-12-07T11:58:00.000Z',
+        },
+      } as const
+      const current = lockedFacts[arm]
+      if (arm !== '原终止依据不变') {
+        // 只变当前停机证据；不借 last_error、状态或代次变化触发其他守卫。
+        const updated = await asRole('keel_control', (c) =>
+          c.query(
+            `UPDATE managed_ticket_task SET handoff=$2::jsonb
+             WHERE id=$1 AND status='PAUSED' AND control_generation=0`,
+            [taskId, JSON.stringify(handoff(current))],
+          ),
+        )
+        expect(updated.rowCount).toBe(1)
+      }
+
+      const observed = await tryDeterministicRecovery(captured, sha256Text(taskId), deps)
+      if (arm !== '原终止依据不变') {
+        expect(observed).toBeNull()
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            status: 'PAUSED',
+            control_generation: 0,
+            last_error: oldError,
+            handoff: handoff(current),
+          },
+        })
+      }
+      if (arm === '原终止依据不变' || arm === '同码新依据仍能终止') {
+        const fresh = arm === '原终止依据不变' ? observed : await tickTianwenSupervisor(deps, scope)
+        expect(fresh).toMatchObject(
+          arm === '原终止依据不变'
+            ? {
+                taskId,
+                action: 'non_business_exit_failed',
+                status: 'FAILED',
+              }
+            : ok({
+                taskId,
+                action: 'non_business_exit_failed',
+                status: 'FAILED',
+              }),
+        )
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: {
+            status: 'FAILED',
+            control_generation: 1,
+            last_error: current.reason,
+            handoff: handoff({ ...current, next_retry_at: null, exited_at: NOW }),
+          },
+        })
+      } else {
+        expect(await tickTianwenSupervisor(deps, scope)).toEqual(ok(null))
+      }
+      expect(providerRead).not.toHaveBeenCalled()
+    },
+  )
 
   it('覆盖全生命周期故障注入、失联纯心跳围栏、健康任务零误抢、并发与人工撤销竞态', async () => {
     const { repoId, digest } = await seedRawRepoAndPackage()

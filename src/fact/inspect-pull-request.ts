@@ -1,6 +1,21 @@
 import { type ErrorKind, err, makeError, ok, type Result } from '../contracts/errors.js'
 import type { PullRequestStateInput } from '../contracts/pull-request-state.js'
+import { resolveGitHubToken } from './github-auth.js'
+import type {
+  PullRequestMergeQueueInput,
+  PullRequestMergeQueueSnapshot,
+} from './github-merge-queue-read.js'
 import { GitHubProvider, validHeadSha } from './github-provider.js'
+
+/** 该显式只读视图只复用已配置凭据，不调用 gh 或切换账号。 */
+export async function inspectPullRequestMergeQueue(
+  input: PullRequestMergeQueueInput,
+): Promise<Result<PullRequestMergeQueueSnapshot>> {
+  return new GitHubProvider({
+    tokenResolver: (host) => resolveGitHubToken(host, { runGh: async () => undefined }),
+  }).readPullRequestMergeQueue(input)
+}
+
 export interface InspectPullRequestCheck {
   readonly status: string
   readonly check_run?: string

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { resolveSupervisorRuntimeConfig } from '../../cli/supervisor-runtime.js'
 import { makeError } from '../../contracts/errors.js'
@@ -23,6 +24,7 @@ import {
 } from './decision-store.js'
 import { evaluateTicketLiveness } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
+import { queryOwnerAttentionProjection } from './owner-decision-card.js'
 import {
   buildHighAutonomyTianwenFailoverPolicy,
   classifyTianwenFailure,
@@ -609,6 +611,143 @@ describe('天问监督器自身高可用与故障转移 (#375)', () => {
     }
   })
 
+  it.each(['缺结构方案', '动作与选项错配', '持续错配后到期改正'] as const)(
+    '#593 技术提案格式异常不打扰本人，安全重试后续跑（%s）',
+    async (mode) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-supervisor-proposal-format-'))
+      try {
+        const fixture = await initGitFixture(dir)
+        const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+        const affected = await seedSingleTaskWorkflow({
+          dir,
+          repoId,
+          worktreeRoot: fixture.worktreeRoot,
+          title: '本地报表异常',
+        })
+        const originalError = 'EXEC_STALL: 已授权的本地报表需重新观测'
+        let clock = Date.now() + 60_000
+        await asOwner((c) =>
+          c.query("UPDATE managed_ticket_task SET status='PAUSED',last_error=$2 WHERE id=$1", [
+            affected.taskId,
+            originalError,
+          ]),
+        )
+        const factsSchema = z.object({
+          request: z.object({ options: z.array(z.object({ id: z.string(), text: z.string() })) }),
+        })
+        const alwaysMismatch = mode === '持续错配后到期改正'
+        let produceInvalid = true
+        const feedback: Array<string | null> = []
+        const decide: ManagedTicketDecisionRunner = async (input) => {
+          const facts = factsSchema.parse(
+            JSON.parse(input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}'),
+          )
+          feedback.push(
+            input.context.sections.find((s) => s.id === 'tianwen_validation_feedback')?.content ??
+              null,
+          )
+          const good = makeReworkDecision({
+            requestOptions: facts.request.options,
+            policyId: policy.id,
+            policyVersion: policy.version,
+          })
+          if (good.supervision_plan === undefined) throw new Error('测试夹具必须包含正确的方案')
+          let output: TianwenDecision = good
+          if (produceInvalid) {
+            const { supervision_plan: plan, ...withoutPlan } = good
+            output =
+              mode === '缺结构方案'
+                ? withoutPlan
+                : {
+                    ...withoutPlan,
+                    supervision_plan: { ...plan, recommended_action: 'expand_scope' },
+                  }
+            if (!alwaysMismatch) produceInvalid = false
+          }
+          return { ok: true, value: { usage: TEST_USAGE, output } }
+        }
+        const deps = {
+          decide,
+          now: () => new Date(clock).toISOString(),
+          failoverPolicy: {
+            maxFormatRetriesPerTurn: 1,
+            maxFormatAttempts: 3,
+            baseBackoffMs: 1000,
+            maxBackoffMs: 5000,
+          },
+        }
+        const chosen = { taskId: affected.taskId }
+        const first = await tickTianwenSupervisor(deps, chosen)
+        if (!first.ok) throw first.error
+        expect(first.value?.failover?.costUsd).toBe(0.04)
+        expect(feedback).toHaveLength(2)
+        expect(feedback[0]).toBeNull()
+        expect(feedback[1]).toContain(
+          mode === '缺结构方案' ? '缺少结构化 supervision_plan' : '与当前请求的答案选项不一致',
+        )
+        expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+        if (alwaysMismatch) {
+          expect(first.value?.kind).toBe('cooldown')
+          expect(first.value?.failover?.failureCategory).toBe('format_or_schema_invalid')
+          const elapsed = first.value?.failover?.nextRetryAt
+          if (elapsed === undefined || elapsed === null) throw new Error('未持久化技术故障醒来时间')
+          const frozen = await getManagedTicket(affected.taskId)
+          if (!frozen.ok) throw frozen.error
+          expect(frozen.value).toMatchObject({
+            status: 'PAUSED',
+            last_error: originalError,
+            pending_decision_id: null,
+            lease_token: null,
+          })
+          expect(await tickTianwenSupervisor(deps, chosen)).toMatchObject({ ok: true, value: null })
+          expect(feedback).toHaveLength(2)
+
+          const sibling = await seedSingleTaskWorkflow({
+            dir,
+            repoId,
+            worktreeRoot: fixture.worktreeRoot,
+            title: '独立健康样例',
+          })
+          expect(
+            (await driveBranchReadyToDone(sibling.workflowId, sibling.taskId, sibling.worker))
+              .status,
+          ).toBe('DONE')
+          produceInvalid = false
+          clock = Date.parse(elapsed) + 1000
+          expect(await tickTianwenSupervisor(deps, chosen)).toMatchObject({
+            ok: true,
+            value: { kind: 'rescued', status: 'READY' },
+          })
+          expect(feedback).toHaveLength(3)
+        } else {
+          expect(first.value).toMatchObject({ kind: 'rescued', status: 'READY' })
+        }
+        const completed = await driveBranchReadyToDone(
+          affected.workflowId,
+          affected.taskId,
+          affected.worker,
+        )
+        expect(completed.status).toBe('DONE')
+        expect(completed.rework_count).toBe(0)
+        const effective = await asOwner((c) =>
+          c.query<{ statuses: string[]; settled_proposals: number }>(
+            `SELECT ARRAY(SELECT r.status FROM managed_decision_request r WHERE r.managed_ticket_task_id=$1 ORDER BY r.created_at) AS statuses,
+                  (SELECT count(*)::int FROM managed_tianwen_proposal p JOIN managed_decision_request r
+                    ON r.id=p.request_id AND r.revision=p.request_revision WHERE r.managed_ticket_task_id=$1) AS settled_proposals`,
+            [affected.taskId],
+          ),
+        )
+        expect(effective.rows[0]).toEqual({
+          statuses: alwaysMismatch ? ['CANCELLED', 'RESOLVED'] : ['RESOLVED'],
+          settled_proposals: 1,
+        })
+        expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
   it('故障注入 3&4：主备全不可用进入冷却不阻塞其他仓，额度恢复后自动交付 DONE；诊断崩溃接管不误扣预算', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-failover-cooldown-'))
     try {
@@ -934,6 +1073,11 @@ describe('天问监督器自身高可用与故障转移 (#375)', () => {
       )
       expect(revRes.ok && revRes.value?.status).toBe('WAITING_HUMAN')
       expect(revokeCalls).toBe(1)
+      const onlyOwnerDecision = (await queryOwnerAttentionProjection({ repoId })).needs_owner
+      expect(onlyOwnerDecision).toHaveLength(1)
+      expect(onlyOwnerDecision[0]?.affected_tasks.map(({ task_id }) => task_id)).toEqual([
+        revTask.taskId,
+      ])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

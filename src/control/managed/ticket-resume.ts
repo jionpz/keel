@@ -1166,7 +1166,12 @@ export async function persistLandCompletionInTx(
         : undefined
     const activeRescue = prevHandoff?.supervision?.active_rescue
     await c.query(
-      `UPDATE managed_ticket_task SET status='DONE',handoff=$2::jsonb,
+      // 子票归档不能清除根预算仍要读取的所有者截止时间；只保留这一项持续约束。
+      `UPDATE managed_ticket_task SET status='DONE',
+         handoff=$2::jsonb ||
+           CASE WHEN jsonb_typeof(handoff->'owner_hard_deadline_at')='string'
+             THEN jsonb_build_object('owner_hard_deadline_at',handoff->'owner_hard_deadline_at')
+             ELSE '{}'::jsonb END,
          lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
       [
         claim.task.id,

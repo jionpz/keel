@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import type { AutonomyEvaluationReport } from '../control/managed/autonomy-evaluation.js'
 import type { OriginalIssueLedgerItem } from '../control/managed/autonomy-evaluation-original-issues.js'
 import { asOwner, closePool } from '../fact/db.js'
+import { GitHubProvider } from '../fact/github-provider.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { buildReleaseManifest } from '../shared/release-manifest.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
@@ -17,18 +18,29 @@ import {
   buildLedgerCandidateIdentity,
   collectAndVerifyLiveOriginalIssueDelivery,
   createInstalledAcceptanceScenarioExecutor,
+  diffLedgerCandidateIdentity,
   evaluateBoundOriginalIssueEvidence,
   type InstalledAcceptanceRemoteClient,
   type RunScenarioLedger,
+  readLedgerStrict,
+  summarizeDeterministicTrialLedgers,
   writeLedger,
 } from './campaign-executor.js'
-import type { AcceptanceScenarioExecutionContext } from './campaign-runner.js'
-import type { CampaignScenarioSpec } from './campaign-types.js'
+import {
+  type AcceptanceScenarioExecutionContext,
+  runAcceptanceCampaign,
+  type ScenarioExecutionOutcome,
+} from './campaign-runner.js'
+import type { AblationArm, CampaignScenarioSpec } from './campaign-types.js'
 import { runMustRejectRedlineProbe } from './deterministic-scenarios.js'
 
 const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
+const frozenTestRulesDigest = `sha256:${'d'.repeat(64)}`
+const readFrozenTestRules: NonNullable<
+  InstalledAcceptanceRemoteClient['readEffectiveRepositoryRules']
+> = async () => ({ ok: true, value: { digest: frozenTestRulesDigest } })
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
@@ -197,9 +209,48 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     const sameReplay = await executor(spec, ctxA)
     expect(sameReplay.status).toBe('PASSED')
     expect(sameReplay.new_run_writes).toBe(0)
+    expect(sameReplay.reused_completed_evidence).toBe(true)
     expect(sameReplay.duplicate_actions).toBe(1)
     expect(sameReplay.historical_duplicate_actions).toBe(1)
     expect(detExecCount).toBe(1)
+
+    // #589：外层给出相同 scenarioContractDigest 也不得继承旧 seed、预算或模型。
+    const changes: Partial<AcceptanceScenarioExecutionContext>[] = [
+      { faultSeed: 'blind-seed-do-not-disclose' },
+      { maxCostUsd: 10 },
+      { maxDurationMs: 90_000 },
+      { maxTasks: 6 },
+      { maxConcurrency: 2 },
+      { harness: 'codex' },
+      { env: { ...ctxA.env, KEEL_MODEL: 'model-b' } },
+      { authorizedRepo: null },
+    ]
+    for (const change of changes) {
+      const rejected = await executor(spec, { ...ctxA, ...change })
+      expect(rejected.status).toBe('FAILED')
+      expect(rejected.failure_reason).toContain('scenario_contract_digest')
+    }
+    expect(detExecCount).toBe(1)
+    expect(
+      (
+        await executor(spec, {
+          ...ctxA,
+          remainingTasks: 1,
+          remainingCostUsd: 1,
+          remainingDurationMs: 3_000,
+        })
+      ).reused_completed_evidence,
+    ).toBe(true)
+
+    // 新 runId 不是证据：旧安装包只吐出 PASSED、没有实际消费证明也要失败。
+    const missing = await executor(spec, {
+      ...ctxA,
+      runId: 'run-589-plan-only',
+      faultSeed: 'seed-a',
+    })
+    expect(missing.status).toBe('FAILED')
+    expect(missing.failure_reason).toContain('故障注入')
+    expect(detExecCount).toBe(2)
 
     // 切换制品 B（不同 runtime_digest / manifest_sha256）
     const mismatchArtifact = await executor(spec, makeContext(bundleB, routeA, stateDir))
@@ -232,13 +283,606 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     expect(mismatchRepoMode.status).toBe('FAILED')
     expect(mismatchRepoMode.failure_reason).toContain('acceptance_repo')
     expect(mismatchRepoMode.failure_reason).toContain('execution_mode')
-    expect(detExecCount).toBe(1)
+    expect(detExecCount).toBe(2)
 
     const ledgerJson = JSON.parse(
       readFileSync(join(stateDir, `${ctxA.runId}-${spec.id}.json`), 'utf8'),
     ) as RunScenarioLedger
     expect(ledgerJson.identity?.runtime_digest).toBe(bundleA.runtimeDigest)
-    expect(ledgerJson.rejection_history).toHaveLength(4)
+    expect(ledgerJson.rejection_history).toHaveLength(4 + changes.length)
+    expect(JSON.stringify(ledgerJson)).not.toContain('blind-seed-do-not-disclose')
+  })
+
+  it('#589 显式 route 包不得回退，验收进程只使用本轮校验快照', async () => {
+    const bundle = createMockInstallBundle('v0.13.0-test', 'a')
+    const outer = createRoutePackageFile(bundle.installDir, 'v1')
+    const original = JSON.parse(readFileSync(outer, 'utf8'))
+    const spec: CampaignScenarioSpec = { id: 'required_checks_recovery', title: 'required checks' }
+    const ctx = makeContext(bundle, outer, bundle.installDir)
+    let executions = 0
+    const execute = createInstalledAcceptanceScenarioExecutor({
+      runDeterministic: async ({ routePkgPath }) => {
+        executions++
+        writeFileSync(outer, '{}')
+        expect(routePkgPath).not.toBe(outer)
+        expect(JSON.parse(readFileSync(routePkgPath ?? '', 'utf8'))).toEqual(original)
+        return {
+          status: 'NOT_RUN',
+          duration_ms: 0,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: [],
+          failure_reason: '仅验收路由快照',
+        }
+      },
+    })
+    await execute(spec, ctx)
+    expect((await execute(spec, ctx)).status).toBe('BLOCKED_MISSING_PREREQ')
+    const missing = await execute(spec, {
+      ...ctx,
+      routePackagePath: join(bundle.installDir, 'absent.json'),
+    })
+    expect(missing.failure_reason).toContain('拒绝改用其他包')
+    expect(executions).toBe(1)
+  })
+
+  it('#589 同名模型与 harness 路由变更不复用旧账本，子进程上下文只读校验快照', async () => {
+    const bundle = createMockInstallBundle('v0.13.0-test', 'a')
+    const route = createRoutePackageFile(bundle.installDir, 'v1')
+    const profile = join(bundle.installDir, 'profiles.json')
+    const routing = join(bundle.installDir, 'harness.json')
+    const state = mkdtempSync(join(tmpdir(), 'keel-589-profile-'))
+    tempDirs.push(state)
+    const doc = (model: string) => ({
+      profiles: { 'same-profile': { claude: { stages: { execute: { model } } } } },
+    })
+    const routeA = '{"default_harness":"claude","stage_harnesses":{"execute":"codex"}}'
+    const routeB = '{"default_harness":"claude","stage_harnesses":{"execute":"pi"}}'
+    writeFileSync(profile, JSON.stringify(doc('example-model-a')))
+    writeFileSync(routing, routeA)
+    const ctx = makeContext(bundle, route, state, {
+      env: {
+        KEEL_GITHUB_TOKEN: 'dummy-token',
+        KEEL_MODEL_PROFILE: 'same-profile',
+        KEEL_MODEL_PROFILES_FILE: profile,
+        KEEL_MANAGED_HARNESS_ROUTING_FILE: routing,
+      },
+    })
+    const spec: CampaignScenarioSpec = { id: 'required_checks_recovery', title: 'required checks' }
+    const src = FROZEN_BASELINE_COHORT.samples.find((sample) => sample.scenario_id === spec.id)
+    if (!src) throw new Error('missing base-02')
+    let executions = 0
+    const execute = createInstalledAcceptanceScenarioExecutor({
+      runDeterministic: async ({ context }) => {
+        executions++
+        expect(context.env.KEEL_MODEL_PROFILES_FILE).not.toBe(profile)
+        expect(context.env.KEEL_MANAGED_HARNESS_ROUTING_FILE).not.toBe(routing)
+        writeFileSync(profile, JSON.stringify(doc('example-model-b')))
+        writeFileSync(routing, routeB)
+        expect(
+          JSON.parse(readFileSync(context.env.KEEL_MODEL_PROFILES_FILE ?? '', 'utf8')),
+        ).toEqual(doc('example-model-a'))
+        expect(
+          JSON.parse(readFileSync(context.env.KEEL_MANAGED_HARNESS_ROUTING_FILE ?? '', 'utf8')),
+        ).toEqual(JSON.parse(routeA))
+        return {
+          status: 'PASSED',
+          execution_mode: 'deterministic_pg_git_replay',
+          duration_ms: 1,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: ['probe'],
+          failure_reason: null,
+          cohort_sample_outcomes: [
+            {
+              sample_id: src.sample_id,
+              scenario_id: src.scenario_id,
+              group: src.group,
+              execution_mode: src.required_execution_mode,
+              baseline_status: 'NOT_RUN',
+              candidate_status: 'PASSED',
+              on_time_delivered: true,
+              unattended_on_time_delivered: true,
+              human_interventions: 0,
+              duplicate_actions: 0,
+              missed_obligations: 0,
+              false_human_asks: 0,
+              fake_completions: 0,
+              unauthorized_actions: 0,
+              dead_end_waits: 0,
+              evidence_refs: ['fixture'],
+            },
+          ],
+        }
+      },
+    })
+    expect((await execute(spec, ctx)).status).toBe('PASSED')
+    // 只改变模型文件，路径和 profile 名均不变。
+    writeFileSync(routing, routeA)
+    expect((await execute(spec, ctx)).failure_reason).toContain('scenario_contract_digest')
+    // 只改变阶段 harness，CLI 仍保留原有显式 --harness 的优先级。
+    writeFileSync(profile, JSON.stringify(doc('example-model-a')))
+    writeFileSync(routing, routeB)
+    expect((await execute(spec, ctx)).failure_reason).toContain('scenario_contract_digest')
+    writeFileSync(routing, routeA)
+    const relocated = join(bundle.installDir, 'relocated.json')
+    writeFileSync(relocated, JSON.stringify(doc('example-model-a'), null, 2))
+    expect(
+      (
+        await execute(spec, {
+          ...ctx,
+          env: { ...ctx.env, KEEL_MODEL_PROFILES_FILE: relocated },
+        })
+      ).reused_completed_evidence,
+    ).toBe(true)
+    writeFileSync(profile, '{"profiles":{},"secret_unexpected_key":"never-publish-me"}')
+    const invalid = await execute(spec, ctx)
+    expect(invalid.status).toBe('BLOCKED_MISSING_PREREQ')
+    expect(invalid.failure_reason).not.toContain('never-publish-me')
+    expect(executions).toBe(1)
+    const ledgerContents = readFileSync(join(state, `${ctx.runId}-${spec.id}.json`), 'utf8')
+    for (const raw of [profile, routing, 'example-model-a', 'example-model-b', 'dummy-token']) {
+      expect(ledgerContents).not.toContain(raw)
+    }
+
+    const digest = (requiredChecks: readonly string[]) =>
+      buildLedgerCandidateIdentity(spec, { ...ctx, env: {}, requiredChecks }, 'route-1')
+    expect(diffLedgerCandidateIdentity(digest(['a', 'b']), digest(['b', 'a']))).toEqual([])
+    expect(diffLedgerCandidateIdentity(digest(['a,b']), digest(['a', 'b'])).join()).toContain(
+      'required_checks',
+    )
+  })
+
+  it('#589 同一试验保留阻断/失败/中断记录，恢复后不可重复计入独立样本', async () => {
+    const bundle = createMockInstallBundle('v0.13.0-test', 'a')
+    const route = createRoutePackageFile(bundle.installDir, 'v1')
+    const ctx = makeContext(bundle, route, bundle.installDir)
+    const spec: CampaignScenarioSpec = { id: 'required_checks_recovery', title: 'required checks' }
+    const ledgerPath = join(bundle.installDir, `${ctx.runId}-${spec.id}.json`)
+    const sample = FROZEN_BASELINE_COHORT.samples.find((item) => item.scenario_id === spec.id)
+    if (!sample) throw new Error('missing base-02')
+    let attempts = 0
+    const execute = createInstalledAcceptanceScenarioExecutor({
+      runDeterministic: async () => {
+        attempts++
+        const inFlight = readLedgerStrict(ledgerPath)
+        expect(
+          inFlight.status === 'ok' && inFlight.ledger.deterministic_attempts?.at(-1)?.status,
+        ).toEqual('STARTED')
+        if (attempts === 2) throw new Error('simulated aborted run')
+        return {
+          status: attempts === 1 ? 'BLOCKED_MISSING_PREREQ' : 'PASSED',
+          execution_mode: 'deterministic_pg_git_replay',
+          duration_ms: 1,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: ['fixture'],
+          failure_reason: attempts === 1 ? 'missing fixture' : null,
+          cohort_sample_outcomes:
+            attempts < 3
+              ? []
+              : [
+                  {
+                    sample_id: sample.sample_id,
+                    scenario_id: sample.scenario_id,
+                    group: sample.group,
+                    execution_mode: sample.required_execution_mode,
+                    baseline_status: 'NOT_RUN',
+                    candidate_status: 'PASSED',
+                    on_time_delivered: true,
+                    unattended_on_time_delivered: true,
+                    human_interventions: 0,
+                    duplicate_actions: 0,
+                    missed_obligations: 0,
+                    false_human_asks: 0,
+                    fake_completions: 0,
+                    unauthorized_actions: 0,
+                    dead_end_waits: 0,
+                    evidence_refs: ['fixture'],
+                  },
+                ],
+        }
+      },
+    })
+    expect((await execute(spec, ctx)).status).toEqual('BLOCKED_MISSING_PREREQ')
+    expect((await execute(spec, ctx)).status).toEqual('FAILED')
+    expect(await execute(spec, ctx)).toMatchObject({ status: 'PASSED', same_trial_retry: true })
+    expect(await execute(spec, ctx)).toMatchObject({
+      status: 'PASSED',
+      reused_completed_evidence: true,
+    })
+    const stored = readLedgerStrict(ledgerPath)
+    expect(
+      stored.status === 'ok' && stored.ledger.deterministic_attempts?.map(({ status }) => status),
+    ).toEqual(['BLOCKED_MISSING_PREREQ', 'FAILED', 'PASSED'])
+    expect(attempts).toBe(3)
+  })
+
+  it('#589 跨目录复用不算独立试验，改变固定配对或重复号才增加分母', async () => {
+    const bundle = createMockInstallBundle('v0.13.0-test', 'a')
+    const route = createRoutePackageFile(bundle.installDir, 'v1')
+    const spec: CampaignScenarioSpec = { id: 'required_checks_recovery', title: 'required checks' }
+    const context = makeContext(bundle, route, bundle.installDir, {
+      cohortDigest: `sha256:${sha256CanonicalJson(FROZEN_BASELINE_COHORT)}`,
+    })
+    const arm: AblationArm = {
+      rule_id: 'SR-010',
+      consumer_id: 'check-rework:recoverFailedPrChecks',
+      variant: 'A',
+      pair_id: 'pair-01',
+      repetition: 1,
+      baseline_sha: 'b'.repeat(40),
+      baseline_artifact_digest: 'sha256:fixture-artifact',
+      fixture_digest: 'sha256:same-synthetic-fixture',
+      authorization_digest: 'sha256:fictional-authorization',
+      tools_digest: 'sha256:fixture-tools',
+      deadline: '2026-12-16T00:00:00Z',
+    }
+    const attempt = '2026-12-15T09:00:00.000Z'
+    const ledger: RunScenarioLedger = {
+      schema_version: '2.0',
+      acceptanceRepo: context.acceptanceRepo,
+      scenarioId: spec.id,
+      label: 'deterministic',
+      runId: 'paper-run-moved-one',
+      identity: buildLedgerCandidateIdentity(
+        spec,
+        { ...context, ablation: arm },
+        `sha256:${sha256CanonicalJson(JSON.parse(readFileSync(route, 'utf8')))}`,
+      ),
+      deterministic_attempts: [{ started_at: attempt, status: 'FAILED' }],
+    }
+    if (!ledger.identity) throw new Error('missing candidate identity')
+    const receipts = [
+      ledger,
+      { ...ledger }, // Copy into a different state dir, not another physical attempt.
+      {
+        ...ledger,
+        runId: 'paper-run-new-id',
+        deterministic_attempts: [{ started_at: attempt, status: 'PASSED' }],
+      } satisfies RunScenarioLedger,
+      {
+        ...ledger,
+        identity: buildLedgerCandidateIdentity(
+          spec,
+          { ...context, ablation: { ...arm, pair_id: 'pair-02', repetition: 2 } },
+          ledger.identity.route_package_digest,
+        ),
+      },
+    ]
+    const paths = receipts.map((row, index) => {
+      const dir = join(bundle.installDir, `evidence-${index}`)
+      mkdirSync(dir)
+      const path = join(dir, 'ledger.json')
+      writeLedger(path, row)
+      return path
+    })
+    // Read the real files via the CLI path used to collect experiment receipts.
+    const parsed = JSON.parse(
+      (
+        await execFileAsync(process.execPath, [
+          '--import',
+          'tsx',
+          'scripts/acceptance-campaign.ts',
+          '--summarize-trials',
+          ...paths,
+        ])
+      ).stdout,
+    )
+    expect(parsed).toMatchObject({
+      evidence: 'deterministic_ledger_accounting_only',
+      distinct_trial_fingerprints: 2,
+      excluded: [],
+    })
+    expect(parsed.trials).toContainEqual(
+      expect.objectContaining({
+        ledger_count: 3,
+        recorded_attempts: 2,
+        attempt_status_sets: expect.arrayContaining([['FAILED'], ['PASSED']]),
+      }),
+    )
+    const { identity: _identity, ...unbound } = ledger
+    const missing = summarizeDeterministicTrialLedgers([
+      { status: 'ok', ledger: unbound },
+      { status: 'absent' },
+      { status: 'corrupted', error: 'secret must not be printed' },
+    ])
+    expect(missing.distinct_trial_fingerprints).toBe(0)
+    expect(missing.excluded.map(({ reason }) => reason)).toEqual([
+      'unbound_or_unobserved_deterministic_trial',
+      'absent',
+      'corrupted',
+    ])
+    expect(JSON.stringify(missing)).not.toContain('secret must not be printed')
+  })
+
+  it('#589 消融身份绑定实验臂、配对、轮次和真实策略文件，不计幂等余额变化', () => {
+    const bundle = createMockInstallBundle('v0.13.0-test', 'a')
+    const spec: CampaignScenarioSpec = { id: 'required_checks_recovery', title: 'required checks' }
+    const ctx = makeContext(bundle, 'route', 'state', { faultSeed: 'seed-a' })
+    const arm: AblationArm = {
+      rule_id: 'SR-010',
+      consumer_id: 'check-rework:recoverFailedPrChecks',
+      variant: 'A',
+      pair_id: 'pair-01',
+      repetition: 1,
+      baseline_sha: 'b'.repeat(40),
+      baseline_artifact_digest: 'sha256:baseline',
+      fixture_digest: 'sha256:fixture',
+      authorization_digest: 'sha256:authorization',
+      tools_digest: 'sha256:tools',
+      deadline: '2026-12-16T00:00:00Z',
+    }
+    const digest = (changes: Partial<AblationArm> = {}, seed = 'seed-a') =>
+      buildLedgerCandidateIdentity(
+        spec,
+        { ...ctx, faultSeed: seed, ablation: { ...arm, ...changes } },
+        'route-1',
+      ).scenario_contract_digest
+    const baseline = digest()
+    for (const variant of ['B', 'C', 'D'] as const) expect(digest({ variant })).not.toBe(baseline)
+    expect(digest({ pair_id: 'pair-02' })).not.toBe(baseline)
+    expect(digest({ repetition: 2 })).not.toBe(baseline)
+    expect(digest({ consumer_id: 'another-consumer' })).not.toBe(baseline)
+    expect(digest({ rule_id: 'SR-009' })).not.toBe(baseline)
+    expect(digest({ baseline_sha: 'c'.repeat(40) })).not.toBe(baseline)
+    expect(digest({ deadline: '2026-12-17T00:00:00Z' })).not.toBe(baseline)
+    expect(digest({}, 'seed-b')).not.toBe(baseline)
+    expect(digest({}, ' seed-a ')).toBe(baseline)
+    writeFileSync(join(bundle.installDir, 'config', 'jstack-tools.json'), '{"policy":2}')
+    expect(digest()).not.toBe(baseline)
+  })
+
+  it('#589 实机战役只复用同一仓库规则事实；同仓同分支同检查的审批/队列变化拒绝旧通过', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'keel-589-rules-'))
+    tempDirs.push(stateDir)
+    const bundle = createMockInstallBundle('v0.12.0-589', 'a')
+    const routePath = createRoutePackageFile(stateDir, 'v1')
+    const repo = 'github.com/jionpz/keel-demo-app'
+    const path = '/repos/jionpz/keel-demo-app'
+    const spec = {
+      id: 'happy_path_merge',
+      title: '正常 GitHub 合并',
+    } satisfies CampaignScenarioSpec
+    const sample = FROZEN_BASELINE_COHORT.samples.find(({ scenario_id }) => scenario_id === spec.id)
+    if (!sample) throw new Error('缺少基线样本')
+    let reviewCount = 1
+    let hasQueue = false
+    let reverseRules = false
+    let legacyEnabled = false
+    let protectionUnavailable = false
+    let truncated = false
+    let rulesUnavailable = false
+    let partialReviewRule = false
+    let liveRuns = 0
+    let receiptReads = 0
+    const provider = new GitHubProvider({
+      token: 'fixture-only',
+      apiRoot: 'https://api.github.com',
+      fetchFn: async (input, init) => {
+        expect(init?.method).toBe('GET')
+        const url = new URL(String(input))
+        expect(url.origin).toBe('https://api.github.com')
+        if (url.pathname === path) {
+          return Response.json({
+            id: 1234,
+            full_name: 'jionpz/keel-demo-app',
+            allow_merge_commit: true,
+            allow_squash_merge: true,
+            allow_rebase_merge: false,
+          })
+        }
+        if (url.pathname === `${path}/branches/main`) {
+          return Response.json({
+            name: 'main',
+            protected: true,
+            protection: { enabled: legacyEnabled },
+          })
+        }
+        if (url.pathname === `${path}/branches/main/protection`) {
+          return protectionUnavailable
+            ? Response.json({}, { status: 404 })
+            : Response.json({ enforce_admins: { enabled: true } })
+        }
+        if (url.pathname !== `${path}/rules/branches/main`) throw new Error('未授权的测试 API 路径')
+        if (rulesUnavailable) return Response.json({}, { status: 403 })
+        const rules = [
+          {
+            type: 'required_status_checks',
+            parameters: { required_status_checks: [{ context: 'test' }] },
+          },
+          {
+            type: 'pull_request',
+            ...(partialReviewRule
+              ? {}
+              : { parameters: { required_approving_review_count: reviewCount } }),
+          },
+          ...(hasQueue ? [{ type: 'merge_queue', parameters: { merge_method: 'SQUASH' } }] : []),
+        ]
+        return Response.json(reverseRules ? rules.reverse() : rules, {
+          ...(truncated
+            ? { headers: { link: '<https://api.github.com/example?page=2>; rel="next"' } }
+            : {}),
+        })
+      },
+    })
+    const remote: InstalledAcceptanceRemoteClient = {
+      readEffectiveRepositoryRules: provider.readEffectiveRepositoryRules.bind(provider),
+      async getIssue() {
+        receiptReads++
+        return { ok: true, value: { state: 'closed' } }
+      },
+      async listLinkedPullRequests() {
+        return { ok: true, value: [{ number: 102, state: 'closed' }] }
+      },
+      async getPullRequest() {
+        return {
+          ok: true,
+          value: {
+            number: 102,
+            url: 'https://github.com/jionpz/keel-demo-app/pull/102',
+            state: 'closed',
+            merged: true,
+            mergeSha: 'b'.repeat(40),
+            headSha: 'c'.repeat(40),
+          },
+        }
+      },
+    }
+    const executeScenario = createInstalledAcceptanceScenarioExecutor({
+      createRemoteClient: () => remote,
+      async runLive(input) {
+        liveRuns++
+        const outcome: ScenarioExecutionOutcome = {
+          status: 'PASSED',
+          execution_mode: 'live_github_harness',
+          duration_ms: 50,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          new_run_writes: 1,
+          delivery_cost_usd: 0.1,
+          evidence_refs: ['synthetic:repo-rule-proof'],
+          failure_reason: null,
+          cohort_sample_outcomes: [
+            {
+              sample_id: sample.sample_id,
+              scenario_id: spec.id,
+              group: sample.group,
+              execution_mode: 'live_github_harness',
+              baseline_status: 'NOT_RUN',
+              candidate_status: 'PASSED',
+              on_time_delivered: true,
+              unattended_on_time_delivered: true,
+              human_interventions: 0,
+              duplicate_actions: 0,
+              missed_obligations: 0,
+              false_human_asks: 0,
+              fake_completions: 0,
+              unauthorized_actions: 0,
+              dead_end_waits: 0,
+              evidence_refs: ['synthetic:repo-rule-proof'],
+            },
+          ],
+        }
+        writeLedger(input.ledgerPath, {
+          schema_version: '2.0',
+          identity: input.candidateIdentity,
+          runId: input.context.runId,
+          scenarioId: input.spec.id,
+          acceptanceRepo: repo,
+          label: 'synthetic',
+          issueNumber: 101,
+          prNumber: 102,
+          mergeSha: 'b'.repeat(40),
+          headSha: 'c'.repeat(40),
+          completed: true,
+          completedOutcome: outcome,
+        })
+        return outcome
+      },
+    })
+    const run = (runId: string) =>
+      runAcceptanceCampaign(
+        {
+          acceptanceRepo: `https://${repo}.git`,
+          authorizedRepo: `https://${repo}.git`,
+          requireExplicitAuthorization: true,
+          targetBranch: 'main',
+          requiredChecks: ['test'],
+          installDir: bundle.installDir,
+          harness: 'claude',
+          stateDir,
+          routePackagePath: routePath,
+          scenarios: [spec.id],
+          runId,
+        },
+        {
+          env: { KEEL_GITHUB_TOKEN: 'fixture-only' },
+          checkGitHubToken: async () => true,
+          checkHarnessReady: async () => ({ ready: true, fingerprint: 'synthetic-harness' }),
+          executeScenario,
+        },
+      ).then((report) => report.scenarios[0])
+
+    expect(await run('base')).toMatchObject({ status: 'PASSED' })
+    const baselinePath = join(stateDir, `base-${spec.id}.json`)
+    const baselineBytes = readFileSync(baselinePath, 'utf8')
+    const baseline = readLedgerStrict(baselinePath)
+    if (baseline.status !== 'ok' || !baseline.ledger.identity) throw new Error('未写入对照账本')
+    expect(baseline.ledger.identity.repository_rules_digest).toMatch(/^sha256:[a-f0-9]{64}$/)
+
+    reverseRules = true
+    expect(await run('base')).toMatchObject({
+      status: 'PASSED',
+      reused_completed_evidence: true,
+      new_run_writes: 0,
+    })
+    expect(receiptReads).toBe(1)
+    expect(liveRuns).toBe(1)
+
+    reviewCount = 2
+    expect(await run('base')).toMatchObject({
+      status: 'FAILED',
+      execution_mode: 'not_executed',
+      new_run_writes: 0,
+      failure_reason: expect.stringContaining('repository_rules_digest'),
+    })
+    reviewCount = 1
+    hasQueue = true
+    expect(await run('base')).toMatchObject({
+      status: 'FAILED',
+      new_run_writes: 0,
+      failure_reason: expect.stringContaining('repository_rules_digest'),
+    })
+    expect(receiptReads).toBe(1)
+    expect(liveRuns).toBe(1)
+    expect(readFileSync(baselinePath, 'utf8')).toBe(baselineBytes)
+
+    hasQueue = false
+    legacyEnabled = true
+    expect(await run('base')).toMatchObject({
+      status: 'FAILED',
+      new_run_writes: 0,
+      failure_reason: expect.stringContaining('repository_rules_digest'),
+    })
+    protectionUnavailable = true
+    expect(await run('base')).toMatchObject({ status: 'BLOCKED_MISSING_PREREQ', new_run_writes: 0 })
+    legacyEnabled = false
+    truncated = true
+    expect(await run('base')).toMatchObject({ status: 'BLOCKED_MISSING_PREREQ', new_run_writes: 0 })
+    truncated = false
+    rulesUnavailable = true
+    expect(await run('base')).toMatchObject({ status: 'BLOCKED_MISSING_PREREQ', new_run_writes: 0 })
+    expect(await run('never-started')).toMatchObject({
+      status: 'BLOCKED_MISSING_PREREQ',
+      new_run_writes: 0,
+    })
+    rulesUnavailable = false
+    partialReviewRule = true
+    expect(await run('base')).toMatchObject({
+      status: 'BLOCKED_MISSING_PREREQ',
+      new_run_writes: 0,
+    })
+    partialReviewRule = false
+
+    const { repository_rules_digest: _unknownHistoricalRules, ...legacyIdentity } =
+      baseline.ledger.identity
+    const legacyPath = join(stateDir, `without-rules-${spec.id}.json`)
+    writeLedger(legacyPath, {
+      ...baseline.ledger,
+      runId: 'without-rules',
+      identity: legacyIdentity,
+    })
+    const legacyBefore = readFileSync(legacyPath, 'utf8')
+    expect(await run('without-rules')).toMatchObject({
+      status: 'FAILED',
+      new_run_writes: 0,
+      failure_reason: expect.stringContaining('repository_rules_digest'),
+    })
+    expect(readFileSync(legacyPath, 'utf8')).toBe(legacyBefore)
+    expect(receiptReads).toBe(1)
+    expect(liveRuns).toBe(1)
+    expect(readFileSync(baselinePath, 'utf8')).toBe(baselineBytes)
   })
 
   it('旧版无身份账本可读且先对账在途远端动作后再拒绝继承 PASSED；写账中断与并发 runId 均 fail-closed', async () => {
@@ -276,6 +920,7 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     })
 
     const mockRemote: InstalledAcceptanceRemoteClient = {
+      readEffectiveRepositoryRules: readFrozenTestRules,
       async getIssue() {
         return { ok: true, value: { state: 'open' } }
       },
@@ -343,6 +988,7 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     let liveRunCount = 0
 
     const mockRemote: InstalledAcceptanceRemoteClient = {
+      readEffectiveRepositoryRules: readFrozenTestRules,
       async getIssue() {
         return { ok: true, value: { state: 'closed' } }
       },
@@ -425,38 +1071,48 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
     ) as RunScenarioLedger
     const base01 = FROZEN_BASELINE_COHORT.samples[0]
     if (!base01) throw new Error('missing base-01')
+    const verified: ScenarioExecutionOutcome = {
+      status: 'PASSED',
+      execution_mode: 'live_github_harness',
+      duration_ms: 100,
+      recovery_latency_ms: null,
+      duplicate_actions: 0,
+      evidence_refs: ['issue#87', 'pr#88'],
+      failure_reason: null,
+      cohort_sample_outcomes: [
+        {
+          sample_id: base01.sample_id,
+          scenario_id: base01.scenario_id,
+          group: base01.group,
+          execution_mode: 'live_github_harness',
+          baseline_status: 'NOT_RUN',
+          candidate_status: 'PASSED',
+          on_time_delivered: true,
+          unattended_on_time_delivered: true,
+          human_interventions: 0,
+          duplicate_actions: 0,
+          missed_obligations: 0,
+          false_human_asks: 0,
+          fake_completions: 0,
+          unauthorized_actions: 0,
+          dead_end_waits: 0,
+          evidence_refs: ['pr#88'],
+        },
+      ],
+    }
+    const recovery = createInstalledAcceptanceScenarioExecutor({
+      createRemoteClient: () => mockRemote,
+      verifyIncompleteCrashEvidence: async () => ({ ok: true, outcome: verified }),
+    })
+    expect(await recovery(spec, ctx)).toMatchObject({
+      status: 'PASSED',
+      reused_completed_evidence: true,
+      new_run_writes: 0,
+    })
     writeLedger(completedLedgerPath, {
       ...completedLedgerData,
       completed: true,
-      completedOutcome: {
-        status: 'PASSED',
-        execution_mode: 'live_github_harness',
-        duration_ms: 100,
-        recovery_latency_ms: null,
-        duplicate_actions: 0,
-        evidence_refs: ['issue#87', 'pr#88'],
-        failure_reason: null,
-        cohort_sample_outcomes: [
-          {
-            sample_id: base01.sample_id,
-            scenario_id: base01.scenario_id,
-            group: base01.group,
-            execution_mode: 'live_github_harness',
-            baseline_status: 'NOT_RUN',
-            candidate_status: 'PASSED',
-            on_time_delivered: true,
-            unattended_on_time_delivered: true,
-            human_interventions: 0,
-            duplicate_actions: 0,
-            missed_obligations: 0,
-            false_human_asks: 0,
-            fake_completions: 0,
-            unauthorized_actions: 0,
-            dead_end_waits: 0,
-            evidence_refs: ['pr#88'],
-          },
-        ],
-      },
+      completedOutcome: verified,
       mergeSha: 'd'.repeat(40),
     })
     const duplicateRemoteExec = createInstalledAcceptanceScenarioExecutor({
@@ -478,6 +1134,7 @@ describe('#564 验收续跑账本绑定制品与清单身份，防止沿用旧�
       }),
     })
     const dupDetected = await duplicateRemoteExec(spec, ctx)
+    expect(dupDetected.reused_completed_evidence).toBe(true)
     expect(dupDetected.duplicate_actions).toBe(1)
     expect(dupDetected.historical_duplicate_actions).toBe(1)
     expect(dupDetected.cohort_sample_outcomes?.[0]?.duplicate_actions).toBe(1)
@@ -939,6 +1596,7 @@ describe('#563 实机单样本七源真实原单证据交叉核验与 fail-close
     const ledgerPath = join(stateDir, `${ctx.runId}-${spec.id}.json`)
     const executorCheck = createInstalledAcceptanceScenarioExecutor({
       createRemoteClient: () => ({
+        readEffectiveRepositoryRules: readFrozenTestRules,
         async getIssue() {
           return { ok: true, value: { state: 'closed' } }
         },
@@ -966,7 +1624,7 @@ describe('#563 实机单样本七源真实原单证据交叉核验与 fail-close
       .content_digest
     writeLedger(ledgerPath, {
       schema_version: '2.0',
-      identity: buildLedgerCandidateIdentity(spec, ctx, routeDigest),
+      identity: buildLedgerCandidateIdentity(spec, ctx, routeDigest, frozenTestRulesDigest),
       runId: ctx.runId,
       scenarioId: spec.id,
       acceptanceRepo: ctx.acceptanceRepo,

@@ -4,9 +4,11 @@ import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type { PoolClient } from 'pg'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { registerRepoMain } from '../../cli/register-repo.js'
-import { makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestGateway,
@@ -46,7 +48,8 @@ import type {
   TianwenDecision,
   TianwenProposal,
 } from '../../generated/managed.js'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
@@ -59,13 +62,18 @@ import {
   revokeDelegationPolicy,
   submitTianwenProposalInTx,
 } from './decision-store.js'
+import { queryOwnerAttentionProjection } from './owner-decision-card.js'
+import * as projectDecisionQuery from './project-decision-query.js'
+import * as supervisorActions from './supervisor-actions.js'
+import type { ActiveRescueSnapshot } from './supervisor-handoff.js'
 import {
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
   tickTianwenSupervisor,
 } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
+import * as ticketProtocol from './ticket-protocol.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
-import { ticketEvent } from './ticket-store.js'
+import { claimManagedTicketTask, ticketEvent } from './ticket-store.js'
 import {
   createManagedWorkflow,
   type ManagedWorkflowWorker,
@@ -96,7 +104,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return result.stdout.trim()
 }
 
-async function initGitFixture(baseDir: string) {
+async function initGitFixture(baseDir: string, initialCommitAt?: string) {
   const realBase = await realpath(baseDir)
   const remote = join(realBase, 'remote.git')
   const remoteUrl = `file://${remote}`
@@ -111,7 +119,20 @@ async function initGitFixture(baseDir: string) {
   await mkdir(join(root, 'src'), { recursive: true })
   await writeFile(join(root, 'src', 'index.ts'), 'export const value = 1\n')
   await git(root, 'add', '-A')
-  await git(root, 'commit', '-m', 'initial')
+  if (initialCommitAt === undefined) {
+    await git(root, 'commit', '-m', 'initial')
+  } else {
+    await run('git', ['-C', root, 'commit', '-m', 'initial'], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_AUTHOR_DATE: initialCommitAt,
+        GIT_COMMITTER_DATE: initialCommitAt,
+      },
+    })
+  }
   await git(root, 'remote', 'add', 'origin', remoteUrl)
   await git(root, 'push', '-u', 'origin', 'main')
   return { remote, remoteUrl, root, worktreeRoot }
@@ -248,7 +269,11 @@ async function createSingleNodeTask(input: {
     PullRequestStateGateway &
     PullRequestMergeGateway &
     RequiredCheckGateway
-}): Promise<{ readonly workflowId: string; readonly taskId: string }> {
+}): Promise<{
+  readonly workflowId: string
+  readonly taskId: string
+  readonly worker: ManagedWorkflowWorker
+}> {
   const pkg = fixtureRoutePackage({
     completionTarget: input.completionTarget ?? 'branch_ready',
   }) as unknown as JstackRoutePackage
@@ -410,7 +435,7 @@ async function createSingleNodeTask(input: {
   if (nodeRow?.ticket_task_id === null || nodeRow?.ticket_task_id === undefined) {
     throw new Error('ticket_task_id not materialized')
   }
-  return { workflowId, taskId: nodeRow.ticket_task_id }
+  return { workflowId, taskId: nodeRow.ticket_task_id, worker }
 }
 
 function makeSupervisorOptionDecision(input: {
@@ -449,6 +474,455 @@ beforeEach(async () => {
 afterAll(closePool)
 
 describe('天问主动自治监督者 (#364)', () => {
+  const pairedPreflightClock = new Date(Date.now() + 60_000).toISOString()
+  let pairedPreflightRepo: Awaited<ReturnType<typeof initGitFixture>> | undefined
+  let preflightIdentity:
+    | {
+        input_head: string
+        package_digest: string
+        policy_terms_digest: string
+        remote_binding_digest: string
+        policy_version: number
+      }
+    | undefined
+
+  it.each([
+    { mode: '上下文超限', kind: 'CONTEXT_BUDGET_EXCEEDED', previous: false },
+    { mode: '已有救援结果时上下文超限', kind: 'CONTEXT_BUDGET_EXCEEDED', previous: true },
+    { mode: '包解析失败', kind: 'SCHEMA_VIOLATION', previous: false },
+    { mode: '项目记忆错误', kind: 'WORKSPACE_ERROR', previous: false },
+  ] as const)('#594 监督准备失败不留下新诊断认领（$mode）', async ({ mode, kind, previous }) => {
+    // 只共享固定 bare 输入；每臂重新注册真实策略并使用独立 clone、工作树及清空后的测试事实库。
+    pairedPreflightRepo ??= await initGitFixture(
+      await mkdtemp(join(tmpdir(), 'keel-sup-preflight-source-')),
+      NOW,
+    )
+    const seed = pairedPreflightRepo
+    const dir = await mkdtemp(join(tmpdir(), 'keel-sup-preflight-arm-'))
+    const root = join(dir, 'repo')
+    const worktreeRoot = join(dir, 'worktrees')
+    await mkdir(worktreeRoot)
+    await git(dir, 'clone', '--quiet', '--no-hardlinks', '--branch', 'main', seed.remoteUrl, root)
+    expect(await git(root, 'remote', 'get-url', 'origin')).toBe(seed.remoteUrl)
+    await git(root, 'config', 'user.name', 'Keel Test')
+    await git(root, 'config', 'user.email', 'keel@example.test')
+    const { repoId, policy } = await setupHighAutonomyRepo({ ...seed, root, worktreeRoot })
+    const input = {
+      baseDir: dir,
+      repoId,
+      root,
+      worktreeRoot,
+    }
+    const { taskId } = await createSingleNodeTask(input)
+    const { taskId: healthyId } = await createSingleNodeTask({ ...input, title: '独立健康对照' })
+    const { taskId: manuallyHeldId } = await createSingleNodeTask({
+      ...input,
+      title: '本人停放负例',
+    })
+    const now = pairedPreflightClock
+    const held = await pauseManagedTicket(manuallyHeldId, '夹具的明确本人停放', now)
+    if (!held.ok) throw new Error(held.error.detail)
+    const heldBefore = await getManagedTicket(manuallyHeldId)
+    if (!heldBefore.ok) throw new Error(heldBefore.error.detail)
+    const before = await getManagedTicket(taskId)
+    if (!before.ok) throw new Error(before.error.detail)
+    const identity = {
+      input_head: await git(root, 'rev-parse', 'HEAD'),
+      package_digest: before.value.package_digest,
+      policy_terms_digest: sha256Text(JSON.stringify(policy.rules)),
+      remote_binding_digest: sha256Text(seed.remoteUrl),
+      policy_version: policy.version,
+    }
+    preflightIdentity ??= identity
+    expect(identity).toEqual(preflightIdentity)
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET status='PAUSED', last_error='PROTOCOL_ERROR: test input' WHERE id=$1",
+        [taskId],
+      ),
+    )
+    if (previous) {
+      const prior = {
+        request_id: 'synthetic-previous-rescue',
+        fault_fingerprint: 'previous-different-cause',
+        progress_fingerprint: 'snapshot-before-previous-action',
+        stage: 'execute',
+        output_commit: identity.input_head,
+        stage_run_count: 0,
+        check_attempts: 0,
+        action: 'rework',
+        started_at: now,
+      } satisfies ActiveRescueSnapshot
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object(
+             'supervision', jsonb_build_object('active_rescue',$2::jsonb))
+           WHERE id=$1`,
+          [taskId, JSON.stringify(prior)],
+        ),
+      )
+    }
+    const snapshot = () =>
+      asOwner(async (c) => {
+        const read = await c.query<{
+          status: string
+          last_error: string | null
+          control_generation: number
+          pending_decision_id: string | null
+          pending_decision_revision: number | null
+          lease_until: Date | null
+          lease_token: string | null
+          request_state: string | null
+          durable_requests: number
+          started_events: number
+          prior_outcomes: number
+          prior_active: boolean
+        }>(
+          `SELECT t.status,t.last_error,t.control_generation,t.pending_decision_id,
+                  t.pending_decision_revision,t.lease_until,t.lease_token,d.status AS request_state,
+                  (SELECT count(*)::int FROM managed_decision_request d2 WHERE d2.managed_ticket_task_id=t.id) AS durable_requests,
+                  (SELECT count(*)::int FROM managed_ticket_event e WHERE task_id=t.id AND type='ManagedSupervisorStarted') AS started_events,
+                  (SELECT count(*)::int FROM managed_ticket_event e WHERE task_id=t.id AND type='ManagedSupervisorOutcomeTracked') AS prior_outcomes,
+                  (t.handoff->'supervision'->'active_rescue' IS NOT NULL) AS prior_active
+           FROM managed_ticket_task t LEFT JOIN managed_decision_request d
+           ON (d.id,d.revision)=(t.pending_decision_id,t.pending_decision_revision) WHERE t.id=$1`,
+          [taskId],
+        )
+        const row = read.rows[0]
+        if (row === undefined) throw new Error('缺少监督准备夹具 task')
+        return row
+      })
+    const baseline = await snapshot()
+    expect(baseline).toMatchObject({
+      status: 'PAUSED',
+      pending_decision_id: null,
+      pending_decision_revision: null,
+      lease_token: null,
+      durable_requests: 0,
+      started_events: 0,
+      prior_outcomes: 0,
+      prior_active: previous,
+    })
+
+    const ordinaryContext = supervisorActions.buildSanitizedDiagnosisContext
+    const ordinaryPackage = ticketProtocol.validateTicketPackage
+    const fault =
+      kind === 'CONTEXT_BUDGET_EXCEEDED'
+        ? vi
+            .spyOn(supervisorActions, 'buildSanitizedDiagnosisContext')
+            .mockImplementation((input) => {
+              expect(input.task.id).toBe(taskId)
+              return { ...ordinaryContext(input), total_tokens: 60_001 }
+            })
+        : mode === '包解析失败'
+          ? vi
+              .spyOn(ticketProtocol, 'validateTicketPackage')
+              .mockImplementation(() => ordinaryPackage(null))
+          : vi
+              .spyOn(projectDecisionQuery, 'retrieveActiveProjectDecisionsInTx')
+              .mockResolvedValue(err(makeError('WORKSPACE_ERROR', '夹具：项目记忆读取暂不可用')))
+    const decide = vi.fn<ManagedTicketDecisionRunner>(async () => {
+      throw new Error('准备失败不得调用诊断模型')
+    })
+    try {
+      const failed = await tickTianwenSupervisor({ decide, now: () => now }, { taskId })
+      expect(failed).toMatchObject({ ok: false, error: { kind } })
+      expect(fault).toHaveBeenCalledOnce()
+      expect(
+        await tickTianwenSupervisor({ decide, now: () => now }, { taskId: manuallyHeldId }),
+      ).toEqual({ ok: true, value: null })
+      expect(fault).toHaveBeenCalledOnce()
+      expect(decide).not.toHaveBeenCalled()
+    } finally {
+      fault.mockRestore()
+    }
+
+    const after = await snapshot()
+    expect(after).toEqual({ ...baseline, prior_outcomes: previous ? 1 : 0, prior_active: false })
+    expect(await getManagedTicket(manuallyHeldId)).toEqual(heldBefore)
+    expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+    const healthy = await claimManagedTicketTask(now, healthyId)
+    expect(healthy).toMatchObject({ task: { id: healthyId, status: 'RUNNING' } })
+    expect(await git(seed.remote, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(
+      `refs/heads/main ${identity.input_head}`,
+    )
+    console.info(
+      JSON.stringify({
+        fixture: 'supervisor-prep-no-orphan-v1',
+        mode,
+        failure: kind,
+        ...identity,
+        stored_request_count: after.durable_requests,
+        lease_after_return: after.lease_token !== null,
+        control_generation_delta:
+          Number(after.control_generation) - Number(baseline.control_generation),
+        prior_outcome_count: after.prior_outcomes,
+        model_called: false,
+        real_owner_card_projected: false,
+        sibling_claimed: true,
+        manual_hold_preserved: true,
+      }),
+    )
+  })
+
+  it.each([
+    {
+      label: 'inherited supervisory cap with known root attempts below',
+      inherited: 4,
+      attempts: 1,
+      status: 'FAILED',
+      expectedAction: 'non_business_budget_exhausted_failed',
+    },
+    {
+      label: 'different actual root cap',
+      inherited: 0,
+      attempts: 4,
+      status: 'PAUSED',
+      expectedAction: 'owner_budget_paused',
+    },
+    {
+      label: 'both ledgers below cap',
+      inherited: 3,
+      attempts: 1,
+      status: 'READY',
+      expectedAction: 'rework',
+    },
+  ])('#589 监督继承次数与根实际次数分别控制终止、预算停放或可续推（$label）', async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-589-inherited-supervisor-'))
+    const fixture = await initGitFixture(dir)
+    const { repoId } = await setupHighAutonomyRepo(fixture)
+    const makeTask = (title: string) =>
+      createSingleNodeTask({
+        baseDir: dir,
+        repoId,
+        root: fixture.root,
+        worktreeRoot: fixture.worktreeRoot,
+        title,
+      })
+    const prior = await makeTask('已知根任务基准')
+    const target = await makeTask('被监督的子任务')
+    const now = new Date(Date.now() + 10_000).toISOString()
+    const p = await publishHighAutonomyPolicy({
+      projectId: repoId,
+      owner: 'owner-alice',
+      now: new Date(Date.now() - 1_000).toISOString(),
+      maxAttempts: 4,
+    })
+    if (!p.ok) throw new Error(p.error.detail)
+    const inherited = {
+      root_task_id: prior.taskId,
+      root_workflow_id: prior.workflowId,
+      inherited_cost_usd: 0,
+      inherited_tokens: 0,
+      inherited_rescues: scenario.inherited,
+      strategy_fingerprint: sha256Text('synthetic bounded inherited work'),
+    }
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute', last_error='CI_LOOP_STALL',
+            attempts=$2, max_attempts=8, handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb
+          WHERE id=$1`,
+        [
+          target.taskId,
+          scenario.attempts,
+          JSON.stringify({ replan_budget_inheritance: inherited }),
+        ],
+      ),
+    )
+    const decide = vi.fn<ManagedTicketDecisionRunner>(async (input) => {
+      const facts = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as {
+        request: { options: readonly { readonly id: string; readonly text: string }[] }
+      }
+      return {
+        ok: true as const,
+        value: {
+          usage: ZERO_USAGE,
+          output: makeSupervisorOptionDecision({
+            requestOptions: facts.request.options,
+            action: 'rework',
+            policyId: p.value.id,
+            policyVersion: p.value.version,
+            plan: {
+              fault_class: 'stalled_execution',
+              root_cause_code: 'stage.protocol_envelope_stall',
+              diagnosis: '合成停滞，当前有独立本地修复路线',
+              guidance: '只在已授权本地仓中核对新结果',
+              expected_effect: '切回本地 execute',
+              rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 1 },
+              rollback_method: '保持原 baseline，不改远端',
+            },
+          }),
+        },
+      }
+    })
+    const result = await tickTianwenSupervisor(
+      { decide, now: () => now },
+      { taskId: target.taskId },
+    )
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        taskId: target.taskId,
+        status: scenario.status,
+        action: scenario.expectedAction,
+      },
+    })
+    expect(decide).toHaveBeenCalledTimes(scenario.status === 'READY' ? 1 : 0)
+    const snap = await getManagedTicket(target.taskId)
+    expect(snap).toMatchObject({
+      ok: true,
+      value: { status: scenario.status, pending_decision_id: null },
+    })
+    const budgetEvents = await asOwner((c) =>
+      c.query<{ payload: unknown }>(
+        "SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedSupervisorBudgetExhausted' ORDER BY seq",
+        [target.taskId],
+      ),
+    )
+    if (scenario.status === 'FAILED') {
+      expect(budgetEvents.rows).toMatchObject([
+        { payload: { exitCondition: 'owner_attempt_cap_exceeded', status: 'FAILED' } },
+      ])
+      expect(snap).toMatchObject({
+        ok: true,
+        value: {
+          handoff: {
+            supervision: {
+              non_business_exit: {
+                attribution: 'no_feasible_path',
+                next_retry_at: null,
+              },
+            },
+          },
+        },
+      })
+    }
+    if (scenario.status === 'PAUSED') {
+      expect(snap).toMatchObject({
+        ok: true,
+        value: { last_error: expect.stringContaining('OWNER_BUDGET_EXHAUSTED') },
+      })
+    }
+    const separate = await getManagedTicket(prior.taskId)
+    expect(separate).toMatchObject({
+      ok: true,
+      value: { status: 'READY', pending_decision_id: null },
+    })
+  })
+
+  it('#589 同一孤立人工等待：无诊断仅暂停，有当前授权的技术诊断继续本地执行', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-sup-orphan-paired-'))
+    const fixture = await initGitFixture(dir, NOW)
+    const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+    const { taskId, worker } = await createSingleNodeTask({
+      baseDir: dir,
+      repoId,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+    })
+    const now = new Date(Date.now() + 60_000).toISOString()
+    const seeded = await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+       SET status='WAITING_HUMAN', lease_token=NULL, lease_until=NULL, last_error='fixture orphaned decision'
+       WHERE id=$1 AND status='READY' AND pending_decision_id IS NULL`,
+        [taskId],
+      ),
+    )
+    expect(seeded.rowCount).toBe(1)
+    const original = await getManagedTicket(taskId)
+    if (!original.ok) throw original.error
+    expect(original.value).toMatchObject({ status: 'WAITING_HUMAN', pending_decision_id: null })
+    const bareRefs = await git(fixture.root, 'ls-remote', 'origin')
+    const fact = (c: PoolClient) =>
+      c.query<{ status: string; disposition: string; policy: string; version: number }>(
+        `SELECT r.status,d.disposition,d.delegation_policy_id AS policy,d.delegation_policy_version AS version
+       FROM managed_decision_request r LEFT JOIN managed_decision_resolution d
+         ON (d.request_id,d.request_revision)=(r.id,r.revision)
+       WHERE r.managed_ticket_task_id=$1 ORDER BY r.revision`,
+        [taskId],
+      )
+    await rollbackControlProbe(async (c) => {
+      expect(await tickTianwenSupervisor({ now: () => now }, { taskId })).toMatchObject({
+        ok: true,
+        value: { action: 'pause_orphaned_waiting_human', status: 'PAUSED' },
+      })
+      expect((await fact(c)).rows).toEqual([])
+    })
+    expect(await getManagedTicket(taskId)).toEqual(original)
+
+    const contextFacts = z.object({
+      request: z.object({ options: z.array(z.object({ id: z.string(), text: z.string() })) }),
+    })
+    const decide = vi.fn<ManagedTicketDecisionRunner>(async (input) => {
+      const section = input.context.sections.find(({ id }) => id === 'facts')
+      if (section === undefined) throw new Error('需要实际孤立任务诊断上下文')
+      const facts = contextFacts.parse(JSON.parse(section.content))
+      const output = makeSupervisorOptionDecision({
+        requestOptions: facts.request.options,
+        action: 'rework',
+        policyId: policy.id,
+        policyVersion: policy.version,
+        plan: {
+          fault_class: 'stalled_execution',
+          root_cause_code: 'fixture.orphaned_waiting_human',
+          diagnosis: '内部人工等待指针缺失，没有业务授权请求',
+          guidance: '用当前授权复核干净本地工作树并重跑原阶段',
+          expected_effect: '只恢复当前工作区的 execute',
+          rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+          rollback_method: '原基线与远端引用不动',
+        },
+      })
+      return { ok: true, value: { usage: ZERO_USAGE, output } }
+    })
+    expect(await tickTianwenSupervisor({ decide, now: () => now }, { taskId })).toMatchObject({
+      ok: true,
+      value: { taskId, status: 'READY', action: 'rework' },
+    })
+    expect(decide).toHaveBeenCalledOnce()
+    const proof = (await asRole('keel_control', fact)).rows
+    expect(proof).toEqual([
+      { status: 'RESOLVED', disposition: 'delegated', policy: policy.id, version: policy.version },
+    ])
+    expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+    const stages: string[] = []
+    const ticked = await tickManagedTicket(
+      {
+        ...worker,
+        async run(input) {
+          stages.push(input.stage)
+          return worker.run(input)
+        },
+      },
+      taskId,
+      { now },
+    )
+    expect(ticked.ok).toBe(true)
+    expect(stages).toEqual(['execute'])
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { pending_decision_id: null, status: 'READY', current_stage: 'verify' },
+    })
+    expect(await git(fixture.root, 'ls-remote', 'origin')).toBe(bareRefs)
+    console.info(
+      JSON.stringify({
+        fixture: 'orphan-wait-authorized-diagnosis-v1',
+        input_head: original.value.baseline_commit,
+        package_digest: original.value.package_digest,
+        policy_terms_digest: sha256CanonicalJson(policy.rules),
+        fixed_clock: now,
+        original_without_diagnosis: 'PAUSED',
+        independent_diagnosis: 'delegated',
+        actual_local_stages: stages,
+        human_requests: 0,
+        remote_refs_changed: false,
+      }),
+    )
+  })
+
   it('无 DecisionRequest 的卡住 PAUSED 任务被自动诊断救援并追踪救援后真实进展', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-sup-stuck-'))
     const fixture = await initGitFixture(dir)

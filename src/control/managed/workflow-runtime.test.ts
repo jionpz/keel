@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, realpath, rename, rm, unlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { PoolClient } from 'pg'
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { err, makeError, ok } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageRunner,
@@ -13,6 +14,7 @@ import type {
 } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { runProjectChecks } from '../../execution/project-verification.js'
+import * as db from '../../fact/db.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
@@ -25,9 +27,11 @@ import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { waitForTicketLockWaiter } from '../../test-support/ticket-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { claimActionOutbox, enqueueActionIntent, issuePermit, retryAction } from './action-store.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
+import { readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import { listCheckEvidence } from './check-store.js'
@@ -66,7 +70,10 @@ import {
 import { diffDigest, probeAndIntegrateDependencyCommits } from './ticket-workspace.js'
 import { materializeOneNode, validateConflictRepairScope } from './workflow-archive.js'
 import { cancelManagedWorkflow, releaseDoneWorkflowIssueClaims } from './workflow-control.js'
-import { reconcileWorkflowRootDelivery } from './workflow-root-verification.js'
+import {
+  reconcileStalledRootVerificationWithTianwen,
+  reconcileWorkflowRootDelivery,
+} from './workflow-root-verification.js'
 import {
   commitManagedWorkflowPlan,
   createManagedWorkflow,
@@ -3511,6 +3518,60 @@ describe('managed ingress remote mirror baseline', () => {
     if (!proj.ok) throw new Error(proj.error.detail)
     expect(proj.value.workflow.status).toBe('DONE')
     expect(proj.value.nodes[0]?.status).toBe('ARCHIVED')
+  })
+
+  it('#589 全局认领模板的 ROUTING 到期边界与健康仓分开', async () => {
+    const older = await seedWorkflow(fixtureRoutePlan('S', 1), { importPlan: false })
+    onTestFinished(() => rm(dirname(older.repo), { recursive: true, force: true }))
+    const independent = await seedWorkflow(fixtureRoutePlan('S', 1), { importPlan: false })
+    onTestFinished(() => rm(dirname(independent.repo), { recursive: true, force: true }))
+    const now = '2026-12-07T12:00:00.000Z'
+    const rejectedPlanner = vi.fn<NonNullable<ManagedWorkflowWorker['plan']>>(async () => ({
+      ok: false,
+      error: makeError('HARNESS_UNAVAILABLE', 'synthetic upstream 429 quota exceeded'),
+      usage: ZERO_USAGE,
+    }))
+    expect(
+      await tickManagedWorkflow({ ...happyWorker(), plan: rejectedPlanner }, older.workflowId, {
+        now,
+      }),
+    ).toMatchObject({
+      ok: true,
+      value: { workflowId: older.workflowId, status: 'ROUTING', action: 'plan_backoff' },
+    })
+    const deadline = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ due: string }>(
+            `SELECT payload->>'retryAfter' AS due FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedWorkflowStatusChanged'
+           AND payload->>'action'='plan_backoff' ORDER BY seq DESC LIMIT 1`,
+            [older.workflowId],
+          )
+        ).rows[0]?.due,
+    )
+    if (deadline === undefined) throw new Error('真实退避写入没有产生到期时间')
+    expect(Date.parse(deadline)).toBeGreaterThan(Date.parse(now))
+    const before = new Date(Date.parse(deadline) - 1).toISOString()
+
+    // 必须走全局认领，不用有目标 ID 的强制重试入口。
+    expect(await claimManagedWorkflow(before)).toMatchObject({
+      workflow: { id: independent.workflowId },
+    })
+    expect(await claimManagedWorkflow(before)).toBeNull()
+    expect(await getManagedWorkflowProjection(older.workflowId)).toMatchObject({
+      ok: true,
+      value: { workflow: { status: 'ROUTING', lease_token: null, attempts: 0 } },
+    })
+    expect(await claimManagedWorkflow(deadline)).toMatchObject({
+      workflow: { id: older.workflowId },
+    })
+    expect(await getManagedWorkflowProjection(older.workflowId)).toMatchObject({
+      ok: true,
+      value: { workflow: { status: 'RUNNING', lease_token: expect.any(String) } },
+    })
+    expect(await claimManagedWorkflow(deadline)).toBeNull()
+    expect(rejectedPlanner).toHaveBeenCalledTimes(1)
   })
 
   it('ROUTING 阶段连续 HARNESS_UNAVAILABLE 走指数退避且不烧 attempts，第 4 次转 PAUSED，workflow-retry 后重置计数', async () => {
@@ -7186,6 +7247,628 @@ describe('managed ingress remote mirror baseline', () => {
     if (!projFailed.ok) throw new Error(projFailed.error.detail)
     expect(projFailed.value.workflow.status).toBe('FAILED')
   }, 60_000)
+
+  it('#594 根诊断冷却到期不饿死独立根，保留 #589/#593 决策基线', async () => {
+    const now = '2026-12-10T11:00:00.000Z'
+    const prepare = async (externalIssue: string) => {
+      const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+        completionTarget: 'branch_ready',
+        externalIssue,
+      })
+      await asOwner((c) =>
+        c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [seeded.repoId]),
+      )
+      const policy = await publishHighAutonomyPolicy({
+        projectId: seeded.repoId,
+        owner: 'synthetic-owner',
+        now,
+        maxAttempts: 40,
+      })
+      if (!policy.ok) throw new Error(policy.error.detail)
+      const base = obligationVerifyingWorker(happyWorker())
+      let repaired = false
+      const worker: ManagedWorkflowWorker = {
+        ...base,
+        async run(input) {
+          if (input.package.ticket.id.includes('DELTA-2')) repaired = true
+          return base.run(input)
+        },
+        verifyRootIntegration: async () =>
+          repaired
+            ? ok(undefined)
+            : err(makeError('STAGE_GATE_FAILED', 'fixture identical root fault')),
+      }
+      await tickUntil(seeded.workflowId, worker, (r) => r.status === 'PAUSED', 25, { now })
+      const p = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!p.ok) throw new Error(p.error.detail)
+      expect(p.value.workflow.last_error).toContain('ROOT_VERIFY_NO_PROGRESS:')
+      expect(p.value.nodes.every(({ status }) => status === 'ARCHIVED')).toBe(true)
+      return { ...seeded, policy: policy.value, worker }
+    }
+
+    const older = await prepare('acme/widget#8201')
+    const younger = await prepare('acme/widget#8202')
+    const retime = async (id: string, when: string) =>
+      asOwner((c) => c.query('UPDATE managed_workflow SET updated_at=$2 WHERE id=$1', [id, when]))
+    await retime(older.workflowId, '2026-12-10T10:59:50.000Z')
+    await retime(younger.workflowId, '2026-12-10T10:59:55.000Z')
+
+    let tickTime = now
+    const offered: string[] = []
+    const decide: NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']> = async (
+      input,
+    ) => {
+      const data = input.context.sections.find(({ id }) => id === 'root_verification_stall')
+      const { workflow_id: id } = JSON.parse(data?.content ?? '{}') as { workflow_id?: string }
+      if (!id) throw new Error('wrong root context')
+      offered.push(id)
+      if (id === older.workflowId) {
+        // 诊断已经开始两分钟后才报错；截止应从故障确认时刻起算。
+        tickTime = new Date(Date.parse(tickTime) + 120_000).toISOString()
+        return {
+          ok: false,
+          error: makeError('HARNESS_UNAVAILABLE', 'synthetic failed diagnosis of first root'),
+          usage: ZERO_USAGE,
+        }
+      }
+      if (id !== younger.workflowId) throw new Error('unexpected eligible workflow')
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            recommendation: 'approve',
+            operator_summary: 'guided repair for an independent eligible root',
+            rationale: 'same isolated retry conditions',
+            basis_refs: [
+              { kind: 'delegation_policy', id: younger.policy.id, version: younger.policy.version },
+            ],
+            assumptions: ['within existing project scope'],
+            alternatives: ['wait'],
+            unresolved_conflicts: [],
+            missing_authority: [],
+            validation_plan: 'new delta runs and independently verifies the root',
+            rollback_plan: 'retain accepted previous objects',
+            supervision_plan: {
+              fault_class: 'repeated_ci_failure',
+              root_cause_code: 'root.verify.synthetic.no_progress',
+              diagnosis: 'synthetic correctable defect',
+              recommended_action: 'rework',
+              guidance: 'repair isolated root',
+              expected_effect: 'generate delta and pass root gate',
+              rescue_budget: { max_rescue_attempts: 2, max_extra_stage_attempts: 1 },
+              rollback_method: 'retain baseline',
+            },
+          } satisfies TianwenDecision,
+        },
+      }
+    }
+    const fetchPause = (id: string) =>
+      asOwner((c) =>
+        c.query<{
+          status: string
+          updated_at: Date
+          next_retry_at: string | null
+          recent: string
+        }>(
+          `SELECT status,updated_at,to_jsonb(w)->>'next_retry_at' AS next_retry_at,
+       (SELECT count(*) FROM managed_workflow_event e WHERE e.workflow_id=w.id)::text AS recent
+       FROM managed_workflow w WHERE id=$1`,
+          [id],
+        ),
+      )
+    const readCooldown = () =>
+      asOwner((c) =>
+        c.query<{ next_retry_at: string; error_kind: string }>(
+          `SELECT payload->>'next_retry_at' AS next_retry_at, payload->>'error_kind' AS error_kind
+           FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootDiagnosisDeferred' ORDER BY seq ASC`,
+          [older.workflowId],
+        ),
+      )
+    const before = (await fetchPause(older.workflowId)).rows[0]
+    expect(before).toBeDefined()
+    const first = await tickTianwenSupervisor({ decide, now: () => tickTime })
+    expect(first).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'cooldown',
+        workflowId: older.workflowId,
+        status: 'PAUSED',
+        action: 'root_strategy_decide_failed',
+      },
+    })
+    const due = '2026-12-10T11:02:15.000Z'
+    expect((await readCooldown()).rows).toEqual([
+      { next_retry_at: due, error_kind: 'HARNESS_UNAVAILABLE' },
+    ])
+    const cooled = (await fetchPause(older.workflowId)).rows[0]
+    expect(cooled?.status).toBe('PAUSED')
+    expect(cooled?.updated_at).toEqual(before?.updated_at)
+
+    // 重开池并用同一事实库消费，断言不依赖服务内存或手改排序。
+    await closePool()
+    tickTime = new Date(Date.parse(due) - 1).toISOString()
+    expect(
+      await tickTianwenSupervisor({ decide, now: () => tickTime }, { repoId: older.repoId }),
+    ).toEqual({ ok: true, value: null })
+    expect(offered).toEqual([older.workflowId])
+    expect((await readCooldown()).rowCount).toBe(1)
+
+    // 无全局 tick 落在冷却期内，到期的老根也不能抢在一直等待的独立根前面。
+    tickTime = due
+    const independent = await tickTianwenSupervisor({ decide, now: () => tickTime })
+    expect(independent).toMatchObject({
+      ok: true,
+      value: { kind: 'rescued', workflowId: younger.workflowId, status: 'READY' },
+    })
+    expect(offered).toEqual([older.workflowId, younger.workflowId])
+    expect((await readCooldown()).rowCount).toBe(1)
+    const done = await tickUntil(
+      younger.workflowId,
+      younger.worker,
+      (r) => r.status === 'DONE',
+      25,
+      { now: tickTime },
+    )
+    expect(done.at(-1)?.status).toBe('DONE')
+    console.log(
+      JSON.stringify({
+        fixture: 'root-diagnosis-durable-cooldown-isolated-v2',
+        due,
+        cooling_root_skipped_after_reconnect: true,
+        earlier_root_cooldown_receipts: 1,
+        sibling_done_on_first_global_tick_at_expiry: true,
+      }),
+    )
+    // 对同一个实际归档根回放三个输出；每次在真实 PG 事务内观测，随后回滚至同一输入。
+    await asOwner((c) =>
+      c.query("UPDATE repo SET issue_writeback='comment' WHERE id=$1", [older.repoId]),
+    )
+    const frozen = (await fetchPause(older.workflowId)).rows[0]
+    const rootChoice = {
+      kind: 'business_tradeoff',
+      question: '已发布的报表消费者要兼容原 CSV，还是统一迁移 JSON？',
+      options: ['保留原 CSV 兼容', '协调下游后迁移 JSON'],
+      why_owner_needed: '夹具明确保留该兼容承诺给所有者，项目没有已确认偏好',
+    } as const
+    const originalTransaction = db.asRole
+    const resetArm = new Error('夹具还原精确归档根输入')
+    let frozenContext: string | undefined
+    const rootOutput = (
+      mode: 'technical-defer' | 'technical-reobserve' | 'owner-only-choice',
+    ): TianwenDecision => ({
+      recommendation: mode === 'technical-reobserve' ? 'approve' : 'defer',
+      operator_summary: mode === 'owner-only-choice' ? rootChoice.question : '根验证暂未取得证据',
+      rationale:
+        mode === 'owner-only-choice'
+          ? rootChoice.why_owner_needed
+          : '不改变业务约束，只重读当前证据',
+      basis_refs: [
+        { kind: 'delegation_policy', id: older.policy.id, version: older.policy.version },
+      ],
+      assumptions: ['接受已归档子节点的范围与结果'],
+      alternatives: mode === 'owner-only-choice' ? [...rootChoice.options] : ['重新验证现有证据'],
+      unresolved_conflicts: [],
+      missing_authority: mode === 'owner-only-choice' ? [rootChoice.why_owner_needed] : [],
+      validation_plan: '保持归档图与当前授权，观察根门决策与实际通知',
+      rollback_plan: '不进行任何远端写入',
+      supervision_plan: {
+        fault_class:
+          mode === 'owner-only-choice' ? 'business_or_redline_stop' : 'repeated_ci_failure',
+        root_cause_code: 'root.verify.synthetic.same_archived_input',
+        diagnosis: '复用这一份归档图和根验证事实',
+        recommended_action: mode === 'owner-only-choice' ? 'escalate_human' : 'reobserve_checks',
+        expected_effect: '仅当前证据允许重验，业务兼容选择必须由题目指定的所有者确认',
+        rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+        rollback_method: '保留原节点与根证据',
+        ...(mode === 'owner-only-choice'
+          ? { owner_escalation: { ...rootChoice, options: [...rootChoice.options] } }
+          : {}),
+      },
+    })
+    for (const mode of ['technical-defer', 'technical-reobserve', 'owner-only-choice'] as const) {
+      await expect(
+        originalTransaction('keel_control', async (c) => {
+          const inSameTransaction = <T>(
+            role: db.KeelRole,
+            work: (client: PoolClient) => Promise<T>,
+          ) => {
+            if (role !== 'keel_control') throw new Error('该成对根夹具只允许控制事务')
+            return work(c)
+          }
+          const binding = vi.spyOn(db, 'asRole').mockImplementation(inSameTransaction)
+          try {
+            const tried = await reconcileStalledRootVerificationWithTianwen(
+              {
+                decide: async ({ context }) => {
+                  const section = context.sections.find(
+                    ({ id }) => id === 'root_verification_stall',
+                  )
+                  if (section === undefined) throw new Error('必须真正接收根验证上下文')
+                  frozenContext ??= section.content
+                  expect(section.content).toBe(frozenContext)
+                  return { ok: true, value: { usage: ZERO_USAGE, output: rootOutput(mode) } }
+                },
+              },
+              () => due,
+              { repoId: older.repoId },
+            )
+            const reobserve = mode === 'technical-reobserve'
+            expect(tried).toMatchObject({
+              workflowId: older.workflowId,
+              status: reobserve ? 'READY' : 'WAITING_HUMAN',
+              action: reobserve ? 'root_strategy_reobserve' : 'root_strategy_escalate_human',
+            })
+            const create = vi.fn(async (_remote: string, _number: number, body: string) =>
+              ok({ id: 8101, body, author: 'fixture-bot', createdAt: due }),
+            )
+            const drained = await drainIssueWriteback(
+              {
+                createIssueComment: create,
+                closeIssue: async () => {
+                  throw new Error('隔离根夹具不得关闭 Issue')
+                },
+                listIssueComments: async () => ok({ comments: [], truncated: false }),
+                issueActor: async () => ok('fixture-bot'),
+              },
+              due,
+              { workflowId: older.workflowId },
+            )
+            const facts = await c.query<{
+              requests: number
+              notices: number
+              active_nodes: number
+            }>(
+              `SELECT
+              (SELECT count(*)::int FROM managed_decision_request WHERE project_id=$1) AS requests,
+              (SELECT count(*)::int FROM issue_delivery
+               WHERE managed_workflow_id=$2 AND event_name='waiting_human') AS notices,
+              (SELECT count(*)::int FROM managed_workflow_node
+               WHERE workflow_id=$2 AND status<>'ARCHIVED') AS active_nodes`,
+              [older.repoId, older.workflowId],
+            )
+            expect(facts.rows).toEqual([{ requests: 0, notices: 0, active_nodes: 0 }])
+            expect(drained).toBe(0)
+            expect(create).not.toHaveBeenCalled()
+            const claimed = await claimManagedWorkflow(due, older.workflowId)
+            expect(claimed?.workflow).toMatchObject({ id: older.workflowId, status: 'RUNNING' })
+            expect(frozenContext).toBeDefined()
+            console.info(
+              JSON.stringify({
+                fixture: 'same-archived-root-owner-choice-v1',
+                condition: mode,
+                input_context: sha256Text(frozenContext ?? ''),
+                input_head: await head(older.repo),
+                package_digest: claimed?.workflow.package_digest,
+                policy_terms_digest: sha256CanonicalJson(older.policy.rules),
+                fixed_clock: due,
+                result: tried?.status,
+                persisted_request_in_transaction: 0,
+                fake_owner_notification_touches: 0,
+                archived_graph_preserved: true,
+                reclaimed_without_answer: true,
+              }),
+            )
+          } finally {
+            binding.mockRestore()
+          }
+          throw resetArm
+        }),
+      ).rejects.toBe(resetArm)
+      expect((await fetchPause(older.workflowId)).rows[0]).toEqual(frozen)
+    }
+
+    const genuineOutreachCount = async () =>
+      asOwner((c) =>
+        c.query<{ ask_rows: number; writebacks: number }>(
+          `SELECT
+             (SELECT count(*)::int FROM managed_decision_request WHERE project_id=$1) AS ask_rows,
+             (SELECT count(*)::int FROM issue_delivery
+              WHERE managed_workflow_id=$2 AND event_name='waiting_human') AS writebacks`,
+          [older.repoId, older.workflowId],
+        ),
+      )
+    const beforeAsk = (await genuineOutreachCount()).rows[0]
+    const deferred = await tickTianwenSupervisor(
+      {
+        now: () => due,
+        decide: async () => ({
+          ok: true,
+          value: {
+            usage: ZERO_USAGE,
+            output: {
+              recommendation: 'defer',
+              operator_summary: 'defer a simulated technical problem',
+              rationale: 'not a new business decision',
+              basis_refs: [
+                { kind: 'delegation_policy', id: older.policy.id, version: older.policy.version },
+              ],
+              assumptions: ['stay within the existing project scope'],
+              alternatives: ['technical repair'],
+              unresolved_conflicts: [],
+              missing_authority: [],
+              validation_plan: 'check whether a genuine actionable request exists',
+              rollback_plan: 'no external write',
+              supervision_plan: {
+                fault_class: 'repeated_ci_failure',
+                root_cause_code: 'root.verify.synthetic.technical_wait',
+                diagnosis: 'simulated technical problem',
+                recommended_action: 'escalate_human',
+                guidance: 'wait rather than claim a successful root',
+                expected_effect: 'preserve the settled child results',
+                rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+                rollback_method: 'retain accepted results',
+              },
+            } satisfies TianwenDecision,
+          },
+        }),
+      },
+      { repoId: older.repoId },
+    )
+    expect(deferred).toMatchObject({
+      ok: true,
+      value: { kind: 'escalated', workflowId: older.workflowId, status: 'WAITING_HUMAN' },
+    })
+    expect((await genuineOutreachCount()).rows[0]).toEqual(beforeAsk)
+    const current = await claimManagedWorkflow(due, older.workflowId)
+    expect(current?.workflow).toMatchObject({ id: older.workflowId, status: 'RUNNING' })
+    expect((await genuineOutreachCount()).rows[0]).toEqual(beforeAsk)
+    console.log(
+      JSON.stringify({
+        fixture: 'root-escalation-without-owner-request-v1',
+        status_after_technical_defer: 'WAITING_HUMAN',
+        new_decision_requests: 0,
+        new_waiting_human_writebacks: 0,
+        eligible_and_claimed_without_owner_answer: true,
+      }),
+    )
+  }, 50_000)
+
+  async function seedStalledRootForDiagnosis(now: string, ownerDeadline?: string) {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    await asOwner((c) =>
+      c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [seeded.repoId]),
+    )
+    const policy = await publishHighAutonomyPolicy({
+      projectId: seeded.repoId,
+      owner: 'synthetic-owner',
+      now,
+      maxAttempts: 40,
+    })
+    if (!policy.ok) throw new Error(policy.error.detail)
+    const worker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () =>
+        err(makeError('STAGE_GATE_FAILED', 'synthetic unchanged root integration defect')),
+    }
+    if (ownerDeadline !== undefined) {
+      const materialized = await tickUntil(
+        seeded.workflowId,
+        worker,
+        (r) => r.action === 'materialized',
+        12,
+        { now },
+      )
+      expect(materialized.at(-1)?.action).toBe('materialized')
+      const ticket = await nodeRow(seeded.workflowId, 'ticket-1')
+      const configured = await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('owner_hard_deadline_at',$2::text)
+           WHERE id=$1 AND status='READY'`,
+          [ticket.ticket_task_id, ownerDeadline],
+        ),
+      )
+      expect(configured.rowCount).toBe(1)
+    }
+    const paused = await tickUntil(seeded.workflowId, worker, (r) => r.status === 'PAUSED', 25, {
+      now,
+    })
+    expect(paused.at(-1)?.error).toContain('ROOT_VERIFY_NO_PROGRESS:')
+    const projection = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!projection.ok) throw new Error(projection.error.detail)
+    expect(projection.value.nodes.every(({ status }) => status === 'ARCHIVED')).toBe(true)
+    if (ownerDeadline !== undefined) {
+      const usage = await asRole('keel_control', (c) =>
+        readRootWorkflowBudgetUsageInTx(c, { workflowId: seeded.workflowId, now }),
+      )
+      expect(usage.ownerHardDeadlineAt).toBe(ownerDeadline)
+    }
+    const decision = {
+      recommendation: 'approve',
+      operator_summary: '重读当前归档根验收证据',
+      rationale: '在原有授权范围内读取当前验收结果',
+      basis_refs: [
+        { kind: 'delegation_policy', id: policy.value.id, version: policy.value.version },
+      ],
+      assumptions: ['不改变业务范围'],
+      alternatives: ['保留当前暂停'],
+      unresolved_conflicts: [],
+      missing_authority: [],
+      validation_plan: '重新读取根门证据',
+      rollback_plan: '保留现有归档',
+    } satisfies TianwenDecision
+    return { ...seeded, worker, decision }
+  }
+
+  async function stalledRootFacts(workflowId: string) {
+    const row = await asOwner((c) =>
+      c.query<{
+        status: string
+        last_error: string
+        graph: number
+        updated_at: string
+        pauses: number
+        strategies: number
+        cooldowns: number
+        writebacks: number
+      }>(
+        `SELECT status, last_error, current_graph_version AS graph, updated_at::text,
+          (SELECT count(*)::int FROM managed_workflow_event e WHERE e.workflow_id=w.id
+             AND e.type='ManagedWorkflowStatusChanged' AND e.payload->>'to'='PAUSED') AS pauses,
+          (SELECT count(*)::int FROM managed_workflow_event e WHERE e.workflow_id=w.id
+             AND e.type='ManagedWorkflowRootStrategySwitched') AS strategies,
+          (SELECT count(*)::int FROM managed_workflow_event e WHERE e.workflow_id=w.id
+             AND e.type='ManagedWorkflowRootDiagnosisDeferred') AS cooldowns,
+          (SELECT count(*)::int FROM issue_delivery i WHERE i.managed_workflow_id=w.id) AS writebacks
+         FROM managed_workflow w WHERE id=$1`,
+        [workflowId],
+      ),
+    )
+    const facts = row.rows[0]
+    if (facts === undefined) throw new Error('缺少根工作流事实')
+    return facts
+  }
+
+  async function returnToSameRootPause(
+    root: Awaited<ReturnType<typeof seedStalledRootForDiagnosis>>,
+    before: Awaited<ReturnType<typeof stalledRootFacts>>,
+    now: string,
+  ) {
+    expect(await retryManagedWorkflow(root.workflowId, undefined, { now })).toMatchObject({
+      ok: true,
+      value: { status: 'READY', retriedNodes: [] },
+    })
+    const repaused = await tickManagedWorkflow(root.worker, root.workflowId, { now })
+    expect(repaused).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', error: before.last_error },
+    })
+    // 真实重试与再次暂停已完成，只固定时钟字段，模拟两次状态提交具有同一 PG 时间戳。
+    await asOwner((c) =>
+      c.query('UPDATE managed_workflow SET updated_at=$2::timestamptz WHERE id=$1', [
+        root.workflowId,
+        before.updated_at,
+      ]),
+    )
+    expect(await stalledRootFacts(root.workflowId)).toMatchObject({
+      status: 'PAUSED',
+      last_error: before.last_error,
+      graph: before.graph,
+      updated_at: before.updated_at,
+      pauses: before.pauses + 1,
+    })
+  }
+
+  it.each(['成功建议', '失败冷却'] as const)(
+    '#594 同时钟再次暂停不消费旧根诊断：%s',
+    async (outcome) => {
+      const now = new Date().toISOString()
+      const root = await seedStalledRootForDiagnosis(now)
+      const before = await stalledRootFacts(root.workflowId)
+      const decide = vi.fn<NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']>>(
+        async ({ context }) => {
+          expect(context.sections.map(({ id }) => id)).toContain('root_verification_stall')
+          await returnToSameRootPause(root, before, now)
+          return outcome === '成功建议'
+            ? { ok: true, value: { output: root.decision, usage: ZERO_USAGE } }
+            : {
+                ok: false,
+                error: makeError('HARNESS_UNAVAILABLE', 'synthetic old root diagnosis failed'),
+                usage: ZERO_USAGE,
+              }
+        },
+      )
+      const scope = { repoId: root.repoId }
+      expect(await tickTianwenSupervisor({ decide, now: () => now }, scope)).toEqual(ok(null))
+      expect(decide).toHaveBeenCalledTimes(1)
+      expect(await stalledRootFacts(root.workflowId)).toMatchObject({
+        status: 'PAUSED',
+        pauses: before.pauses + 1,
+        strategies: before.strategies,
+        cooldowns: before.cooldowns,
+      })
+      expect(
+        await tickTianwenSupervisor(
+          {
+            now: () => now,
+            decide: async () => ({ ok: true, value: { output: root.decision, usage: ZERO_USAGE } }),
+          },
+          scope,
+        ),
+      ).toMatchObject({
+        ok: true,
+        value: { status: 'READY', action: 'root_strategy_reobserve' },
+      })
+      expect((await stalledRootFacts(root.workflowId)).strategies).toBe(before.strategies + 1)
+    },
+  )
+
+  it('#594 同时钟再次暂停不继承前次根诊断冷却', async () => {
+    const now = new Date().toISOString()
+    const root = await seedStalledRootForDiagnosis(now)
+    const before = await stalledRootFacts(root.workflowId)
+    const scope = { repoId: root.repoId }
+    expect(
+      await tickTianwenSupervisor(
+        {
+          now: () => now,
+          decide: async () => ({
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'synthetic failure from the first pause'),
+            usage: ZERO_USAGE,
+          }),
+        },
+        scope,
+      ),
+    ).toMatchObject({ ok: true, value: { status: 'PAUSED', kind: 'cooldown' } })
+    expect((await stalledRootFacts(root.workflowId)).cooldowns).toBe(before.cooldowns + 1)
+    await returnToSameRootPause(root, before, now)
+    expect(
+      await tickTianwenSupervisor(
+        {
+          now: () => now,
+          decide: async () => ({ ok: true, value: { output: root.decision, usage: ZERO_USAGE } }),
+        },
+        scope,
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { status: 'READY', action: 'root_strategy_reobserve' },
+    })
+    expect(await stalledRootFacts(root.workflowId)).toMatchObject({
+      pauses: before.pauses + 1,
+      strategies: before.strategies + 1,
+      cooldowns: before.cooldowns + 1,
+    })
+  })
+
+  it.each([-1, 0])('#594 根诊断接纳使用最新所有者截止时间（差值 %i ms）', async (offset) => {
+    const dispatchAt = new Date().toISOString()
+    const deadline = new Date(Date.parse(dispatchAt) + 5 * 60_000).toISOString()
+    const root = await seedStalledRootForDiagnosis(dispatchAt, deadline)
+    const before = await stalledRootFacts(root.workflowId)
+    let now = dispatchAt
+    const returnAt = new Date(Date.parse(deadline) + offset).toISOString()
+    const decide = vi.fn<NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']>>(
+      async ({ context }) => {
+        expect(context.sections.map(({ id }) => id)).toContain('root_verification_stall')
+        now = returnAt
+        return { ok: true, value: { output: root.decision, usage: ZERO_USAGE } }
+      },
+    )
+    const result = await tickTianwenSupervisor({ decide, now: () => now }, { repoId: root.repoId })
+    expect(decide).toHaveBeenCalledTimes(1)
+    const after = await stalledRootFacts(root.workflowId)
+    if (offset === 0) {
+      expect(result).toEqual(ok(null))
+      expect(after).toEqual(before)
+      expect(
+        await tickTianwenSupervisor({ decide, now: () => now }, { repoId: root.repoId }),
+      ).toEqual(ok(null))
+      expect(decide).toHaveBeenCalledTimes(1)
+    } else {
+      expect(result).toMatchObject({
+        ok: true,
+        value: { status: 'READY', action: 'root_strategy_reobserve' },
+      })
+      expect(after).toMatchObject({ strategies: before.strategies + 1, status: 'READY' })
+      expect(new Date(after.updated_at).toISOString()).toBe(returnAt)
+    }
+  })
 
   it('#547 全归档暂停单显式与无人恢复、并发重试幂等、外部动作零重复及安全护栏', async () => {
     const now = '2026-12-10T12:00:00.000Z'

@@ -120,7 +120,7 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 仅当 `managed_workflow.external_issue` 匹配 `owner/repo#n` 且 `repo.issue_writeback <> 'off'` 时在状态变更同一数据库事务内纯 SQL 入队（`enqueueManagedWorkflowWriteback` / `enqueueManagedTicketWriteback`）：
 
 - `accepted`（`ROUTING`）：`createManagedWorkflow` 绑定入库后入队，附带 Workflow ID。
-- `waiting_human`（`WAITING_HUMAN`）：`openDecisionRequestForTicket`、`acceptProposalInTx` 与 `escalateDecisionRequestInTx` 真正落入 `WAITING_HUMAN` 时入队，包含 `question`、编号列出的 `options`、可选 `rationale` 与 `requestId`。处于 `PROCESSING` 等待天问自动代决时不提前入队打扰。`dedupe_key` 改用不依赖 `revision` 的 `computeWaitingHumanMaterialDigest`（`m-<16位hex>`）绑定逻辑决策与实质授权边界：同义换版（如旧菜单清洗或无实质变更的重评）、网络丢回执重试或服务重启只产生一次有效打扰，同原单/工作流上尚在等待中的等价逻辑询问同步合并并记录 `suppressed_duplicate_logical_decision`；若后续修订发生 `headSha`、选项或影响范围等实质变更，则生成新摘要并显式提示“决策事项发生实质变更，需要重新确认”。`drainIssueWriteback` 投递前按逻辑 `request_id` 最新修订及关联任务/工作流终态二次核验，已解决、已替代或已取消的过期等待通知直接抑制并审计。
+- `waiting_human`（`WAITING_HUMAN`）：`openDecisionRequestForTicket`、`acceptProposalInTx` 与 `escalateDecisionRequestInTx` 真正落入 `WAITING_HUMAN` 时入队，包含 `question`、编号列出的 `options`、可选 `rationale` 与 `requestId`。处于 `PROCESSING` 等待天问自动代决时不提前入队打扰。`dedupe_key` 改用不依赖 `revision` 的 `computeWaitingHumanMaterialDigest`（`m-<16位hex>`）绑定逻辑决策与实质授权边界：同义换版（如旧菜单清洗或无实质变更的重评）、网络丢回执重试或服务重启只产生一次有效打扰，同原单/工作流上尚在等待中的等价逻辑询问同步合并并记录 `suppressed_duplicate_logical_decision`；若后续修订发生 `headSha`、选项或影响范围等实质变更，则生成新摘要并显式提示“决策事项发生实质变更，需要重新确认”。同义换版尚无评论回执时，按同一个查重键精确找到并更新待发正文到当前修订，不受最近 20 条兄弟查重范围限制；已经确认的评论不重发。
 - `pr_opened`（`WAITING_GATEWAY`）：`insertCheckTarget` 创建并绑定 PR 后入队，包含 PR 编号与链接。对 `merged`、多节点及子工作流中的根 Issue 引用在 PR 正文与合并提交消息中使用 `Refs #n`，仅独立子单（`node.external_issue`）与顶层单节点 `pr_ready` 保留 `Closes #n`。
 - `checks_passed`（`PR_READY`）：`finalizeCheckReady` 确认 required checks 全部通过后入队，包含 PR 编号、链接与 7 位提交短 SHA。
 - `merged`（`DONE`）：仅当根工作流全部叶子满足原单义务、完成根验证并权威结算为 `DONE` 时唯一入队（节点单独归档不触发 `merged` 关单）；`comment_and_close` 仓库附带 `close_reason='completed'`。投递前再次核验工作流仍处于 `DONE` 且最近 `ManagedWorkflowRootVerificationPassed` 与当前 `graph_version` / 义务账本 `ledger_revision` 一致，否则抑制外写；若前次关单已成功但网络回执丢失，重启后先检查远端 Issue 状态为 `closed` 时跳过重复 `closeIssue`。
@@ -139,4 +139,8 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 
 ### 投递解耦与审计事件
 
-`drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移，并在单轮内按仓库公平轮转跳过本轮已失败条目（及同域 429 限流主机），避免单仓截断或瞬态故障阻塞其他仓库的回写投递。成功与失败分别在 `managed_workflow_event` 记录 `ManagedWorkflowWritebackApplied` 与 `ManagedWorkflowWritebackFailed`（保留 `error_kind` 与 `http_status`）。
+`drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移，并在单轮内按仓库公平轮转跳过本轮已失败条目（及同域 429 限流主机），避免单仓截断或瞬态故障阻塞其他仓库的回写投递。
+
+`waiting_human` 新写入前核验队列明确绑定的 `request_id + revision`，不拿同一请求的最新状态替旧正文背书。该修订必须未回答、未到期，并且还是当前工作流图中在等本人的任务所绑定的修订。`PROCESSING`、已替代、已回答、已取消、到期或无法证明绑定的行只作抑制审计，不计外部触达。评论判重和最后一次数据库读取完成后，用当下时钟核验有效期；GitHub 适配器在异步准备凭据后、发起 POST 前再次检查发起期限。两次检查都不把已过期的等待当成待回答，也不会撤回已经存在的评论；数据库与远端写入并不是原子事务。之前尝试可能已发送但丢回执时，只读查询匹配同一查重键的真实评论即可补录，不会重新发送失效的请求。
+
+成功与失败分别在 `managed_workflow_event` 记录 `ManagedWorkflowWritebackApplied` 与 `ManagedWorkflowWritebackFailed`（保留 `error_kind` 与 `http_status`）。

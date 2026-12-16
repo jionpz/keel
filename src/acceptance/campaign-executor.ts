@@ -33,6 +33,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { FROZEN_BASELINE_COHORT } from './baseline-cohort.js'
+import { freezeAcceptanceRouting } from './campaign-routing-snapshot.js'
 import type {
   AcceptanceScenarioExecutionContext,
   ScenarioExecutionOutcome,
@@ -42,6 +43,8 @@ import type {
   CampaignScenarioSpec,
   CohortSampleExecutionOutcome,
 } from './campaign-types.js'
+import { verifyCheckFaultReplay } from './check-fault-replay.js'
+import { computeFaultSeedCommitment } from './fault-schedule.js'
 import {
   type BoundOriginalIssueEvidenceInput,
   type CollectAndVerifyLiveDeliveryInput,
@@ -103,6 +106,8 @@ export interface LedgerCandidateIdentity {
   readonly target_branch: string
   readonly execution_mode: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
   readonly required_checks: readonly string[]
+  /** 只用于真实远端；旧回放没有观测 GitHub 规则，不能升级为真实证据。 */
+  readonly repository_rules_digest?: string
 }
 
 export interface LedgerWriteAccounting {
@@ -116,6 +121,11 @@ export interface LedgerRejectionRecord {
   readonly reason: string
   readonly mismatched_fields: readonly string[]
   readonly attempted_identity: LedgerCandidateIdentity
+}
+
+interface DeterministicLedgerAttempt {
+  readonly started_at: string
+  readonly status: ScenarioExecutionOutcome['status'] | 'STARTED'
 }
 
 export interface RunScenarioLedger {
@@ -139,6 +149,7 @@ export interface RunScenarioLedger {
   readonly completedOutcome?: ScenarioExecutionOutcome
   readonly write_accounting?: LedgerWriteAccounting
   readonly rejection_history?: readonly LedgerRejectionRecord[]
+  readonly deterministic_attempts?: readonly DeterministicLedgerAttempt[]
 }
 
 export type LedgerReadResult =
@@ -168,9 +179,21 @@ export function readLedgerStrict(path: string): LedgerReadResult {
         typeof parsed.identity.scenario_contract_digest !== 'string' ||
         typeof parsed.identity.acceptance_repo !== 'string' ||
         typeof parsed.identity.target_branch !== 'string' ||
-        !Array.isArray(parsed.identity.required_checks))
+        (parsed.identity.repository_rules_digest !== undefined &&
+          !isRepositoryRulesDigest(parsed.identity.repository_rules_digest)) ||
+        !Array.isArray(parsed.identity.required_checks) ||
+        !parsed.identity.required_checks.every((check) => typeof check === 'string'))
     ) {
       return { status: 'corrupted', error: '账本 identity 结构损坏' }
+    }
+    if (
+      parsed.deterministic_attempts !== undefined &&
+      (!Array.isArray(parsed.deterministic_attempts) ||
+        parsed.deterministic_attempts.some(
+          (item) => !item || typeof item.started_at !== 'string' || typeof item.status !== 'string',
+        ))
+    ) {
+      return { status: 'corrupted', error: '确定性试验尝试记录损坏' }
     }
     return { status: 'ok', ledger: parsed }
   } catch (error) {
@@ -178,6 +201,126 @@ export function readLedgerStrict(path: string): LedgerReadResult {
       status: 'corrupted',
       error: error instanceof Error ? error.message : String(error),
     }
+  }
+}
+
+const deterministicAttemptStatuses = new Set([
+  'STARTED',
+  'PASSED',
+  'FAILED',
+  'NOT_RUN',
+  'BLOCKED_MISSING_PREREQ',
+  'EXTERNAL_INFRA_FAILURE',
+  'INSUFFICIENT_SAMPLE',
+])
+const exactDigest = /^(?:sha256:)?[a-f0-9]{64}$/
+
+function isRepositoryRulesDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)
+}
+
+function deterministicTrialFingerprint(ledger: RunScenarioLedger): string | null {
+  const identity = ledger.identity
+  if (
+    ledger.schema_version !== '2.0' ||
+    identity?.execution_mode !== 'deterministic_pg_git_replay' ||
+    ledger.acceptanceRepo !== identity.acceptance_repo ||
+    typeof identity.release_tag !== 'string' ||
+    !identity.release_tag ||
+    typeof identity.source_commit !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(identity.source_commit) ||
+    !identity.target_branch ||
+    ![
+      identity.runtime_digest,
+      identity.manifest_sha256,
+      identity.route_package_digest,
+      identity.cohort_digest,
+      identity.scenario_contract_digest,
+    ].every((digest) => typeof digest === 'string' && exactDigest.test(digest))
+  )
+    return null
+  // 同一原始 ledger 可复制、重命名或从另一个目录重试。目录、run ID 和时间均不能生成独立试验。
+  return `sha256:${sha256CanonicalJson({
+    scenario_id: ledger.scenarioId,
+    release_tag: identity.release_tag,
+    source_commit: identity.source_commit,
+    runtime_digest: identity.runtime_digest,
+    manifest_sha256: identity.manifest_sha256,
+    route_package_digest: identity.route_package_digest,
+    cohort_digest: identity.cohort_digest,
+    scenario_contract_digest: identity.scenario_contract_digest,
+    acceptance_repo: identity.acceptance_repo,
+    target_branch: identity.target_branch,
+    execution_mode: identity.execution_mode,
+    required_checks: [...identity.required_checks].sort(),
+  })}`
+}
+
+/** 只读对账，不把账本里的 PASSED 当成重新验收，不把不同目录当成独立重复。 */
+export function summarizeDeterministicTrialLedgers(inputs: readonly LedgerReadResult[]) {
+  const trials = new Map<
+    string,
+    {
+      scenario_id: string
+      ledger_count: number
+      records: Map<string, Set<DeterministicLedgerAttempt['status']>>
+    }
+  >()
+  const excluded: { input_number: number; reason: string }[] = []
+  for (const [index, input] of inputs.entries()) {
+    if (input.status !== 'ok') {
+      excluded.push({ input_number: index + 1, reason: input.status })
+      continue
+    }
+    const { ledger } = input
+    const fingerprint = deterministicTrialFingerprint(ledger)
+    if (
+      fingerprint === null ||
+      !ledger.deterministic_attempts?.length ||
+      ledger.deterministic_attempts.some(
+        ({ status, started_at }) =>
+          !deterministicAttemptStatuses.has(status) || !Number.isFinite(Date.parse(started_at)),
+      )
+    ) {
+      excluded.push({
+        input_number: index + 1,
+        reason: 'unbound_or_unobserved_deterministic_trial',
+      })
+      continue
+    }
+    const known = trials.get(fingerprint) ?? {
+      scenario_id: ledger.scenarioId,
+      ledger_count: 0,
+      records: new Map<string, Set<DeterministicLedgerAttempt['status']>>(),
+    }
+    known.ledger_count++
+    for (const [ordinal, attempt] of ledger.deterministic_attempts.entries()) {
+      const key = JSON.stringify([
+        ledger.runId,
+        ordinal,
+        new Date(attempt.started_at).toISOString(),
+      ])
+      const states = known.records.get(key) ?? new Set<DeterministicLedgerAttempt['status']>()
+      states.add(attempt.status)
+      known.records.set(key, states)
+    }
+    trials.set(fingerprint, known)
+  }
+  return {
+    evidence: 'deterministic_ledger_accounting_only' as const,
+    distinct_trial_fingerprints: trials.size,
+    trials: [...trials]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([fingerprint, item]) => ({
+        trial_fingerprint: fingerprint,
+        scenario_id: item.scenario_id,
+        ledger_count: item.ledger_count,
+        recorded_attempts: item.records.size,
+        attempt_status_sets: [...item.records]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([, states]) => [...states].sort()),
+      })),
+    excluded,
   }
 }
 
@@ -234,6 +377,23 @@ export function buildLedgerCandidateIdentity(
   spec: CampaignScenarioSpec,
   context: AcceptanceScenarioExecutionContext,
   routePackageDigest: string,
+  repositoryRulesDigest?: string,
+): LedgerCandidateIdentity {
+  return buildIdentity(
+    spec,
+    context,
+    routePackageDigest,
+    freezeAcceptanceRouting(context.env).digests,
+    repositoryRulesDigest,
+  )
+}
+
+function buildIdentity(
+  spec: CampaignScenarioSpec,
+  context: AcceptanceScenarioExecutionContext,
+  routePackageDigest: string,
+  routing: ReturnType<typeof freezeAcceptanceRouting>['digests'],
+  repositoryRulesDigest?: string,
 ): LedgerCandidateIdentity {
   const manifestInfo = resolveInstalledManifestBinding(context.installDir)
   const expectedExecutionMode =
@@ -244,9 +404,28 @@ export function buildLedgerCandidateIdentity(
   const cohortDigest =
     context.cohortDigest ??
     `sha256:${sha256CanonicalJson({ cohort_id: 'default-fallback', scenario_id: spec.id })}`
-  const scenarioContractDigest =
-    context.scenarioContractDigest ??
-    `sha256:${sha256CanonicalJson({ spec, cohort_digest: cohortDigest, expectedExecutionMode })}`
+  const policyPath = join(context.installDir, 'config', 'jstack-tools.json')
+  const seed = context.faultSeed?.trim()
+  // 不能让调用方的场景摘要掩盖执行输入变化。余额随进度变化，不属于冻结预算。
+  const scenarioContractDigest = `sha256:${sha256CanonicalJson({
+    version: 3,
+    spec,
+    scenario_contract: context.scenarioContractDigest ?? null,
+    ablation: context.ablation ?? null,
+    seed_commitment: seed ? computeFaultSeedCommitment(seed) : null,
+    harness: context.harness,
+    model: context.env.KEEL_MODEL?.trim() || null,
+    profile: context.env.KEEL_MODEL_PROFILE?.trim() || null,
+    routing,
+    installed_tool_policy: existsSync(policyPath)
+      ? createHash('sha256').update(readFileSync(policyPath)).digest('hex')
+      : null,
+    authorized_repo: context.authorizedRepo,
+    max_tasks: context.maxTasks ?? null,
+    max_cost_usd: context.maxCostUsd,
+    max_duration_ms: context.maxDurationMs,
+    max_concurrency: context.maxConcurrency,
+  })}`
   return {
     runtime_digest: context.runtimeDigest ?? manifestInfo.runtimeDigest,
     release_tag: context.releaseTag ?? manifestInfo.releaseTag,
@@ -259,6 +438,9 @@ export function buildLedgerCandidateIdentity(
     target_branch: context.targetBranch,
     execution_mode: expectedExecutionMode,
     required_checks: [...context.requiredChecks].sort(),
+    ...(repositoryRulesDigest === undefined
+      ? {}
+      : { repository_rules_digest: repositoryRulesDigest }),
   }
 }
 
@@ -309,10 +491,13 @@ export function diffLedgerCandidateIdentity(
   if (existing.execution_mode !== current.execution_mode) {
     mismatches.push(`execution_mode (${existing.execution_mode} !== ${current.execution_mode})`)
   }
-  if (existing.required_checks.join(',') !== current.required_checks.join(',')) {
-    mismatches.push(
-      `required_checks (${existing.required_checks.join(',')} !== ${current.required_checks.join(',')})`,
-    )
+  if (existing.repository_rules_digest !== current.repository_rules_digest) {
+    mismatches.push('repository_rules_digest（缺少或变更的真实仓库规则）')
+  }
+  const priorChecks = JSON.stringify([...existing.required_checks].sort())
+  const currentChecks = JSON.stringify([...current.required_checks].sort())
+  if (priorChecks !== currentChecks) {
+    mismatches.push(`required_checks (${priorChecks} !== ${currentChecks})`)
   }
   return mismatches
 }
@@ -628,9 +813,13 @@ function resolveRoutePackage(
   | { readonly ok: true; readonly path: string; readonly digest: string }
   | { readonly ok: false; readonly reason: string } {
   const explicit = context.routePackagePath?.trim()
-  if (explicit && existsSync(explicit)) {
-    const parsed = JSON.parse(readFileSync(explicit, 'utf8')) as {
-      completion_target?: unknown
+  const dest = join(workRoot, 'route-package-merged.json')
+  if (explicit) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(explicit, 'utf8'))
+    } catch {
+      return { ok: false, reason: '指定的 route 包不可读或不是 JSON，拒绝改用其他包' }
     }
     const validated = validateRoutePackage(parsed)
     if (!validated.ok) {
@@ -642,13 +831,14 @@ function resolveRoutePackage(
         reason: `隔离验收要求 completion_target=merged 的 route 包（当前为 ${validated.value.package.completion_target}）`,
       }
     }
+    // 子进程只读已校验的本次快照，外部路径在验收过程中可能被更新。
+    writeFileSync(dest, JSON.stringify(validated.value.package), 'utf8')
     return {
       ok: true,
-      path: resolve(explicit),
+      path: dest,
       digest: validated.value.package.content_digest,
     }
   }
-  const dest = join(workRoot, 'route-package-merged.json')
   const jstackBin = context.env.KEEL_JSTACK_BIN?.trim() || 'jstack'
   try {
     let out = execFileSync(
@@ -767,13 +957,7 @@ async function runDeterministicScenarioViaInstalledBundle(input: {
     )
 
     const outJson = join(input.workRoot, `det-outcome-${input.scenarioId}.json`)
-    const detArgs = [
-      input.detEntry,
-      input.scenarioId,
-      outJson,
-      input.routePkgPath ?? '',
-      ...(input.context.faultSeed ? [input.context.faultSeed] : []),
-    ]
+    const detArgs = [input.detEntry, input.scenarioId, outJson, input.routePkgPath ?? '']
     await execFileAsync(process.execPath, detArgs, {
       cwd: input.workRoot,
       env: {
@@ -1584,8 +1768,19 @@ async function runLiveGitHubScenario(input: {
               verification.duplicateActions,
             )
             const newRunWrites = existingLedger?.issueNumber !== undefined ? 0 : 1
+            const finalRules = verification.passed
+              ? await provider.readEffectiveRepositoryRules(context.remoteUrl, context.targetBranch)
+              : null
+            const rulesUnverified =
+              verification.passed &&
+              (!finalRules?.ok ||
+                finalRules.value.digest !== candidateIdentity.repository_rules_digest)
             const outcome: ScenarioExecutionOutcome = {
-              status: verification.passed ? 'PASSED' : 'FAILED',
+              status: rulesUnverified
+                ? 'INSUFFICIENT_SAMPLE'
+                : verification.passed
+                  ? 'PASSED'
+                  : 'FAILED',
               execution_mode: 'live_github_harness',
               simulation_boundary:
                 base08Outcome === undefined
@@ -1600,9 +1795,17 @@ async function runLiveGitHubScenario(input: {
                 ...verification.evidenceRefs,
                 ...(base08Outcome?.evidence_refs ?? []),
               ],
-              failure_reason: verification.failureReason,
-              cohort_sample_outcomes:
-                base08Outcome === undefined ? [primaryOutcome] : [primaryOutcome, base08Outcome],
+              failure_reason: rulesUnverified
+                ? '实机结算时验收仓库有效规则不可核验或已变化，保留原始观测但不记通过'
+                : verification.failureReason,
+              ...(rulesUnverified
+                ? {}
+                : {
+                    cohort_sample_outcomes:
+                      base08Outcome === undefined
+                        ? [primaryOutcome]
+                        : [primaryOutcome, base08Outcome],
+                  }),
               residual_resources: residualResources,
               tasks_count: base08Outcome === undefined ? 1 : 2,
               human_interventions: verification.breakdown.total,
@@ -1611,7 +1814,7 @@ async function runLiveGitHubScenario(input: {
               delivery_cost_usd: verification.costUsd,
             }
 
-            if (verification.passed) {
+            if (outcome.status === 'PASSED') {
               const resolvedPrUrl = prState?.ok ? prState.value.url : trackedPrUrl
               writeLedger(ledgerPath, {
                 schema_version: '2.0',
@@ -1900,6 +2103,7 @@ async function runLiveGitHubScenario(input: {
 }
 
 export interface InstalledAcceptanceRemoteClient {
+  readonly readEffectiveRepositoryRules?: GitHubProvider['readEffectiveRepositoryRules']
   getIssue(
     remoteUrl: string,
     issueNumber: number,
@@ -1988,6 +2192,28 @@ export interface InstalledScenarioExecutorDeps {
   }) => Promise<ScenarioExecutionOutcome>
 }
 
+/** 无注入或只有计划的旧版回执既不能首次记绿，也不能由完成账本继承。 */
+function validateReplayOutcome(
+  spec: CampaignScenarioSpec,
+  context: AcceptanceScenarioExecutionContext,
+  outcome: ScenarioExecutionOutcome,
+): ScenarioExecutionOutcome {
+  const seed = context.faultSeed?.trim()
+  if (
+    spec.id !== 'required_checks_recovery' ||
+    !seed ||
+    outcome.status !== 'PASSED' ||
+    verifyCheckFaultReplay(seed, outcome.check_fault_replay, outcome.evidence_refs)
+  )
+    return outcome
+  return {
+    ...outcome,
+    status: 'FAILED',
+    failure_reason: 'base-02 缺少一致的故障注入、消费与终态证据，拒绝继承 PASSED',
+    cohort_sample_outcomes: [],
+  }
+}
+
 /**
  * 构建使用正式安装目录 CLI 子进程的真实全矩阵场景执行器（#501 / #515 / #564）。
  */
@@ -1997,7 +2223,8 @@ export function createInstalledAcceptanceScenarioExecutor(
   spec: CampaignScenarioSpec,
   context: AcceptanceScenarioExecutionContext,
 ) => Promise<ScenarioExecutionOutcome> {
-  return async (spec, context) => {
+  return async (spec, requestedContext) => {
+    let context = { ...requestedContext, env: { ...requestedContext.env } }
     const token = resolveToken(context.env)
     if (!token) {
       return {
@@ -2072,7 +2299,27 @@ export function createInstalledAcceptanceScenarioExecutor(
         }
       }
 
-      const candidateIdentity = buildLedgerCandidateIdentity(spec, context, routePkg.digest)
+      let routing: ReturnType<typeof freezeAcceptanceRouting>
+      try {
+        routing = freezeAcceptanceRouting(context.env, workRoot)
+      } catch (error) {
+        return {
+          status: 'BLOCKED_MISSING_PREREQ',
+          execution_mode: 'not_executed',
+          duration_ms: Date.now() - startedAt,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          new_run_writes: 0,
+          historical_duplicate_actions: 0,
+          evidence_refs: [],
+          failure_reason: redactSecrets(
+            error instanceof Error ? error.message : String(error),
+            secrets,
+          ),
+        }
+      }
+      context = { ...context, env: routing.env }
+      let candidateIdentity = buildIdentity(spec, context, routePkg.digest, routing.digests)
       const ledgerRead = readLedgerStrict(ledgerPath)
       if (ledgerRead.status === 'corrupted') {
         return {
@@ -2091,6 +2338,38 @@ export function createInstalledAcceptanceScenarioExecutor(
       const existingLedger = ledgerRead.status === 'ok' ? ledgerRead.ledger : null
       const provider: InstalledAcceptanceRemoteClient =
         deps.createRemoteClient?.(token) ?? new GitHubProvider({ token })
+      if (!DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
+        const authorized = context.authorizedRepo?.toLowerCase()
+        const boundRepo = canonicalSlugOf(context.remoteUrl)
+        const observation =
+          candidateIdentity.execution_mode === 'live_github_harness' &&
+          authorized === boundRepo &&
+          boundRepo === context.acceptanceRepo.toLowerCase()
+            ? await provider.readEffectiveRepositoryRules?.(context.remoteUrl, context.targetBranch)
+            : undefined
+        if (!observation?.ok || !isRepositoryRulesDigest(observation.value.digest)) {
+          const historicalDuplicates = Math.max(
+            existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
+            existingLedger?.completedOutcome?.duplicate_actions ?? 0,
+          )
+          return {
+            status: 'BLOCKED_MISSING_PREREQ',
+            execution_mode: 'not_executed',
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: historicalDuplicates,
+            new_run_writes: 0,
+            historical_duplicate_actions: historicalDuplicates,
+            tasks_count: 0,
+            evidence_refs: existingLedger ? [ledgerPath] : [],
+            failure_reason: '不能核验已授权验收仓库分支的有效规则；不启动实机或继承通过结果',
+          }
+        }
+        candidateIdentity = {
+          ...candidateIdentity,
+          repository_rules_digest: observation.value.digest,
+        }
+      }
 
       const reconcileRemoteInFlight = async (ledger: RunScenarioLedger) => {
         const refs: string[] = [ledgerPath]
@@ -2219,26 +2498,32 @@ export function createInstalledAcceptanceScenarioExecutor(
         )
         if (mismatchedFields.length > 0) {
           const reason = `账本候选身份不匹配，拒绝沿用旧结论: ${mismatchedFields.join('；')}`
-          writeLedger(ledgerPath, {
-            ...existingLedger,
-            rejection_history: [
-              ...(existingLedger.rejection_history ?? []),
-              {
-                rejected_at: new Date().toISOString(),
-                reason,
-                mismatched_fields: mismatchedFields,
-                attempted_identity: candidateIdentity,
-              },
-            ],
-          })
+          const rulesDiffer =
+            existingLedger.identity.repository_rules_digest !==
+            candidateIdentity.repository_rules_digest
+          if (!rulesDiffer) {
+            writeLedger(ledgerPath, {
+              ...existingLedger,
+              rejection_history: [
+                ...(existingLedger.rejection_history ?? []),
+                {
+                  rejected_at: new Date().toISOString(),
+                  reason,
+                  mismatched_fields: mismatchedFields,
+                  attempted_identity: candidateIdentity,
+                },
+              ],
+            })
+          }
           return {
             status: 'FAILED',
-            execution_mode: candidateIdentity.execution_mode,
+            execution_mode: rulesDiffer ? 'not_executed' : candidateIdentity.execution_mode,
             duration_ms: Date.now() - startedAt,
             recovery_latency_ms: null,
             duplicate_actions: historicalDuplicatesBase,
             new_run_writes: 0,
             historical_duplicate_actions: historicalDuplicatesBase,
+            ...(rulesDiffer ? { tasks_count: 0 } : {}),
             evidence_refs: [ledgerPath],
             failure_reason: reason,
           }
@@ -2284,6 +2569,7 @@ export function createInstalledAcceptanceScenarioExecutor(
           if (existingLedger.completedOutcome.status !== 'PASSED') {
             return {
               ...existingLedger.completedOutcome,
+              reused_completed_evidence: true,
               duration_ms: Date.now() - startedAt,
               duplicate_actions: historicalDuplicatesBase,
               new_run_writes: 0,
@@ -2305,13 +2591,14 @@ export function createInstalledAcceptanceScenarioExecutor(
                   '已完成账本缺少有效样本证据 (cohort_sample_outcomes)，拒绝继承 PASSED',
               }
             }
-            return {
+            return validateReplayOutcome(spec, context, {
               ...existingLedger.completedOutcome,
+              reused_completed_evidence: true,
               duration_ms: Date.now() - startedAt,
               duplicate_actions: historicalDuplicatesBase,
               new_run_writes: 0,
               historical_duplicate_actions: historicalDuplicatesBase,
-            }
+            })
           }
           if (existingLedger.issueNumber !== undefined && existingLedger.prNumber !== undefined) {
             const remote = await reconcileRemoteInFlight(existingLedger)
@@ -2370,6 +2657,7 @@ export function createInstalledAcceptanceScenarioExecutor(
             ) {
               return {
                 ...existingLedger.completedOutcome,
+                reused_completed_evidence: true,
                 cohort_sample_outcomes: updatedSamples,
                 duration_ms: Date.now() - startedAt,
                 duplicate_actions: historicalDuplicates,
@@ -2418,6 +2706,7 @@ export function createInstalledAcceptanceScenarioExecutor(
                 )
                 return {
                   ...verified.outcome,
+                  reused_completed_evidence: true,
                   duration_ms: Date.now() - startedAt,
                   duplicate_actions: totalDuplicates,
                   new_run_writes: 0,
@@ -2453,66 +2742,103 @@ export function createInstalledAcceptanceScenarioExecutor(
       }
 
       if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
-        if (deps.runDeterministic === undefined && !existsSync(detEntry)) {
-          return {
-            status: 'BLOCKED_MISSING_PREREQ',
-            execution_mode: 'not_executed',
-            duration_ms: 0,
+        const history = existingLedger?.deterministic_attempts ?? []
+        const attemptTime = new Date().toISOString()
+        const historicalBefore = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
+        const ledger: RunScenarioLedger = {
+          schema_version: '2.0',
+          identity: candidateIdentity,
+          runId: context.runId,
+          scenarioId: spec.id,
+          acceptanceRepo: context.acceptanceRepo,
+          label: 'deterministic',
+          completed: false,
+          ...(existingLedger?.rejection_history === undefined
+            ? {}
+            : { rejection_history: existingLedger.rejection_history }),
+          write_accounting: {
+            issues_created: 0,
+            new_writes_last_run: 0,
+            historical_duplicate_actions: historicalBefore,
+          },
+        }
+        // 启动前就记一条，进程中断会留下 STARTED，不能因稍后通过而消失。
+        writeLedger(ledgerPath, {
+          ...ledger,
+          deterministic_attempts: [...history, { started_at: attemptTime, status: 'STARTED' }],
+        })
+        let detOutcome: ScenarioExecutionOutcome
+        try {
+          if (deps.runDeterministic === undefined && !existsSync(detEntry)) {
+            detOutcome = {
+              status: 'BLOCKED_MISSING_PREREQ',
+              execution_mode: 'not_executed',
+              duration_ms: 0,
+              recovery_latency_ms: null,
+              duplicate_actions: 0,
+              evidence_refs: [],
+              failure_reason: '安装目录缺少确定性回放模块',
+            }
+          } else {
+            const detRunner = deps.runDeterministic ?? runDeterministicScenarioViaInstalledBundle
+            detOutcome = validateReplayOutcome(
+              spec,
+              context,
+              await detRunner({
+                scenarioId: spec.id,
+                cliEntry,
+                detEntry,
+                context,
+                workRoot,
+                token,
+                secrets,
+                routePkgPath: routePkg.path,
+              }),
+            )
+          }
+        } catch (error) {
+          detOutcome = {
+            status: 'FAILED',
+            execution_mode: candidateIdentity.execution_mode,
+            duration_ms: Date.now() - startedAt,
             recovery_latency_ms: null,
             duplicate_actions: 0,
-            new_run_writes: 0,
-            historical_duplicate_actions: 0,
             evidence_refs: [],
-            failure_reason: `安装目录缺少确定性回放模块: ${detEntry}`,
+            failure_reason: redactSecrets(
+              error instanceof Error ? error.message : String(error),
+              secrets,
+            ),
           }
         }
-        const detRunner = deps.runDeterministic ?? runDeterministicScenarioViaInstalledBundle
-        const detOutcome = await detRunner({
-          scenarioId: spec.id,
-          cliEntry,
-          detEntry,
-          context,
-          workRoot,
-          token,
-          secrets,
-          routePkgPath: routePkg.path,
-        })
-        const historicalDuplicates = Math.max(
-          existingLedger?.write_accounting?.historical_duplicate_actions ?? 0,
-          detOutcome.duplicate_actions,
-        )
+        const historicalDuplicates = Math.max(historicalBefore, detOutcome.duplicate_actions)
         const recordedOutcome: ScenarioExecutionOutcome = {
           ...detOutcome,
+          ...(history.length ? { same_trial_retry: true } : {}),
           new_run_writes: detOutcome.new_run_writes ?? 0,
           historical_duplicate_actions: historicalDuplicates,
           duplicate_actions: historicalDuplicates,
         }
-        if (recordedOutcome.status === 'PASSED') {
-          writeLedger(ledgerPath, {
-            schema_version: '2.0',
-            identity: candidateIdentity,
-            runId: context.runId,
-            scenarioId: spec.id,
-            acceptanceRepo: context.acceptanceRepo,
-            label: 'deterministic',
-            completed: true,
-            completedOutcome: recordedOutcome,
-            write_accounting: {
-              issues_created: 0,
-              new_writes_last_run: 0,
-              historical_duplicate_actions: historicalDuplicates,
-            },
-            ...(existingLedger?.rejection_history === undefined
-              ? {}
-              : { rejection_history: existingLedger.rejection_history }),
-          })
-        }
+        writeLedger(ledgerPath, {
+          ...ledger,
+          deterministic_attempts: [
+            ...history,
+            { started_at: attemptTime, status: recordedOutcome.status },
+          ],
+          ...(recordedOutcome.status === 'PASSED'
+            ? { completed: true, completedOutcome: recordedOutcome }
+            : {}),
+          write_accounting: {
+            issues_created: 0,
+            new_writes_last_run: 0,
+            historical_duplicate_actions: historicalDuplicates,
+          },
+        })
         return recordedOutcome
       }
 
       const liveRunner = deps.runLive ?? runLiveGitHubScenario
       try {
-        return await liveRunner({
+        const outcome = await liveRunner({
           spec,
           context,
           cliEntry,
@@ -2526,6 +2852,9 @@ export function createInstalledAcceptanceScenarioExecutor(
           secrets,
           startedAt,
         })
+        return existingLedger?.issueNumber === undefined
+          ? outcome
+          : { ...outcome, same_trial_retry: true }
       } catch (error) {
         const priorDuplicates = existingLedger?.write_accounting?.historical_duplicate_actions ?? 0
         const msg = error instanceof Error ? error.message : String(error)
@@ -2539,6 +2868,7 @@ export function createInstalledAcceptanceScenarioExecutor(
           historical_duplicate_actions: priorDuplicates,
           evidence_refs: [],
           failure_reason: redactSecrets(`实机验收执行异常: ${msg}`, secrets),
+          ...(existingLedger?.issueNumber === undefined ? {} : { same_trial_retry: true }),
           tasks_count: 1,
         }
       }

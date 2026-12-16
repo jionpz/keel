@@ -76,6 +76,8 @@
 
 ## 4. 防死循环与跨任务系统根因去重
 
+- **全归档根验收诊断暂障**：当诊断调用或格式失败后，在当前暂停版本的工作流事件中记录失败类别及机器可读的下次重试时刻。调度在有界候选窗口之前排除尚在冷却的根；到期按重试时刻重新排队，让同一时间之前已在等待的独立候选先走，再核验当前图、租约、委托与所有者预算。同一时间戳的再次暂停仍由持久状态事件区分，旧的诊断结果和冷却不适用于新暂停。诊断成功后重新获锁，并以当时的时钟校验所有者截止期再接受结果；子票以 `branch_ready` 交付时保留已配置的所有者截止期供根门读取。冷却不改根的暂停原因，也不计为已恢复、业务决议或用户通知。
+
 - **防死循环与三条硬底线**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；`high_autonomy` 下高自治仅以「所有者显式总预算/截止期、策略撤销或 `must_stop` 越权红线、所有者取消」三条底线为硬停机，原故障类别次数、救援总次数（6）、同策略连续无进展次数（2）与默认 4 小时窗口均降为 `soft_signals`（仅禁止重复执行已证明无效的同一策略，全部分支耗尽后由天问提议 `terminate_failed` 经 `terminateTaskNonBusinessInTx` 诚实终结为 `FAILED` 而不阻塞兄弟票）；`conservative` 与显式所有者配置维持原有硬上限。
 - **重复失败先换策后继续**：`selectAnomalyCandidates` 新增 `ready_repeated_failure`（`READY` 且当前 `control_generation` 下同指纹连续失败已写入 `handoff.repeated_failure`），优先于 worker 再次认领交天问切换策略；`high_autonomy` 未配置显式 `max_attempts` 时，`claimManagedTicketTask` 在切片次数耗尽后暂停为 `PAUSED (ATTEMPT_LIMIT_REACHED)` 交天问决策与自动扩充切片额度。
 - **跨任务系统根因聚合**：同一仓库内有 `>= 2` 个非终态任务诊断为同一 `systemic: true` 且相同 `root_cause_code` 时，以 `<!-- keel:systemic-root-cause:v1 fingerprint=<sha256> -->` 先查本地再查远端 open issue（每仓库同时挂起的系统修复单上限为 **3** 张），经 `IssueGateway.createIssue` 创建唯一修复单并将受影响任务置为 `PAUSED`（`SYSTEMIC_ISSUE_WAIT:#<N>`）；当修复单关闭且兼容条件满足时，对账自动恢复 `READY`。
@@ -84,11 +86,18 @@
 
 ## 5. 监督器与决策器自身高可用与故障转移（#375）
 
+新一轮诊断在固定包、项目记忆和上下文预算准备成功前，不持久化临时请求、任务代次或租约。准备失败只返回原错误，保留已结算的上一轮救援事实；没有启动模型，也不生成所有者待答。普通诊断锁定任务后重读非业务冷却时刻；若扫描后新增或延后的冷却尚未到期，本轮不再登记诊断或调用模型。
+
+监督准备的两种证据分别复跑，不把已修复版本当成旧行为基线：
+
+- **冻结基线**：在独立检出的 `f0730109aa2ac3de406844b7fbcec2eb17acb89e` 运行 `pnpm run check:isolated -- pnpm exec vitest run src/control/managed/tianwen-supervisor.test.ts -t '监督准备同超限错误的提交原样与原子退出'`。该对照分别观察旧路径提交后留下的请求及过期回收、同事务整体回滚后未留下请求。
+- **当前回归**：用同一文件中的 `监督准备失败不留下新诊断认领` 选择真实的准备错误入口；项目还需保留独立观测与剩余因果对照，两者都不把内部租约或台账回执当成已发询问。
+
 > 纯策略源位于 `src/control/managed/tianwen-failover-policy.ts`，Execution 路由实现位于 `src/execution/isolated-ticket-worker.ts` 与 `src/execution/model-routing.ts`，Control 调度闭环位于 `src/control/managed/tianwen-supervisor.ts` 与 `src/control/managed/ticket-tianwen.ts`。
 
 1. **故障分类与严格隔离语义**：
    - 将监督/决策调用失败明确划分为 `rate_limit_or_quota`（429/限额）、`transient_network`、`timeout`、`model_unavailable`、`format_or_schema_invalid`、`permanent_config_or_auth`（401/403/`AUTH_FAILED`/`CONFIG_INVALID`）、`budget_or_context_exceeded` 与 `semantic_or_authority_violation` 8 类。
-   - **区分格式与语义/权限**：JSON 提取或 Schema 校验失败（`format_or_schema_invalid`）仅在单轮 `maxFormatRetriesPerTurn` / 跨轮 `maxFormatAttempts` 有界预算内附带纠错提示重生成；一旦命中语义或授权越界（`semantic_or_authority_violation` / 未授权 profile / 越界 `expand_scope` / 策略撤销 / 陈旧 `control_generation`），立即拒绝并保留审计与人工出口，绝不自动纠错绕过。
+   - **区分格式与语义/权限**：JSON 提取、Schema 校验、可执行监督提案缺少结构方案或动作与当前请求选项不一致（`format_or_schema_invalid`）仅在单轮 `maxFormatRetriesPerTurn` / 跨轮 `maxFormatAttempts` 有界预算内附带纠错提示重生成；格式错误不生成所有者请求，超限仍走既有冷却/隔离。结构检查仅用于纠错，不能替代锁内的当前策略、预算与证据检查。一旦命中语义或授权越界（`semantic_or_authority_violation` / 未授权 profile / 越界 `expand_scope` / 策略撤销 / 陈旧 `control_generation`），立即拒绝并保留审计与人工出口，绝不自动纠错绕过。
 2. **仅在已授权白名单内切换与退避冷却**：
    - Execution Plane (`worker.decide`) 按顺序尝试主路由、`fallback_models` 与 `allowedProfiles` 白名单内解析通过 `resolveTianwenProfileRoute` 的备用 profile；对未定义或越出 allowlist 的目标一律 fail-closed 报错。
    - 主备路由均遇瞬态或格式失败时，释放 `PROCESSING` 请求并按幂等键与指数退避（尊重 `Retry-After`、夹紧 `[baseBackoffMs, maxBackoffMs]`）写入 `handoff.supervision.failover`（普通决策写入 `handoff.tianwen_failover`），保留原始故障上下文且**不误扣代码返工次数（`attempts` / `rework_count`）与监督救援预算**。

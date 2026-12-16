@@ -112,6 +112,51 @@ describe('Contract 收缩后 Schema 与函数清单', () => {
   })
 })
 
+it('#589 隔离现行库包含匿名 CHECK、外键和绑定触发器，退役规则不生效', async () => {
+  const actual = await asOwner(async (c) => ({
+    checks: (
+      await c.query<{ conname: string; valid: boolean }>(
+        `SELECT p.conname, p.convalidated AS valid FROM pg_constraint p
+       WHERE p.conrelid='public.managed_check_target'::regclass AND p.contype='c'
+       AND p.conname = ANY($1::text[]) ORDER BY p.conname`,
+        [['managed_check_target_head_sha_check', 'managed_check_target_check']],
+      )
+    ).rows,
+    foreignKeys: (
+      await c.query<{ related: string }>(
+        `SELECT DISTINCT p.confrelid::regclass::text AS related FROM pg_constraint p
+       WHERE p.conrelid='public.managed_check_target'::regclass AND p.contype='f'`,
+      )
+    ).rows.map(({ related }) => related),
+    triggers: (
+      await c.query<{ tgname: string; present: boolean }>(
+        `SELECT t.tgname,t.tgenabled IN ('O','A') AS present FROM pg_trigger t
+       WHERE t.tgrelid='public.managed_check_target'::regclass AND NOT t.tgisinternal
+       ORDER BY t.tgname`,
+      )
+    ).rows,
+    legacy: (
+      await c.query<{ gone: boolean }>(
+        "SELECT to_regclass('public.feedback') IS NULL AND to_regclass('public.run') IS NULL AS gone",
+      )
+    ).rows[0],
+  }))
+  expect(actual.checks).toEqual([
+    { conname: 'managed_check_target_check', valid: true },
+    { conname: 'managed_check_target_head_sha_check', valid: true },
+  ])
+  expect(actual.foreignKeys).toEqual(
+    expect.arrayContaining(['managed_action_intent', 'managed_execution_permit']),
+  )
+  expect(actual.triggers).toEqual(
+    expect.arrayContaining([
+      { tgname: 'managed_check_target_bind_guard', present: true },
+      { tgname: 'managed_check_target_guard', present: true },
+    ]),
+  )
+  expect(actual.legacy).toEqual({ gone: true })
+})
+
 describe('角色隔离与审计不变量（keel_execution / keel_control）', () => {
   it('keel_execution 对全部 34 张核心表零 INSERT/UPDATE/DELETE 权限，且不可读敏感控制表', async () => {
     const privs = await asOwner((c) =>

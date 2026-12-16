@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ok, type Result } from '../../contracts/errors.js'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestGateway,
@@ -57,6 +57,7 @@ import {
   getActiveMergeQueueSlot,
   releaseMergeQueueSlotInTx,
 } from './merge-queue-store.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { claimManagedTicketTask, getManagedTicketTask } from './ticket-store.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
@@ -886,6 +887,252 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     ).toBeNull()
   })
 
+  it.each([
+    {
+      arm: '同基线重复',
+      seen: true,
+      count: 1,
+      high: false,
+      expected: 'ManagedMergeSyncOscillationBlocked',
+    },
+    { arm: '真实前移', seen: false, count: 1, high: false, expected: 'ManagedMergeBranchSynced' },
+    {
+      arm: '保守超过机械计数',
+      seen: false,
+      count: MANAGED_PURE_BASE_SYNC_LIMIT,
+      high: false,
+      expected: 'ManagedMergeSyncLimitExceeded',
+    },
+    {
+      arm: '授权高自治同样计数',
+      seen: false,
+      count: MANAGED_PURE_BASE_SYNC_LIMIT,
+      high: true,
+      expected: 'ManagedMergeBranchSynced',
+    },
+  ])(
+    '#589 真实 Git 基线变化分离重复、计数和合法续进：$arm',
+    async ({ seen, count, high, expected }) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-589-merge-base-'))
+      tempDirs.push(dir)
+      const repo = await createRepoFixture({ baseDir: dir })
+      if (high) {
+        await asOwner((c) =>
+          c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [repo.repoId]),
+        )
+      }
+      const gateway = new StubPrFullGateway(589)
+      gateway.baseSha = repo.initialBaseSha
+      const task = await driveTicketToPrReady({
+        baseDir: dir,
+        repo,
+        ticketFile: 'src/isolated-feature.ts',
+        ticketContent: 'export const fixtureFlag = true\n',
+        gateway,
+        ticketTitle: 'Independent base witness',
+      })
+      expect((await getActiveMergeQueueSlot(repo.repoId, 'main', LATER))?.holder_task_id).toBe(
+        task.taskId,
+      )
+      const advanceBase = async (step: number) => {
+        await writeFile(
+          join(repo.root, 'src', 'isolated-base.ts'),
+          `export const fixtureBase = ${step}\n`,
+        )
+        await git(repo.root, 'add', 'src/isolated-base.ts')
+        await git(repo.root, 'commit', '-m', `advance baseline ${step}`)
+        await git(repo.root, 'push', 'origin', 'main')
+        return git(repo.root, 'rev-parse', 'HEAD')
+      }
+      const newBase = await advanceBase(1)
+      expect(newBase).not.toBe(repo.initialBaseSha)
+      gateway.baseSha = newBase
+      // 只供夹具注入历史计数；实际新 SHA、合并到本地、授权、槽和结算走真实路径。
+      await asOwner((c) =>
+        c.query(
+          "UPDATE managed_ticket_task SET handoff=handoff || jsonb_build_object('merge_sync',$2::jsonb) WHERE id=$1",
+          [
+            task.taskId,
+            JSON.stringify({
+              count,
+              pure_base_sync_count: count,
+              conflict_sync_count: 0,
+              seen_base_shas: [seen ? newBase : repo.initialBaseSha],
+            }),
+          ],
+        ),
+      )
+      const tickAt = '2026-11-11T00:02:00.000Z'
+      const attempt = await runActionGatewayOnce({
+        push: new GitCliPushGateway(null),
+        pullRequests: gateway,
+        pullRequestStates: gateway,
+        pullRequestMerge: gateway,
+        now: () => tickAt,
+      })
+      expect(attempt).toMatchObject({ ok: true, value: { taskId: task.taskId, status: 'FAILED' } })
+      expect(gateway.mergeCalls).toHaveLength(0)
+      expect(await getActiveMergeQueueSlot(repo.repoId, 'main', tickAt)).toBeNull()
+      const outcome = await getManagedTicketTask(task.taskId)
+      if (outcome === null) throw new Error('夹具缺少任务')
+      expect(await git(outcome.worktree_path, 'merge-base', newBase, 'HEAD')).toBe(newBase)
+      const proof = await asOwner(async (c) => ({
+        receipts: (
+          await c.query<{ type: string }>(
+            `SELECT type FROM managed_ticket_event WHERE task_id=$1 AND type IN ('ManagedMergeSyncOscillationBlocked','ManagedMergeSyncLimitExceeded','ManagedMergeBranchSynced')`,
+            [task.taskId],
+          )
+        ).rows,
+        action: (
+          await c.query<{ action_state: string; permit_state: string }>(
+            `SELECT o.status AS action_state,p.status AS permit_state FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id=o.action_intent_id JOIN managed_execution_permit p ON p.id=o.permit_id
+         WHERE i.task_id=$1 AND i.action='merge_pr'`,
+            [task.taskId],
+          )
+        ).rows,
+      }))
+      expect(proof.receipts).toEqual([{ type: expected }])
+      expect(proof.action).toEqual([{ action_state: 'FAILED', permit_state: 'REVOKED' }])
+      if (expected === 'ManagedMergeBranchSynced') {
+        expect(outcome).toMatchObject({
+          status: 'READY',
+          current_stage: 'verify',
+          last_error: null,
+        })
+      } else {
+        expect(outcome.status).toBe('PAUSED')
+        expect(outcome.last_error).toContain(
+          expected === 'ManagedMergeSyncLimitExceeded'
+            ? 'MERGE_SYNC_LIMIT:'
+            : 'MERGE_SYNC_OSCILLATION:',
+        )
+        gateway.baseSha = await advanceBase(2)
+        const reads = vi.spyOn(gateway, 'getPullRequest')
+        const revisit = await tickTianwenSupervisor(
+          {
+            now: () => '2026-11-11T00:12:00.000Z',
+            pullRequestStates: gateway,
+          },
+          { taskId: task.taskId },
+        )
+        expect(revisit).toMatchObject({ ok: true, value: null })
+        expect(reads).not.toHaveBeenCalled()
+        expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+      }
+    },
+  )
+
+  it.each(['读取恢复', '读取仍失败', '本地改动', '同仓槽忙'] as const)(
+    '#589 滞留 PR_READY 复评区分入队、真实错误和忙碌跳过（%s）',
+    async (condition) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-589-stalled-pr-'))
+      tempDirs.push(dir)
+      const repo = await createRepoFixture({ baseDir: dir })
+      const gateway = new StubPrFullGateway(589)
+      gateway.baseSha = repo.initialBaseSha
+      const list = vi.spyOn(gateway, 'listPullRequestFiles')
+      list.mockResolvedValueOnce(
+        err(makeError('HARNESS_UNAVAILABLE', '隔离模拟文件清单读取不可用')),
+      )
+      const task = await driveTicketToPrReady({
+        baseDir: dir,
+        repo,
+        ticketFile: 'src/fixture-stalled.ts',
+        ticketContent: 'export const stalledWitness = true\n',
+        gateway,
+        ticketTitle: 'Stalled candidate witness',
+      })
+      expect(list).toHaveBeenCalledOnce()
+      const prior = await getManagedTicketTask(task.taskId)
+      if (prior === null) throw new Error('夹具缺少任务')
+      expect(prior.status).toBe('PR_READY')
+      expect(await getActiveMergeQueueSlot(repo.repoId, 'main', LATER)).toBeNull()
+      const stagedAt = '2026-11-11T00:10:00.000Z'
+      const next = '2026-11-11T00:12:00.000Z'
+      let holderTaskId: string | undefined
+      if (condition === '读取仍失败') {
+        list.mockResolvedValueOnce(
+          err(makeError('HARNESS_UNAVAILABLE', '隔离模拟文件清单尚未恢复')),
+        )
+      }
+      const workInProgress = join(prior.worktree_path, 'isolated-review-wip.txt')
+      if (condition === '本地改动') await writeFile(workInProgress, 'keep local WIP\n')
+      if (condition === '同仓槽忙') {
+        const siblingGateway = new StubPrFullGateway(590)
+        siblingGateway.baseSha = repo.initialBaseSha
+        const sibling = await driveTicketToPrReady({
+          baseDir: dir,
+          repo,
+          ticketFile: 'src/fixture-sibling.ts',
+          ticketContent: 'export const siblingWitness = true\n',
+          gateway: siblingGateway,
+          ticketTitle: 'Healthy merge queue holder',
+          skipChecks: true,
+          actionNow: stagedAt,
+        })
+        holderTaskId = sibling.taskId
+        const passed = await runCheckGatewayOnce({
+          checks: siblingGateway,
+          pullRequestStates: siblingGateway,
+          now: () => stagedAt,
+        })
+        expect(passed).toMatchObject({
+          ok: true,
+          value: { taskId: sibling.taskId, status: 'READY' },
+        })
+        expect((await getActiveMergeQueueSlot(repo.repoId, 'main', next))?.holder_task_id).toBe(
+          holderTaskId,
+        )
+      }
+      const result = await tickTianwenSupervisor(
+        { now: () => next, pullRequestStates: gateway },
+        { taskId: task.taskId },
+      )
+      if (!result.ok) throw result.error
+      const after = await getManagedTicketTask(task.taskId)
+      expect(gateway.mergeCalls).toHaveLength(0)
+      if (condition === '读取恢复') {
+        expect(result.value).toMatchObject({
+          action: 'evaluate_stalled_pr_ready',
+          status: 'MERGING',
+        })
+        expect(after?.status).toBe('MERGING')
+        expect((await getActiveMergeQueueSlot(repo.repoId, 'main', next))?.holder_task_id).toBe(
+          task.taskId,
+        )
+      } else if (condition === '同仓槽忙') {
+        expect(result.value).toBeNull()
+        expect(after?.status).toBe('PR_READY')
+        expect((await getActiveMergeQueueSlot(repo.repoId, 'main', next))?.holder_task_id).toBe(
+          holderTaskId,
+        )
+      } else {
+        expect(result.value).toMatchObject({ action: 'pause_blocked_pr_ready', status: 'PAUSED' })
+        expect(after?.last_error).toContain('PR_READY_STALLED: ')
+        expect(after?.last_error).toContain(
+          condition === '本地改动' ? 'worktree 不干净' : '文件清单尚未恢复',
+        )
+        if (condition === '本地改动')
+          expect(await readFile(workInProgress, 'utf8')).toBe('keep local WIP\n')
+        expect(await getActiveMergeQueueSlot(repo.repoId, 'main', next)).toBeNull()
+        if (condition === '读取仍失败') {
+          const read = vi.spyOn(gateway, 'getPullRequest')
+          const retry = await tickTianwenSupervisor(
+            {
+              now: () => '2026-11-11T00:13:00.000Z',
+              pullRequestStates: gateway,
+            },
+            { taskId: task.taskId },
+          )
+          expect(retry).toMatchObject({ ok: true, value: null })
+          expect(read).not.toHaveBeenCalled()
+          expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+        }
+      }
+    },
+  )
+
   it('纯机械 base 同步与冲突同步预算分离、三态分类与 infra_backoff.retry_after 生效', async () => {
     expect(
       classifyMergeConflict({
@@ -938,7 +1185,7 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
       )
       if (!auth.ok) throw new Error(auth.reason)
       const permit = await issuePermit(claim, auth, stepNow)
-      const exec = await markActionExecuting(claim, permit, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow, 'legacy_direct')
       if (!exec.ok) throw new Error(exec.error.detail)
       return { claim, permit }
     }
@@ -1116,7 +1363,7 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
       )
       if (!auth.ok) throw new Error(auth.reason)
       const permit = await issuePermit(claim, auth, stepNow)
-      const exec = await markActionExecuting(claim, permit, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow, 'legacy_direct')
       if (!exec.ok) throw new Error(exec.error.detail)
       return { claim, permit }
     }

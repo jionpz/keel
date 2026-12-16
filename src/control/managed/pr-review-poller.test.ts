@@ -10,11 +10,17 @@ import type { IssueComment, IssueCommentPage, IssueGateway } from '../../contrac
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { createStopToken } from '../../ingress/poller.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
-import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
+import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { signReviewMarker } from '../review-marker.js'
 import { createOutboxComponent } from '../service/components.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
-import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import {
+  openDecisionRequestForTicket,
+  recordDelegationPolicy,
+  resolveDecisionRequestByHumanInTx,
+  revokeDelegationPolicy,
+} from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import {
   pollManagedPrReviewReworkDetailedOnce,
@@ -101,8 +107,8 @@ async function seedManagedPrTask(
     await c.query(
       `INSERT INTO managed_workflow(
          id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
-         request, scope_paths, external_issue, completion_target, status
-       ) VALUES($1,$2,$3,$4,$5,'/tmp/wt-root','test','["src"]'::jsonb,'acme/widget#245','merged','RUNNING')`,
+         request, scope_paths, external_issue, completion_target, status, current_graph_version
+       ) VALUES($1,$2,$3,$4,$5,'/tmp/wt-root','test','["src"]'::jsonb,'acme/widget#245','merged','RUNNING',1)`,
       [workflowId, repoId, pkgDigest, '1'.repeat(64), '0'.repeat(40)],
     )
     await c.query(
@@ -167,7 +173,7 @@ async function seedManagedPrTask(
     )
   })
 
-  return { repoId, taskId, targetId, headSha }
+  return { repoId, taskId, targetId, headSha, workflowId, pkgDigest, policyId }
 }
 
 beforeEach(async () => {
@@ -280,8 +286,56 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
     expect(secondPoll.ok && secondPoll.value).toEqual([])
   })
 
-  it('达到 maxRounds 上限时登记 limit_reached 并升级为 WAITING_HUMAN 与 issue 回写', async () => {
-    const ctx = await seedManagedPrTask({ status: 'PR_READY', prReworkCount: 2 })
+  it.each([
+    { label: 'configured rounds', rounds: 2, attempts: 2, high: false, reason: 'PR_REWORK_LIMIT' },
+    { label: 'local attempts', rounds: 1, attempts: 5, high: false, reason: 'ATTEMPT_LIMIT' },
+    { label: 'authorized continuation', rounds: 1, attempts: 2, high: false, reason: null },
+    { label: 'high-autonomy new feedback', rounds: 2, attempts: 2, high: true, reason: null },
+    {
+      label: 'high-autonomy local attempts with misleading copy',
+      rounds: 2,
+      attempts: 5,
+      high: true,
+      reason: 'PR_REWORK_LIMIT',
+    },
+    { label: 'owner budget', rounds: 1, attempts: 2, high: true, reason: 'OWNER_BUDGET_EXHAUSTED' },
+    {
+      label: 'withdrawn authority',
+      rounds: 1,
+      attempts: 2,
+      high: true,
+      reason: '委托策略已被所有者撤销',
+    },
+  ])('#589 达到 maxRounds 上限与其他外部 review 原因各自归档（$label）', async (scenario) => {
+    const ctx = await seedManagedPrTask({ status: 'PR_READY', prReworkCount: scenario.rounds })
+    await asOwner(async (c) => {
+      await c.query('UPDATE managed_ticket_task SET attempts=$2 WHERE id=$1', [
+        ctx.taskId,
+        scenario.attempts,
+      ])
+      if (scenario.high)
+        await c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [ctx.repoId])
+    })
+    if (scenario.high) {
+      const p = await publishHighAutonomyPolicy({
+        projectId: ctx.repoId,
+        owner: 'owner-test',
+        now: NOW,
+        ...(scenario.label === 'owner budget' ? { maxAttempts: 1 } : {}),
+      })
+      if (!p.ok) throw new Error(p.error.detail)
+      if (scenario.label === 'withdrawn authority') {
+        for (const id of [p.value.id, ctx.policyId]) {
+          const revoked = await revokeDelegationPolicy(
+            id,
+            'owner-test',
+            'synthetic revocation',
+            NOW,
+          )
+          if (!revoked.ok) throw new Error(revoked.error.detail)
+        }
+      }
+    }
     const comments: IssueComment[] = [
       {
         id: 201,
@@ -290,49 +344,208 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
         createdAt: '2026-12-01T01:05:00.000Z',
       },
     ]
-
     const res = await pollManagedPrReviewReworkOnce({
       issues: fakeIssues(comments),
       reviewRework: { trustedReviewers: ['trusted-bot'], hmacSecret: '', maxRounds: 2 },
       now: () => NOW,
     })
-    expect(res.ok).toBe(true)
-    if (!res.ok) return
-    expect(res.value[0]?.outcome).toBe('limit_reached')
+    if (!res.ok) throw new Error(res.error.detail)
+    const expected = scenario.reason === null ? 'revising' : 'limit_reached'
+    expect(res.value).toMatchObject([
+      { taskId: ctx.taskId, headSha: ctx.headSha, outcome: expected },
+    ])
 
-    const dbState = await asRole('keel_control', async (c) => {
-      const task = await c.query<{
-        status: string
-        pending_decision_id: string | null
-        last_error: string | null
-      }>(`SELECT status, pending_decision_id, last_error FROM managed_ticket_task WHERE id=$1`, [
-        ctx.taskId,
+    const state = await asRole('keel_control', async (c) => ({
+      task: (
+        await c.query<{
+          status: string
+          pending_decision_id: string | null
+          last_error: string | null
+          pr_rework_count: number
+        }>(
+          'SELECT status, pending_decision_id, last_error, pr_rework_count FROM managed_ticket_task WHERE id=$1',
+          [ctx.taskId],
+        )
+      ).rows[0],
+      decisions: (
+        await c.query<{ id: string; action_category: string; status: string }>(
+          'SELECT id, action_category, status FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [ctx.taskId],
+        )
+      ).rows,
+      revisions: (
+        await c.query<{ outcome: string; head_sha: string }>(
+          'SELECT outcome, head_sha FROM managed_pr_review_revision WHERE task_id=$1',
+          [ctx.taskId],
+        )
+      ).rows,
+      writebacks: (
+        await c.query('SELECT id FROM issue_delivery WHERE repo_id=$1 AND event_name=$2', [
+          ctx.repoId,
+          'waiting_human',
+        ])
+      ).rows,
+    }))
+    expect(state.revisions).toEqual([{ outcome: expected, head_sha: ctx.headSha }])
+    if (scenario.reason === null) {
+      expect(state.task).toMatchObject({
+        status: 'READY',
+        pending_decision_id: null,
+        pr_rework_count: scenario.rounds + 1,
+      })
+      expect(state.decisions).toEqual([])
+      expect(state.writebacks).toEqual([])
+    } else {
+      expect(state.task).toMatchObject({
+        status: 'WAITING_HUMAN',
+        pr_rework_count: scenario.rounds,
+      })
+      expect(state.task?.last_error).toContain(scenario.reason)
+      expect(state.decisions).toEqual([
+        {
+          id: state.task?.pending_decision_id,
+          action_category: 'merge_pr.review_rework_limit',
+          status: 'WAITING_HUMAN',
+        },
       ])
-      const dec = await c.query<{ action_category: string }>(
-        `SELECT action_category FROM managed_decision_request WHERE id=$1`,
-        [task.rows[0]?.pending_decision_id],
-      )
-      const rev = await c.query<{ outcome: string }>(
-        `SELECT outcome FROM managed_pr_review_revision WHERE task_id=$1`,
-        [ctx.taskId],
-      )
-      const wb = await c.query<{ event_name: string }>(
-        `SELECT event_name FROM issue_delivery WHERE repo_id=$1 AND event_name='waiting_human'`,
-        [ctx.repoId],
-      )
-      return {
-        task: task.rows[0],
-        dec: dec.rows[0],
-        rev: rev.rows[0],
-        wb: wb.rows,
-      }
-    })
-    expect(dbState.task?.status).toBe('WAITING_HUMAN')
-    expect(dbState.task?.last_error).toContain('PR_REWORK_LIMIT')
-    expect(dbState.dec?.action_category).toBe('merge_pr.review_rework_limit')
-    expect(dbState.rev?.outcome).toBe('limit_reached')
-    expect(dbState.wb).toHaveLength(1)
+      expect(state.writebacks).toHaveLength(1)
+    }
   })
+
+  it.each(['当前待答', '投递前已答', '等待节点已不属当前图'] as const)(
+    '#589 已有 review 限制请求时，旧 HEAD 与重复受信评论不增发（%s）',
+    async (state) => {
+      const fixture = await seedManagedPrTask({ status: 'WAITING_HUMAN', prReworkCount: 2 })
+      const original = await openDecisionRequestForTicket(
+        {
+          task_id: fixture.taskId,
+          repo_id: fixture.repoId,
+          stage: 'land',
+          attempt: 1,
+          decision_key: 'review.existing.current',
+          kind: 'recovery',
+          question: '样例当前 PR 是否返工？',
+          options: ['带修改意见返工', '停止并等待人工处理'],
+          action_category: 'merge_pr.review_rework_limit',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['pr:#42'],
+          },
+          workflow_digest: fixture.pkgDigest,
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+      )
+      if (!original.ok) throw original.error
+      await asOwner((c) =>
+        c.query(
+          'UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=$3 WHERE id=$1',
+          [fixture.taskId, original.value.id, original.value.revision],
+        ),
+      )
+      const secret = 'isolated-review-fixture'
+      const comment = (sha: string, id: number): IssueComment => ({
+        id,
+        author: 'trusted-bot',
+        createdAt: '2026-12-01T01:04:00.000Z',
+        body: `样例审阅意见
+<!-- review:v1 verdict=changes sha=${sha} sig=${signReviewMarker(secret, { owner: 'acme', repo: 'widget', prNumber: 42, verdict: 'changes', sha })} -->`,
+      })
+      const poll = (comments: readonly IssueComment[]) =>
+        pollManagedPrReviewReworkOnce({
+          issues: fakeIssues(comments),
+          reviewRework: { trustedReviewers: ['trusted-bot'], hmacSecret: secret, maxRounds: 2 },
+          now: () => '2026-12-01T01:05:00.000Z',
+        })
+      const noticeSnapshot = () =>
+        asOwner(async (c) => ({
+          requests: (
+            await c.query<{ id: string; revision: number }>(
+              'SELECT id,revision FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+              [fixture.taskId],
+            )
+          ).rows,
+          task: (
+            await c.query<{
+              status: string
+              pending_decision_id: string
+              pending_decision_revision: number
+              control_generation: number
+            }>(
+              'SELECT status,pending_decision_id,pending_decision_revision,control_generation FROM managed_ticket_task WHERE id=$1',
+              [fixture.taskId],
+            )
+          ).rows[0],
+          notices: (
+            await c.query<{ key: string }>(
+              "SELECT dedupe_key AS key FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human' ORDER BY id",
+              [fixture.workflowId],
+            )
+          ).rows,
+        }))
+      const start = await noticeSnapshot()
+      expect(start.notices).toHaveLength(1)
+      expect(await poll([comment(OTHER_SHA, 5891)])).toMatchObject({ ok: true, value: [] })
+      expect(await noticeSnapshot()).toEqual(start)
+      const current = comment(fixture.headSha, 5892)
+      expect(await poll([current])).toMatchObject({
+        ok: true,
+        value: [{ outcome: 'limit_reached', commentId: 5892 }],
+      })
+      const after = await noticeSnapshot()
+      expect(after.requests).toEqual(start.requests)
+      expect(after.task).toEqual(start.task)
+      expect(after.notices).toHaveLength(2)
+      expect(after.notices[1]?.key).toContain(`${original.value.id}:pr-rework-limit-2:`)
+      expect(await poll([current])).toMatchObject({ ok: true, value: [] })
+      expect(await noticeSnapshot()).toEqual(after)
+      if (state === '投递前已答') {
+        await asOwner((c) =>
+          resolveDecisionRequestByHumanInTx(c, {
+            requestId: original.value.id,
+            revision: original.value.revision,
+            optionIndex: 1,
+            rationale: '隔离夹具拒绝当前 PR',
+            now: '2026-12-01T01:05:10.000Z',
+          }),
+        )
+      }
+      if (state === '等待节点已不属当前图') {
+        await asOwner(async (c) => {
+          await c.query(
+            "INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan) VALUES ($1,2,$2,'{}'::jsonb)",
+            [fixture.workflowId, 'b'.repeat(64)],
+          )
+          await c.query('UPDATE managed_workflow SET current_graph_version=2 WHERE id=$1', [
+            fixture.workflowId,
+          ])
+        })
+        expect(await noticeSnapshot()).toEqual(after)
+      }
+      const fake = fakeIssues([])
+      const send = vi.fn(fake.createIssueComment)
+      await drainIssueWriteback({ ...fake, createIssueComment: send }, '2026-12-01T01:06:00.000Z', {
+        workflowId: fixture.workflowId,
+      })
+      expect(send).toHaveBeenCalledTimes(state === '当前待答' ? 2 : 0)
+      if (state === '当前待答') expect(send.mock.calls[1]?.[2]).toContain('再次收到 trusted-bot')
+      if (state === '等待节点已不属当前图') {
+        const suppressions = await asOwner((c) =>
+          c.query<{ reason: string }>(
+            `SELECT payload->>'suppression_reason' AS reason FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowWritebackApplied'
+             AND payload->>'suppressed_waiting_notice'='true' ORDER BY seq`,
+            [fixture.workflowId],
+          ),
+        )
+        expect(suppressions.rows).toEqual([
+          { reason: 'not_current_owner_wait' },
+          { reason: 'not_current_owner_wait' },
+        ])
+      }
+    },
+  )
 
   it('high_autonomy 未显式设 KEEL_REVIEW_MAX_ROUNDS 时，新提交上的新外部意见可跨过 2 轮返工；重复同意见或回滚 diff 立即停 WAITING_HUMAN (#507)', async () => {
     const sha3 = 'e'.repeat(40)

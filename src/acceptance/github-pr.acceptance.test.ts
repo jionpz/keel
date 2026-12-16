@@ -24,6 +24,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
+import { err, makeError, ok } from '../contracts/errors.js'
+import type { PullRequestGateway } from '../contracts/git-provider.js'
 import { readTokenFromEnv } from '../fact/github-auth.js'
 import { GitHubProvider, ownerRepo } from '../fact/github-provider.js'
 
@@ -97,17 +99,42 @@ describe('真实 GitHub PR / CI(需要凭据与远程仓库)', () => {
       encoding: 'utf8',
     }).trim()
 
+    const fixtureDispatch: Parameters<PullRequestGateway['createPullRequest']>[1] = {
+      async checkCurrentAuthority(target) {
+        const readCheckout = (...args: string[]) =>
+          execFileSync('git', ['-C', wtPath, ...args], { encoding: 'utf8' }).trim()
+        if (
+          target.repoId !== repoId ||
+          target.remoteUrl !== remote ||
+          target.baseBranch !== 'main' ||
+          target.headBranch !== headBranch ||
+          target.expectedHeadSha !== headShaValue ||
+          process.env.KEEL_TEST_REMOTE_REPO !== remote ||
+          readTokenFromEnv() !== token ||
+          readCheckout('config', '--get', 'remote.origin.url') !== remote ||
+          readCheckout('branch', '--show-current') !== headBranch ||
+          readCheckout('rev-parse', 'HEAD') !== headShaValue
+        )
+          return err(makeError('CONFLICT', '真实验收的授权仓库或已推送的提交绑定已变化'))
+        return ok(undefined)
+      },
+    }
+
     let prNumber: number | undefined
     try {
       // ── C. 真实创建 PR ──
-      const created = await provider.createPullRequest({
-        repoId,
-        remoteUrl: remote,
-        baseBranch: 'main',
-        headBranch,
-        title: `[keel-acc] ${taskId.slice(0, 8)}`,
-        body: `Keel 真实 GitHub 验收测试。\n\ntask: \`${taskId}\`\nhead: ${headShaValue}`,
-      })
+      const created = await provider.createPullRequest(
+        {
+          repoId,
+          remoteUrl: remote,
+          baseBranch: 'main',
+          headBranch,
+          expectedHeadSha: headShaValue,
+          title: `[keel-acc] ${taskId.slice(0, 8)}`,
+          body: `Keel 真实 GitHub 验收测试。\n\ntask: \`${taskId}\`\nhead: ${headShaValue}`,
+        },
+        fixtureDispatch,
+      )
       expect(created.ok, created.ok ? '' : `建 PR 失败:${created.error.detail}`).toBe(true)
       if (!created.ok) return
       expect(created.value.created, '首次应为新建').toBe(true)
@@ -115,14 +142,18 @@ describe('真实 GitHub PR / CI(需要凭据与远程仓库)', () => {
       prNumber = created.value.number
 
       // ── D. 幂等:再调一次必须复用,不得重复创建 ──
-      const again = await provider.createPullRequest({
-        repoId,
-        remoteUrl: remote,
-        baseBranch: 'main',
-        headBranch,
-        title: '[keel-acc] duplicate',
-        body: 'should not create a second PR',
-      })
+      const again = await provider.createPullRequest(
+        {
+          repoId,
+          remoteUrl: remote,
+          baseBranch: 'main',
+          headBranch,
+          expectedHeadSha: headShaValue,
+          title: '[keel-acc] duplicate',
+          body: 'should not create a second PR',
+        },
+        fixtureDispatch,
+      )
       expect(again.ok).toBe(true)
       if (!again.ok) return
       expect(again.value.created, '第二次应复用').toBe(false)

@@ -811,12 +811,13 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
   const now = options.now ?? deps.now ?? (() => new Date().toISOString())
   const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
   const maintenance = options.shouldStop === undefined ? {} : { shouldStop: options.shouldStop }
+  const writeback = { ...maintenance, readNow: now }
   const maintain =
     deps.maintain ??
     (options.maintenanceOwner === 'outbox'
       ? undefined
       : async () => {
-          await drainIssueWriteback(provider, now(), maintenance)
+          await drainIssueWriteback(provider, now(), writeback)
           await syncManagedSpecSupplements(provider, now(), maintenance)
         })
   return {
@@ -843,7 +844,7 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
           }))
       )(input)
       if (deps.runManagedIssue === undefined && res.ok && res.value.created) {
-        await drainIssueWriteback(provider, now(), maintenance)
+        await drainIssueWriteback(provider, now(), writeback)
       }
       return res
     },
@@ -863,7 +864,7 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
         (async (task, issue, roundNow) => {
           const res = await cancelManagedIssueWorkflow(task, issue, roundNow)
           if (res.ok && res.value.advanced) {
-            await drainIssueWriteback(provider, roundNow, maintenance)
+            await drainIssueWriteback(provider, roundNow, writeback)
           }
           return res
         }),

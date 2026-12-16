@@ -776,7 +776,15 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
     expect(resCustom?.detail).toContain('not_configured')
   })
 
-  it.each([false, true])('systemd 在途排空超期=%s', async (exceedDeadline) => {
+  it.each([
+    '全静止',
+    '仍有服务锁',
+    '仍有 ticket',
+    '仍有 workflow',
+    '仍有 outbox',
+    '单元收尾未完',
+  ] as const)('#589 排空截止不能代替升级静止事实（%s）', async (blocker) => {
+    const exceedDeadline = blocker !== '全静止'
     const dir = await mkdtemp(join(tmpdir(), 'keel-418-systemd-'))
     tempDirs.push(dir)
 
@@ -884,6 +892,7 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
     let drainRequested = false
     let drainObserved = false
     let unitStateReads = 0
+    let installs = 0
     let activeDigest = b1.manifest.runtime_digest
     let activeCommit = b1.manifest.source_commit
     let activeInstance = 'inst-v1'
@@ -896,7 +905,7 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
       systemdExec: async (args) => {
         if (args[0] === 'show') {
           unitStateReads++
-          return unitStateReads === 1 ? 'deactivating' : 'inactive'
+          return unitStateReads === 1 || blocker === '单元收尾未完' ? 'deactivating' : 'inactive'
         }
         systemctlCalls.push(args.join(' '))
         if (
@@ -925,10 +934,10 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
         return ''
       },
       checkActiveDrainState: async () => {
-        if (drainRequested && taskRunning) {
-          if (drainObserved && !exceedDeadline) {
-            taskRunning = false
-            lockHeld = false
+        if (drainRequested && installs === 0) {
+          if (drainObserved) {
+            taskRunning = blocker === '仍有 ticket'
+            lockHeld = blocker === '仍有服务锁'
           }
           drainObserved = true
         }
@@ -939,11 +948,12 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
           lockBackendPid: 9001,
           instanceId: activeInstance,
           activeTickets: Number(taskRunning),
-          activeWorkflows: 0,
-          executingOutbox: 0,
+          activeWorkflows: Number(drainObserved && blocker === '仍有 workflow'),
+          executingOutbox: Number(drainObserved && blocker === '仍有 outbox'),
         }
       },
       installArtifact: async (inArg) => {
+        installs += 1
         expect(unitStateReads).toBeGreaterThanOrEqual(2)
         expect(taskRunning).toBe(false)
         await installTarballWithNodeModules(inArg)
@@ -969,13 +979,26 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
     if (exceedDeadline) {
       expect(row?.status).toBe('FAILED')
       expect(row?.last_error).toContain('有界排空超时')
-      expect(taskRunning).toBe(true)
+      expect(taskRunning).toBe(blocker === '仍有 ticket')
+      expect(installs).toBe(0)
+      const soleFact = {
+        全静止: '',
+        仍有服务锁: 'lock=true',
+        '仍有 ticket': 'tickets=1',
+        '仍有 workflow': 'wf=1',
+        '仍有 outbox': 'outbox=1',
+        单元收尾未完: 'unit=deactivating',
+      }[blocker]
+      expect(row?.last_error).toContain(soleFact)
+      if (blocker === '单元收尾未完') expect(unitStateReads).toBeGreaterThan(0)
+      else expect(unitStateReads).toBe(0)
       expect(systemctlCalls).toEqual(['kill --kill-who=main --signal=SIGTERM keel-serve.service'])
       expect(readlinkSync(join(installRoot, 'current'))).toBe(
         join(installRoot, 'releases', 'v0.10.0'),
       )
       return
     }
+    expect(installs).toBe(1)
     expect(row?.status).toBe('ROLLED_BACK')
     expect(row?.rollback_verified).toBe(true)
     expect(systemctlCalls).toEqual([

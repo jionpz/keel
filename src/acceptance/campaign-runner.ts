@@ -28,11 +28,13 @@ import {
   summarizeFrozenBaselineCohort,
 } from './baseline-cohort.js'
 import {
+  type AblationArm,
   type AcceptanceAttentionMetrics,
   type AcceptanceCampaignReport,
   type AcceptanceCampaignScenarioResult,
   type AcceptanceCohortDeliverySummary,
   type AcceptanceCohortGroupDeliveryMetrics,
+  type AcceptanceTrialAccounting,
   CAMPAIGN_SCENARIO_CATALOG,
   type CampaignExecutionStatus,
   type CampaignPreflightStatus,
@@ -287,6 +289,7 @@ export interface RunAcceptanceCampaignOptions {
   readonly jstackFingerprint?: string
   readonly upgradeAuthorized?: boolean
   readonly faultSeed?: string
+  readonly ablation?: AblationArm
   readonly cohort?: FrozenBaselineCohort
   readonly scenarios?: readonly string[] | 'all'
   readonly maxTasks?: number
@@ -311,6 +314,7 @@ export interface AcceptanceScenarioExecutionContext {
   readonly scenarioContractDigest?: string
   readonly expectedExecutionMode?: Exclude<CampaignScenarioExecutionMode, 'not_executed'>
   readonly faultSeed?: string
+  readonly ablation?: AblationArm
   readonly harness: string
   readonly runId: string
   readonly stateDir?: string
@@ -320,6 +324,7 @@ export interface AcceptanceScenarioExecutionContext {
   readonly maxCostUsd: number
   readonly maxDurationMs: number
   readonly maxConcurrency: number
+  readonly maxTasks?: number
   readonly remainingTasks: number
   readonly remainingCostUsd: number
   readonly remainingDurationMs: number
@@ -333,6 +338,9 @@ export interface ScenarioExecutionOutcome {
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
+  readonly check_fault_replay?: NonNullable<AcceptanceCampaignScenarioResult['check_fault_replay']>
+  readonly reused_completed_evidence?: boolean
+  readonly same_trial_retry?: boolean
   readonly new_run_writes?: number
   readonly historical_duplicate_actions?: number
   readonly evidence_refs: readonly string[]
@@ -883,14 +891,16 @@ export async function runAcceptanceCampaign(
 
   // 5. 解析 jstack 指纹
   let jstackFingerprint = options.jstackFingerprint ?? null
-  if (jstackFingerprint === null && existsSync(join(process.cwd(), '.jstack', 'lock.json'))) {
+  const lockPath = join(process.cwd(), '.jstack', 'lock.json')
+  let jstackLockDigest: string | null = null
+  if (existsSync(lockPath)) {
     try {
-      const lock = JSON.parse(
-        readFileSync(join(process.cwd(), '.jstack', 'lock.json'), 'utf8'),
-      ) as {
+      const content = readFileSync(lockPath)
+      jstackLockDigest = createHash('sha256').update(content).digest('hex')
+      const lock = JSON.parse(content.toString('utf8')) as {
         jstack?: { version?: string; commit?: string }
       }
-      if (lock.jstack?.version) {
+      if (jstackFingerprint === null && lock.jstack?.version) {
         jstackFingerprint = `jstack@${lock.jstack.version}${lock.jstack.commit ? `+${lock.jstack.commit}` : ''}`
       }
     } catch {
@@ -911,12 +921,17 @@ export async function runAcceptanceCampaign(
         ...selectedSpecs.filter((spec) => liveGithubScenarios.has(spec.id)),
       ]
   const resultById = new Map<CampaignScenarioId, AcceptanceCampaignScenarioResult>()
+  // 预算按整个 run 对账，不因复用回执“退还”；注意力与对照分母仅计首次实测。
+  let budgetTasksTotal = 0
   let tasksTotal = 0
   let humanInterventions = 0
   let humanActionMs = 0
   let humanWaitMs = 0
   let totalCostUsd = 0
   let hasKnownCost = false
+  let freshCostUsd = 0
+  let hasFreshCost = false
+  const trials = new Map<CampaignScenarioId, 'fresh' | 'reused' | 'retried' | 'unobserved'>()
   const campaignStartedAtMs = Date.now()
   let budgetLimitStoppedReason: string | null = null
   let deterministicGateFailedReason: string | null = null
@@ -988,8 +1003,8 @@ export async function runAcceptanceCampaign(
 
     const elapsedMs = Math.max(0, Date.now() - campaignStartedAtMs)
     if (budgetLimitStoppedReason === null) {
-      if (tasksTotal >= maxTasks) {
-        budgetLimitStoppedReason = `整场任务数上限 (${tasksTotal}/${maxTasks}) 已达，停止新场景派发并对账`
+      if (budgetTasksTotal >= maxTasks) {
+        budgetLimitStoppedReason = `整场任务数上限 (${budgetTasksTotal}/${maxTasks}) 已达，停止新场景派发并对账`
       } else if (hasKnownCost && totalCostUsd >= maxCostUsd) {
         budgetLimitStoppedReason = `整场费用上限 ($${totalCostUsd.toFixed(4)}/$${maxCostUsd}) 已达，停止新场景派发并对账`
       } else if (elapsedMs >= maxDurationMs) {
@@ -1012,7 +1027,7 @@ export async function runAcceptanceCampaign(
     }
 
     if (!repoCheck.ok || options.installDir === undefined) continue
-    const remainingTasks = Math.max(1, maxTasks - tasksTotal)
+    const remainingTasks = Math.max(1, maxTasks - budgetTasksTotal)
     const remainingCostUsd = Math.max(0.01, Number((maxCostUsd - totalCostUsd).toFixed(4)))
     const remainingDurationMs = Math.max(1_000, maxDurationMs - elapsedMs)
     const expectedExecutionMode: Exclude<CampaignScenarioExecutionMode, 'not_executed'> =
@@ -1022,12 +1037,21 @@ export async function runAcceptanceCampaign(
       cohort_digest: baselineCohort.cohort_digest,
       samples: cohort.samples.filter((s) => s.scenario_id === spec.id),
       expected_execution_mode: expectedExecutionMode,
+      jstack_fingerprint: jstackFingerprint,
+      jstack_lock_digest: jstackLockDigest,
+      harness_fingerprint: harnessFingerprint,
+      upgrade_authorized: options.upgradeAuthorized === true,
+      require_explicit_authorization: options.requireExplicitAuthorization === true,
     })}`
     executedScenarioIds.add(spec.id)
     const outcome = await deps.executeScenario(spec, {
       acceptanceRepo: repoCheck.canonicalSlug,
       remoteUrl: repoCheck.remoteUrl,
-      authorizedRepo: rawAuthorizedRepo?.trim() || null,
+      // 实机规则读取和续跑均使用已获授权的规范仓库标识；不改变纯回放的历史指纹。
+      authorizedRepo:
+        expectedExecutionMode === 'live_github_harness' && rawAuthorizedRepo?.trim()
+          ? repoCheck.canonicalSlug
+          : rawAuthorizedRepo?.trim() || null,
       targetBranch,
       installDir: options.installDir,
       runtimeDigest,
@@ -1037,7 +1061,8 @@ export async function runAcceptanceCampaign(
       cohortDigest: baselineCohort.cohort_digest,
       scenarioContractDigest,
       expectedExecutionMode,
-      ...(options.faultSeed === undefined ? {} : { faultSeed: options.faultSeed }),
+      ...(options.faultSeed?.trim() ? { faultSeed: options.faultSeed.trim() } : {}),
+      ...(options.ablation === undefined ? {} : { ablation: options.ablation }),
       harness: harnessName,
       runId,
       ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
@@ -1049,6 +1074,7 @@ export async function runAcceptanceCampaign(
       maxCostUsd,
       maxDurationMs,
       maxConcurrency,
+      maxTasks,
       remainingTasks,
       remainingCostUsd,
       remainingDurationMs,
@@ -1073,6 +1099,15 @@ export async function runAcceptanceCampaign(
       duration_ms: outcome.duration_ms,
       recovery_latency_ms: outcome.recovery_latency_ms,
       duplicate_actions: outcome.duplicate_actions,
+      ...(outcome.check_fault_replay === undefined
+        ? {}
+        : { check_fault_replay: outcome.check_fault_replay }),
+      ...(outcome.reused_completed_evidence === undefined
+        ? {}
+        : { reused_completed_evidence: outcome.reused_completed_evidence }),
+      ...(outcome.same_trial_retry === undefined
+        ? {}
+        : { same_trial_retry: outcome.same_trial_retry }),
       ...(outcome.new_run_writes === undefined ? {} : { new_run_writes: outcome.new_run_writes }),
       ...(outcome.historical_duplicate_actions === undefined
         ? {}
@@ -1098,10 +1133,25 @@ export async function runAcceptanceCampaign(
         deterministicGateFailedReason = `前置确定性故障集 ${spec.id} 未通过 (${outcome.status})，跳过后续真实 GitHub/Harness 路径`
       }
     }
-    tasksTotal += outcome.tasks_count ?? 1
-    humanInterventions += outcome.human_interventions ?? 0
-    humanActionMs += outcome.human_action_ms ?? 0
-    humanWaitMs += outcome.human_wait_ms ?? 0
+    const trial =
+      outcome.reused_completed_evidence === true
+        ? 'reused'
+        : outcome.same_trial_retry === true
+          ? 'retried'
+          : outcome.status === 'NOT_RUN' ||
+              outcome.status === 'BLOCKED_MISSING_PREREQ' ||
+              outcome.execution_mode === 'not_executed'
+            ? 'unobserved'
+            : 'fresh'
+    trials.set(spec.id, trial)
+    const taskCount = outcome.tasks_count ?? 1
+    budgetTasksTotal += taskCount
+    if (trial === 'fresh') {
+      tasksTotal += taskCount
+      humanInterventions += outcome.human_interventions ?? 0
+      humanActionMs += outcome.human_action_ms ?? 0
+      humanWaitMs += outcome.human_wait_ms ?? 0
+    }
     if (outcome.delivery_cost_usd !== undefined && outcome.delivery_cost_usd !== null) {
       if (!Number.isFinite(outcome.delivery_cost_usd) || outcome.delivery_cost_usd < 0) {
         invalidMetricDetected = true
@@ -1109,6 +1159,10 @@ export async function runAcceptanceCampaign(
       } else {
         totalCostUsd += outcome.delivery_cost_usd
         hasKnownCost = true
+        if (trial === 'fresh') {
+          freshCostUsd += outcome.delivery_cost_usd
+          hasFreshCost = true
+        }
       }
     }
     if (
@@ -1214,6 +1268,38 @@ export async function runAcceptanceCampaign(
   if (partialSelection && executionStatus === 'executed' && overallStatus === 'PASSED') {
     overallStatus = 'INSUFFICIENT_SAMPLE'
   }
+  const sampleSpec = new Map(cohort.samples.map((sample) => [sample.sample_id, sample]))
+  const sampleIds = (kind: 'fresh' | 'reused' | 'retried' | 'unobserved') =>
+    cohort.samples
+      .filter(
+        (sample) =>
+          selectedIdSet.has(sample.scenario_id) &&
+          (trials.get(sample.scenario_id) ?? 'unobserved') === kind,
+      )
+      .map((sample) => sample.sample_id)
+  const freshIds = new Set(sampleIds('fresh'))
+  const badSampleIds = new Set([
+    ...(contractValidation?.duplicate_sample_ids ?? []),
+    ...(contractValidation?.mismatched_samples.map(({ sample_id }) => sample_id) ?? []),
+  ])
+  const freshDeliverable = cohortDeliverySummary.samples
+    .filter(
+      (sample) =>
+        freshIds.has(sample.sample_id) &&
+        sampleSpec.get(sample.sample_id)?.counts_in_delivery_denominator === true,
+    )
+    .map((sample) =>
+      badSampleIds.has(sample.sample_id) || resultById.get(sample.scenario_id)?.status !== 'PASSED'
+        ? { ...sample, candidate_status: 'FAILED' as const }
+        : sample,
+    )
+  const trialAccounting: AcceptanceTrialAccounting = {
+    fresh_sample_ids: [...freshIds],
+    reused_sample_ids: sampleIds('reused'),
+    retried_sample_ids: sampleIds('retried'),
+    unobserved_sample_ids: sampleIds('unobserved'),
+    fresh_deliverable: summarizeCohortGroup(freshDeliverable, freshDeliverable.length, sampleSpec),
+  }
   const per100Interventions =
     tasksTotal > 0 ? Number(((humanInterventions / tasksTotal) * 100).toFixed(2)) : 0
   const per100ActionMs =
@@ -1226,7 +1312,7 @@ export async function runAcceptanceCampaign(
     human_action_ms: humanActionMs,
     human_action_ms_per_100: per100ActionMs,
     human_wait_ms: humanWaitMs,
-    delivery_cost_usd: hasKnownCost ? Number(totalCostUsd.toFixed(4)) : null,
+    delivery_cost_usd: hasFreshCost ? Number(freshCostUsd.toFixed(4)) : null,
     attention_savings_methodology:
       tasksTotal > 0 ? (options.attentionSavingsMethodology ?? null) : null,
   }
@@ -1252,6 +1338,7 @@ export async function runAcceptanceCampaign(
       ? {}
       : {
           fault_schedule: {
+            evidence: 'planned_only',
             seed_commitment: faultSchedule.seed_commitment,
             event_order: faultSchedule.event_order.map((e) => e.event_id),
           },
@@ -1287,6 +1374,7 @@ export async function runAcceptanceCampaign(
     scenarios: scenarioResults,
     attention_metrics: attentionMetrics,
     cohort_delivery_summary: cohortDeliverySummary,
+    trial_accounting: trialAccounting,
     residual_resources: residualResources,
     unverified_items: unverifiedItems,
   }
@@ -1306,6 +1394,7 @@ export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignRepor
   const p = report.provenance
   const a = report.attention_metrics
   const cohort = report.cohort_delivery_summary
+  const trials = report.trial_accounting
   const residual = report.residual_resources ?? []
   const lines = [
     '# Keel 真实 managed 无人值守隔离验收战役报告',
@@ -1331,7 +1420,7 @@ export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignRepor
       ? []
       : [
           '',
-          '## 冻结对照样本按原单交付与保护组对比（基线 v0.11.6 vs 候选制品）',
+          '## 同一战役的原单交付对账（含可复用回执，不用于独立重复计算）',
           '',
           `- **可解无人组 (\`solvable_unattended\`)**：按期交付 \`${cohort.solvable_unattended.on_time_delivered}/${cohort.solvable_unattended.denominator}\` (${formatRate(cohort.solvable_unattended.on_time_rate)})，按期无人 \`${cohort.solvable_unattended.unattended_on_time_delivered}/${cohort.solvable_unattended.denominator}\` (${formatRate(cohort.solvable_unattended.unattended_rate)})`,
           `- **拍板需本人组 (\`owner_decision_required\`)**：有效回答后按期交付 \`${cohort.owner_decision_required.on_time_delivered}/${cohort.owner_decision_required.denominator}\` (${formatRate(cohort.owner_decision_required.on_time_rate)})，无人分子计数 \`${cohort.owner_decision_required.unattended_on_time_delivered}\``,
@@ -1352,7 +1441,16 @@ export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignRepor
           ),
         ]),
     '',
-    '## 注意力与交付成本',
+    ...(trials === undefined
+      ? []
+      : [
+          '## 独立实验样本',
+          '',
+          `- 首次实测 ${trials.fresh_sample_ids.length} 项 | 复用/重验旧回执 ${trials.reused_sample_ids.length} 项 | 同试验重跑 ${trials.retried_sample_ids.length} 项 | 未观测 ${trials.unobserved_sample_ids.length} 项`,
+          `- 首次实测可交付样本：按期 ${trials.fresh_deliverable.on_time_delivered}/${trials.fresh_deliverable.denominator}（${formatRate(trials.fresh_deliverable.on_time_rate)}），其余不加入本次比较分子或分母`,
+          '',
+        ]),
+    '## 注意力与交付成本（仅首次实测）',
     '',
     `- 任务总数: ${a.tasks_total} | 打断次数: ${a.human_interventions}（${a.human_interventions_per_100}/百单）`,
     `- 人工实际处置耗时: ${a.human_action_ms} ms（${a.human_action_ms_per_100} ms/百单）| 等待人工耗时: ${a.human_wait_ms} ms`,

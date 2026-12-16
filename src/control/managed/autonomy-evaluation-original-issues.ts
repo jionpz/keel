@@ -2982,7 +2982,8 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
           ev.payload?.event_name === 'waiting_human'
         ) {
           if (
-            ev.payload?.suppressed_already_resolved === true &&
+            (ev.payload?.suppressed_already_resolved === true ||
+              ev.payload?.suppressed_waiting_notice === true) &&
             typeof ev.payload?.dedupe_key === 'string'
           ) {
             suppressedDedupeKeys.add(ev.payload.dedupe_key)

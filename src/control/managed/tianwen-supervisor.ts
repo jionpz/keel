@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
@@ -50,12 +50,17 @@ import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
 } from './decision-store.js'
-import { type NonBusinessExitMetadata, readNonBusinessExitState } from './escalation-policy.js'
+import {
+  hasFutureNonBusinessRetry,
+  type NonBusinessExitMetadata,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
 import {
   buildSanitizedDiagnosisContext,
+  checkSupervisorRunnableProposalShape,
   executeApprovedSupervisorActionInTx,
 } from './supervisor-actions.js'
 import { tryDeterministicRecovery } from './supervisor-deterministic.js'
@@ -217,7 +222,7 @@ export async function tickTianwenSupervisor(
         decide: deps.decide,
         ...(deps.allowedProfiles === undefined ? {} : { allowedProfiles: deps.allowedProfiles }),
       },
-      nowFn(),
+      nowFn,
       {
         ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
       },
@@ -258,6 +263,8 @@ export async function tickTianwenSupervisor(
       recordLastServedFairness(options, candidate)
       return ok({ ...deterministic, scanStats })
     }
+    // 由 action gateway 继续有界回查。未消费选中回执时，不把其他动作或等待送入诊断。
+    if (candidate.anomaly === 'uncertain_action' && deps.actionDeps !== undefined) continue
 
     // Step C2: 对存量 WAITING_HUMAN 进行策略/事实变更或定期重检查
     if (candidate.anomaly === 'recheck_waiting_human') {
@@ -305,6 +312,9 @@ export async function tickTianwenSupervisor(
         return { kind: 'skip' as const }
       }
       if (task.status === 'PAUSED' && (await hasManualPauseEventInTx(c, task.id))) {
+        return { kind: 'skip' as const }
+      }
+      if (task.status === 'PAUSED' && hasFutureNonBusinessRetry(task.handoff, nowFn())) {
         return { kind: 'skip' as const }
       }
       if (
@@ -735,6 +745,14 @@ export async function tickTianwenSupervisor(
         }
       }
 
+      // 已结算的旧救援事实应保留；尚未开始的本轮诊断不可遗留请求、代次和租约。
+      await c.query('SAVEPOINT keel_supervisor_prepare_diagnosis')
+      const rejectPreparation = async (error: KeelError) => {
+        await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_prepare_diagnosis')
+        await c.query('RELEASE SAVEPOINT keel_supervisor_prepare_diagnosis')
+        return { kind: 'error' as const, error }
+      }
+
       let currentStatus = task.status
       if (currentStatus === 'RUNNING') {
         assertManagedTicketStatusTransition(currentStatus, 'PAUSED', 'PauseTicket')
@@ -793,7 +811,7 @@ export async function tickTianwenSupervisor(
         prepTime,
         c,
       )
-      if (!opened.ok) return { kind: 'error' as const, error: opened.error }
+      if (!opened.ok) return rejectPreparation(opened.error)
 
       if (currentStatus !== 'WAITING_HUMAN') {
         assertManagedTicketStatusTransition(
@@ -822,7 +840,7 @@ export async function tickTianwenSupervisor(
         ])
       ).rows[0]
       const pkgParsed = validateTicketPackage(pkgRow?.body)
-      if (!pkgParsed.ok) return { kind: 'error' as const, error: pkgParsed.error }
+      if (!pkgParsed.ok) return rejectPreparation(pkgParsed.error)
 
       const stages = await listManagedTicketStagesInTx(c, task.id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
@@ -842,7 +860,7 @@ export async function tickTianwenSupervisor(
         budget_entries: 8,
         budget_tokens: 4000,
       })
-      if (!memory.ok) return { kind: 'error' as const, error: memory.error }
+      if (!memory.ok) return rejectPreparation(memory.error)
 
       const taskForContext: ManagedTicketTask = {
         ...task,
@@ -870,11 +888,9 @@ export async function tickTianwenSupervisor(
         request: opened.value,
       })
       if (context.total_tokens > 60000) {
-        return {
-          kind: 'error' as const,
-          error: makeError('CONTEXT_BUDGET_EXCEEDED', '天问监督上下文超预算'),
-        }
+        return rejectPreparation(makeError('CONTEXT_BUDGET_EXCEEDED', '天问监督上下文超预算'))
       }
+      await c.query('RELEASE SAVEPOINT keel_supervisor_prepare_diagnosis')
 
       await ticketEvent(c, task.id, 'ManagedSupervisorStarted', {
         anomaly: candidate.anomaly,
@@ -985,6 +1001,8 @@ export async function tickTianwenSupervisor(
       failoverPolicy: prepared.failoverPolicy,
       enableLeaseRenewal: deps.now === undefined,
       feedbackSourceRef: 'control:tianwen-supervisor:validation-feedback',
+      checkDecisionShape: (decision) =>
+        checkSupervisorRunnableProposalShape(prepared.request, decision),
     })
 
     const {
@@ -1013,7 +1031,10 @@ export async function tickTianwenSupervisor(
       const failureError = !decideOutcome.ok
         ? decideOutcome.error
         : makeError('SCHEMA_VIOLATION', validationErrorDetail ?? '未知天问结构化校验失败')
-      const failureCategory = classifyTianwenFailure(failureError)
+      // 解析/结构校验失败来自本地控制器，不按正文关键词判作权限缺口。
+      const failureCategory = decideOutcome.ok
+        ? 'format_or_schema_invalid'
+        : classifyTianwenFailure(failureError)
 
       if (failureCategory === 'semantic_or_authority_violation') {
         let settledConflict = false

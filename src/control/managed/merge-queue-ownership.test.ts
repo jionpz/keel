@@ -537,6 +537,7 @@ async function createAndDriveToPrReady(
     readonly title: string
     readonly gatewayNow?: string
     readonly skipChecks?: boolean
+    readonly checkPullRequestStates?: PullRequestStateGateway
   },
 ) {
   const pkg = fixtureRoutePackage({
@@ -591,7 +592,7 @@ async function createAndDriveToPrReady(
 
   const chk = await runCheckGatewayOnce({
     checks: repo.hub,
-    pullRequestStates: repo.hub,
+    pullRequestStates: opts.checkPullRequestStates ?? repo.hub,
     now: () => pushTime,
   })
   if (!chk.ok || chk.value === null) {
@@ -815,7 +816,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     )
     if (!auth.ok) throw new Error(auth.reason)
     const permit1 = await issuePermit(claimed, auth, '2026-11-11T00:14:10.000Z')
-    await markActionExecuting(claimed, permit1, '2026-11-11T00:14:10.000Z')
+    await markActionExecuting(claimed, permit1, '2026-11-11T00:14:10.000Z', 'legacy_direct')
     const dupBase = repo.initialBaseSha
     const s1 = await resetTaskForMergeBranchSync(
       claimed,
@@ -852,7 +853,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     )
     if (!auth2.ok) throw new Error(auth2.reason)
     const permit2 = await issuePermit(claimed2, auth2, '2026-11-11T00:15:00.000Z')
-    await markActionExecuting(claimed2, permit2, '2026-11-11T00:15:00.000Z')
+    await markActionExecuting(claimed2, permit2, '2026-11-11T00:15:00.000Z', 'legacy_direct')
     const s2 = await resetTaskForMergeBranchSync(
       claimed2,
       permit2,
@@ -913,6 +914,17 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => NOW,
     })
     expect(firstExec.ok && firstExec.value?.status).toBe('UNCERTAIN')
+    if (!firstExec.ok || firstExec.value === null) throw new Error('缺少合并尝试回执')
+    const firstOutbox = await getActionOutbox(firstExec.value.outboxId)
+    expect(firstOutbox?.result).toMatchObject({
+      merge_attempt: {
+        version: 1,
+        mode: 'legacy_direct',
+        intent_id: firstOutbox?.action_intent_id,
+        permit_id: firstOutbox?.permit_id,
+        fence: firstOutbox?.fence,
+      },
+    })
     expect((await getManagedTicketTask(tA.taskId))?.status).toBe('PAUSED')
 
     // 即使超过 300s 租约边界，A 仍处于 UNCERTAIN 时 B 绝不能抢占槽位
@@ -948,6 +960,9 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => '2026-11-11T00:07:20.000Z',
     })
     expect(retryExec.ok && retryExec.value?.status).toBe('SUCCEEDED')
+    const retriedOutbox = await getActionOutbox(firstExec.value.outboxId)
+    expect(retriedOutbox?.attempts).toBe(2)
+    expect(retriedOutbox?.permit_id).not.toBe(firstOutbox?.permit_id)
     expect((await getManagedTicketTask(tA.taskId))?.status).toBe('MERGED')
     expect(
       await getActiveMergeQueueSlot(repo.repoId, 'main', '2026-11-11T00:07:20.000Z'),
@@ -1112,18 +1127,72 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     const dir = await mkdtemp(join(tmpdir(), 'keel-419-between-'))
     tempDirs.push(dir)
     const repo = await setupRepoFixture(dir, { suffix: 'btw' })
+    const probe = vi.fn(async () =>
+      ok({
+        mode: 'native_merge_queue' as const,
+        atomicBaseBinding: true,
+        nativeMergeQueueEnabled: true,
+        strictRequiredStatusChecks: null,
+        residualRisk: null,
+        reason: 'isolated synthetic provider reports the capability',
+      }),
+    )
+    const stateWithNativeCapability = (hub: BareRemotePrHub): PullRequestStateGateway => ({
+      getPullRequest: hub.getPullRequest.bind(hub),
+      listPullRequestFiles: hub.listPullRequestFiles.bind(hub),
+      probeMergeIntegrationCapability: probe,
+    })
+    // 能力标签为 native 的独立正对照，没有外部推进时仍走现行 merge 入口。
+    const stable = await setupRepoFixture(dir, { suffix: 'native-stable' })
+    const stableTask = await createAndDriveToPrReady(dir, stable, {
+      file: 'src/stable-native.ts',
+      content: 'export const nativeCase = 1\n',
+      title: 'native metadata with stable base',
+      checkPullRequestStates: stateWithNativeCapability(stable.hub),
+    })
+    expect(probe).toHaveBeenCalledOnce()
+    const stableQueued = await getManagedTicketTask(stableTask.taskId)
+    expect(stableQueued).toMatchObject({
+      status: 'MERGING',
+      handoff: {
+        integration_assurance: { mode: 'native_merge_queue', native_merge_queue_enabled: true },
+      },
+    })
+    if (!stableQueued) throw new Error('missing stable current-head merge task')
+    const currentHead = await git(stableQueued.worktree_path, 'rev-parse', 'HEAD')
+    const stableMerge = await runActionGatewayOnce({
+      push: new GitCliPushGateway(null),
+      pullRequests: stable.hub,
+      pullRequestStates: stable.hub,
+      pullRequestMerge: stable.hub,
+      now: () => '2026-11-11T00:01:00.000Z',
+    })
+    expect(stableMerge.ok && stableMerge.value?.status).toBe('SUCCEEDED')
+    expect(stable.hub.mergeCalls).toEqual([
+      expect.objectContaining({ expectedHeadSha: currentHead }),
+    ])
+    expect(await git(stable.remote, 'show', 'main:src/stable-native.ts')).toBe(
+      'export const nativeCase = 1',
+    )
+    probe.mockClear()
+
     const t1 = await createAndDriveToPrReady(dir, repo, {
       file: 'src/btw.ts',
       content: 'export const btw = 1\n',
       title: 'between window',
+      checkPullRequestStates: stateWithNativeCapability(repo.hub),
     })
-    await evaluateAndQueueMergeForReadyTicket({
-      taskId: t1.taskId,
-      pullRequestStates: repo.hub,
-      now: () => NOW,
+    expect(probe).toHaveBeenCalledOnce()
+    const intentTask = await getManagedTicketTask(t1.taskId)
+    expect(intentTask).toMatchObject({
+      status: 'MERGING',
+      handoff: {
+        integration_assurance: { mode: 'native_merge_queue', native_merge_queue_enabled: true },
+      },
     })
+    expect(repo.hub.mergeCalls).toEqual([])
 
-    // 预检返回干净（baseSha 未变），紧接着外部直接 push 新提交到 bare main，导致 mergePullRequest 返回 out of date
+    // 网关观察期间外部直接推入新基线；和上面稳定基线的实际合并分开判定。
     const extDir = join(dir, 'ext-push')
     await run('git', ['clone', '-b', 'main', repo.remote, extDir])
     await git(extDir, 'config', 'user.name', 'External Dev')
@@ -1144,6 +1213,8 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => '2026-11-11T00:01:00.000Z',
     })
     expect(gwRes.ok && gwRes.value?.status).toBe('FAILED')
+    // 此对照在网关复查时已看到新基线，应先同步，不发起旧基线的合并。
+    expect(repo.hub.mergeCalls).toEqual([])
     const afterSync = await getManagedTicketTask(t1.taskId)
     expect(afterSync?.status).toBe('READY')
     expect(afterSync?.current_stage).toBe('verify')

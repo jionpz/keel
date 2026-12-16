@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import type {
@@ -270,6 +271,47 @@ export function buildSanitizedDiagnosisContext(input: {
   }
 }
 
+type SupervisorPlan = NonNullable<TianwenDecision['supervision_plan']>
+
+function readSupervisorActionPlan(
+  request: Pick<DecisionRequest, 'options'>,
+  plan: TianwenDecision['supervision_plan'],
+  choiceId: string | undefined,
+): Result<SupervisorPlan> {
+  if (plan === undefined) {
+    return err(makeError('SCHEMA_VIOLATION', '可执行监督提案缺少结构化 supervision_plan'))
+  }
+  const expected = optionForAction(request, plan.recommended_action)
+  if (expected === undefined || choiceId !== expected.id) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `监督提案的动作 ${plan.recommended_action} 与当前请求的答案选项不一致`,
+      ),
+    )
+  }
+  return ok(plan)
+}
+
+/** 只核对当前菜单和结构，不授予权限；真实拒绝/弃权留给控制面。 */
+export function checkSupervisorRunnableProposalShape(
+  request: Pick<DecisionRequest, 'options'>,
+  decision: TianwenDecision,
+): Result<void> {
+  if (
+    decision.recommendation === 'reject' ||
+    (decision.recommendation === 'defer' && decision.answer_option_id === undefined)
+  ) {
+    return ok(undefined)
+  }
+  const shape = readSupervisorActionPlan(
+    request,
+    decision.supervision_plan,
+    decision.answer_option_id,
+  )
+  return shape.ok ? ok(undefined) : shape
+}
+
 export interface ApprovedSupervisorSettlementResult {
   readonly kind: 'rejected' | 'escalated' | 'rescued'
   readonly status: string
@@ -305,7 +347,7 @@ export async function executeApprovedSupervisorActionInTx(
   },
 ): Promise<ApprovedSupervisorSettlementResult> {
   const { candidate, prepared, attemptId, decision, settleTime } = input
-  const plan = decision.supervision_plan
+  const offeredPlan = decision.supervision_plan
 
   const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
   if (!wfLock.ok) {
@@ -397,16 +439,19 @@ export async function executeApprovedSupervisorActionInTx(
       ? null
       : explicitSupervisorMaxAttempts - rootUsageForAttempts.knownAttempts
   const classExtraBudget =
-    plan === undefined
+    offeredPlan === undefined
       ? 0
-      : (prepared.adaptiveCfg.faultClassBudgets[plan.fault_class]?.maxExtraStageAttempts ?? 0)
+      : (prepared.adaptiveCfg.faultClassBudgets[offeredPlan.fault_class]?.maxExtraStageAttempts ??
+        0)
   const boundedRequestedExtra =
-    plan === undefined
+    offeredPlan === undefined
       ? 0
-      : Math.min(plan.rescue_budget.max_extra_stage_attempts ?? 0, classExtraBudget)
+      : Math.min(offeredPlan.rescue_budget.max_extra_stage_attempts ?? 0, classExtraBudget)
   const isResumableRescueAction =
-    plan !== undefined &&
-    !['isolate_cancel', 'terminate_failed', 'escalate_human'].includes(plan.recommended_action)
+    offeredPlan !== undefined &&
+    !['isolate_cancel', 'terminate_failed', 'escalate_human'].includes(
+      offeredPlan.recommended_action,
+    )
 
   await c.query('SAVEPOINT keel_supervisor_before_accept')
   if (isResumableRescueAction && locked.attempts >= locked.max_attempts) {
@@ -419,8 +464,8 @@ export async function executeApprovedSupervisorActionInTx(
         nextMaxAttempts = Math.min(desired, locked.attempts + remainingExplicitAttempts)
       }
     } else if (
-      (plan.recommended_action === 'rework' ||
-        plan.recommended_action === 'targeted_investigate') &&
+      (offeredPlan.recommended_action === 'rework' ||
+        offeredPlan.recommended_action === 'targeted_investigate') &&
       boundedRequestedExtra > 0 &&
       remainingExplicitAttempts !== null &&
       remainingExplicitAttempts >= 1
@@ -472,7 +517,9 @@ export async function executeApprovedSupervisorActionInTx(
       operatorSummary: decision.operator_summary ?? reason,
       missingAuthority: decision.missing_authority,
       alternatives: decision.alternatives,
-      ...(plan?.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
+      ...(offeredPlan?.owner_escalation === undefined
+        ? {}
+        : { ownerEscalation: offeredPlan.owner_escalation }),
       now: settleTime,
     })
     await c.query(
@@ -514,46 +561,26 @@ export async function executeApprovedSupervisorActionInTx(
   }
 
   const resolution: DecisionResolution = resolved.value
-  const selectedOption = currentReq.options.find((opt) => opt.id === resolution.answer_option_id)
-
-  if (plan === undefined) {
+  // 最后仍按锁内精确请求/已审结答案校验。异常只废弃本次提案，由旧租约回收路径复核，不制造本人卡。
+  const checkedPlan = readSupervisorActionPlan(currentReq, offeredPlan, resolution.answer_option_id)
+  if (!checkedPlan.ok) {
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-    const reason = '监督提案缺少结构化 supervision_plan，拒绝自动执行并升级人工'
-    await escalateTaskForHumanInTx(c, locked, {
-      request: currentReq,
-      reason: 'missing_supervision_plan',
-      operatorSummary: decision.operator_summary ?? reason,
-      missingAuthority: decision.missing_authority,
-      alternatives: decision.alternatives,
-      now: settleTime,
-      eventType: 'ManagedSupervisorProposalRejected',
-      eventPayload: {},
-      sqlEpochTag: candidate.task.reeval_epoch_tag,
-      attribution: 'missing_or_denied_authority',
+    await c.query(
+      `UPDATE managed_ticket_task SET lease_until=LEAST(lease_until,$2::timestamptz)
+       WHERE id=$1 AND lease_token=$3`,
+      [locked.id, settleTime, attemptId],
+    )
+    await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
+      requestId: currentReq.id,
+      revision: currentReq.revision,
+      reason: 'invalid_supervisor_action_format',
+      detail: checkedPlan.error.detail,
+      escalated: false,
     })
     await recordRoundUsageIfNeeded()
-    return { kind: 'rejected', status: 'WAITING_HUMAN', detail: reason }
+    return { kind: 'rejected', status: locked.status, detail: checkedPlan.error.detail }
   }
-
-  const expectedOption = optionForAction(currentReq, plan.recommended_action)
-  if (expectedOption === undefined || selectedOption?.id !== expectedOption.id) {
-    await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-    const reason = `supervision_plan.recommended_action=${plan.recommended_action} 与所选答案选项不一致`
-    await escalateTaskForHumanInTx(c, locked, {
-      request: currentReq,
-      reason: 'action_option_mismatch',
-      operatorSummary: reason,
-      missingAuthority: decision.missing_authority,
-      alternatives: decision.alternatives,
-      now: settleTime,
-      eventType: 'ManagedSupervisorProposalRejected',
-      eventPayload: { recommendedAction: plan.recommended_action },
-      sqlEpochTag: candidate.task.reeval_epoch_tag,
-      attribution: 'missing_or_denied_authority',
-    })
-    await recordRoundUsageIfNeeded()
-    return { kind: 'rejected', status: 'WAITING_HUMAN', detail: reason }
-  }
+  const plan = checkedPlan.value
 
   await ticketEvent(c, locked.id, 'ManagedSupervisorDiagnosed', {
     requestId: currentReq.id,

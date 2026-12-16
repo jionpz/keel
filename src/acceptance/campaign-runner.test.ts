@@ -719,7 +719,7 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
     })
     expect(md).toContain('执行路径')
     expect(md).toContain('模拟边界')
-    expect(md).toContain('冻结对照样本按原单交付与保护组对比')
+    expect(md).toContain('同一战役的原单交付对账')
     expect(md).toContain('base-01-happy-path-merge')
     expect(md).toContain('base-09-upgrade-or-unsolvable')
   })
@@ -971,6 +971,7 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
         readonly residual?: readonly string[]
         readonly scenarios?: readonly string[] | 'all'
         readonly preflightOnly?: boolean
+        readonly reused?: boolean
       } = {},
     ) =>
       runAcceptanceCampaign(
@@ -1006,6 +1007,11 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
                   duplicate_actions: 0,
                   evidence_refs: [`ok:${spec.id}`],
                   failure_reason: null,
+                  ...(extraOpts.reused
+                    ? spec.id === 'required_checks_recovery'
+                      ? { same_trial_retry: true }
+                      : { reused_completed_evidence: true }
+                    : {}),
                   cohort_sample_outcomes: mapper(spec.id),
                   residual_resources: [...(extraOpts.residual ?? [])],
                   delivery_cost_usd: 0.1,
@@ -1106,6 +1112,23 @@ describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
     )
     expect(fullPass.overall_status).toBe('PASSED')
     expect(fullPass.cohort_delivery_summary?.contract_validation?.valid).toBe(true)
+
+    const sameTrial = await runWithSampleMapper(
+      (id) =>
+        FROZEN_BASELINE_COHORT.samples.filter((s) => s.scenario_id === id).map(makeValidOutcome),
+      { reused: true },
+    )
+    expect(sameTrial.overall_status).toBe('PASSED')
+    expect(sameTrial.trial_accounting?.fresh_sample_ids).toEqual([])
+    expect(sameTrial.trial_accounting?.retried_sample_ids).toEqual([
+      'base-02-required-checks-recovery',
+    ])
+    expect(sameTrial.trial_accounting?.reused_sample_ids).toHaveLength(8)
+    expect(sameTrial.trial_accounting?.fresh_deliverable).toMatchObject({
+      denominator: 0,
+      on_time_rate: null,
+    })
+    expect(sameTrial.attention_metrics).toMatchObject({ tasks_total: 0, delivery_cost_usd: null })
 
     const shuffledSummary = summarizeCohortDeliveryOutcomes(
       [...fullPass.scenarios].reverse().map((s) => ({

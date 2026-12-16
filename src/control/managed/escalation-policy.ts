@@ -344,6 +344,13 @@ export function readHumanReevalState(handoff: unknown): HumanEscalationReevalSta
   }
 }
 
+/** 只读取当前冷却时刻；旧记录缺少其他元数据时也不判为已经到期。 */
+export function hasFutureNonBusinessRetry(handoff: unknown, now: string): boolean {
+  const sup = asObject(asObject(handoff)?.supervision)
+  const next = asObject(sup?.non_business_exit)?.next_retry_at
+  return typeof next === 'string' && Date.parse(next) > Date.parse(now)
+}
+
 export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetadata | null {
   const root = asObject(handoff)
   const sup = asObject(root?.supervision)

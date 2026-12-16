@@ -22,7 +22,7 @@ import {
   type CiWaitInput,
   isTransientCiObservation,
 } from '../contracts/ci-gateway.js'
-import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { err, type GitHubRateLimitFact, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestCloseInput,
@@ -35,14 +35,16 @@ import type {
   PullRequestUpdateBranchInput,
   PullRequestUpdateBranchResult,
 } from '../contracts/git-provider.js'
-import type {
-  CreateIssueInput,
-  IssueBodySnapshot,
-  IssueComment,
-  IssueCommentPage,
-  IssueGateway,
-  IssueLinkedPullRequestRef,
-  IssueStateReason,
+import {
+  type CreateIssueInput,
+  ISSUE_COMMENT_DEADLINE_PASSED,
+  type IssueBodySnapshot,
+  type IssueComment,
+  type IssueCommentPage,
+  type IssueCommentSendDeadline,
+  type IssueGateway,
+  type IssueLinkedPullRequestRef,
+  type IssueStateReason,
 } from '../contracts/issue-gateway.js'
 import type {
   MergeIntegrationCapability,
@@ -60,6 +62,7 @@ import type {
   RequiredCheckObservationInput,
   RequiredCheckSnapshot,
 } from '../contracts/required-checks.js'
+import { canonicalJson, sha256CanonicalJson } from '../shared/canonical-json.js'
 import { type CiFailureEvidence, sanitizeCiDiagnosticText } from '../shared/ci.js'
 import {
   collectConfiguredGitHubSecrets,
@@ -68,6 +71,13 @@ import {
   resolveGitHubToken,
   type TokenResolver,
 } from './github-auth.js'
+import {
+  PULL_REQUEST_MERGE_QUEUE_QUERY,
+  type PullRequestMergeQueueInput,
+  type PullRequestMergeQueueSnapshot,
+  parsePullRequestMergeQueue,
+  unavailablePullRequestMergeQueue,
+} from './github-merge-queue-read.js'
 import {
   isGheCloudHost,
   isGitHubHost,
@@ -188,18 +198,43 @@ const POLL_TIMEOUT_MS = 30 * 60_000
 const EMPTY_SETTLE_MS = 90_000
 const ISSUE_READ_BACKOFF_MS = 60_000
 
-function issueReadRetryAt(headers: Headers, now: number): number {
+type PrCreationDispatchControl = Parameters<PullRequestGateway['createPullRequest']>[1]
+type PrCreationDispatchTarget = Parameters<PrCreationDispatchControl['checkCurrentAuthority']>[0]
+
+function githubRateLimitFact(
+  status: 403 | 429,
+  headers: Headers,
+  now: number,
+): GitHubRateLimitFact | undefined {
   const after = headers.get('retry-after')
+  const exhausted = headers.get('x-ratelimit-remaining') === '0'
+  if (status === 403 && !exhausted && after === null) return undefined
+
   const reset = headers.get('x-ratelimit-reset')
-  const deadlines: number[] = []
-  if (after !== null) {
-    if (/^\d+$/.test(after)) deadlines.push(now + Number(after) * 1000)
-    else if (after.endsWith(' GMT')) deadlines.push(Date.parse(after))
+  const future = (at: number): number | undefined =>
+    at > now && Number.isFinite(new Date(at).getTime()) ? at : undefined
+  const retryAfter =
+    after === null
+      ? undefined
+      : /^\d+$/.test(after)
+        ? future(now + Number(after) * 1000)
+        : after.endsWith(' GMT')
+          ? future(Date.parse(after))
+          : undefined
+  const quotaReset =
+    exhausted && reset !== null && /^\d+$/.test(reset) ? future(Number(reset) * 1000) : undefined
+  if (quotaReset !== undefined && (retryAfter === undefined || quotaReset > retryAfter)) {
+    return { provider: 'github', status, notBeforeMs: quotaReset, basis: 'quota_reset' }
   }
-  if (headers.get('x-ratelimit-remaining') === '0' && reset !== null && /^\d+$/.test(reset))
-    deadlines.push(Number(reset) * 1000)
-  const valid = deadlines.filter((value) => Number.isFinite(new Date(value).getTime()))
-  return valid.length > 0 ? Math.max(...valid) : now + ISSUE_READ_BACKOFF_MS
+  if (retryAfter !== undefined) {
+    return { provider: 'github', status, notBeforeMs: retryAfter, basis: 'retry_after' }
+  }
+  return {
+    provider: 'github',
+    status,
+    notBeforeMs: now + ISSUE_READ_BACKOFF_MS,
+    basis: 'fallback',
+  }
 }
 
 const CI_PAGE_SIZE = 100
@@ -369,7 +404,42 @@ interface RawPullRequest {
     readonly sha?: string
     readonly repo?: { readonly full_name?: string } | null
   }
-  readonly base?: { readonly ref?: string; readonly sha?: string }
+  readonly base?: {
+    readonly ref?: string
+    readonly sha?: string
+    readonly repo?: { readonly full_name?: string } | null
+  }
+}
+
+/** 合并回执不能用别的仓库的同号 PR，也不能从请求重建一个缺失的身份。 */
+function mergedPullRequestMatchesRepo(
+  pr: RawPullRequest,
+  target: ParsedRemote,
+  number: number,
+): boolean {
+  const repo = pr.base?.repo?.full_name
+  const url = pr.html_url
+  if (repo === undefined && url === undefined) return false
+  if (
+    repo !== undefined &&
+    (typeof repo !== 'string' ||
+      repo.toLowerCase() !== `${target.owner}/${target.repo}`.toLowerCase())
+  )
+    return false
+  if (url === undefined) return true
+  if (typeof url !== 'string') return false
+  try {
+    const reported = new URL(url)
+    const expected = new URL(pullRequestUrlFor(target, number))
+    return (
+      reported.origin === expected.origin &&
+      reported.username === '' &&
+      reported.password === '' &&
+      reported.pathname.toLowerCase().replace(/\/$/, '') === expected.pathname.toLowerCase()
+    )
+  } catch {
+    return false
+  }
 }
 
 interface RawCheckRun {
@@ -561,7 +631,7 @@ export class GitHubProvider
   private apiRootEnvBoundHost: string | undefined
   /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
-  private readonly issueReadLimits = new Map<string, number>()
+  private readonly readLimits = new Map<string, GitHubRateLimitFact>()
 
   constructor(opts: GitHubProviderOptions = {}) {
     this.apiRootOverride = opts.apiRoot
@@ -684,15 +754,22 @@ export class GitHubProvider
    * 统一请求入口（含同源重定向保护与受控状态透传）。
    *
    * 错误映射(design.md §7):
-   *   401/403 → AUTH_FAILED(不可重试);404 → NOT_FOUND;
-   *   429/5xx → HARNESS_UNAVAILABLE(可重试);网络层失败 → HARNESS_UNAVAILABLE。
-   *   allowStatuses 命中的状态码（如 GHES 缺失 timeline/blocked_by 时的 404/410/501）
-   *   由调用方自行降级处理，不提前阻断。
+   *   401/非限流 403 → AUTH_FAILED;404 → NOT_FOUND;
+   *   限流 403/429 → HARNESS_UNAVAILABLE，并保留规范化的限流事实;
+   *   5xx 或网络层失败 → HARNESS_UNAVAILABLE，不能据此认定限流。
+   *   确认不是限流后，allowStatuses 命中的状态码由调用方自行处理。
    */
   private async request(
     target: RemoteTarget,
     path: string,
-    init: { method?: string; body?: unknown; allowStatuses?: readonly number[] } = {},
+    init: {
+      method?: string
+      body?: unknown
+      allowStatuses?: readonly number[]
+      reconciliationObservation?: true
+      commentDeadline?: IssueCommentSendDeadline
+      prCreationDispatch?: PrCreationDispatchControl & { readonly target: PrCreationDispatchTarget }
+    } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
     const id = targetIdentity(target)
     const token = await this.tokenFor(target)
@@ -710,38 +787,67 @@ export class GitHubProvider
     const method = (init.method ?? 'GET').toUpperCase()
     const baseUrl = new URL(`${root.value}${path}`)
     const rootOrigin = new URL(root.value).origin
-    const issueReadKey =
-      method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/issues(?:[/?]|$)/.test(path)
-        ? createHash('sha256').update(id.tokenKey).update('\0').update(token).digest('hex')
-        : undefined
-    const retryAt = issueReadKey === undefined ? undefined : this.issueReadLimits.get(issueReadKey)
-    if (retryAt !== undefined && retryAt > Date.now())
-      return err(
-        makeError(
+    const readScope =
+      method !== 'GET'
+        ? undefined
+        : init.reconciliationObservation === true
+          ? 'reconcile'
+          : /^\/repos\/[^/]+\/[^/]+\/issues(?:[/?]|$)/.test(path)
+            ? 'issue'
+            : undefined
+    // 局部缓存按实际 API origin、仓库主机和当前凭据隔离；键不进入错误、存储或日志。
+    const readKey =
+      readScope === undefined
+        ? undefined
+        : createHash('sha256')
+            .update(`${readScope}\0${rootOrigin}\0${id.tokenKey}\0`)
+            .update(token)
+            .digest('hex')
+    const readLimit = readKey === undefined ? undefined : this.readLimits.get(readKey)
+    if (readLimit !== undefined && readLimit.notBeforeMs > Date.now())
+      return err({
+        ...makeError(
           'HARNESS_UNAVAILABLE',
-          `GitHub Issue 读取限流，重试时间 ${new Date(retryAt).toISOString()}`,
+          `GitHub ${readScope === 'issue' ? 'Issue 读取' : 'PR 对账观察'}限流，重试时间 ${new Date(readLimit.notBeforeMs).toISOString()}`,
         ),
-      )
+        rateLimit: readLimit,
+      })
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
-        const response = await this.fetchFn(
-          url,
+        const headers =
           init.body === undefined
-            ? {
-                method,
-                headers: this.headers(token),
-                redirect: 'manual',
-                signal: AbortSignal.timeout(30_000),
-              }
-            : {
-                method,
-                headers: { ...this.headers(token), 'Content-Type': 'application/json' },
-                body: JSON.stringify(init.body),
-                redirect: 'manual',
-                signal: AbortSignal.timeout(30_000),
-              },
-        )
+            ? this.headers(token)
+            : { ...this.headers(token), 'Content-Type': 'application/json' }
+        const body = init.body === undefined ? undefined : JSON.stringify(init.body)
+        const dispatch = init.prCreationDispatch
+        if (dispatch !== undefined) {
+          try {
+            const current = await dispatch.checkCurrentAuthority(dispatch.target)
+            if (current.ok !== true) {
+              return err(
+                makeError('PR_DISPATCH_DENIED', '当前许可不允许发送创建 PR 请求', current.error),
+              )
+            }
+          } catch {
+            return err(makeError('PR_DISPATCH_DENIED', '无法确认当前创建 PR 许可，未发送请求'))
+          }
+        }
+        const requestInit: RequestInit = {
+          method,
+          headers,
+          ...(body === undefined ? {} : { body }),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30_000),
+        }
+        const sendBeforeMs = init.commentDeadline?.sendBeforeMonotonicMs
+        if (
+          sendBeforeMs !== undefined &&
+          (!Number.isFinite(sendBeforeMs) || performance.now() >= sendBeforeMs)
+        ) {
+          return err(makeError('STALE_EVIDENCE', ISSUE_COMMENT_DEADLINE_PASSED))
+        }
+        const response = await this.fetchFn(url, requestInit)
         return ok(response)
       } catch {
         // 刻意不透传错误对象:其信息可能包含完整 URL(含 query),虽无 token 也避免噪音
@@ -793,6 +899,26 @@ export class GitHubProvider
       }
     }
 
+    // 先处理明确限流的响应，不能让临时不可查变成「远端能力不支持」。
+    if (res.status === 403 || res.status === 429) {
+      const now = Date.now()
+      const rateLimit = githubRateLimitFact(res.status, res.headers, now)
+      if (rateLimit !== undefined) {
+        if (readKey !== undefined) {
+          for (const [key, current] of this.readLimits) {
+            if (current.notBeforeMs <= now) this.readLimits.delete(key)
+          }
+          const current = this.readLimits.get(readKey)
+          if (current === undefined || rateLimit.notBeforeMs > current.notBeforeMs)
+            this.readLimits.set(readKey, rateLimit)
+        }
+        return err({
+          ...makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`),
+          rateLimit,
+        })
+      }
+    }
+
     if (init.allowStatuses?.includes(res.status) === true) {
       let allowedText = ''
       try {
@@ -815,25 +941,13 @@ export class GitHubProvider
       })
     }
 
-    const limited =
-      res.status === 403 &&
-      (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after'))
-    if (issueReadKey !== undefined && (limited || res.status === 429)) {
-      const now = Date.now()
-      for (const [key, until] of this.issueReadLimits) {
-        if (until <= now) this.issueReadLimits.delete(key)
-      }
-      const deadline = issueReadRetryAt(res.headers, now)
-      if (deadline > (this.issueReadLimits.get(issueReadKey) ?? now))
-        this.issueReadLimits.set(issueReadKey, deadline)
-    }
-    if ((res.status === 401 || res.status === 403) && !limited) {
+    if (res.status === 401 || res.status === 403) {
       return err(makeError('AUTH_FAILED', `GitHub 认证失败(HTTP ${res.status})`))
     }
     if (res.status === 404) {
       return err(makeError('NOT_FOUND', `GitHub 资源不存在:${path}`))
     }
-    if (limited || res.status >= 500 || res.status === 429) {
+    if (res.status >= 500) {
       return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 暂不可用(HTTP ${res.status})`))
     }
 
@@ -873,6 +987,7 @@ export class GitHubProvider
   private async findExistingPr(
     target: ParsedRemote,
     input: PullRequestInput,
+    reconciliationObservation?: true,
   ): Promise<Result<PullRequestInfo | null>> {
     const slug = `${target.owner}/${target.repo}`
     const sha = input.expectedHeadSha
@@ -887,7 +1002,11 @@ export class GitHubProvider
     let open: Result<PullRequestInfo> | null = null
     for (let page = 1; page <= LIST_MAX_PAGES; page++) {
       query.set('page', String(page))
-      const r = await this.request(target, `/repos/${slug}/pulls?${query}`)
+      const r = await this.request(
+        target,
+        `/repos/${slug}/pulls?${query}`,
+        reconciliationObservation ? { reconciliationObservation } : undefined,
+      )
       if (!r.ok) return r
       if (r.value.status !== 200 || !Array.isArray(r.value.json))
         return err(makeError('PROTOCOL_ERROR', 'GitHub PR 列表响应异常'))
@@ -916,7 +1035,12 @@ export class GitHubProvider
               : err(makeError('CONFLICT', `开放 PR #${pr.number} 的 head 与 intent 不一致`))
           continue
         }
-        const delivered = await this.mergedDeliveryOnBase(target, input, pr.number)
+        const delivered = await this.mergedDeliveryOnBase(
+          target,
+          input,
+          pr.number,
+          reconciliationObservation,
+        )
         if (!delivered.ok) return delivered
         if (delivered.value) return ok(existing)
       }
@@ -929,11 +1053,13 @@ export class GitHubProvider
     target: ParsedRemote,
     input: PullRequestInput,
     number: number,
+    reconciliationObservation?: true,
   ): Promise<Result<boolean>> {
     const detail = await this.getPullRequest({
       repoId: input.repoId,
       remoteUrl: input.remoteUrl,
       number,
+      ...(reconciliationObservation ? { reconciliationObservation } : {}),
     })
     if (!detail.ok) return detail
     const pr = detail.value
@@ -950,6 +1076,7 @@ export class GitHubProvider
     const comparison = await this.request(
       target,
       `/repos/${target.owner}/${target.repo}/compare/${pr.mergeSha}...${encodeURIComponent(input.baseBranch)}?per_page=1`,
+      reconciliationObservation ? { reconciliationObservation } : undefined,
     )
     if (!comparison.ok) return comparison
     const body = comparison.value.json
@@ -975,31 +1102,50 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    return this.findExistingPr(parsed.value, input)
+    return this.findExistingPr(parsed.value, input, true)
   }
 
-  async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
-    if (!input.headBranch.startsWith('ai/')) {
+  async createPullRequest(
+    input: PullRequestInput,
+    dispatch: PrCreationDispatchControl,
+  ): Promise<Result<PullRequestInfo>> {
+    const write = { ...input }
+    if (!write.headBranch.startsWith('ai/')) {
       return err(
-        makeError('PERMISSION_DENIED', `只允许为 ai/* 分支创建 PR,收到:${input.headBranch}`),
+        makeError('PERMISSION_DENIED', `只允许为 ai/* 分支创建 PR,收到:${write.headBranch}`),
       )
     }
-    const parsed = parseRemoteUrl(input.remoteUrl)
+    const parsed = parseRemoteUrl(write.remoteUrl)
     if (!parsed.ok) return parsed
     const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
+    const checkCurrentAuthority = dispatch?.checkCurrentAuthority
+    if (typeof checkCurrentAuthority !== 'function')
+      return err(makeError('PR_DISPATCH_DENIED', '未提供创建 PR 的当前许可检查'))
 
-    const existing = await this.findExistingPr(parsed.value, input)
+    const existing = await this.findExistingPr(parsed.value, write)
     if (!existing.ok) return existing
     if (existing.value !== null) return ok(existing.value)
 
     const created = await this.request(parsed.value, `/repos/${slug}/pulls`, {
       method: 'POST',
       body: {
-        title: input.title,
-        body: input.body,
-        head: input.headBranch,
-        base: input.baseBranch,
+        title: write.title,
+        body: write.body,
+        head: write.headBranch,
+        base: write.baseBranch,
+      },
+      prCreationDispatch: {
+        checkCurrentAuthority,
+        target: {
+          repoId: write.repoId,
+          remoteUrl: write.remoteUrl,
+          baseBranch: write.baseBranch,
+          headBranch: write.headBranch,
+          ...(write.expectedHeadSha === undefined
+            ? {}
+            : { expectedHeadSha: write.expectedHeadSha }),
+        },
       },
     })
     if (!created.ok) return created
@@ -1255,7 +1401,11 @@ export class GitHubProvider
     const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const r = await this.request(parsed.value, `/repos/${slug}/pulls/${input.number}`)
+    const r = await this.request(
+      parsed.value,
+      `/repos/${slug}/pulls/${input.number}`,
+      input.reconciliationObservation ? { reconciliationObservation: true } : undefined,
+    )
     if (!r.ok) return r
     if (r.value.status !== 200) {
       return err(
@@ -1284,6 +1434,9 @@ export class GitHubProvider
     if (typeof pr.merged !== 'boolean') {
       return err(makeError('PROTOCOL_ERROR', `PR #${input.number} 缺少 merged 事实`))
     }
+    if (pr.merged && !mergedPullRequestMatchesRepo(pr, parsed.value, input.number)) {
+      return err(makeError('PROTOCOL_ERROR', `合并回执未绑定预期仓库及 PR #${input.number}`))
+    }
 
     return ok({
       number: pr.number,
@@ -1308,6 +1461,65 @@ export class GitHubProvider
         ? { mergeableState: pr.mergeable_state }
         : {}),
     })
+  }
+
+  /**
+   * 固定查询：由已注册仓库和精确 PR 参数绑定，GraphQL POST 不代表写操作。
+   * 不适配未证实的代理或 GHES 路由，不回退到任意 URL，也不采纳临时 ref 推断。
+   */
+  async readPullRequestMergeQueue(
+    input: PullRequestMergeQueueInput,
+  ): Promise<Result<PullRequestMergeQueueSnapshot>> {
+    if (!positiveId(input.number) || input.number > 2_147_483_647) {
+      return err(makeError('SCHEMA_VIOLATION', '读取队列需要准确的 GitHub PR 编号'))
+    }
+    if (
+      input.expected &&
+      (!validHeadSha(input.expected.headSha) || !input.expected.baseBranch.trim())
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', '读取队列需要准确绑定检查目标'))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo, origin } = parsed.value
+    const slug = `${owner}/${repo}`
+    const repository = `${parsed.value.authority ?? host}/${slug}`.toLowerCase()
+    const unavailable = (reason: 'unsupported_endpoint' | 'query_unavailable') =>
+      ok(unavailablePullRequestMergeQueue(repository, input.number, reason))
+    const canonicalCloudRoot =
+      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
+    const root = this.rootFor(parsed.value)
+    if (!root.ok) return unavailable('unsupported_endpoint')
+    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot)
+      return unavailable('unsupported_endpoint')
+
+    const response = await this.request(parsed.value, '/graphql', {
+      method: 'POST',
+      body: {
+        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
+        variables: { owner, repo, number: input.number },
+      },
+    })
+    if (!response.ok || response.value.status !== 200) return unavailable('query_unavailable')
+    const observed = parsePullRequestMergeQueue(response.value.json, {
+      repository,
+      slug,
+      number: input.number,
+      expected: input.expected,
+    })
+    if (observed.ok && observed.value.state === 'observed') {
+      const secrets = [
+        ...gitAuthSecrets(
+          this.explicitToken?.value ?? this.tokenCache.get(targetIdentity(parsed.value).tokenKey),
+        ),
+        ...collectConfiguredGitHubSecrets(),
+      ]
+      const externalRefs = `${observed.value.headSha}
+${observed.value.baseBranch}`
+      if (redactSecrets(externalRefs, secrets) !== externalRefs)
+        return ok(unavailablePullRequestMergeQueue(repository, input.number, 'incomplete_response'))
+    }
+    return observed
   }
 
   /**
@@ -1900,7 +2112,16 @@ export class GitHubProvider
     ])
     if (!checks.ok && !isTransientCiObservation(checks.error)) return checks
     if (!statuses.ok && !isTransientCiObservation(statuses.error)) return statuses
-    if (!checks.ok) return checks
+    if (!checks.ok) {
+      // 保留同批查询较晚的限流下界，不改变现有错误优先级和恢复权限。
+      const statusLimit = statuses.ok ? undefined : statuses.error.rateLimit
+      if (
+        statusLimit !== undefined &&
+        statusLimit.notBeforeMs > (checks.error.rateLimit?.notBeforeMs ?? Number.NEGATIVE_INFINITY)
+      )
+        return err({ ...checks.error, rateLimit: statusLimit })
+      return checks
+    }
     if (!statuses.ok) return statuses
 
     const candidates = checks.value as RawCheckRun[]
@@ -2746,6 +2967,7 @@ export class GitHubProvider
     remoteUrl: string,
     number: number,
     body: string,
+    deadline?: IssueCommentSendDeadline,
   ): Promise<Result<IssueComment>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
@@ -2756,6 +2978,7 @@ export class GitHubProvider
       {
         method: 'POST',
         body: { body },
+        ...(deadline === undefined ? {} : { commentDeadline: deadline }),
       },
     )
     if (!response.ok) return response
@@ -3018,6 +3241,123 @@ export class GitHubProvider
       ...(author === undefined ? {} : { author }),
       ...(authorAssociation === undefined ? {} : { authorAssociation }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
+    })
+  }
+
+  /**
+   * 只读采集指定验收分支的有效规则。能力探测可降级，战役证据不能把不可读当无规则。
+   * 仅输出规范化摘要，不保存 GitHub 原始配置、凭据、分支尖端或时间。
+   */
+  async readEffectiveRepositoryRules(
+    remoteUrl: string,
+    targetBranch: string,
+  ): Promise<Result<{ readonly digest: string }>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const branch = targetBranch.trim()
+    if (!branch || branch !== targetBranch) {
+      return err(makeError('SCHEMA_VIOLATION', '读取验收仓库规则需要准确的 targetBranch'))
+    }
+    const slug = `${parsed.value.owner}/${parsed.value.repo}`
+    const repoPath = `/repos/${slug}`
+    const branchPath = `${repoPath}/branches/${encodeURIComponent(branch)}`
+    const [repository, branchInfo, rules] = await Promise.all([
+      this.request(parsed.value, repoPath),
+      this.request(parsed.value, branchPath),
+      this.request(
+        parsed.value,
+        `${repoPath}/rules/branches/${encodeURIComponent(branch)}?per_page=100`,
+      ),
+    ])
+    if (!repository.ok) return repository
+    if (!branchInfo.ok) return branchInfo
+    if (!rules.ok) return rules
+    const isRecord = (raw: unknown): raw is Record<string, unknown> =>
+      raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    const record = (raw: unknown) => (isRecord(raw) ? raw : null)
+    const repo = record(repository.value.json)
+    const ref = record(branchInfo.value.json)
+    const protectionSummary = record(ref?.protection)
+    if (
+      repository.value.status !== 200 ||
+      branchInfo.value.status !== 200 ||
+      rules.value.status !== 200 ||
+      rules.value.hasNextPage ||
+      repo === null ||
+      typeof repo.id !== 'number' ||
+      !Number.isSafeInteger(repo.id) ||
+      repo.id <= 0 ||
+      typeof repo.full_name !== 'string' ||
+      repo.full_name.toLowerCase() !== slug.toLowerCase() ||
+      typeof repo.allow_merge_commit !== 'boolean' ||
+      typeof repo.allow_squash_merge !== 'boolean' ||
+      typeof repo.allow_rebase_merge !== 'boolean' ||
+      ref?.name !== branch ||
+      typeof ref.protected !== 'boolean' ||
+      typeof protectionSummary?.enabled !== 'boolean' ||
+      !Array.isArray(rules.value.json)
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', '验收仓库、分支或有效规则响应不完整'))
+    }
+    const activeRules: string[] = []
+    for (const raw of rules.value.json) {
+      const rule = record(raw)
+      const parameters = record(rule?.parameters)
+      if (
+        typeof rule?.type !== 'string' ||
+        !rule.type.trim() ||
+        (rule.parameters !== undefined && rule.parameters !== null && parameters === null) ||
+        (rule.type === 'pull_request' &&
+          (typeof parameters?.required_approving_review_count !== 'number' ||
+            !Number.isSafeInteger(parameters.required_approving_review_count) ||
+            parameters.required_approving_review_count < 0)) ||
+        (rule.type === 'merge_queue' && typeof parameters?.merge_method !== 'string') ||
+        (rule.type === 'required_status_checks' &&
+          !Array.isArray(parameters?.required_status_checks))
+      ) {
+        return err(makeError('SCHEMA_VIOLATION', '验收仓库有效规则包含无法核验的条目'))
+      }
+      activeRules.push(
+        canonicalJson({
+          type: rule.type,
+          parameters: rule.parameters ?? null,
+          ruleset_id: rule.ruleset_id ?? null,
+        }),
+      )
+    }
+    let legacyProtection: Record<string, unknown> | null = null
+    if (protectionSummary.enabled) {
+      const protection = await this.request(parsed.value, `${branchPath}/protection`)
+      if (!protection.ok) return protection
+      legacyProtection = record(protection.value.json)
+      if (
+        protection.value.status !== 200 ||
+        legacyProtection === null ||
+        !(
+          'required_status_checks' in legacyProtection ||
+          'required_pull_request_reviews' in legacyProtection ||
+          'enforce_admins' in legacyProtection
+        )
+      ) {
+        return err(makeError('SCHEMA_VIOLATION', '验收仓库经典分支保护无法核验'))
+      }
+    } else if (ref.protected && activeRules.length === 0) {
+      return err(makeError('SCHEMA_VIOLATION', '验收仓库已保护分支缺少有效规则证据'))
+    }
+    return ok({
+      digest: `sha256:${sha256CanonicalJson({
+        version: 1,
+        repository: `${parsed.value.authority ?? parsed.value.host}/${slug}`.toLowerCase(),
+        repository_id: repo.id,
+        target_branch: branch,
+        allow_merge_commit: repo.allow_merge_commit,
+        allow_squash_merge: repo.allow_squash_merge,
+        allow_rebase_merge: repo.allow_rebase_merge,
+        allow_auto_merge: repo.allow_auto_merge ?? null,
+        delete_branch_on_merge: repo.delete_branch_on_merge ?? null,
+        legacy_protection: legacyProtection,
+        active_rules: activeRules.sort(),
+      })}`,
     })
   }
 

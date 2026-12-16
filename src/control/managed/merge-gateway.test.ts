@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -31,12 +31,16 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { resolveHighAutonomySensitiveGovernance } from '../../shared/redline-policy.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { reconcileAction, runActionGatewayOnce } from './action-gateway.js'
+import { getActionOutbox } from './action-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import { findQualifyingReviewStage } from './merge-controller.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
@@ -226,6 +230,7 @@ afterAll(closePool)
 
 interface SetupOptions {
   readonly files: Readonly<Record<string, string>>
+  readonly autonomyPreset?: 'conservative' | 'high_autonomy'
   readonly renameFiles?: readonly { readonly from: string; readonly to: string }[]
   readonly protectedPaths?: readonly string[] | null
   readonly maxAutoMergeFiles?: number
@@ -272,8 +277,8 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
       `INSERT INTO repo(
          id,provider,remote_url,default_branch,local_path,issue_writeback,
          merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files,
-         elevated_review,elevated_paths,elevated_review_profile,elevated_review_passes
-       ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,$4,$5,$6,$7,$8,$9)`,
+         elevated_review,elevated_paths,elevated_review_profile,elevated_review_passes,autonomy_preset
+       ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,$4,$5,$6,$7,$8,$9,$10)`,
       [
         repoId,
         remoteUrl,
@@ -284,6 +289,7 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
         options.elevatedPaths == null ? null : JSON.stringify(options.elevatedPaths),
         options.elevatedReviewProfile ?? null,
         options.elevatedReviewPasses ?? 1,
+        options.autonomyPreset ?? 'conservative',
       ],
     ),
   )
@@ -722,6 +728,34 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     })
   })
 
+  it('#589 合并适配器缺失属于合并技术 PAUSED，不产生远端写或决议', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/no-adapter.ts': 'export const value = 1\n' },
+    })
+    const attemptPr = vi.fn(async () => {
+      throw new Error('a merge must not call create PR')
+    })
+    const result = await runActionGatewayOnce({
+      push: ctx.actionDeps.push,
+      pullRequests: { createPullRequest: attemptPr },
+      now: ctx.actionDeps.now,
+    })
+    expect(result).toMatchObject({
+      ok: true,
+      value: { status: 'BLOCKED', error: expect.stringContaining('PullRequestMergeGateway') },
+    })
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'PAUSED',
+        pending_decision_id: null,
+        last_error: expect.stringContaining('ACTION_BLOCKED'),
+      },
+    })
+    expect(ctx.gateway.mergeCalls).toEqual([])
+    expect(attemptPr).not.toHaveBeenCalled()
+  })
+
   it('409 SHA 冲突时结算为 FAILED + PAUSED，不会错误置为 MERGED', async () => {
     const ctx = await setupZeroTouchWorkflow({
       files: { 'src/conflict.ts': 'export const c = 1\n' },
@@ -777,6 +811,127 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     })
   })
 
+  it('#589 孤立 MERGING 消费同一合并回执，不等于 push 补投影', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/orphan-merge.ts': 'export const orphanMerge = true\n' },
+      heterogeneousReview: true,
+    })
+    onTestFinished(() => rm(ctx.base, { recursive: true, force: true }))
+    const settled = await runActionGatewayOnce(ctx.actionDeps)
+    if (!settled.ok || settled.value === null) throw new Error('本地合并夹具未生成回执')
+    expect(settled.value).toMatchObject({ taskId: ctx.taskId, status: 'SUCCEEDED' })
+    const original = await getManagedTicket(ctx.taskId)
+    if (!original.ok) throw original.error
+    expect(original.value).toMatchObject({
+      status: 'MERGED',
+      handoff: {
+        merge_gate: { pr_number: 42, head_sha: ctx.gateway.headSha, merge_sha: MERGE_SHA },
+      },
+    })
+    const sourceOutboxId = settled.value.outboxId
+    const receipt = await getActionOutbox(sourceOutboxId)
+    if (receipt === null) throw new Error('合并夹具回执未持久化')
+    expect(receipt).toMatchObject({
+      status: 'SUCCEEDED',
+      result: { merge: { pr_number: 42, head_sha: ctx.gateway.headSha, merge_sha: MERGE_SHA } },
+    })
+    expect(ctx.gateway.createCalls).toHaveLength(1)
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+
+    const remoteRead = vi.spyOn(ctx.gateway, 'getPullRequest')
+    const now = '2026-11-11T00:20:00.000Z'
+    const controls = [
+      { withGate: true, withReceipt: true, expected: 'MERGED' },
+      { withGate: false, withReceipt: true, expected: 'PAUSED' },
+      { withGate: true, withReceipt: false, expected: 'PAUSED' },
+    ] as const
+    for (const { withGate, withReceipt, expected } of controls) {
+      const taskId = randomUUID()
+      const intentId = randomUUID()
+      const outboxId = randomUUID()
+      // 只导入旧任务投影和同头回执到独立夹具，不倒写终态、不复制许可、不假称原子写入曾崩溃。
+      await asOwner(async (c) => {
+        const projected = await c.query(
+          `INSERT INTO managed_ticket_task(
+             id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,
+             current_stage,status,completion_target,handoff,created_at,updated_at
+           )
+           SELECT $1::uuid,repo_id,package_digest,'orphan-' || $1::uuid::text,ticket_title,baseline_commit,
+                  worktree_path,current_stage,'MERGING',completion_target,
+                  CASE WHEN $3::boolean THEN handoff ELSE handoff - 'merge_gate' END,$4,$4
+           FROM managed_ticket_task WHERE id=$2 AND status='MERGED'`,
+          [taskId, ctx.taskId, withGate, LATER],
+        )
+        expect(projected.rowCount).toBe(1)
+        if (!withReceipt) return
+        const imported = await c.query(
+          `INSERT INTO managed_action_intent(
+             id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
+             head_sha,diff_digest,environment,reversibility,affected_resources,pr_title,pr_body,
+             idempotency_key,pr_number,merge_method,review_evidence_digest,check_evidence_digest
+           )
+           SELECT $1::uuid,$2,i.project_id,i.repo_id,i.action,i.remote_url,i.base_branch,i.head_branch,
+                  i.head_sha,i.diff_digest,i.environment,i.reversibility,i.affected_resources,
+                  i.pr_title,i.pr_body,'orphan-' || $1::uuid::text,i.pr_number,i.merge_method,
+                  i.review_evidence_digest,i.check_evidence_digest
+           FROM managed_action_intent i JOIN managed_action_outbox o ON o.action_intent_id=i.id
+           WHERE o.id=$3 AND i.task_id=$4 AND i.action='merge_pr' AND o.status='SUCCEEDED'`,
+          [intentId, taskId, sourceOutboxId, ctx.taskId],
+        )
+        expect(imported.rowCount).toBe(1)
+        const importedReceipt = await c.query(
+          `INSERT INTO managed_action_outbox(
+             id,action_intent_id,status,remote_kind,remote_id,remote_url,result,created_at,updated_at
+           )
+           SELECT $1,$2,status,remote_kind,remote_id,remote_url,result,$4,$4
+           FROM managed_action_outbox WHERE id=$3 AND status='SUCCEEDED'`,
+          [outboxId, intentId, sourceOutboxId, LATER],
+        )
+        expect(importedReceipt.rowCount).toBe(1)
+      })
+
+      const before = await getActionOutbox(outboxId)
+      if (withReceipt) {
+        expect(before).toMatchObject({
+          status: 'SUCCEEDED',
+          permit_id: null,
+          result: receipt.result,
+        })
+      } else {
+        expect(before).toBeNull()
+      }
+      const deps = { now: () => now, pullRequestStates: ctx.gateway, actionDeps: ctx.actionDeps }
+      const action = await tickTianwenSupervisor(deps, { taskId })
+      expect(action).toMatchObject({
+        ok: true,
+        value: {
+          taskId,
+          status: expected,
+          action: expected === 'MERGED' ? 'sync_orphaned_gateway_merged' : 'pause_orphaned_gateway',
+        },
+      })
+      const advanced = await getManagedTicket(taskId)
+      if (!advanced.ok) throw advanced.error
+      expect(advanced.value).toMatchObject({
+        status: expected,
+        control_generation: 1,
+        lease_token: null,
+      })
+      if (expected === 'MERGED') {
+        expect(advanced.value.last_error).toBeNull()
+        expect(advanced.value.handoff).toEqual(original.value.handoff)
+        expect(await tickTianwenSupervisor(deps, { taskId })).toEqual(ok(null))
+      } else {
+        expect(advanced.value.last_error).toMatch(/^ORPHANED_GATEWAY_WAIT:/)
+      }
+      expect(await getActionOutbox(outboxId)).toEqual(before)
+    }
+    expect(remoteRead).not.toHaveBeenCalled()
+    expect(ctx.gateway.createCalls).toHaveLength(1)
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([ctx.gateway.headBranch])
+  })
+
   it('撤销授权策略或人工暂停任务后，gateway 拦停且不调用远端合并', async () => {
     const ctx = await setupZeroTouchWorkflow({
       files: { 'src/auth.ts': 'export const ok = true\n' },
@@ -807,34 +962,246 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     expect(paused.value.blockedOutboxIds).toHaveLength(1)
   })
 
-  it('网络超时 UNCERTAIN 后经 reconcileAction 回查确认远端已合并，不再重复调用 merge', async () => {
+  it.each([
+    { revoke: false, expectedStatus: 'MERGED' },
+    { revoke: true, expectedStatus: 'PAUSED' },
+  ])(
+    'UNCERTAIN 回查只核销已合并结果，不清理分支（撤权=$revoke）',
+    async ({ revoke, expectedStatus }) => {
+      const ctx = await setupZeroTouchWorkflow({
+        files: { 'src/uncertain.ts': 'export const u = true\n' },
+      })
+      ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'GitHub API timeout')
+
+      const first = await runActionGatewayOnce(ctx.actionDeps)
+      if (!first.ok) throw new Error(first.error.detail)
+      if (first.value === null) throw new Error('缺少 merge_pr outbox')
+      expect(first.value.status).toBe('UNCERTAIN')
+      expect(ctx.gateway.mergeCalls).toHaveLength(1)
+
+      // 模拟已合并但回执丢失；旧清理意图仍在，但对账不能产生新外部动作。
+      ctx.gateway.merged = true
+      ctx.gateway.mergeSha = MERGE_SHA
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      if (revoke) {
+        expect(
+          await revokeDelegationPolicy(ctx.policyId, 'owner-test', 'synthetic freeze', LATER),
+        ).toEqual(ok(undefined))
+      }
+
+      const reconciled = await reconcileAction(first.value.outboxId, ctx.actionDeps)
+      expect(reconciled).toMatchObject({ ok: true, value: { status: 'SUCCEEDED', prNumber: 42 } })
+      expect(ctx.gateway.mergeCalls).toHaveLength(1)
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      expect(await getActionOutbox(first.value.outboxId)).toMatchObject({
+        status: 'SUCCEEDED',
+        attempts: 1,
+        result: { reconciled: true, merge: { merge_sha: MERGE_SHA, branch_deleted: false } },
+      })
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: {
+          status: expectedStatus,
+          handoff: {
+            merge_gate: { merge_sha: MERGE_SHA, branch_deleted: false, reconciled: true },
+            ...(revoke ? { external_action_completed: true } : {}),
+          },
+        },
+      })
+    },
+  )
+
+  it.each([
+    { afterFailedWrite: false, status: 'SUCCEEDED' },
+    { afterFailedWrite: false, status: 'FAILED' },
+    { afterFailedWrite: false, status: 'UNCERTAIN' },
+    { afterFailedWrite: true, status: 'SUCCEEDED' },
+    { afterFailedWrite: true, status: 'FAILED' },
+    { afterFailedWrite: true, status: 'UNCERTAIN' },
+  ] as const)(
+    '#592 执行中区分可核销、明确反证和未知（已有写入调用=$afterFailedWrite，结算=$status）',
+    async ({ afterFailedWrite, status }) => {
+      const ctx = await setupZeroTouchWorkflow({
+        files: { 'src/receipt.ts': 'export const r = true\n' },
+      })
+      const before = await ctx.gateway.getPullRequest({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        number: ctx.gateway.prNumber,
+      })
+      if (!before.ok) throw new Error(before.error.detail)
+      const exact: PullRequestState = {
+        ...before.value,
+        state: 'closed',
+        merged: true,
+        mergedAt: LATER,
+        mergeSha: MERGE_SHA,
+      }
+      const observed: PullRequestState =
+        status === 'SUCCEEDED'
+          ? exact
+          : status === 'FAILED'
+            ? { ...exact, headSha: '8'.repeat(40) }
+            : { ...exact, headSha: null, baseBranch: 'another-target' }
+      const lookup = vi.spyOn(ctx.gateway, 'getPullRequest')
+      if (afterFailedWrite) {
+        lookup.mockResolvedValueOnce(before)
+        ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', '合成合并回执丢失')
+      }
+      lookup.mockResolvedValueOnce(ok(observed))
+      const result = await runActionGatewayOnce(ctx.actionDeps)
+      if (!result.ok) throw new Error(result.error.detail)
+      if (result.value === null) throw new Error('缺少 merge_pr outbox')
+      expect(result.value.status).toBe(status)
+      expect(ctx.gateway.mergeCalls).toHaveLength(afterFailedWrite ? 1 : 0)
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: { status: status === 'SUCCEEDED' ? 'MERGED' : 'PAUSED' },
+      })
+      const persisted = await getActionOutbox(result.value.outboxId)
+      expect(persisted?.status).toBe(status)
+      if (status === 'SUCCEEDED') {
+        expect(persisted?.result).toMatchObject({
+          merge: { merge_sha: MERGE_SHA, branch_deleted: false },
+        })
+      } else if (status === 'FAILED') {
+        expect(persisted?.last_error).toContain('与意图')
+      }
+    },
+  )
+
+  it('#592 失败写入后读到无法绑定的回执保持未知，不启动其他远端动作', async () => {
     const ctx = await setupZeroTouchWorkflow({
-      files: { 'src/uncertain.ts': 'export const u = true\n' },
+      files: { 'src/bad-receipt.ts': 'export const r = false\n' },
     })
-    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'GitHub API timeout')
-
-    const first = await runActionGatewayOnce(ctx.actionDeps)
-    expect(first.ok).toBe(true)
-    if (!first.ok) return
-    expect(first.value?.status).toBe('UNCERTAIN')
-    if (first.value === null) return
+    const before = await ctx.gateway.getPullRequest({
+      repoId: ctx.repoId,
+      remoteUrl: ctx.remoteUrl,
+      number: ctx.gateway.prNumber,
+    })
+    if (!before.ok) throw new Error(before.error.detail)
+    vi.spyOn(ctx.gateway, 'getPullRequest')
+      .mockResolvedValueOnce(before)
+      .mockResolvedValueOnce(err(makeError('PROTOCOL_ERROR', '合并回执未绑定预期仓库及 PR')))
+    ctx.gateway.nextMergeError = makeError('CONFLICT', 'synthetic earlier merge conflict')
+    expect(await runActionGatewayOnce(ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'UNCERTAIN',
+        error: expect.stringContaining('未绑定预期仓库'),
+      },
+    })
     expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+  })
 
-    // 模拟远端实际上已经成功合并
-    ctx.gateway.merged = true
-    ctx.gateway.mergeSha = MERGE_SHA
-
-    const reconciled = await reconcileAction(first.value.outboxId, ctx.actionDeps)
-    expect(reconciled.ok).toBe(true)
-    if (!reconciled.ok) return
-    expect(reconciled.value.status).toBe('SUCCEEDED')
+  it('#592 只读回查可确定同一 PR 合并了另一个 head，不归档或清理', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/other-head.ts': 'export const x = true\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'synthetic lost merge response')
+    const attempted = await runActionGatewayOnce(ctx.actionDeps)
+    if (!attempted.ok) throw new Error(attempted.error.detail)
+    if (attempted.value === null) throw new Error('缺少 merge_pr outbox')
+    const { outboxId } = attempted.value
+    expect(attempted.value.status).toBe('UNCERTAIN')
+    const before = await ctx.gateway.getPullRequest({
+      repoId: ctx.repoId,
+      remoteUrl: ctx.remoteUrl,
+      number: ctx.gateway.prNumber,
+    })
+    if (!before.ok) throw new Error(before.error.detail)
+    const observedHead = '8'.repeat(40)
+    vi.spyOn(ctx.gateway, 'getPullRequest').mockResolvedValueOnce(
+      ok({
+        ...before.value,
+        state: 'closed',
+        merged: true,
+        mergedAt: LATER,
+        closedAt: LATER,
+        mergeSha: MERGE_SHA,
+        headSha: observedHead,
+      }),
+    )
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'FAILED', error: expect.stringContaining(observedHead) },
+    })
+    expect(await getActionOutbox(outboxId)).toMatchObject({
+      status: 'FAILED',
+      attempts: 1,
+      last_error: expect.stringContaining('与意图'),
+    })
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED' },
+    })
     expect(ctx.gateway.mergeCalls).toHaveLength(1)
-    expect(ctx.gateway.deletedBranches).toEqual([ctx.gateway.headBranch])
+    expect(ctx.gateway.deletedBranches).toEqual([])
+  })
 
-    const task = await getManagedTicket(ctx.taskId)
-    expect(task.ok).toBe(true)
-    if (!task.ok) return
-    expect(task.value.status).toBe('MERGED')
+  it('#592 不完整或身份不匹配的合并回执不结算；精确回查后只结算一次', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/exact-merge.ts': 'export const x = true\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'synthetic lost merge response')
+    const attempted = await runActionGatewayOnce(ctx.actionDeps)
+    if (!attempted.ok) throw new Error(attempted.error.detail)
+    if (attempted.value === null) throw new Error('缺少 merge_pr outbox')
+    const { outboxId } = attempted.value
+    expect(attempted.value.status).toBe('UNCERTAIN')
+    const previous = await getActionOutbox(outboxId)
+    expect(previous?.status).toBe('UNCERTAIN')
+    const withoutBase: PullRequestState = {
+      number: ctx.gateway.prNumber,
+      url: ctx.gateway.prUrl,
+      state: 'closed',
+      merged: true,
+      mergedAt: LATER,
+      mergeSha: MERGE_SHA,
+      closedAt: LATER,
+      headSha: ctx.gateway.headSha,
+    }
+    const exact = { ...withoutBase, baseBranch: 'main' }
+    const unproven: readonly PullRequestState[] = [
+      withoutBase,
+      { ...exact, headSha: null },
+      { ...exact, headSha: 'bad' },
+      { ...exact, headSha: '8'.repeat(40), baseBranch: 'release' },
+      { ...exact, number: exact.number + 1 },
+      { ...exact, baseBranch: 'release' },
+      { ...exact, mergeSha: null },
+      { ...exact, merged: true, state: 'open', mergeSha: null },
+    ]
+    const lookup = vi.spyOn(ctx.gateway, 'getPullRequest')
+    for (const observed of unproven) {
+      lookup.mockResolvedValueOnce(ok(observed))
+      expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+        ok: true,
+        value: { status: 'UNCERTAIN', error: expect.stringContaining('不能证明本次动作') },
+      })
+      expect(await getActionOutbox(outboxId)).toEqual(previous)
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED' },
+      })
+    }
+    lookup.mockResolvedValueOnce(ok(exact))
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'SUCCEEDED', prNumber: exact.number },
+    })
+    expect(await reconcileAction(outboxId, ctx.actionDeps)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'MERGED', handoff: { merge_gate: { head_sha: exact.headSha } } },
+    })
   })
 })
 
@@ -865,6 +1232,93 @@ describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => 
     if (!onRes.ok) return
     expect(onRes.value?.status).toBe('SUCCEEDED')
     expect(onCtx.gateway.mergeCalls).toHaveLength(1)
+  })
+
+  it('#589 同一敏感变更区分未配置、加审不可用与当前加审通过', async () => {
+    const inputs = {
+      targetAutonomyPreset: 'high_autonomy' as const,
+      prevProtectedPaths: null,
+      prevElevatedMode: null,
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: undefined,
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: undefined,
+      effectivePasses: 1,
+    }
+    const resolvedNoProfile = resolveHighAutonomySensitiveGovernance(inputs)
+    const resolvedProfile = resolveHighAutonomySensitiveGovernance({
+      ...inputs,
+      explicitElevatedProfile: 'synthetic-profile',
+    })
+    if (!resolvedProfile.ok || !resolvedNoProfile.ok)
+      throw new Error('夹具必须由实际仓库策略解析器生成')
+    const runPair = (state: typeof resolvedProfile.value, failElevatedReview = false) =>
+      setupZeroTouchWorkflow({
+        files: { '.github/workflows/fixture.yml': 'name: local synthetic fixture\n' },
+        autonomyPreset: 'high_autonomy',
+        protectedPaths: state.protectedPaths,
+        elevatedReview: state.elevatedPolicy.mode,
+        elevatedPaths: state.elevatedPolicy.paths,
+        elevatedReviewProfile: state.elevatedPolicy.profile,
+        elevatedReviewPasses: state.elevatedPolicy.passes,
+        failElevatedReview,
+      })
+    const noProfile = await runPair(resolvedNoProfile.value)
+    const without = await getManagedTicket(noProfile.taskId)
+    expect(without).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', last_error: expect.stringContaining('REDLINE_DOWNGRADE') },
+    })
+    expect(noProfile.gateway.mergeCalls).toHaveLength(0)
+
+    const profileUnavailable = await runPair(resolvedProfile.value, true)
+    const unavailable = await getManagedTicket(profileUnavailable.taskId)
+    expect(unavailable).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', last_error: expect.stringContaining('ELEVATED_DOWNGRADE') },
+    })
+    expect(profileUnavailable.gateway.mergeCalls).toHaveLength(0)
+
+    const valid = await runPair(resolvedProfile.value)
+    expect(await getManagedTicket(valid.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'MERGING' },
+    })
+    expect(await runActionGatewayOnce(valid.actionDeps)).toMatchObject({
+      ok: true,
+      value: { taskId: valid.taskId, status: 'SUCCEEDED' },
+    })
+    expect(valid.gateway.mergeCalls).toEqual([
+      expect.objectContaining({ expectedHeadSha: valid.gateway.headSha }),
+    ])
+  })
+
+  it('#589 独立 review 的当前提交绑定不能沿用至另一提交', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/current.ts': 'export const v = 1\n' },
+    })
+    const task = await getManagedTicket(ctx.taskId)
+    if (!task.ok) throw new Error(task.error.detail)
+    const { worktree_path: worktree, baseline_commit: base } = task.value
+    const reviewAt = async (head: string) => {
+      const diff = await diffDigest(worktree, base, head)
+      if (!diff.ok) throw new Error(diff.error.detail)
+      return asRole('keel_control', (c) =>
+        findQualifyingReviewStage(c, ctx.taskId, head, diff.value),
+      )
+    }
+    const current = await git(worktree, 'rev-parse', 'HEAD')
+    expect(current).toBe(ctx.gateway.headSha)
+    expect(await reviewAt(current)).toMatchObject({ ok: true })
+
+    await writeFile(join(worktree, 'src/current.ts'), 'export const v = 2\n')
+    await git(worktree, 'add', 'src/current.ts')
+    await git(worktree, 'commit', '-m', 'test: update synthetic candidate')
+    const next = await git(worktree, 'rev-parse', 'HEAD')
+    expect(next).not.toBe(current)
+    expect(await reviewAt(next)).toMatchObject({ ok: false, error: { kind: 'STALE_EVIDENCE' } })
   })
 
   it('加审不可用时照常开 PR 跑检查，在 merge_pr 门禁降级为 PR_READY + WAITING_HUMAN', async () => {

@@ -10,9 +10,11 @@
  *   - 复用 `terminateTaskNonBusinessInTx` 与 `escalateTaskForHumanInTx`，严守 `workflow -> task` 锁序。
  */
 
+import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { canonicalJson } from '../../shared/canonical-json.js'
 import { reconcileUncertainActions } from './action-gateway.js'
 import { expireExecutingActions } from './action-store.js'
 import { deriveRepoExplicitMaxAttempts } from './adaptive-rescue-policy.js'
@@ -37,7 +39,12 @@ import {
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
-import { DEFAULT_LIVENESS_THRESHOLDS, type LivenessThresholds } from './liveness-policy.js'
+import {
+  DEFAULT_LIVENESS_THRESHOLDS,
+  isManualPauseError,
+  type LivenessThresholds,
+} from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { optionContinues } from './policy-store.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
@@ -65,12 +72,83 @@ import {
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
+// 兼容投影可展示旧记录；不可把未知归因或无效到期时刻当成可执行退出。
+function readDeterministicNonBusinessExit(handoff: unknown): NonBusinessExitMetadata | null {
+  const raw = objectRecord(objectRecord(objectRecord(handoff)?.supervision)?.non_business_exit)
+  const exit = readNonBusinessExitState(handoff)
+  if (
+    raw === null ||
+    exit === null ||
+    raw.attribution !== exit.attribution ||
+    raw.retry_condition !== exit.retry_condition ||
+    raw.cooldown_attempts !== exit.cooldown_attempts ||
+    raw.next_retry_at !== exit.next_retry_at ||
+    !Number.isFinite(Date.parse(exit.exited_at)) ||
+    (exit.next_retry_at !== null && !Number.isFinite(Date.parse(exit.next_retry_at))) ||
+    (exit.attribution === 'no_feasible_path' && exit.next_retry_at !== null)
+  )
+    return null
+  return exit
+}
+
+function isNonBusinessRetryDue(exit: NonBusinessExitMetadata, now: string) {
+  return exit.next_retry_at !== null && Date.parse(exit.next_retry_at) <= Date.parse(now)
+}
+
+async function lockCurrentNonBusinessExit(
+  c: PoolClient,
+  scanned: ManagedTicketTask,
+  scannedExit: NonBusinessExitMetadata,
+  nowFn: () => string,
+) {
+  const wfLock = await lockWorkflowForTaskResumeInTx(c, scanned.id)
+  if (!wfLock.ok) return null
+  const task = (
+    await c.query<ManagedTicketTask>(
+      'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+      [scanned.id],
+    )
+  ).rows[0]
+  if (
+    task === undefined ||
+    task.status !== 'PAUSED' ||
+    task.control_generation !== scanned.control_generation ||
+    task.current_stage !== scanned.current_stage ||
+    task.lease_token !== null ||
+    task.last_error !== scanned.last_error ||
+    task.pending_decision_id !== scanned.pending_decision_id ||
+    task.pending_decision_revision !== scanned.pending_decision_revision ||
+    isManualPauseError(task.last_error)
+  )
+    return null
+  const exit = readDeterministicNonBusinessExit(task.handoff)
+  if (exit === null || canonicalJson(exit) !== canonicalJson(scannedExit)) return null
+  if (await hasManualPauseEventInTx(c, task.id)) return null
+  const now = nowFn()
+  if (task.pending_decision_id !== null || task.pending_decision_revision !== null) {
+    if (task.pending_decision_id === null || task.pending_decision_revision === null) return null
+    const decision = await getDecisionRequest(
+      task.pending_decision_id,
+      task.pending_decision_revision,
+      c,
+    )
+    if (
+      decision === null ||
+      (['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(decision.status) &&
+        !(decision.expires_at !== undefined && Date.parse(decision.expires_at) <= Date.parse(now)))
+    )
+      return null
+  }
+  return { task, exit, now }
+}
+
 export async function tryDeterministicRecovery(
   candidate: SelectedAnomalyCandidate,
   faultFingerprint: string,
   deps: TianwenSupervisorDeps,
 ): Promise<TianwenSupervisorTickResult | null> {
-  const now = (deps.now ?? (() => new Date().toISOString()))()
+  const nowFn = deps.now ?? (() => new Date().toISOString())
+  const now = nowFn()
   const thresholds: LivenessThresholds = {
     ...DEFAULT_LIVENESS_THRESHOLDS,
     ...(deps.livenessThresholds ?? {}),
@@ -93,15 +171,18 @@ export async function tryDeterministicRecovery(
       })
       if (outboxRow !== null) {
         const reconciled = await reconcileUncertainActions(deps.actionDeps)
-        if (reconciled.ok && reconciled.value.length > 0) {
-          const entry =
-            reconciled.value.find((item) => item.outboxId === outboxRow) ?? reconciled.value[0]
+        const entry = reconciled.ok
+          ? reconciled.value.find(
+              (item) => item.outboxId === outboxRow && item.taskId === candidate.task.id,
+            )
+          : undefined
+        if (entry !== undefined) {
           return {
             kind: 'deterministic_recovery',
-            taskId: candidate.task.id,
-            action: `reconcile_uncertain:${entry?.status ?? 'checked'}`,
-            status: entry?.status ?? candidate.task.status,
-            detail: `对账 UNCERTAIN 外部动作 ${outboxRow} 完成（${entry?.status ?? 'reconciled'}）`,
+            taskId: entry.taskId,
+            action: `reconcile_uncertain:${entry.status}`,
+            status: entry.status,
+            detail: `已回查外部动作 ${entry.outboxId}，结果：${entry.status}`,
           }
         }
       }
@@ -1327,12 +1408,9 @@ export async function tryDeterministicRecovery(
   }
 
   if (candidate.task.status === 'PAUSED') {
-    const nonExit = readNonBusinessExitState(candidate.task.handoff)
+    const nonExit = readDeterministicNonBusinessExit(candidate.task.handoff)
     if (nonExit !== null) {
-      const nowMs = Date.parse(now)
-      const retryMs = nonExit.next_retry_at === null ? null : Date.parse(nonExit.next_retry_at)
-      const retryDue = retryMs === null || (Number.isFinite(nowMs) && retryMs <= nowMs)
-
+      const retryDue = isNonBusinessRetryDue(nonExit, now)
       if (
         nonExit.attribution === 'no_feasible_path' ||
         (nonExit.next_retry_at !== null &&
@@ -1340,17 +1418,14 @@ export async function tryDeterministicRecovery(
           nonExit.cooldown_attempts >= MAX_NON_BUSINESS_COOLDOWN_RETRIES)
       ) {
         const failed = await asRole('keel_control', async (c) => {
-          const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-          if (!wfLock.ok) return false
-          const locked = (
-            await c.query<ManagedTicketTask>(
-              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-              [candidate.task.id],
-            )
-          ).rows[0]
-          if (locked === undefined || locked.status !== 'PAUSED') return false
-          const lockedExit = readNonBusinessExitState(locked.handoff)
-          if (lockedExit === null || lockedExit.code !== nonExit.code) return false
+          const current = await lockCurrentNonBusinessExit(c, candidate.task, nonExit, nowFn)
+          if (current === null) return false
+          if (
+            current.exit.attribution !== 'no_feasible_path' &&
+            !isNonBusinessRetryDue(current.exit, current.now)
+          )
+            return false
+          const { task: locked, exit: lockedExit, now } = current
           assertManagedTicketStatusTransition(locked.status, 'FAILED', 'SupervisorFailTicket')
           const nextGen = Number(locked.control_generation) + 1
           const finalExit: NonBusinessExitMetadata = {
@@ -1387,17 +1462,9 @@ export async function tryDeterministicRecovery(
       ) {
         if (nonExit.code === 'CHECK_REOBSERVE_EXHAUSTED') {
           const outcome = await asRole('keel_control', async (c) => {
-            const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-            if (!wfLock.ok) return null
-            const locked = (
-              await c.query<ManagedTicketTask>(
-                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-                [candidate.task.id],
-              )
-            ).rows[0]
-            if (locked === undefined || locked.status !== 'PAUSED') return null
-            const lockedExit = readNonBusinessExitState(locked.handoff)
-            if (lockedExit === null || lockedExit.code !== 'CHECK_REOBSERVE_EXHAUSTED') return null
+            const current = await lockCurrentNonBusinessExit(c, candidate.task, nonExit, nowFn)
+            if (current === null || !isNonBusinessRetryDue(current.exit, current.now)) return null
+            const { task: locked, exit: lockedExit, now } = current
             const ctIdRow = (
               await c.query<{ id: string }>(
                 `SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
@@ -1548,17 +1615,9 @@ export async function tryDeterministicRecovery(
 
         if (nonExit.code === 'HEAD_DRIFT_LIMIT') {
           const outcome = await asRole('keel_control', async (c) => {
-            const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-            if (!wfLock.ok) return null
-            const locked = (
-              await c.query<ManagedTicketTask>(
-                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-                [candidate.task.id],
-              )
-            ).rows[0]
-            if (locked === undefined || locked.status !== 'PAUSED') return null
-            const lockedExit = readNonBusinessExitState(locked.handoff)
-            if (lockedExit === null || lockedExit.code !== 'HEAD_DRIFT_LIMIT') return null
+            const current = await lockCurrentNonBusinessExit(c, candidate.task, nonExit, nowFn)
+            if (current === null || !isNonBusinessRetryDue(current.exit, current.now)) return null
+            const { task: locked, exit: lockedExit, now } = current
             const nextAttempts = lockedExit.cooldown_attempts + 1
             const nextGen = Number(locked.control_generation) + 1
             if (nextAttempts >= MAX_NON_BUSINESS_COOLDOWN_RETRIES) {
