@@ -150,13 +150,25 @@ jobs:
         run: sh scripts/run-git-234-regression.sh
 
   package:
-    # The only delivery candidate is built after check and Git 2.34.1 regression pass for this SHA.
-    # PRs validate the same package; only integrated main commits upload it.
+    # package 是必需检查；上游非成功必须报红，而不能因 needs 被跳过。
+    # PR 验证相同的包，只有合入 main 的提交才上传候选制品。
     needs: [check, git-234-regression]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
+      - name: Require both prerequisite jobs to succeed
+        shell: bash
+        env:
+          KEEL_CHECK_RESULT: ${{ needs.check.result }}
+          KEEL_GIT_REGRESSION_RESULT: ${{ needs['git-234-regression'].result }}
+        run: |
+          if [[ "$KEEL_CHECK_RESULT" != success || "$KEEL_GIT_REGRESSION_RESULT" != success ]]; then
+            printf '::error::Packaging blocked: check=%s, git-234-regression=%s; both must succeed.\n' "$KEEL_CHECK_RESULT" "$KEEL_GIT_REGRESSION_RESULT" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
