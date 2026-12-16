@@ -2,23 +2,16 @@ import { err, errorFrom, makeError, ok, type Result } from '../../contracts/erro
 import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
-import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
-  assertManagedWorkflowStatusTransition,
+  finishManagedWorkflowCancellationInTx,
   listWorkflowNodesInTx,
+  type ManagedWorkflowCancellation,
   workflowEvent,
 } from './workflow-store.js'
 
-export interface ManagedWorkflowCancellation {
-  readonly workflowId: string
-  readonly graphVersion: number
-  readonly status: 'CANCELLED'
-  readonly cancelledTaskIds: readonly string[]
-  readonly releasedClaimIds: readonly string[]
-  readonly blockedOutboxIds: readonly string[]
-}
+export type { ManagedWorkflowCancellation } from './workflow-store.js'
 
 /**
  * 只在静止边界交接；NOWAIT 锁失败时回滚，避免与决策、gateway 和 archive 的锁序互等。
@@ -181,33 +174,22 @@ export async function cancelManagedWorkflow(
          WHERE id=ANY($1::uuid[]) AND status='ACTIVE' RETURNING id`,
         [claims.rows.map((claim) => claim.id), now],
       )
-      assertManagedWorkflowStatusTransition(workflow.status, 'CANCELLED', 'WorkflowCancel')
-      await c.query(
-        `UPDATE managed_workflow SET status='CANCELLED',last_error=$2,
-           lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE id=$1`,
-        [workflowId, `CANCELLED: ${reason.trim()}`, now],
+      return ok(
+        await finishManagedWorkflowCancellationInTx(
+          c,
+          workflow,
+          {
+            cancelledTaskIds,
+            releasedClaimIds: released.rows.map((claim) => claim.id),
+            blockedOutboxIds,
+          },
+          {
+            now,
+            reason: reason.trim(),
+            ...(options.automated === true ? { automated: true } : {}),
+          },
+        ),
       )
-      const result: ManagedWorkflowCancellation = {
-        workflowId,
-        graphVersion,
-        status: 'CANCELLED',
-        cancelledTaskIds,
-        releasedClaimIds: released.rows.map((claim) => claim.id),
-        blockedOutboxIds,
-      }
-      await workflowEvent(c, workflowId, 'ManagedWorkflowCancelled', {
-        ...result,
-        ...(options.automated ? { automated: true } : {}),
-        reason: reason.trim(),
-      })
-      await enqueueManagedWorkflowWriteback(c, {
-        workflowId,
-        event: 'cancelled',
-        state: 'CANCELLED',
-        now,
-        reason: reason.trim(),
-      })
-      return ok(result)
     })
   } catch (error) {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03') {

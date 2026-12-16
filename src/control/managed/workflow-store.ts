@@ -1334,6 +1334,57 @@ export async function releaseSingleNodeIssueClaimsInTx(
   return released.rows.map((row) => row.id)
 }
 
+export interface ManagedWorkflowCancellation {
+  readonly workflowId: string
+  readonly graphVersion: number
+  readonly status: 'CANCELLED'
+  readonly cancelledTaskIds: readonly string[]
+  readonly releasedClaimIds: readonly string[]
+  readonly blockedOutboxIds: readonly string[]
+}
+
+/** 调用方已锁住工作流并处理受影响的节点与占用；在同一事务内结算终态及对外回写。 */
+export async function finishManagedWorkflowCancellationInTx(
+  c: PoolClient,
+  workflow: Pick<ManagedWorkflow, 'id' | 'status' | 'current_graph_version'>,
+  effects: Pick<
+    ManagedWorkflowCancellation,
+    'cancelledTaskIds' | 'releasedClaimIds' | 'blockedOutboxIds'
+  >,
+  input: {
+    readonly now: string
+    readonly reason: string
+    readonly lastError?: string
+    readonly automated?: boolean
+  },
+): Promise<ManagedWorkflowCancellation> {
+  assertManagedWorkflowStatusTransition(workflow.status, 'CANCELLED', 'WorkflowCancel')
+  await c.query(
+    `UPDATE managed_workflow SET status='CANCELLED',last_error=$2,
+       lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE id=$1`,
+    [workflow.id, input.lastError ?? `CANCELLED: ${input.reason}`, input.now],
+  )
+  const result: ManagedWorkflowCancellation = {
+    workflowId: workflow.id,
+    graphVersion: workflow.current_graph_version,
+    status: 'CANCELLED',
+    ...effects,
+  }
+  await workflowEvent(c, workflow.id, 'ManagedWorkflowCancelled', {
+    ...result,
+    ...(input.automated ? { automated: true } : {}),
+    reason: input.reason,
+  })
+  await enqueueManagedWorkflowWriteback(c, {
+    workflowId: workflow.id,
+    event: 'cancelled',
+    state: 'CANCELLED',
+    now: input.now,
+    reason: input.reason,
+  })
+  return result
+}
+
 /** 当父 workflow 真正收敛到 CANCELLED 时，释放父流程及未归档节点持有的 ACTIVE issue claim。 */
 export async function releaseWorkflowCancellationClaimsInTx(
   c: PoolClient,
