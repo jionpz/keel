@@ -34,7 +34,12 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { resolveHighAutonomySensitiveGovernance } from '../../shared/redline-policy.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
-import { reconcileAction, runActionGatewayOnce } from './action-gateway.js'
+import {
+  type ManagedActionGatewayDeps,
+  reconcileAction,
+  reconcileUncertainActions,
+  runActionGatewayOnce,
+} from './action-gateway.js'
 import { getActionOutbox } from './action-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
@@ -1010,6 +1015,113 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
       })
     },
   )
+
+  it.each([
+    { label: '目标明确匹配', actualBase: 'main', reader: true, status: 'SUCCEEDED' },
+    { label: '同 head 但目标已变', actualBase: 'another-target', reader: true, status: 'FAILED' },
+    { label: '缺少目标分支', actualBase: undefined, reader: true, status: 'UNCERTAIN' },
+    { label: '没有 PR 读取器', actualBase: undefined, reader: false, status: 'UNCERTAIN' },
+  ] as const)('#590 直合发送前按当前目标分支守住旧意图（$label）', async (arm) => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/merge-target.ts': 'export const target = 1\n' },
+    })
+    let deps: ManagedActionGatewayDeps = ctx.actionDeps
+    if (arm.reader) {
+      const read = ctx.gateway.getPullRequest.bind(ctx.gateway)
+      vi.spyOn(ctx.gateway, 'getPullRequest').mockImplementation(async (input) => {
+        const pr = await read(input)
+        if (!pr.ok) return pr
+        const { baseBranch, ...withoutBase } = pr.value
+        if (baseBranch !== 'main') throw new Error('夹具未绑定期望目标分支')
+        return ok(
+          arm.actualBase === undefined
+            ? withoutBase
+            : { ...withoutBase, baseBranch: arm.actualBase },
+        )
+      })
+    } else {
+      deps = {
+        push: ctx.actionDeps.push,
+        pullRequests: { createPullRequest: ctx.gateway.createPullRequest.bind(ctx.gateway) },
+        pullRequestMerge: ctx.gateway,
+        now: () => LATER,
+      }
+    }
+    const observed = await runActionGatewayOnce(deps)
+    if (!observed.ok || observed.value === null) throw new Error('缺少合并动作回执')
+    expect(observed.value.status).toBe(arm.status)
+    const outbox = await getActionOutbox(observed.value.outboxId)
+    expect(outbox?.status).toBe(arm.status)
+    if (arm.status === 'SUCCEEDED') {
+      expect(ctx.gateway.mergeCalls).toMatchObject([
+        { prNumber: 42, expectedHeadSha: ctx.gateway.headSha },
+      ])
+      expect(outbox?.result).toMatchObject({ merge: { merge_sha: MERGE_SHA } })
+    } else {
+      expect(ctx.gateway.mergeCalls).toEqual([])
+      expect(ctx.gateway.deletedBranches).toEqual([])
+      expect(outbox?.last_error).toContain('目标分支')
+      expect(outbox?.result).not.toHaveProperty('merge')
+      expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED', pending_decision_id: null },
+      })
+    }
+  })
+
+  it.each([
+    { actualBase: undefined, status: 'UNCERTAIN' },
+    { actualBase: 'another-target', status: 'FAILED' },
+    { actualBase: 'main', status: 'PENDING' },
+  ] as const)('#590 同 head 回查只按匹配目标重排，结果为 $status', async (arm) => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/reconcile-target.ts': 'export const target = 1\n' },
+    })
+    const read = ctx.gateway.getPullRequest.bind(ctx.gateway)
+    let actualBase: string | undefined
+    const lookup = vi.spyOn(ctx.gateway, 'getPullRequest').mockImplementation(async (input) => {
+      const pr = await read(input)
+      if (!pr.ok) return pr
+      const { baseBranch, ...withoutBase } = pr.value
+      if (baseBranch !== 'main') throw new Error('夹具未绑定期望目标分支')
+      return ok(actualBase === undefined ? withoutBase : { ...withoutBase, baseBranch: actualBase })
+    })
+    const started = await runActionGatewayOnce(ctx.actionDeps)
+    if (!started.ok || started.value === null) throw new Error('缺少合并动作回执')
+    expect(started.value.status).toBe('UNCERTAIN')
+    expect(ctx.gateway.mergeCalls).toEqual([])
+
+    actualBase = arm.actualBase
+    const dueAt = '2026-11-11T00:04:00.000Z'
+    const reconcileDeps = { ...ctx.actionDeps, now: () => dueAt }
+    expect(await reconcileUncertainActions(reconcileDeps)).toMatchObject({
+      ok: true,
+      value: [{ outboxId: started.value.outboxId, status: arm.status }],
+    })
+    expect(ctx.gateway.mergeCalls).toEqual([])
+    expect(ctx.gateway.deletedBranches).toEqual([])
+    const settled = await getActionOutbox(started.value.outboxId)
+    expect(settled?.status).toBe(arm.status)
+    expect(settled?.attempts).toBe(1)
+    if (arm.status === 'UNCERTAIN') {
+      expect(settled?.next_attempt_at).toBe('2026-11-11T00:05:00.000Z')
+      const readCount = lookup.mock.calls.length
+      expect(await reconcileUncertainActions(reconcileDeps)).toEqual(ok([]))
+      expect(lookup).toHaveBeenCalledTimes(readCount)
+    }
+    if (arm.status === 'PENDING') {
+      if (!settled?.permit_id) throw new Error('缺少旧尝试的许可记录')
+      const oldPermit = settled.permit_id
+      expect(await runActionGatewayOnce(reconcileDeps)).toMatchObject({
+        ok: true,
+        value: { outboxId: started.value.outboxId, status: 'SUCCEEDED' },
+      })
+      const delivered = await getActionOutbox(started.value.outboxId)
+      expect(delivered?.permit_id).not.toBe(oldPermit)
+      expect(delivered?.fence).toBeGreaterThan(settled.fence)
+      expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    }
+  })
 
   it.each([
     { afterFailedWrite: false, status: 'SUCCEEDED' },
