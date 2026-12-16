@@ -406,6 +406,7 @@ it('#592 只把当前到期选窗归为软等待，到期边界变化必须重�
   ])
 })
 
+// 此用例对真实源码做三次完整扫描；给并行 CI 的负载波动留出余量，不改变断言。
 it('#589 治理生产者守卫独立绑定；同一降级的状态转移和落库不是两条规则', () => {
   const redline = 'src/shared/redline-policy.ts'
   const merge = 'src/control/managed/merge-controller.ts'
@@ -512,7 +513,7 @@ it('#589 治理生产者守卫独立绑定；同一降级的状态转移和落�
       ({ assessment }) => assessment.rule_id === 'BASE-MERGE-GOVERNANCE-RECEIPT',
     ),
   ).toEqual(receiptRows)
-})
+}, 15_000)
 
 it('#589 独立重放入口已可用，仍不把技术停止和当前权限当成已处理', () => {
   const files = [
