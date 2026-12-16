@@ -16,6 +16,7 @@ import {
   getActionOutboxMergeSlotBinding,
   isTaskControlledOrRevokedOnReconcileInTx,
   lockBoundWorkflowRowForUpdateInTx,
+  matchUncertainAttempt,
   outboxRow,
 } from './action-store.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
@@ -212,6 +213,7 @@ export async function markReconciledMergeSuccess(
   input: MergeSettlementInput,
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
+  const attempt = matchUncertainAttempt(claim, 5)
   return asRole('keel_control', async (c) => {
     await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const result = {
@@ -229,12 +231,12 @@ export async function markReconciledMergeSuccess(
       `UPDATE managed_action_outbox
        SET status='SUCCEEDED',remote_kind='pull_request',remote_id=$2,remote_url=$3,
            result=$4::jsonb,lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$1
-       WHERE id=$5 AND status='UNCERTAIN'
+       WHERE ${attempt.predicate}
        RETURNING *`,
-      [now, String(input.prNumber), input.prUrl, JSON.stringify(result), claim.outbox.id],
+      [now, String(input.prNumber), input.prUrl, JSON.stringify(result), ...attempt.values],
     )
     if (updated.rows[0] === undefined) {
-      return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+      return err(makeError('CONFLICT', '合并成功回查选择的尝试已变化，需重新观察当前尝试'))
     }
     if (claim.outbox.permit_id !== null) {
       await c.query(

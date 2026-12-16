@@ -35,11 +35,16 @@ import type { JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { authorizeAction } from './action-authorization.js'
-import { reconcileUncertainActions, runActionGatewayOnce } from './action-gateway.js'
+import {
+  reconcileAction,
+  reconcileUncertainActions,
+  runActionGatewayOnce,
+} from './action-gateway.js'
 import { resetTaskForMergeBranchSync } from './action-merge-store.js'
 import {
   claimActionOutbox,
   getActionOutbox,
+  getExecutionPermit,
   issuePermit,
   markActionExecuting,
 } from './action-store.js'
@@ -863,6 +868,144 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     expect(s2.ok && s2.value.status).toBe('PAUSED')
     expect((await getManagedTicketTask(tB.taskId))?.last_error).toContain('MERGE_SYNC_OSCILLATION')
   })
+
+  it.each(['merged', 'closed'] as const)(
+    '#592 最终回查：迟到 %s 不能结算旧尝试，刷新后只处理当前许可',
+    async (terminalState) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-592-merge-settlement-binding-'))
+      tempDirs.push(dir)
+      const repo = await setupRepoFixture(dir, { suffix: 'merge-settlement-binding' })
+      const ticket = await createAndDriveToPrReady(dir, repo, {
+        file: 'src/binding.ts',
+        content: 'export const binding = 1\n',
+        title: 'merge settlement binding',
+      })
+
+      repo.hub.onMergeHook = async () => err(makeError('RUN_TIMEOUT', '隔离夹具丢失合并响应'))
+      const gateway = {
+        push: new GitCliPushGateway(null),
+        pullRequests: repo.hub,
+        pullRequestStates: repo.hub,
+        pullRequestMerge: repo.hub,
+      }
+      const first = await runActionGatewayOnce({ ...gateway, now: () => NOW })
+      expect(first).toMatchObject({ ok: true, value: { status: 'UNCERTAIN' } })
+      if (!first.ok || first.value === null) throw new Error('缺少初次直合回执')
+      const outboxId = first.value.outboxId
+      const previous = await getActionOutbox(outboxId)
+      if (previous?.permit_id == null) throw new Error('初次直合需要绑定许可')
+
+      function pending<T>() {
+        let resolve: (value: T) => void = () => {
+          throw new Error('隔离测试同步点未初始化')
+        }
+        const promise = new Promise<T>((done) => {
+          resolve = done
+        })
+        return { promise, resolve }
+      }
+
+      const selected = pending<void>()
+      const reply = pending<Result<PullRequestState>>()
+      const beforeRetry = '2026-11-11T00:01:00.000Z'
+      const retry = '2026-11-11T00:01:01.000Z'
+      const fresh = '2026-11-11T00:01:02.000Z'
+      const staleRead = reconcileUncertainActions({
+        ...gateway,
+        now: () => beforeRetry,
+        pullRequestStates: {
+          getPullRequest: async () => {
+            selected.resolve(undefined)
+            return reply.promise
+          },
+        },
+      })
+      try {
+        await Promise.race([
+          selected.promise,
+          staleRead.then(() => {
+            throw new Error('旧尝试未进入预期回查')
+          }),
+        ])
+        expect(
+          await reconcileAction(outboxId, { ...gateway, now: () => beforeRetry }),
+        ).toMatchObject({
+          ok: true,
+          value: { status: 'PENDING' },
+        })
+        expect(await runActionGatewayOnce({ ...gateway, now: () => retry })).toMatchObject({
+          ok: true,
+          value: { outboxId, status: 'UNCERTAIN' },
+        })
+        const newer = await getActionOutbox(outboxId)
+        if (newer?.permit_id == null) throw new Error('新直合需要绑定新许可')
+        expect(newer.attempts).toBe(previous.attempts + 1)
+        expect(newer.fence).toBeGreaterThan(previous.fence)
+        expect(newer.permit_id).not.toBe(previous.permit_id)
+        const oldPermit = await getExecutionPermit(previous.permit_id)
+        const currentPermit = await getExecutionPermit(newer.permit_id)
+        const taskBeforeLateRead = await getManagedTicketTask(ticket.taskId)
+        const slotBeforeLateRead = await getActiveMergeQueueSlot(repo.repoId, 'main', retry)
+        expect(slotBeforeLateRead).not.toBeNull()
+        expect(oldPermit?.status).toBe('REVOKED')
+        expect(currentPermit?.status).toBe('VALID')
+
+        const pr = repo.hub.prsByNumber.values().next().value
+        if (pr === undefined) throw new Error('缺少隔离 PR')
+        const mergeSha = terminalState === 'merged' ? await repo.hub.commitSquashToBare(pr) : null
+        if (terminalState === 'closed') pr.closed = true
+        reply.resolve(
+          await repo.hub.getPullRequest({
+            repoId: repo.repoId,
+            remoteUrl: repo.remoteUrl,
+            number: pr.number,
+          }),
+        )
+        expect(await staleRead).toMatchObject({
+          ok: false,
+          error: { kind: 'CONFLICT', detail: expect.stringContaining('选择的尝试已变化') },
+        })
+        expect(await getActionOutbox(outboxId)).toEqual(newer)
+        expect(await getExecutionPermit(previous.permit_id)).toEqual(oldPermit)
+        expect(await getExecutionPermit(newer.permit_id)).toEqual(currentPermit)
+        expect(await getManagedTicketTask(ticket.taskId)).toEqual(taskBeforeLateRead)
+        expect(await getActiveMergeQueueSlot(repo.repoId, 'main', retry)).toEqual(
+          slotBeforeLateRead,
+        )
+
+        const observed = await reconcileUncertainActions({ ...gateway, now: () => fresh })
+        const task = await getManagedTicketTask(ticket.taskId)
+        if (terminalState === 'merged') {
+          expect(observed).toMatchObject({
+            ok: true,
+            value: [{ outboxId, status: 'SUCCEEDED', prNumber: pr.number }],
+          })
+          expect(await getActionOutbox(outboxId)).toMatchObject({
+            status: 'SUCCEEDED',
+            permit_id: newer.permit_id,
+            result: { merge: { merge_sha: mergeSha, branch_deleted: false }, reconciled: true },
+          })
+          expect(await getExecutionPermit(newer.permit_id)).toMatchObject({ status: 'CONSUMED' })
+          expect(task?.status).toBe('MERGED')
+        } else {
+          expect(observed).toMatchObject({ ok: true, value: [{ outboxId, status: 'FAILED' }] })
+          expect(await getActionOutbox(outboxId)).toMatchObject({
+            status: 'FAILED',
+            permit_id: newer.permit_id,
+          })
+          expect(await getExecutionPermit(newer.permit_id)).toMatchObject({ status: 'REVOKED' })
+          expect(task?.status).toBe('PAUSED')
+        }
+        expect(await getExecutionPermit(previous.permit_id)).toEqual(oldPermit)
+        expect(await getActiveMergeQueueSlot(repo.repoId, 'main', fresh)).toBeNull()
+        expect(repo.hub.mergeCalls).toHaveLength(2)
+        expect(repo.hub.deletedBranches).toEqual([])
+      } finally {
+        reply.resolve(err(makeError('RUN_CANCELLED', '隔离测试结束')))
+        await staleRead.catch(() => undefined)
+      }
+    },
+  )
 
   it('UNCERTAIN 阻塞过期接管、并对账迟到成功（含 GET open -> 重试 PUT 409 后补读已合入），拒绝错误 headSha 虚假核销', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-419-uncertain-'))

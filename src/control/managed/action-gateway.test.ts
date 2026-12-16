@@ -1293,6 +1293,129 @@ describe('managed action gateway', () => {
     }
   })
 
+  it('#592 最终回查：迟到找到 PR 不绑定旧许可，读取当前尝试后仅建立一个检查目标', async () => {
+    const seed = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const localPush = vi.spyOn(real, 'push')
+    const flaky = new FlakyPush(real)
+    const forbidden = vi.fn(async (): Promise<never> => {
+      throw new Error('隔离对账夹具不得创建 PR')
+    })
+    const execution = { push: flaky, pullRequests: { createPullRequest: forbidden } }
+    try {
+      expect(await runActionGatewayOnce({ ...execution, now: () => NOW })).toMatchObject({
+        ok: true,
+        value: { outboxId: seed.outboxId, status: 'UNCERTAIN' },
+      })
+      const previous = await getActionOutbox(seed.outboxId)
+      if (previous?.permit_id == null) throw new Error('初次 push 尝试需要绑定许可')
+
+      let reply: (answer: Result<PullRequestInfo | null>) => void = () => {
+        throw new Error('隔离测试同步点未初始化')
+      }
+      const delayed = new Promise<Result<PullRequestInfo | null>>((resolve) => {
+        reply = resolve
+      })
+      const oldLookup = vi.fn(() => delayed)
+      const staleRead = reconcileUncertainActions({
+        push: real,
+        pullRequests: { createPullRequest: forbidden, findExistingPullRequest: oldLookup },
+        now: () => LATER,
+      })
+      try {
+        await vi.waitFor(() => expect(oldLookup).toHaveBeenCalledOnce(), {
+          interval: 10,
+          timeout: 2_000,
+        })
+        expect(
+          await reconcileAction(seed.outboxId, {
+            push: real,
+            pullRequests: {
+              createPullRequest: forbidden,
+              findExistingPullRequest: async () => ok(null),
+            },
+            now: () => LATER,
+          }),
+        ).toMatchObject({ ok: true, value: { status: 'PENDING' } })
+        expect(
+          await runActionGatewayOnce({
+            ...execution,
+            now: () => '2026-11-11T00:01:01.000Z',
+          }),
+        ).toMatchObject({ ok: true, value: { outboxId: seed.outboxId, status: 'UNCERTAIN' } })
+        const newer = await getActionOutbox(seed.outboxId)
+        if (newer?.permit_id == null) throw new Error('新 push 尝试需要绑定新许可')
+        expect(newer.attempts).toBe(previous.attempts + 1)
+        expect(newer.fence).toBeGreaterThan(previous.fence)
+        expect(newer.permit_id).not.toBe(previous.permit_id)
+        const oldPermit = await getExecutionPermit(previous.permit_id)
+        const currentPermit = await getExecutionPermit(newer.permit_id)
+        const task = await getManagedTicket(seed.taskId)
+        expect(oldPermit?.status).toBe('REVOKED')
+        expect(currentPermit?.status).toBe('VALID')
+        const targets = async () =>
+          (
+            await asOwner((c) =>
+              c.query<{ permit_id: string; head_sha: string; pr_number: number }>(
+                `SELECT permit_id, head_sha, pr_number FROM managed_check_target
+                 WHERE action_intent_id=$1`,
+                [newer.action_intent_id],
+              ),
+            )
+          ).rows
+
+        const existing = { number: 45, url: 'https://example.test/pull/45', created: false }
+        reply(ok(existing))
+        expect(await staleRead).toMatchObject({
+          ok: false,
+          error: { kind: 'CONFLICT', detail: expect.stringContaining('选择的尝试已变化') },
+        })
+        expect(await getActionOutbox(seed.outboxId)).toEqual(newer)
+        expect(await getManagedTicket(seed.taskId)).toEqual(task)
+        expect(await getExecutionPermit(previous.permit_id)).toEqual(oldPermit)
+        expect(await getExecutionPermit(newer.permit_id)).toEqual(currentPermit)
+        expect(await targets()).toEqual([])
+
+        const freshLookup = vi.fn(async () => ok(existing))
+        expect(
+          await reconcileUncertainActions({
+            push: real,
+            pullRequests: { createPullRequest: forbidden, findExistingPullRequest: freshLookup },
+            now: () => '2026-11-11T00:01:02.000Z',
+          }),
+        ).toMatchObject({
+          ok: true,
+          value: [{ outboxId: seed.outboxId, status: 'SUCCEEDED', prNumber: 45 }],
+        })
+        expect(freshLookup).toHaveBeenCalledWith(
+          expect.objectContaining({ repoId: seed.repoId, expectedHeadSha: seed.head }),
+        )
+        expect(await getActionOutbox(seed.outboxId)).toMatchObject({
+          status: 'SUCCEEDED',
+          permit_id: newer.permit_id,
+          result: { pull_request: existing, reconciled: true },
+        })
+        expect(await targets()).toEqual([
+          { permit_id: newer.permit_id, head_sha: seed.head, pr_number: 45 },
+        ])
+        expect(await getExecutionPermit(previous.permit_id)).toEqual(oldPermit)
+        expect(await getExecutionPermit(newer.permit_id)).toMatchObject({ status: 'CONSUMED' })
+        expect(await getManagedTicket(seed.taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'PR_OPENED' },
+        })
+        expect(localPush).toHaveBeenCalledTimes(2)
+        expect(forbidden).not.toHaveBeenCalled()
+      } finally {
+        reply(err(makeError('RUN_CANCELLED', '隔离测试结束')))
+        await staleRead.catch(() => undefined)
+      }
+    } finally {
+      localPush.mockRestore()
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
   it('#592 typed Retry-After 单独推迟 UNCERTAIN 回查；恢复后只核销已存在 PR', async () => {
     const seed = await seedAction()
     const real = new GitCliPushGateway(null)
