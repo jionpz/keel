@@ -44,7 +44,11 @@ import {
   reconcileReplanAndAdaptiveWaits,
   resetAdaptiveWaitScanCursor,
 } from './adaptive-rescue-store.js'
-import { readRootWorkflowBudgetUsageInTx, readTaskObservedFacts } from './budget-evidence.js'
+import {
+  readRootWorkflowBudgetUsageInTx,
+  readTaskGitHubObservationSummaryInTx,
+  readTaskObservedFacts,
+} from './budget-evidence.js'
 import {
   getDecisionRequest,
   listDelegationPoliciesInTx,
@@ -846,6 +850,7 @@ export async function tickTianwenSupervisor(
 
       const stages = await listManagedTicketStagesInTx(c, task.id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
+      const githubObservations = await readTaskGitHubObservationSummaryInTx(c, task.id)
       const memory = await retrieveActiveProjectDecisionsInTx(c, {
         project_id: task.repo_id,
         query: [originalError ?? candidate.anomaly, task.current_stage, task.ticket_title].join(
@@ -878,6 +883,7 @@ export async function tickTianwenSupervisor(
         parentAcceptance: workflowNode?.acceptance ?? null,
         policies,
         observedFacts,
+        githubObservations,
         memory: memory.value,
         rescueHistory: history,
         allowedProfiles,

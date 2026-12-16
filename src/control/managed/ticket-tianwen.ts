@@ -22,6 +22,7 @@ import {
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
+  readTaskGitHubObservationSummaryInTx,
   readTaskObservedFacts,
 } from './budget-evidence.js'
 import {
@@ -158,6 +159,7 @@ async function buildTianwenContext(
   const stages = await listManagedTicketStagesInTx(c, task.id)
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
   const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
+  const githubObservations = await readTaskGitHubObservationSummaryInTx(c, task.id)
   const memory = await retrieveActiveProjectDecisionsInTx(c, {
     project_id: task.repo_id,
     query: [
@@ -185,6 +187,7 @@ async function buildTianwenContext(
     project_memory: memory.value,
     delegation_policies: policies,
     observed_facts: observedFacts,
+    ...(githubObservations === null ? {} : { github_observations: githubObservations }),
     stage_history: stages.map((stage) => ({
       stage: stage.stage,
       attempt: stage.attempt,

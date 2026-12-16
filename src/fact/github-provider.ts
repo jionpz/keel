@@ -72,6 +72,7 @@ import {
   type TokenResolver,
 } from './github-auth.js'
 import {
+  PULL_REQUEST_MERGE_QUEUE_EXTENDED_QUERY,
   PULL_REQUEST_MERGE_QUEUE_QUERY,
   type PullRequestMergeQueueInput,
   type PullRequestMergeQueueSnapshot,
@@ -1507,14 +1508,36 @@ export class GitHubProvider
     if (origin !== `https://${host}` || root.value !== canonicalCloudRoot)
       return unavailable('unsupported_endpoint')
 
-    const response = await this.request(parsed.value, '/graphql', {
-      method: 'POST',
-      queueInspection: true,
-      body: {
-        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
-        variables: { owner, repo, number: input.number },
-      },
-    })
+    const runQueueQuery = async (query: string) =>
+      this.request(parsed.value, '/graphql', {
+        method: 'POST',
+        queueInspection: true,
+        body: {
+          query,
+          variables: { owner, repo, number: input.number },
+        },
+      })
+
+    const hasSchemaFieldError = (json: unknown): boolean => {
+      if (typeof json !== 'object' || json === null || !('errors' in json)) return false
+      const errs = (json as { errors?: unknown }).errors
+      if (!Array.isArray(errs) || errs.length === 0) return false
+      return errs.some((item) => {
+        if (typeof item !== 'object' || item === null) return false
+        const rec = item as { message?: unknown; extensions?: { code?: unknown } }
+        if (rec.extensions?.code === 'undefinedField') return true
+        const msg = typeof rec.message === 'string' ? rec.message : ''
+        return /Field '[^']+' doesn't exist on type/i.test(msg) || /Cannot query field/i.test(msg)
+      })
+    }
+
+    let fallbackReason: 'no_exact_group_binding' | 'query_field_unavailable' =
+      'no_exact_group_binding'
+    let response = await runQueueQuery(PULL_REQUEST_MERGE_QUEUE_EXTENDED_QUERY)
+    if (response.ok && response.value.status === 200 && hasSchemaFieldError(response.value.json)) {
+      fallbackReason = 'query_field_unavailable'
+      response = await runQueueQuery(PULL_REQUEST_MERGE_QUEUE_QUERY)
+    }
     if (!response.ok) {
       const limit = response.error.rateLimit
       if (limit !== undefined && (limit.status === 429 || limit.basis !== 'fallback')) {
@@ -1535,6 +1558,7 @@ export class GitHubProvider
       slug,
       number: input.number,
       expected: input.expected,
+      fallbackReason,
     })
     if (observed.ok && observed.value.state === 'observed') {
       const secrets = [
@@ -1543,8 +1567,19 @@ export class GitHubProvider
         ),
         ...collectConfiguredGitHubSecrets(),
       ]
-      const externalRefs = `${observed.value.headSha}
-${observed.value.baseBranch}`
+      const checkTexts =
+        observed.value.mergeGroup.state === 'observed'
+          ? [
+              observed.value.mergeGroup.headCommitOid,
+              observed.value.mergeGroup.baseCommitOid ?? '',
+              ...observed.value.mergeGroup.checks.map(
+                (c) => `${c.name}\n${c.status}\n${c.conclusion ?? ''}`,
+              ),
+            ]
+          : []
+      const externalRefs = [observed.value.headSha, observed.value.baseBranch, ...checkTexts].join(
+        '\n',
+      )
       if (redactSecrets(externalRefs, secrets) !== externalRefs)
         return ok(unavailablePullRequestMergeQueue(repository, input.number, 'incomplete_response'))
     }

@@ -48,7 +48,12 @@ import {
   readIndependentBudgetLedgerInTx,
   spawnControlledReplanWorkflowInTx,
 } from './adaptive-rescue-store.js'
-import { readRootWorkflowBudgetUsageInTx, type readTaskObservedFacts } from './budget-evidence.js'
+import {
+  extractTaskGitHubObservationFromHandoff,
+  readRootWorkflowBudgetUsageInTx,
+  type readTaskObservedFacts,
+  type TaskGitHubObservationSummary,
+} from './budget-evidence.js'
 import {
   getDecisionRequest,
   listDelegationPoliciesInTx,
@@ -114,6 +119,7 @@ function supervisorInstruction(): string {
     '请诊断根因并仅在项目 DelegationPolicy 授权范围内推荐可逆修复方案（`supervision_plan`），填写：\n' +
     '- `recommendation="answer"` 与匹配所选动作前缀的 `answer_option_id`，并在 `basis_refs` 中引用有效 `DelegationPolicy` id/version；\n' +
     '- 若为工作树漂移可优先选 `adopt_commit`（严格在 scope 内）或带备份 ref 的 `reset_worktree`；\n' +
+    '- 若 `github_observations` 显示远端排队等待检查或暂时限流（含 `retry_not_before`），优先选 `cooldown_reschedule` 等待真实事件，不误判为缺少授权；若明确为 `check_gate.failed_checks` 或 `merge_queue_observation` 检查失败，可结合事实选 `rework` 并指出精确失败检查；\n' +
     '- 若为代码/环境问题可逆修复请选 `rework` 并给出明确 `guidance` 与 `rollback_method`；\n' +
     '- 若为模型/Harness 故障且 `allowed_diagnostic_profiles` 非空可切换为授权名单内 `diagnostic_profile`（`switch_diagnostic_profile`）；\n' +
     '- 若扩展 scope 且在 `workflow_scope_paths` 内非红线，选 `expand_scope` 并写 `expand_scope_paths`；\n' +
@@ -134,6 +140,7 @@ export function buildSanitizedDiagnosisContext(input: {
   readonly parentAcceptance?: readonly string[] | null
   readonly policies: readonly DelegationPolicyVersion[]
   readonly observedFacts: Awaited<ReturnType<typeof readTaskObservedFacts>>
+  readonly githubObservations?: TaskGitHubObservationSummary | null
   readonly memory: unknown
   readonly rescueHistory: readonly RescueHistoryEntry[]
   readonly allowedProfiles: readonly string[]
@@ -154,6 +161,10 @@ export function buildSanitizedDiagnosisContext(input: {
     tokens: Math.ceil(content.length / 4),
   })
 
+  const resolvedGithubObservations =
+    input.githubObservations === undefined
+      ? extractTaskGitHubObservationFromHandoff(input.task.handoff)
+      : input.githubObservations
   const snapshot = JSON.stringify({
     anomaly: input.anomaly,
     ticket: {
@@ -236,6 +247,9 @@ export function buildSanitizedDiagnosisContext(input: {
     })),
     delegation_policies: input.policies,
     observed_facts: input.observedFacts,
+    ...(resolvedGithubObservations === null
+      ? {}
+      : { github_observations: resolvedGithubObservations }),
     project_memory: input.memory,
     request: {
       id: input.request.id,
