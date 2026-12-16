@@ -45,6 +45,7 @@ import {
   getActionOutboxMergeSlotBinding,
   getManagedActionTask,
   getRepoBinding,
+  isStaleUncertainSettlement,
   issuePermit,
   listKnownBranchPushHeadShas,
   listUncertainActions,
@@ -1597,7 +1598,10 @@ export async function reconcileUncertainActions(
     const reconciled = await reconcileClaim(claim, deps, now, (hint) => {
       remoteNotBefore = Math.max(remoteNotBefore, hint)
     })
-    if (!reconciled.ok) return reconciled
+    if (!reconciled.ok) {
+      if (isStaleUncertainSettlement(reconciled.error)) continue
+      return reconciled
+    }
     if (reconciled.value.status === 'UNCERTAIN') {
       const nextAt = new Date(
         Math.max(
