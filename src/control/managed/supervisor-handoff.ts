@@ -501,6 +501,7 @@ export interface SupervisionHandoffPatch {
   readonly clearDowngrades?: boolean
   readonly clearHeadDrift?: boolean
   readonly clearExecuteCheckpoint?: boolean
+  readonly clearActiveWriter?: boolean
   readonly elevatedReviewSnapshot?: Record<string, unknown>
   readonly clearRepeatedFailure?: boolean
 }
@@ -525,6 +526,8 @@ export function mergeSupervisionHandoffJson(
   }
   if (patch.clearExecuteCheckpoint === true) {
     delete base.execute_checkpoint
+    delete base.active_writer
+  } else if (patch.clearActiveWriter === true) {
     delete base.active_writer
   }
   if (patch.clearDowngrades === true) {

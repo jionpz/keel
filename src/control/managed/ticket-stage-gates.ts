@@ -546,6 +546,24 @@ export async function validateExecuteStageResult(input: {
   }
 
   let normalizedHead: ExecuteGateOutcome['normalizedHead']
+  if (repoBinding?.commit_policy_error != null) {
+    const failed = await failStage(
+      claim,
+      stageId,
+      'SCHEMA_VIOLATION',
+      stageUsage,
+      true,
+      `repo commit_policy 语义配置无效：${repoBinding.commit_policy_error}`,
+    )
+    return failed.ok
+      ? ok({
+          tickResult: failed.value,
+          reconfirmedCommit: false,
+          verifyReworkDelta: 0,
+          autoExpandExecuteScope: null,
+        })
+      : failed
+  }
   if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
     const commitBase = recovery?.previousInputCommit ?? inputCommit
     const commits = await listCommitsInRange(claim.task.worktree_path, commitBase, resolvedCommit)

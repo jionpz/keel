@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { auditStopRuleConsumers } from '../../scripts/audit-stop-rule-consumers.js'
@@ -249,11 +250,9 @@ it('#589 适配器与根 cooldown 回执不是独立门；非字面缺口仍为 
       evidence: 'unobserved',
     }),
   )
-  expect(report.manual_pending).toContainEqual(
+  expect(report.manual_pending).not.toContainEqual(
     expect.objectContaining({
       id: 'root-diagnosis-no-durable-cooldown',
-      rule_id: 'BASE-ROOT-COOLDOWN',
-      evidence: 'unobserved',
     }),
   )
   expect(report.manual_pending).not.toContainEqual(
@@ -304,10 +303,9 @@ it('#589 同一 WAITING_HUMAN 不混计内部租约、问人登记和投影回�
       evidence: 'unobserved',
     }),
   )
-  expect(report.manual_pending).toContainEqual(
+  expect(report.manual_pending).not.toContainEqual(
     expect.objectContaining({
       id: 'supervisor-preparation-returned-error',
-      evidence: 'unobserved',
     }),
   )
 })
@@ -545,18 +543,10 @@ it('#589 独立重放入口已可用，仍不把技术停止和当前权限当�
   ).toBeUndefined()
   expect(
     report.manual_pending.find((gap) => gap.id === 'archive-moved-head-reverify'),
-  ).toMatchObject({
-    fixture: { coverage: 'baseline_characterization' },
-    fixture_argv: expect.any(Array),
-    evidence: 'unobserved',
-  })
+  ).toBeUndefined()
   expect(
     report.manual_pending.find((gap) => gap.id === 'supervisor-preparation-returned-error'),
-  ).toMatchObject({
-    fixture: { coverage: 'paired_inputs' },
-    fixture_argv: expect.arrayContaining(['监督准备失败不留下新诊断认领']),
-    evidence: 'unobserved',
-  })
+  ).toBeUndefined()
 })
 
 it('#589 CI 代次、委托与许可形状独立绑定；改写 SQL 或参数不能继承登记', () => {
@@ -1201,4 +1191,39 @@ it('#590 原生合并队列与基线同步停机间隙已完成静态台账核�
   )
   expect(report.manual_pending.map(({ id }) => id)).not.toContain('merge-sync-paused-new-base-wake')
   expect(report.manual_pending.some(({ owner_ticket }) => owner_ticket === 590)).toBe(false)
+})
+
+it('#594 全量非测试源码满足严格停机台账审计（0 未登记 / 0 过期 / 0 pending）', () => {
+  const paths = execFileSync(
+    'git',
+    [
+      'ls-files',
+      '--cached',
+      '--others',
+      '--exclude-standard',
+      '-z',
+      '--',
+      'src/control',
+      'src/ingress',
+      'src/cli',
+      'src/fact',
+      'src/execution',
+      'src/shared',
+      'web/src/utils/decisionGate.ts',
+      'migrations',
+    ],
+    { encoding: 'utf8' },
+  )
+    .split('\0')
+    .filter((p) => (p.endsWith('.ts') && !p.endsWith('.test.ts')) || p.endsWith('.sql'))
+  const report = auditStopRuleConsumers(
+    new Map(paths.map((file) => [file, readFileSync(file, 'utf8')])),
+  )
+  expect(report.unregistered).toEqual([])
+  expect(report.unresolved).toEqual([])
+  expect(report.stale_registrations).toEqual([])
+  expect(report.stale_reviews).toEqual([])
+  expect(report.invalid_producers).toEqual([])
+  expect(report.manual_pending).toEqual([])
+  expect(report.classification_counts.pending).toBe(0)
 })

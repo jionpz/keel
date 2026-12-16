@@ -17,7 +17,12 @@ import { asRole } from '../../fact/db.js'
 import { canonicalJson } from '../../shared/canonical-json.js'
 import { reconcileUncertainActions } from './action-gateway.js'
 import { expireExecutingActions } from './action-store.js'
-import { deriveRepoExplicitMaxAttempts } from './adaptive-rescue-policy.js'
+import {
+  deriveRepoExplicitMaxAttempts,
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
@@ -56,6 +61,7 @@ import {
   inspectWorktreeSnapshotForHead,
   syncOrphanedGatewayReceiptInTx,
   tryPausedTechnicalRecovery,
+  tryRecoverPausedCiNoPathOnNewFacts,
   tryReobserveDueHeadDriftCooldown,
 } from './supervisor-paused-recovery.js'
 import {
@@ -73,6 +79,7 @@ import {
   ticketEvent,
   toIsoString,
 } from './ticket-store.js'
+import { type ActiveWriterProcessInfo, confirmWriterProcessExited } from './ticket-workspace.js'
 import {
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
@@ -147,6 +154,33 @@ async function lockCurrentNonBusinessExit(
       return null
   }
   return { task, exit, now }
+}
+
+/** 判断 PAUSED 任务的错误原因与工作树评估是否允许进入确定性恢复。 */
+function isPausedWorktreeRecoveryEligible(
+  lastError: string | null,
+  assessmentKind: string | undefined,
+): boolean {
+  const errorEligible =
+    lastError?.startsWith('RUN_TIMEOUT') === true ||
+    lastError?.startsWith('HARNESS_UNAVAILABLE') === true ||
+    lastError?.startsWith('SCHEMA_VIOLATION') === true ||
+    lastError?.startsWith('PROTOCOL_ERROR') === true ||
+    lastError?.startsWith('WORKTREE_DRIFT') === true ||
+    lastError?.startsWith('WORKTREE_DIRTY') === true ||
+    lastError?.startsWith('WORKSPACE_ERROR') === true ||
+    lastError?.startsWith('LEASE_EXPIRED_WORKTREE_DIRTY') === true ||
+    lastError?.startsWith('HEARTBEAT_ONLY_STALL') === true ||
+    lastError?.includes('owner lease expired') === true
+  if (!errorEligible) return false
+  if (assessmentKind === 'recoverable') return true
+  if (assessmentKind === 'clean') {
+    return (
+      lastError?.startsWith('LEASE_EXPIRED_WORKTREE_DIRTY') === true ||
+      lastError?.startsWith('WORKSPACE_ERROR: ACTIVE_WRITER_RUNNING:') === true
+    )
+  }
+  return false
 }
 
 export async function tryDeterministicRecovery(
@@ -390,6 +424,14 @@ export async function tryDeterministicRecovery(
          WHERE task_id=$1 AND status='RUNNING'`,
         [locked.id, `HEARTBEAT_ONLY_STALL: ${detail}`, now],
       )
+      if (locked.lease_token !== null) {
+        await settleRootDispatchBudgetInTx(c, {
+          taskId: locked.id,
+          leaseToken: locked.lease_token,
+          outcome: 'lease_expired',
+          settledAt: now,
+        })
+      }
       await c.query(
         `UPDATE managed_ticket_task
          SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
@@ -492,6 +534,56 @@ export async function tryDeterministicRecovery(
             })
             return 'PAUSED' as const
           }
+          if (deps.decide !== undefined) return null
+          assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+          const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+            hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+          })
+          const budgetGate = evaluateOwnerBudgetGate(caps, rootUsage, now)
+          const pauseDetail = budgetGate.exhausted
+            ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetGate.detail}`
+            : `${OWNER_BUDGET_EXHAUSTED_PREFIX} 租约过期且所有者显式总尝试上限已达（${rootUsage.knownAttempts}/${explicitMaxAttempts}）`
+          await c.query(
+            `UPDATE managed_ticket_stage
+             SET status='FAILED', error='owner lease expired', ended_at=$2
+             WHERE task_id=$1 AND status='RUNNING'`,
+            [locked.id, now],
+          )
+          if (locked.lease_token !== null) {
+            await settleRootDispatchBudgetInTx(c, {
+              taskId: locked.id,
+              leaseToken: locked.lease_token,
+              outcome: 'lease_expired',
+              settledAt: now,
+            })
+          }
+          const nextGen = Number(locked.control_generation) + 1
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [locked.id, nextGen, pauseDetail, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
+            previousToken: locked.lease_token,
+            source: 'tianwen_supervisor',
+          })
+          await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+            code: 'OWNER_BUDGET_EXHAUSTED',
+            reason: pauseDetail,
+            attempts: locked.attempts,
+            maxAttempts: locked.max_attempts,
+            knownRootAttempts: rootUsage.knownAttempts,
+            explicitMaxAttempts,
+            controlGeneration: nextGen,
+          })
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'expired_lease_stall',
+            action: 'pause_expired_lease_owner_budget',
+            controlGeneration: nextGen,
+          })
+          return 'PAUSED_OWNER_BUDGET' as const
         }
         assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
         const nextGen = Number(locked.control_generation) + 1
@@ -540,6 +632,15 @@ export async function tryDeterministicRecovery(
           action: 'pause_slice_limit_expired_lease',
           status: 'PAUSED',
           detail: '租约过期但仅耗尽内部尝试切片，已安全暂停等待恢复而非终结 FAILED',
+        }
+      }
+      if (outcome === 'PAUSED_OWNER_BUDGET') {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'pause_expired_lease_owner_budget',
+          status: 'PAUSED',
+          detail: '租约过期且已达所有者显式尝试上限，已转入可恢复的 OWNER_BUDGET_EXHAUSTED 暂停态',
         }
       }
       if (outcome === 'FAILED') {
@@ -689,6 +790,38 @@ export async function tryDeterministicRecovery(
           })
           return 'PAUSED' as const
         }
+        if (deps.decide !== undefined) return null
+        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+        const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+          hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+        })
+        const budgetGate = evaluateOwnerBudgetGate(caps, rootUsage, now)
+        const pauseDetail = budgetGate.exhausted
+          ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetGate.detail}`
+          : `${OWNER_BUDGET_EXHAUSTED_PREFIX} 累计阶段尝试 ${rootUsage.knownAttempts} 已达到所有者显式上限 ${explicitMaxAttempts}`
+        const nextGen = Number(locked.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, pauseDetail, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+          code: 'OWNER_BUDGET_EXHAUSTED',
+          reason: pauseDetail,
+          attempts: locked.attempts,
+          maxAttempts: locked.max_attempts,
+          knownRootAttempts: rootUsage.knownAttempts,
+          explicitMaxAttempts,
+          controlGeneration: nextGen,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'ready_budget_exhausted',
+          action: 'pause_ready_owner_budget',
+          controlGeneration: nextGen,
+        })
+        return 'PAUSED_OWNER_BUDGET' as const
       }
       assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
       const nextGen = Number(locked.control_generation) + 1
@@ -719,6 +852,15 @@ export async function tryDeterministicRecovery(
         action: 'pause_slice_limit_ready',
         status: 'PAUSED',
         detail: 'READY 任务仅耗尽内部尝试切片，已安全暂停等待恢复而非终结 FAILED',
+      }
+    }
+    if (outcome === 'PAUSED_OWNER_BUDGET') {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'pause_ready_owner_budget',
+        status: 'PAUSED',
+        detail: 'READY 任务已达所有者显式尝试上限，已转入可恢复的 OWNER_BUDGET_EXHAUSTED 暂停态',
       }
     }
     if (outcome === 'FAILED') {
@@ -1367,61 +1509,114 @@ export async function tryDeterministicRecovery(
 
   if (
     candidate.task.status === 'PAUSED' &&
-    candidate.assessment?.kind === 'recoverable' &&
-    (candidate.task.last_error?.startsWith('RUN_TIMEOUT') === true ||
-      candidate.task.last_error?.startsWith('HARNESS_UNAVAILABLE') === true ||
-      candidate.task.last_error?.startsWith('SCHEMA_VIOLATION') === true ||
-      candidate.task.last_error?.startsWith('PROTOCOL_ERROR') === true ||
-      candidate.task.last_error?.startsWith('WORKTREE_DRIFT') === true ||
-      candidate.task.last_error?.includes('owner lease expired') === true)
+    isPausedWorktreeRecoveryEligible(candidate.task.last_error, candidate.assessment?.kind)
   ) {
     const supervision = readSupervisionState(candidate.task.handoff)
     const tried = supervision.deterministic_fingerprints ?? []
-    if (!tried.includes(faultFingerprint)) {
+    const isExpiredDirtyCleanup =
+      candidate.task.last_error?.startsWith('LEASE_EXPIRED_WORKTREE_DIRTY') === true
+    if (isExpiredDirtyCleanup || !tried.includes(faultFingerprint)) {
       const recovered = await asRole('keel_control', async (c) => {
         const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-        if (!wfLock.ok) return false
+        if (!wfLock.ok) return null
         const locked = (
           await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
             [candidate.task.id],
           )
         ).rows[0]
-        if (locked === undefined || locked.status !== 'PAUSED') return false
+        if (
+          locked === undefined ||
+          locked.status !== 'PAUSED' ||
+          Number(locked.control_generation) !== Number(candidate.task.control_generation) ||
+          locked.pending_decision_id !== null ||
+          isManualPauseError(locked.last_error) ||
+          (await hasManualPauseEventInTx(c, locked.id))
+        ) {
+          return null
+        }
+        const activeWriter = objectRecord(
+          objectRecord(locked.handoff)?.active_writer,
+        ) as ActiveWriterProcessInfo | null
+        if ((await confirmWriterProcessExited(activeWriter)) !== 'confirmed_exited') {
+          return null
+        }
+        const liveAssessment = await assessTicketResumeWorktree(c, locked)
+        if (!isPausedWorktreeRecoveryEligible(locked.last_error, liveAssessment.kind)) {
+          return null
+        }
+        const repoRow = (
+          await c.query<{ autonomy_preset: string }>(
+            'SELECT autonomy_preset FROM repo WHERE id=$1',
+            [locked.repo_id],
+          )
+        ).rows[0]
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+        const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+          hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+        })
+        if (
+          caps.policyRevokedWithoutActive === true ||
+          caps.budgetedPolicyRevokedWithoutActive === true ||
+          evaluateOwnerBudgetGate(caps, rootUsage, now).exhausted
+        ) {
+          return null
+        }
+        const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+        let nextMaxAttempts: number | null = null
+        if (Number(locked.attempts) >= Number(locked.max_attempts)) {
+          if (!highAutonomy) return null
+          const remainingExplicit =
+            caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
+              ? null
+              : Math.max(0, caps.explicitMaxAttempts - rootUsage.knownAttempts)
+          if (remainingExplicit !== null && remainingExplicit <= 0) return null
+          const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
+          nextMaxAttempts = Math.max(Number(locked.max_attempts), Number(locked.attempts) + step)
+        }
         assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
         const nextGen = Number(locked.control_generation) + 1
         const nextDeterministic = [...tried, faultFingerprint].slice(-12)
         const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
           clearInfraBackoff: true,
-          deterministicFingerprints: nextDeterministic,
+          clearActiveWriter: true,
+          ...(isExpiredDirtyCleanup ? {} : { deterministicFingerprints: nextDeterministic }),
         })
         await c.query(
           `UPDATE managed_ticket_task
            SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               max_attempts=COALESCE($5, max_attempts),
                last_error=NULL,
                handoff=$4::jsonb,
                updated_at=$3
            WHERE id=$1`,
-          [locked.id, nextGen, now, nextHandoff],
+          [locked.id, nextGen, now, nextHandoff, nextMaxAttempts],
         )
+        const assessmentReason =
+          liveAssessment.kind === 'recoverable' ? liveAssessment.reason : 'clean_worktree'
+        const actionName = isExpiredDirtyCleanup
+          ? ('resume_cleaned_expired_lease' as const)
+          : ('deterministic_worktree_resume' as const)
         await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
           faultFingerprint,
-          reason:
-            candidate.assessment?.kind === 'recoverable'
-              ? candidate.assessment.reason
-              : 'recoverable',
+          action: actionName,
+          reason: assessmentReason,
           controlGeneration: nextGen,
         })
         await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
-        return true
+        return { action: actionName, reason: assessmentReason }
       })
-      if (recovered) {
+      if (recovered !== null) {
         return {
           kind: 'deterministic_recovery',
           taskId: candidate.task.id,
-          action: 'deterministic_worktree_resume',
+          action: recovered.action,
           status: 'READY',
-          detail: `可恢复现场直接确定性恢复为 READY（${candidate.assessment.reason}）`,
+          detail:
+            recovered.action === 'resume_cleaned_expired_lease'
+              ? '失租脏工作区已恢复干净并重验授权对齐，重新入队 READY'
+              : `可恢复现场直接确定性恢复为 READY（${recovered.reason}）`,
         }
       }
     }
@@ -1431,6 +1626,29 @@ export async function tryDeterministicRecovery(
     const nonExit = readDeterministicNonBusinessExit(candidate.task.handoff)
     if (nonExit !== null) {
       const retryDue = isNonBusinessRetryDue(nonExit, now)
+      if (
+        nonExit.code === 'HEAD_DRIFT_LIMIT' &&
+        retryDue &&
+        (nonExit.cooldown_attempts >= MAX_NON_BUSINESS_COOLDOWN_RETRIES ||
+          nonExit.attribution === 'no_feasible_path')
+      ) {
+        const driftReobserved = await tryReobserveDueHeadDriftCooldown(
+          candidate,
+          nonExit,
+          deps,
+          now,
+        )
+        if (driftReobserved !== null) return driftReobserved
+      }
+      if (nonExit.code === 'CI_REWORK_LIMIT' && nonExit.attribution === 'no_feasible_path') {
+        const ciRecovered = await tryRecoverPausedCiNoPathOnNewFacts(
+          candidate,
+          nonExit,
+          deps,
+          nowFn,
+        )
+        if (ciRecovered !== null) return ciRecovered
+      }
       if (
         nonExit.attribution === 'no_feasible_path' ||
         (nonExit.next_retry_at !== null &&

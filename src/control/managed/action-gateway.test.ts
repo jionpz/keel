@@ -1062,12 +1062,62 @@ describe('managed action gateway', () => {
     )
     expect(residue.rows).toEqual([{ intent: false, permit: false }])
     expect(await executionPermitAvailable(complete.id, NOW)).toBe(true)
+
+    // #594 补充 PG 约束内省（活跃约束 vs 0043 已退役约束）与单一因子许可围栏对照（authorization_epoch / policy 撤销）
+    const activeConstraints = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ conname: string }>(
+            `SELECT conname FROM pg_constraint
+             WHERE conname=ANY($1::text[]) AND convalidated ORDER BY conname`,
+            [
+              [
+                'managed_action_intent_decision_shape',
+                'managed_execution_permit_budget_shape',
+                'managed_execution_permit_decision_shape',
+                'managed_action_intent_decision_request_fk',
+                'managed_action_intent_decision_resolution_fk',
+              ],
+            ],
+          )
+        ).rows,
+    )
+    expect(activeConstraints).toHaveLength(5)
+    const retiredTables = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ reg: string | null }>(
+            `SELECT to_regclass('public.managed_human_feedback')::text AS reg`,
+          )
+        ).rows[0],
+    )
+    expect(retiredTables?.reg).toBeNull()
+
+    await asOwner((c) =>
+      c.query('UPDATE repo SET authorization_epoch=authorization_epoch+1 WHERE id=$1', [
+        seeded.repoId,
+      ]),
+    )
+    expect(await executionPermitAvailable(complete.id, NOW)).toBe(false)
+    await asOwner((c) =>
+      c.query('UPDATE repo SET authorization_epoch=authorization_epoch-1 WHERE id=$1', [
+        seeded.repoId,
+      ]),
+    )
+    expect(await executionPermitAvailable(complete.id, NOW)).toBe(true)
+
+    expect((await revokeDelegationPolicy(seeded.policyId, 'owner', 'revoke permit', NOW)).ok).toBe(
+      true,
+    )
+    expect(await executionPermitAvailable(complete.id, NOW)).toBe(false)
     console.info(
       JSON.stringify({
         fixture: 'action-binding-and-permit-shape-direct-db-v1',
         valid_complete_permit: true,
         independent_foreign_key_rejections: 3,
         independent_check_rejections: 2,
+        live_pg_constraints_validated: 5,
+        epoch_and_policy_single_factor_fenced: true,
         rejected_rows_persisted: 0,
         repository_adapter_calls: 0,
       }),

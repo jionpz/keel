@@ -239,6 +239,7 @@ async function claimRecoverableTarget(
                'ManagedBranchSyncReverifyRequested'
              )
              AND e.payload->>'targetId' = ct.id::text
+             AND (e.payload->>'budgetPaused' IS DISTINCT FROM 'true')
          )
        ORDER BY t.updated_at, t.id
        LIMIT 1
@@ -472,6 +473,7 @@ export async function recoverFailedPrChecks(
            WHERE task_id=$1
              AND type IN ('ManagedCiReworkEscalated', 'ManagedHeadDriftRejected')
              AND payload->>'targetId'=$2
+             AND (payload->>'budgetPaused' IS DISTINCT FROM 'true')
            LIMIT 1`,
             [task.id, target.id],
           )
@@ -954,6 +956,7 @@ export async function recoverFailedPrChecks(
              'ManagedBranchSyncReverifyRequested'
            )
            AND payload->>'targetId'=$2
+           AND (payload->>'budgetPaused' IS DISTINCT FROM 'true')
          LIMIT 1`,
         [task.id, target.id],
       )
@@ -1400,6 +1403,9 @@ export async function recoverFailedPrChecks(
         const exitDetail = (
           budgetBlocked !== null ? budgetBlocked.detail : `${reasonPrefix}：${summaryText}`
         ).slice(0, 2000)
+        const baseHandoff = objectRecord(task.handoff) ?? {}
+        const supObj = objectRecord(baseHandoff.supervision) ?? {}
+        const isTechnicalNoPath = budgetBlocked === null
         const exitMeta: NonBusinessExitMetadata = {
           attribution: 'no_feasible_path',
           code,
@@ -1409,12 +1415,20 @@ export async function recoverFailedPrChecks(
           cooldown_attempts: 0,
           exited_at: checkedAt,
         }
-        const baseHandoff = objectRecord(task.handoff) ?? {}
-        const supObj = objectRecord(baseHandoff.supervision) ?? {}
-        const nextHandoff = {
-          ...baseHandoff,
-          supervision: { ...supObj, non_business_exit: exitMeta },
-        }
+        const nextHandoff = isTechnicalNoPath
+          ? {
+              ...baseHandoff,
+              supervision: { ...supObj, non_business_exit: exitMeta },
+            }
+          : {
+              ...baseHandoff,
+              ci_rework_blocked: {
+                reason: budgetBlocked.code,
+                target_id: target.id,
+                head_sha: target.head_sha,
+                blocked_at: checkedAt,
+              },
+            }
         assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
         await c.query(
           `UPDATE managed_ticket_task
@@ -1430,11 +1444,13 @@ export async function recoverFailedPrChecks(
            WHERE id=$1`,
           [task.id, exitDetail, JSON.stringify(nextHandoff), checkedAt],
         )
-        await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, exitDetail, checkedAt)
+        if (isTechnicalNoPath) {
+          await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, exitDetail, checkedAt)
+        }
         await ticketEvent(c, task.id, 'ManagedTicketPaused', {
           code,
           detail: exitDetail,
-          nonBusinessExit: exitMeta,
+          ...(isTechnicalNoPath ? { nonBusinessExit: exitMeta } : {}),
         })
         await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
           targetId: target.id,
@@ -1444,8 +1460,9 @@ export async function recoverFailedPrChecks(
           round: ciReworkCount,
           limit,
           reason: reasonPrefix,
-          nonBusinessExit: true,
-          attribution: exitMeta.attribution,
+          nonBusinessExit: isTechnicalNoPath,
+          ...(budgetBlocked?.code === 'OWNER_BUDGET_EXHAUSTED' ? { budgetPaused: true } : {}),
+          ...(isTechnicalNoPath ? { attribution: exitMeta.attribution } : {}),
           ownerOnly: false,
         })
         return ok({ taskId: task.id, status: 'PAUSED', stage: 'land' })

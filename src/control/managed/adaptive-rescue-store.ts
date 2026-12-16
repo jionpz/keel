@@ -26,7 +26,7 @@ import {
   HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
 } from '../../shared/redline-policy.js'
 import { blockPendingActionsInTx } from './action-control.js'
-import { getRepoBinding } from './action-store.js'
+import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import {
   ADAPTIVE_COOLDOWN_ERROR_PREFIX,
   type AdaptiveFaultClass,
@@ -57,6 +57,8 @@ import {
   readRootWorkflowBudgetUsageInTx,
   readTaskBudgetUsage,
 } from './budget-evidence.js'
+import { recoverFailedPrChecks } from './check-rework.js'
+import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
@@ -1616,6 +1618,24 @@ export async function reconcileReplanAndAdaptiveWaits(
         }
         const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
         const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+        const inheritance = readReplanBudgetInheritance(locked.handoff)
+        const rescueHist = objectRecord(objectRecord(locked.handoff)?.supervision)?.rescue_history
+        const rescueHistoryCount = Array.isArray(rescueHist) ? rescueHist.length : 0
+        const effectiveUsage = {
+          ...usage,
+          knownAttempts: Math.max(
+            usage.knownAttempts,
+            (inheritance?.inherited_rescues ?? 0) + rescueHistoryCount,
+          ),
+          knownCostUsd: Math.max(
+            usage.knownCostUsd,
+            Number(((usage.costUsd ?? 0) + (inheritance?.inherited_cost_usd ?? 0)).toFixed(6)),
+          ),
+          knownTokens: Math.max(
+            usage.knownTokens,
+            (usage.tokens ?? 0) + (inheritance?.inherited_tokens ?? 0),
+          ),
+        }
         const caps = deriveRepoOwnerBudgetCaps(policies, now, {
           hardDeadlineAt: usage.ownerHardDeadlineAt,
         })
@@ -1625,7 +1645,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         ) {
           return false
         }
-        if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) return false
+        if (evaluateOwnerBudgetGate(caps, effectiveUsage, now).exhausted) return false
         const repoRow = (
           await c.query<{ autonomy_preset: string }>(
             'SELECT autonomy_preset FROM repo WHERE id=$1',
@@ -1639,7 +1659,7 @@ export async function reconcileReplanAndAdaptiveWaits(
           const remainingExplicit =
             caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
               ? null
-              : Math.max(0, caps.explicitMaxAttempts - usage.knownAttempts)
+              : Math.max(0, caps.explicitMaxAttempts - effectiveUsage.knownAttempts)
           if (remainingExplicit !== null && remainingExplicit <= 0) return false
           const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
           nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
@@ -1653,6 +1673,55 @@ export async function reconcileReplanAndAdaptiveWaits(
             )
           }
           return 'head_drift_owner_budget' as const
+        }
+        const ciBlocked = objectRecord(objectRecord(locked.handoff)?.ci_rework_blocked)
+        if (ciBlocked?.reason === 'OWNER_BUDGET_EXHAUSTED') {
+          const targetId =
+            typeof ciBlocked.target_id === 'string' && ciBlocked.target_id.trim() !== ''
+              ? ciBlocked.target_id
+              : (
+                  await c.query<{ id: string }>(
+                    `SELECT id FROM managed_check_target
+                     WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+                    [locked.id],
+                  )
+                ).rows[0]?.id
+          const target =
+            targetId === undefined ? null : await lockCheckTargetForRecovery(c, targetId)
+          if (target === null) return false
+          assertManagedTicketStatusTransition('PAUSED', 'PR_OPENED', 'ReconcilePrOpened')
+          assertManagedTicketStatusTransition('PR_OPENED', 'CHECKING', 'StartCheckPoll')
+          assertManagedTicketStatusTransition('CHECKING', 'PR_CHECKS_FAILED', 'ChecksFailed')
+          const nextGen = Number(locked.control_generation) + 1
+          await c.query('SAVEPOINT keel_ci_owner_budget_wake')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PR_CHECKS_FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 max_attempts=COALESCE($4, max_attempts),
+                 handoff=COALESCE(handoff,'{}'::jsonb) - 'ci_rework_blocked',
+                 last_error=NULL, updated_at=$3
+             WHERE id=$1`,
+            [locked.id, nextGen, now, nextMaxAttempts],
+          )
+          const rebound = await rebindCheckTargetPermitIfNeededInTx(
+            c,
+            { ...locked, control_generation: nextGen },
+            target,
+            now,
+          )
+          const authOk =
+            rebound.rebound || (await checkAuthorizationAvailable(c, rebound.target, nextGen, now))
+          if (!authOk) {
+            await c.query('ROLLBACK TO SAVEPOINT keel_ci_owner_budget_wake')
+            return false
+          }
+          await c.query('RELEASE SAVEPOINT keel_ci_owner_budget_wake')
+          await ticketEvent(c, locked.id, 'ManagedTicketResumed', {
+            reason: 'owner_budget_available_ci_rework',
+            controlGeneration: nextGen,
+            ...(nextMaxAttempts === null ? {} : { sliceExtendedTo: nextMaxAttempts }),
+          })
+          return 'ci_rework_owner_budget' as const
         }
         assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
         const nextGen = Number(locked.control_generation) + 1
@@ -1722,6 +1791,26 @@ export async function reconcileReplanAndAdaptiveWaits(
               status: reconciled.value.status,
               detail: '所有者总预算已恢复，已重新核验并采纳远端分支头变更',
             }
+          }
+        }
+        continue
+      }
+      if (wokeBudget === 'ci_rework_owner_budget') {
+        const recoveredCi = await recoverFailedPrChecks({
+          taskId: cand.id,
+          ...(options.pullRequestStates === undefined
+            ? {}
+            : { pullRequestStates: options.pullRequestStates }),
+          now: () => now,
+        })
+        if (recoveredCi.ok && recoveredCi.value !== null) {
+          recordServedAndAdvance(cand)
+          return {
+            kind: 'deterministic_recovery',
+            taskId: cand.id,
+            action: 'owner_budget_ci_rework_resumed',
+            status: recoveredCi.value.status,
+            detail: '所有者总预算已恢复，已重新唤醒受阻的 CI 自动返工链路',
           }
         }
         continue

@@ -1187,6 +1187,22 @@ describe('head-drift deterministic re-verification (#361)', () => {
     expect(rebound.value.handoff).not.toHaveProperty('check_gate')
     expect(left.env.controller.mergeCalls).toHaveLength(0)
     expect(await git(left.env.seed, 'ls-remote', 'origin')).toBe(bareRefsBeforeArchive)
+    // #594 续跑实证：合法换头 b 阻断旧归档并重绑 verify 后，必须能在新头 b 上重跑 verify/checks 并最终归档 DONE。
+    await advanceUntil(left.env.workflowId, left.worker, (s) => s === 'WAITING_GATEWAY', 10)
+    const gwPushB = await runGatewayStep(left.env.controller, '2026-11-11T00:06:10.000Z')
+    expect(gwPushB.ok && gwPushB.value?.status).toBe('SUCCEEDED')
+    left.env.controller.greenShas.add(left.b)
+    expect((await runCheckPass(left.env.controller, '2026-11-11T00:06:30.000Z'))?.status).toBe(
+      'READY',
+    )
+    expect(await tickManagedWorkflow(left.worker, left.env.workflowId)).toMatchObject({
+      ok: true,
+      value: { status: 'DONE' },
+    })
+    expect(await getManagedTicket(left.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PR_READY', handoff: { head_sha: left.b } },
+    })
 
     for (const change of ['pr_identity', 'git_head'] as const) {
       const mismatched = await prepare()

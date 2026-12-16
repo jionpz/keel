@@ -4059,8 +4059,55 @@ describe('managed ticket runtime', () => {
         expect(
           (await listManagedTicketStages(taskId)).filter(({ stage }) => stage === 'execute'),
         ).toHaveLength(1)
+        // #594 天问监督器面对 PERMISSION_DENIED 控制代次/授权失效 paused 时不得自动越权续跑
+        expect(
+          await tickTianwenSupervisor({ now: () => new Date().toISOString() }, { taskId }),
+        ).toEqual(ok(null))
+        expect(await getManagedTicket(taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'PAUSED' },
+        })
       } else {
         expect(await head(root)).not.toBe(commit)
+        // #594 正向完成 verify -> review -> land 验证返工修复提交可真实往下游推进
+        expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+          ok: true,
+          value: { stage: 'verify', status: 'READY' },
+        })
+        expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+          ok: true,
+          value: { stage: 'review', status: 'READY' },
+        })
+      }
+
+      if (arm === '当前已批准') {
+        // #594 技术类 WORKSPACE_ERROR (active_writer / dirty) 暂停与恢复对比：仍在写或脏工作区保持 PAUSED，确认退出且清理干净后由监督器自动恢复 READY
+        await asOwner((c) =>
+          c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', last_error='WORKSPACE_ERROR: ACTIVE_WRITER_RUNNING: active writer test',
+                 handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('active_writer',$2::jsonb)
+             WHERE id=$1`,
+            [taskId, JSON.stringify({ pid: process.pid, workspace_path: root })],
+          ),
+        )
+        expect(
+          await tickTianwenSupervisor({ now: () => new Date().toISOString() }, { taskId }),
+        ).toEqual(ok(null))
+        await asOwner((c) =>
+          c.query(
+            `UPDATE managed_ticket_task
+             SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('active_writer',$2::jsonb)
+             WHERE id=$1`,
+            [taskId, JSON.stringify({ exited_confirmed: true, workspace_path: root })],
+          ),
+        )
+        expect(
+          await tickTianwenSupervisor({ now: () => new Date().toISOString() }, { taskId }),
+        ).toMatchObject({
+          ok: true,
+          value: { action: 'deterministic_worktree_resume', status: 'READY' },
+        })
       }
     },
   )

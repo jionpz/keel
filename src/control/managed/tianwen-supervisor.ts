@@ -49,6 +49,7 @@ import {
   readRootWorkflowBudgetUsageInTx,
   readTaskGitHubObservationSummaryInTx,
   readTaskObservedFacts,
+  settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
 import {
   getDecisionRequest,
@@ -256,6 +257,7 @@ export async function tickTianwenSupervisor(
   )
   if (candidates.length === 0) return ok(null)
 
+  let deferredPrepError: KeelError | null = null
   for (const candidate of candidates) {
     const preSupState = readSupervisionState(candidate.task.handoff)
     const effectiveLastError = preSupState.failover?.original_error ?? candidate.task.last_error
@@ -558,13 +560,15 @@ export async function tickTianwenSupervisor(
       ).length
       const totalAttempts = history.length
 
-      // 所有者总预算达到上限 -> 暂停为可恢复的 OWNER_BUDGET_EXHAUSTED，调高或取消上限后自动续跑
-      if (
-        ownerBudgetGate.exhausted ||
-        (budgetDecision.kind === 'exhausted' &&
-          (budgetDecision.exit_condition === 'owner_cost_cap_exceeded' ||
-            budgetDecision.exit_condition === 'owner_token_cap_exceeded'))
-      ) {
+      // 所有者总预算或期限达到上限 -> 暂停为可恢复的 OWNER_BUDGET_EXHAUSTED，调高或取消上限后自动续跑
+      const isOwnerCapDecision =
+        budgetDecision.kind === 'exhausted' &&
+        (budgetDecision.exit_condition === 'owner_cost_cap_exceeded' ||
+          budgetDecision.exit_condition === 'owner_token_cap_exceeded' ||
+          budgetDecision.exit_condition === 'owner_attempt_cap_exceeded' ||
+          budgetDecision.exit_condition === 'owner_hard_deadline_exceeded' ||
+          budgetDecision.exit_condition === 'owner_duration_cap_exceeded')
+      if (ownerBudgetGate.exhausted || isOwnerCapDecision) {
         const pauseReason = ownerBudgetGate.exhausted
           ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerBudgetGate.detail}`
           : `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetDecision.reason}`
@@ -575,6 +579,14 @@ export async function tickTianwenSupervisor(
              WHERE task_id=$1 AND status='RUNNING'`,
             [task.id, prepTime],
           )
+          if (task.lease_token !== null) {
+            await settleRootDispatchBudgetInTx(c, {
+              taskId: task.id,
+              leaseToken: task.lease_token,
+              outcome: 'lease_expired',
+              settledAt: prepTime,
+            })
+          }
         }
         if (task.status !== 'PAUSED') {
           assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
@@ -962,7 +974,12 @@ export async function tickTianwenSupervisor(
     })
 
     if (prepared.kind === 'skip') continue
-    if (prepared.kind === 'error') return err(prepared.error)
+    if (prepared.kind === 'error') {
+      recordLastServedFairness(options, candidate)
+      if (options.taskId !== undefined) return err(prepared.error)
+      deferredPrepError ??= prepared.error
+      continue
+    }
     if (prepared.kind === 'budget_exhausted') {
       recordLastServedFairness(options, candidate)
       if (prepared.status === 'PAUSED') {
@@ -1411,5 +1428,6 @@ export async function tickTianwenSupervisor(
     })
   }
 
+  if (deferredPrepError !== null) return err(deferredPrepError)
   return ok(null)
 }

@@ -1395,14 +1395,56 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         if (!clean) {
           expect(settled.value.last_error).toContain('LEASE_EXPIRED_WORKTREE_DIRTY:')
           expect(await readFile(path, 'utf8')).toBe('fixture WIP must be preserved\n')
-          // 只移除夹具刚写入的文件，模拟工作区后来已整理完，不能伪造现有运行中的唤醒。
+          // #594 整理干净工作区 + 无有效委托/撤权阻断 + 有效授权后确定性重验恢复，旧回调始终被拒绝
           await rm(path)
           expect(await git(isolated, 'status', '--porcelain')).toBe('')
+          const revokedPolicy = await publishHighAutonomyPolicy({
+            projectId: repoId,
+            owner: 'owner-fixture',
+            now: '2026-12-07T12:04:00.000Z',
+            maxAttempts: 5,
+          })
+          if (!revokedPolicy.ok) throw revokedPolicy.error
+          await revokeDelegationPolicy(
+            revokedPolicy.value.id,
+            'owner-fixture',
+            'revoked before clean recheck',
+            '2026-12-07T12:05:00.000Z',
+          )
           expect(
             await tickTianwenSupervisor({ now: () => '2026-12-07T12:06:00.000Z' }, { taskId }),
           ).toMatchObject({ ok: true, value: null })
-          const cleanAfterPause = await getManagedTicket(taskId)
-          expect(cleanAfterPause).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+          expect(await getManagedTicket(taskId)).toMatchObject({
+            ok: true,
+            value: { status: 'PAUSED' },
+          })
+
+          const activePolicy = await publishHighAutonomyPolicy({
+            projectId: repoId,
+            owner: 'owner-fixture',
+            now: '2026-12-07T12:06:30.000Z',
+            maxAttempts: 5,
+          })
+          if (!activePolicy.ok) throw activePolicy.error
+          expect(
+            await tickTianwenSupervisor({ now: () => '2026-12-07T12:07:00.000Z' }, { taskId }),
+          ).toMatchObject({
+            ok: true,
+            value: { action: 'resume_cleaned_expired_lease', status: 'READY' },
+          })
+          expect(await getManagedTicket(taskId)).toMatchObject({
+            ok: true,
+            value: {
+              status: 'READY',
+              control_generation: settled.value.control_generation + 1,
+              last_error: null,
+            },
+          })
+          expect(await withManagedTicketClaim(claim, oldCallback)).toMatchObject({
+            ok: false,
+            error: { kind: 'CONFLICT' },
+          })
+          expect(oldCallback).not.toHaveBeenCalled()
         }
       } finally {
         await rm(dir, { recursive: true, force: true })
@@ -1464,9 +1506,8 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         last_error: 'managed ticket attempt budget exhausted',
       })
       expect(events).toEqual([{ type: 'ManagedTicketBudgetExhausted', code: null }])
-      // 当前保守归尾提前返回；健康候选仍可在下一次真实认领推进。
-      expect(claim).toBeNull()
-      expect((await claimManagedTicketTask('2026-12-07T12:00:01.000Z'))?.task.id).toBe(healthy)
+      // 保守局部终结不阻挡健康兄弟任务在同一次扫描里直接认领推进。
+      expect(claim?.task.id).toBe(healthy)
     } else {
       expect(task.value.status).toBe('PAUSED')
       expect(task.value.last_error).toContain(`${expected}:`)
@@ -1482,7 +1523,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
   const supervisorBudgetCases = (['READY', 'RUNNING'] as const).flatMap((status) => [
     { status, high: false, cap: 4, variant: '保守且有余', expected: 'FAILED' },
     { status, high: true, cap: 4, variant: '高自治且有余', expected: 'PAUSED' },
-    { status, high: true, cap: 3, variant: '高自治显式耗尽', expected: 'FAILED' },
+    { status, high: true, cap: 3, variant: '高自治显式耗尽', expected: 'PAUSED' },
   ])
   it.each(supervisorBudgetCases)(
     '#589 监督结算独立区分局部切片、明确根预算与旧租约：$status $variant',
@@ -1530,12 +1571,16 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       const result = await tickTianwenSupervisor({ now: () => NOW }, { taskId })
       const expectedAction =
         status === 'READY'
-          ? expected === 'FAILED'
+          ? !high
             ? 'fail_budget_exhausted_ready'
-            : 'pause_slice_limit_ready'
-          : expected === 'FAILED'
+            : cap === 3
+              ? 'pause_ready_owner_budget'
+              : 'pause_slice_limit_ready'
+          : !high
             ? 'fail_expired_lease_budget_exhausted'
-            : 'pause_slice_limit_expired_lease'
+            : cap === 3
+              ? 'pause_expired_lease_owner_budget'
+              : 'pause_slice_limit_expired_lease'
       expect(result).toMatchObject({
         ok: true,
         value: { action: expectedAction, status: expected },
@@ -1546,9 +1591,11 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       expect(after.value.lease_token).toBeNull()
       expect(after.value.control_generation).toBe(1)
       expect(after.value.last_error).toContain(
-        expected === 'PAUSED'
-          ? 'ATTEMPT_LIMIT_REACHED:'
-          : 'managed ticket attempt budget exhausted',
+        !high
+          ? 'managed ticket attempt budget exhausted'
+          : cap === 3
+            ? 'OWNER_BUDGET_EXHAUSTED:'
+            : 'ATTEMPT_LIMIT_REACHED:',
       )
       if (lease !== null) {
         const events = await asOwner(async (c) => ({
@@ -1572,6 +1619,8 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         expect(events.stages).toEqual([{ status: 'FAILED' }])
       }
       if (high && cap === 3) {
+        // #594 上调所有者预算前仍不能重新认领；撤权下上调也不能续跑；有效上调后可安全恢复认领。
+        expect(await claimManagedTicketTask(NOW, taskId)).toBeNull()
         const raisedAt = '2026-12-07T12:01:00.000Z'
         const raised = await publishHighAutonomyPolicy({
           projectId: repoId,
@@ -1580,11 +1629,8 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
           maxAttempts: 5,
         })
         if (!raised.ok) throw raised.error
-        expect(await claimManagedTicketTask(raisedAt, taskId)).toBeNull()
-        expect(await getManagedTicket(taskId)).toMatchObject({
-          ok: true,
-          value: { status: 'FAILED' },
-        })
+        const wokenClaim = await claimManagedTicketTask(raisedAt, taskId)
+        expect(wokenClaim).toMatchObject({ task: { id: taskId, status: 'RUNNING', attempts: 4 } })
       }
       const healthy = await insertRawTask({
         repoId,
@@ -1774,7 +1820,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       progressed || reportedAhead ? ['heartbeat', 'tool_use'] : ['heartbeat'],
     )
     expect(receipts.stage).toBe(progressed ? 'RUNNING' : 'FAILED')
-    if (progressed) expect(receipts.settledReservations).toEqual([])
+    expect(receipts.settledReservations).toEqual(progressed ? [] : [claim.budgetReservationId])
   })
 
   it.each(['ticket_lease', 'outbox_lease'] as const)(
