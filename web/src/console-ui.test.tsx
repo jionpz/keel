@@ -1260,6 +1260,91 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(document.querySelector('img[src^="data:image/png"]')).not.toBeNull()
   })
 
+  it('恢复建议用人话展示，模型引用的编号不被当成答复编号、推荐或执行授权', async () => {
+    setTokenMeta('tok-owner-copy')
+    const post = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    const model = must(
+      makeTicketRes({
+        ticket: {
+          status: 'WAITING_HUMAN',
+          pending_decision_id: DECISION_ID,
+          pending_decision_revision: 3,
+        },
+        decisions: [
+          {
+            id: DECISION_ID,
+            revision: 3,
+            decision_key: 'recovery.preference',
+            kind: 'preference',
+            action_category: 'owner_decision',
+            status: 'WAITING_HUMAN',
+            question: '希望下一步怎么处理？',
+            options: [
+              {
+                id: 'option-1',
+                text: 'reverify (option-2): 检查现有提交',
+                control_effect: 'business_choice',
+              },
+              {
+                id: 'option-2',
+                text: 'targeted_investigate（option-8）：只排查验证为何停住',
+                control_effect: 'business_choice',
+              },
+              {
+                id: 'unknown',
+                text: 'future_recovery (option-3): 保留现场',
+                control_effect: 'business_choice',
+              },
+              { id: 'stop', text: '取消并停止当前任务', control_effect: 'stop_and_wait' },
+            ],
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+          },
+        ],
+      }).view_model,
+    )
+    const gate = must(model.inspector.gate)
+    expect(gate.suggestedOptionId).toBeNull()
+    expect(gate.options.map((o) => [o.id, o.controlEffect])).toEqual([
+      ['option-1', 'business_choice'],
+      ['option-2', 'business_choice'],
+      ['unknown', 'business_choice'],
+      ['stop', 'stop_and_wait'],
+    ])
+    render(
+      <TeamChatBox
+        itemId="ticket-owner-copy"
+        itemTitle="验证停住"
+        messages={model.chatMessages}
+        gate={gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
+    const send = screen.getByRole('button', { name: /发送回复/ }) as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: /reverify|option-8/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '重新检查已有改动' }))
+    expect(screen.getByRole('note').textContent).toContain('不必先重写代码')
+    fireEvent.click(screen.getByRole('button', { name: '其他处理建议：保留现场' }))
+    expect(screen.getByRole('note').textContent).toContain('没有足够信息')
+    fireEvent.click(screen.getByRole('button', { name: '先查为什么卡住' }))
+    expect(screen.getByRole('note').textContent).toContain('不等于操作已启动')
+    expect(screen.getByRole('note').textContent).toContain('只排查验证为何停住')
+    expect(post).not.toHaveBeenCalled()
+    fireEvent.click(send)
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    const [url, args] = must(post.mock.calls[0])
+    expect(url).toBe('/api/tickets/ticket-owner-copy/decision')
+    expect(JSON.parse(String(args?.body))).toMatchObject({
+      request_id: DECISION_ID,
+      revision: 3,
+      option_id: 'option-2',
+    })
+  })
+
   it('TeamChatBox 就地回复提交决策，RightInspector 展示天问建议、#327 指引、PR 显式裁决与危险操作二次确认', async () => {
     setTokenMeta('tok-act')
     const headSha = 'e'.repeat(40)

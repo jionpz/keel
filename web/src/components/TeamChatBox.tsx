@@ -134,6 +134,7 @@ export function TeamChatBox({
     (gate.kind === 'managed_decision' || gate.kind === 'managed_pr_decision') &&
     gate.options.length > 0
 
+  const selectedConsequence = gate?.options.find((opt) => opt.id === selectedOption)?.consequence
   const reasonCheck = canReplyInline
     ? getGateReasonError(gate, selectedOption, note)
     : { required: false, error: null }
@@ -156,7 +157,7 @@ export function TeamChatBox({
       await submitDecisionGateOnce(itemId, gate, selectedOption, note)
       setNote('')
       setComposerOpen(false)
-      setFeedback({ kind: 'success', text: '回复已发送，正在推进流程…' })
+      setFeedback({ kind: 'success', text: '回复已提交。' })
       onActionSuccess()
     } catch (err) {
       setFeedback({
@@ -468,6 +469,7 @@ export function TeamChatBox({
                         )
                       })}
                     </Space>
+                    {selectedConsequence && <span role="note">{selectedConsequence}</span>}
                     <div style={{ display: 'flex', alignItems: 'flex-end', gap: 6 }}>
                       <Input.TextArea
                         autoSize={{ minRows: 1, maxRows: 3 }}

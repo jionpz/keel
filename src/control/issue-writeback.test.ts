@@ -125,6 +125,40 @@ describe('managed Issue 回写投递', () => {
     expect(getIssue).toHaveBeenCalledTimes(2)
   })
 
+  it('人工处理建议改写成中文，不把文字中引用的内部编号当作执行承诺，相同通知只入队一次', async () => {
+    await enable()
+    const message = {
+      workflowId,
+      event: 'waiting_human' as const,
+      now,
+      requestId: randomUUID(),
+      revision: 1,
+      actionCategory: 'owner_decision',
+      question: '要怎么处理这张任务？',
+      options: ['targeted_investigate (option-8): 仅核对记录', '保留兼容方案'],
+    }
+    for (let i = 0; i < 2; i++) {
+      await asRole('keel_control', (c) => enqueueManagedWorkflowWriteback(c, message))
+    }
+    const rows = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ body: string }>(
+            "SELECT body FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='waiting_human'",
+            [workflowId],
+          )
+        ).rows,
+    )
+    expect(rows).toHaveLength(1)
+    const body = rows[0]?.body
+    expect(body).toContain('先查为什么卡住')
+    expect(body).toContain('不能说明答复的实际效果')
+    expect(body).toContain('仅核对记录')
+    expect(body).toContain('保留兼容方案')
+    expect(body).not.toContain('option-8')
+  })
+
   it('默认 off 无出站调用；启用后标记稳定、重放幂等', async () => {
     const { api, create, listed } = gateway()
     await asRole('keel_control', (c) =>
