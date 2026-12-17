@@ -10,6 +10,8 @@ import type { GitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { listenTestServer } from '../../test-support/http-server.js'
 import { fixtureRoutePackage } from '../../test-support/route-test-utils.js'
+import { authorizeAction } from './action-authorization.js'
+import { buildHighAutonomyDelegationPolicy } from './autonomy-policy.js'
 import {
   type AutonomyReadinessReport,
   ConfigFaultTracker,
@@ -116,6 +118,7 @@ function baseRepo(over: Partial<ReadinessRepoRow> = {}): ReadinessRepoRow {
   return {
     id: '11111111-1111-4111-8111-111111111111',
     provider: 'github',
+    default_branch: 'main',
     remote_url: 'https://github.com/acme/app.git',
     ingress_engine: 'managed',
     local_path: '/workspace/app',
@@ -125,6 +128,16 @@ function baseRepo(over: Partial<ReadinessRepoRow> = {}): ReadinessRepoRow {
     elevated_review_profile: 'prod',
     ...over,
   }
+}
+
+function preset(repo: ReadinessRepoRow = baseRepo()): DelegationPolicyVersion {
+  return buildHighAutonomyDelegationPolicy({
+    projectId: repo.id,
+    remoteUrl: repo.remote_url,
+    defaultBranch: repo.default_branch ?? 'main',
+    owner: 'owner-a',
+    now: NOW,
+  })
 }
 
 describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
@@ -150,6 +163,8 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
     const consFinding = legacy.findings.find((f) => f.code === 'autonomy_conservative_mode')
     expect(consFinding?.severity).toBe('degraded')
     expect(consFinding?.requires_owner_confirmation).toBe(true)
+    expect(consFinding?.remediation).toContain('keel managed policy-list --project')
+    expect(consFinding?.remediation).not.toContain('--autonomy-owner')
 
     // 2. high_autonomy 无有效 policy
     const noPolicy = evaluateRepoReadiness({
@@ -222,30 +237,14 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
 
   it('缺少可选跨仓路由/升级授权不影响基础交付就绪，路线包缺失或版本不匹配分别报 blocker / degraded', () => {
     // 缺可选系统自愈与升级授权，但基础仓完全就绪 → status === 'ready'
+    const deliveryPreset = preset()
     const onlyOptionalMissing = evaluateRepoReadiness({
       repo: baseRepo(),
       policies: [
-        makePolicy({
-          rules: [
-            {
-              id: 'allow-pr',
-              decision_kinds: ['approval'],
-              actions: ['repo_pr_merge'],
-              resource_selectors: ['src/*'],
-              environments: ['production'],
-              reversibility: 'reversible',
-              impact_limits: {
-                environments: ['production'],
-                reversibilities: ['reversible'],
-                max_affected_resources: 10,
-              },
-              budget_limits: {},
-              required_evidence: [],
-              required_checks: [],
-              mode: 'delegated',
-            },
-          ],
-        }),
+        {
+          ...deliveryPreset,
+          rules: deliveryPreset.rules.filter((rule) => !rule.actions.includes('*')),
+        },
       ],
       routing,
       env: validEnv,
@@ -255,9 +254,11 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       systemicHealingConfigured: false,
     })
     expect(onlyOptionalMissing.status).toBe('ready')
-    expect(onlyOptionalMissing.findings.every((f) => f.severity === 'optional_unavailable')).toBe(
-      true,
-    )
+    expect(
+      onlyOptionalMissing.findings
+        .filter((f) => f.severity === 'optional_unavailable')
+        .map((f) => f.code),
+    ).toEqual(expect.arrayContaining(['optional_upgrade_authorization_absent']))
 
     // 缺路线包 → blocker
     const noRoute = evaluateRepoReadiness({
@@ -289,7 +290,7 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
   it('Git 2.34.1 在不具备 merge-tree --write-tree 时判定就绪且不诱导升级 OS', async () => {
     const query: QueryFn = async (sql) => {
       if (sql.includes('FROM repo')) return [baseRepo() as unknown as Row]
-      if (sql.includes('FROM managed_delegation_policy')) return [makePolicy() as unknown as Row]
+      if (sql.includes('FROM managed_delegation_policy')) return [{ body: preset() }]
       return []
     }
     const report = await collectAutonomyReadinessWithQuery(query, {
@@ -303,6 +304,120 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
     expect(report.git_capability.preferredMethod).toBe('isolated_ort_worktree')
     expect(report.overall_status).toBe('ready')
     expect(report.repos[0]?.status).toBe('ready')
+  })
+
+  it('策略有效不等于当前仓库动作可用；仅本地交付不由远程范围降级', () => {
+    const configured = baseRepo()
+    const assess = (
+      policies: readonly DelegationPolicyVersion[],
+      target: 'branch_ready' | 'pr_ready' | 'merged' = 'merged',
+    ) =>
+      evaluateRepoReadiness({
+        repo: configured,
+        policies,
+        routing,
+        env: validEnv,
+        now: NOW,
+        hostTokenAvailable: true,
+        readFileFn: () => JSON.stringify(fixtureRoutePackage({ completionTarget: target })),
+      })
+    const activeUnrelated = assess([makePolicy()])
+    expect(activeUnrelated.status).toBe('degraded')
+    expect(activeUnrelated.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'delegation_scope_push_and_pr', severity: 'degraded' }),
+        expect.objectContaining({ code: 'delegation_scope_merge_pr', severity: 'degraded' }),
+        expect.objectContaining({
+          code: 'delegation_scope_supervisor_recovery',
+          severity: 'optional_unavailable',
+        }),
+      ]),
+    )
+    const oldBase = preset({ ...configured, default_branch: 'legacy' })
+    expect(
+      assess([oldBase]).findings.find((f) => f.code === 'delegation_scope_merge_pr'),
+    ).toMatchObject({ severity: 'degraded' })
+    expect(
+      assess([preset({ ...configured, id: 'different-project' })]).findings.map((f) => f.code),
+    ).toContain('delegation_policy_missing')
+    expect(
+      assess([preset()], 'pr_ready').findings.some((f) => f.code === 'delegation_scope_merge_pr'),
+    ).toBe(false)
+    for (const code of ['delegation_scope_push_and_pr', 'delegation_scope_merge_pr']) {
+      const branch = assess([makePolicy()], 'branch_ready')
+      expect(branch.findings.some((f) => f.code === code)).toBe(false)
+      expect(branch.status).toBe('ready')
+    }
+  })
+
+  it('策略范围覆盖不伪造放行；按实报限制和当前有效版本', () => {
+    const policy = preset()
+    const verify = (policies: readonly DelegationPolicyVersion[]) =>
+      evaluateRepoReadiness({
+        repo: baseRepo(),
+        policies,
+        routing,
+        env: validEnv,
+        now: NOW,
+        hostTokenAvailable: true,
+      })
+    const reports = verify([policy]).findings
+    expect(reports.find((f) => f.code === 'delegation_scope_push_and_pr')?.fact).toContain(
+      '实际工作分支尚需匹配',
+    )
+    expect(reports.find((f) => f.code === 'delegation_scope_supervisor_recovery')?.fact).toContain(
+      '具体故障与任务未验证',
+    )
+    expect(reports.find((f) => f.code === 'delegation_scope_merge_pr')).toMatchObject({
+      fact: expect.stringContaining('不是执行许可'),
+      remediation: expect.stringContaining('GitHub 权限、分支保护与检查结果未验证'),
+    })
+    const merge = policy.rules.find((r) => r.actions.includes('merge_pr'))
+    if (!merge) throw new Error('缺 fixture merge')
+    const request = {
+      project_id: policy.project_id,
+      action: 'merge_pr',
+      environment: 'production',
+      reversibility: 'partially_reversible',
+      affected_resources: [baseRepo().remote_url, 'base:main'],
+      now: NOW,
+    } as const
+    expect(authorizeAction(request, [policy])).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('缺少'),
+    })
+    const denied = makePolicy({
+      policy_id: 'narrow-deny',
+      rules: [{ ...merge, id: 'deny-exact', mode: 'deny' }],
+    })
+    expect(
+      verify([policy, denied]).findings.find((f) => f.code === 'delegation_scope_merge_pr'),
+    ).toMatchObject({ severity: 'degraded', fact: expect.stringContaining('明确拒绝') })
+    expect(
+      verify([policy, { ...denied, superseded_by: policy.id }]).findings.find(
+        (f) => f.code === 'delegation_scope_merge_pr',
+      ),
+    ).toMatchObject({ fact: expect.stringContaining('不是执行许可') })
+    expect(verify([{ ...policy, approved_by_owner: ' ' }]).findings.map((f) => f.code)).toContain(
+      'delegation_policy_expired',
+    )
+    const wildcard = makePolicy({
+      rules: [{ ...merge, id: 'wildcard', resource_selectors: ['*'] }],
+    })
+    expect(
+      verify([wildcard]).findings.find((f) => f.code === 'delegation_scope_merge_pr'),
+    ).toMatchObject({ severity: 'degraded', fact: expect.stringContaining('含通配符') })
+    const tooFew = {
+      ...policy,
+      rules: policy.rules.map((r) =>
+        r.actions.includes('push_and_pr')
+          ? { ...r, impact_limits: { ...r.impact_limits, max_affected_resources: 2 } }
+          : r,
+      ),
+    }
+    expect(
+      verify([tooFew]).findings.find((f) => f.code === 'delegation_scope_push_and_pr'),
+    ).toMatchObject({ severity: 'degraded' })
   })
 
   it('ConfigFaultTracker 对重复故障退避消抖，配置/Git 指纹变更后立即恢复重检', () => {
@@ -358,7 +473,7 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
     const policyRow = makePolicy()
     const query: QueryFn = async (sql) => {
       if (sql.includes('FROM repo')) return [repoRow as unknown as Row]
-      if (sql.includes('FROM managed_delegation_policy')) return [policyRow as unknown as Row]
+      if (sql.includes('FROM managed_delegation_policy')) return [{ body: policyRow }]
       if (sql.includes('FROM managed_decision_request')) return []
       return []
     }
@@ -420,6 +535,12 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
         cliReport.autonomy_readiness?.repos.map((r) => ({ id: r.repo_id, status: r.status })),
       )
       expect(apiDoctor.autonomy_readiness?.repos).toEqual(cliReport.autonomy_readiness?.repos)
+      expect(apiReadiness.repos[0]?.findings).toContainEqual(
+        expect.objectContaining({
+          code: 'delegation_scope_merge_pr',
+          severity: 'degraded',
+        }),
+      )
     } finally {
       await close()
     }

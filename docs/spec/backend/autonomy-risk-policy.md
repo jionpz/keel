@@ -96,3 +96,9 @@
 - **迁移与回滚**：
   - 存量仓库或已运行工作流默认以 `legacy_unknown` 保守保留原边界；重新接入或通过 `keel register-repo <url> --default-scope-paths <paths>` 可随时收敛或调整仓库授权上限；
   - 若需立即回滚宽授权：执行 `keel register-repo <url> --default-scope-paths <narrow-paths>`（实时收缩已绑定仓库流）或 `keel managed policy-revoke <policy-id> --owner <OWNER> --reason <REASON> --confirm`（秒级收回自动扩圈授权）。
+
+### 仓库预检与实际授权（#629）
+
+`doctor` 与控制台仓库预检只读当前已登记的策略和路线包。目标为 `branch_ready` 不检查远程委托，`pr_ready` 只检查推送建 PR 的已知范围，`merged` 再检查默认分支的精确合并规则。监督恢复单独显示有没有本地部分可逆恢复的显式候选规则。
+
+有效策略不是执行许可。真实工作分支、PR 证据、预算、GitHub 权限、分支保护和 CI 仍由运行时核验。若缺少委托，先用 `keel managed policy-list --project <UUID>` 查看范围；预检不会发布、修改或扩大任何权限。
