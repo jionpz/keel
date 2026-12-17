@@ -9,6 +9,8 @@
  */
 
 export const JSTACK_SOURCE = {"version":"3.1.0","commit":"9e750ebdaf65b86b2b92ace4d25ba45b7c0cbb40"} as const
+export const JSTACK_TOOL_POLICY_DIGEST = "1fd645a306edf49aeab4fa9aa205600cf173e406a65dc575b067e90bedf84119" as const
+export const JSTACK_MANAGED_VERIFY_POLICY = {"allow_deterministic_project_contract":true,"required_reports_by_size":{"XS":1,"S":1,"M":1,"L":2,"XL":2}} as const
 export interface ManagedActionIntent {
 /**
  * @minItems 1

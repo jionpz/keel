@@ -2,7 +2,12 @@ import { Ajv2020 } from 'ajv/dist/2020.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { parseToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
-import { JSTACK_SOURCE, MANAGED_SCHEMAS } from '../../generated/managed.js'
+import {
+  JSTACK_MANAGED_VERIFY_POLICY,
+  JSTACK_SOURCE,
+  JSTACK_TOOL_POLICY_DIGEST,
+  MANAGED_SCHEMAS,
+} from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { sliceUtf8Head, sliceUtf8Tail, utf8ByteLength } from '../../shared/fault-capsule.js'
 
@@ -20,6 +25,14 @@ export interface ValidatedTicketPackage {
 }
 
 type PackageStageLike = JstackTicketPackage['stages'][number]
+type IndependentGate = JstackTicketPackage['obligations']['independent_gates'][number]
+
+export function managedVerifyPolicy(gate: IndependentGate | undefined) {
+  return {
+    allow_deterministic_project_contract: gate?.allow_deterministic_project_contract ?? null,
+    required_reports_by_size: gate?.required_reports_by_size ?? null,
+  }
+}
 
 export function stageGateDigest(
   stage: Pick<PackageStageLike, 'content_digest' | 'gate' | 'tool_profile'>,
@@ -81,8 +94,11 @@ export function validateManagedPackageCore(
   const parsedPolicy = parseToolPolicy(pkg.tool_policy)
   if (!parsedPolicy.ok) return parsedPolicy
   const policy = parsedPolicy.value
-  if (policy.source_commit !== JSTACK_SOURCE.commit) {
-    return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}工具策略与固定包的 JStack 来源不一致`))
+  if (
+    policy.source_commit !== JSTACK_SOURCE.commit ||
+    policy.content_digest !== JSTACK_TOOL_POLICY_DIGEST
+  ) {
+    return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}工具策略与锁定的 JStack 导出不一致`))
   }
 
   for (const stage of stages) {
@@ -231,14 +247,11 @@ export function validateProtocolVersionSemantics(
     }
     if (
       gate.stage === 'verify' &&
-      (gate.allow_deterministic_project_contract !== true ||
-        ['XS', 'S', 'M', 'L', 'XL'].some(
-          (size) =>
-            gate.required_reports_by_size?.[size] !== (size === 'L' || size === 'XL' ? 2 : 1),
-        ))
+      sha256CanonicalJson(managedVerifyPolicy(gate)) !==
+        sha256CanonicalJson(JSTACK_MANAGED_VERIFY_POLICY)
     )
       return err(
-        makeError('SCHEMA_VIOLATION', scopePrefix + '独立验证份数或项目检查契约不符合 JStack 3.1'),
+        makeError('SCHEMA_VIOLATION', `${scopePrefix}独立验证策略与锁定的 JStack 导出不一致`),
       )
     gateStages.add(gate.stage)
     const def = byStage.get(gate.stage)

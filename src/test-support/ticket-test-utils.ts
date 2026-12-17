@@ -5,7 +5,7 @@ import type { ManagedTicketStageInput, ManagedTicketStageName } from '../contrac
 import { ticketPackageDigest } from '../control/managed/ticket-protocol.js'
 import type { ToolPolicyDocument } from '../execution/tool-policy.js'
 import type { JstackTicketPackage } from '../generated/managed.js'
-import { JSTACK_SOURCE } from '../generated/managed.js'
+import { JSTACK_MANAGED_VERIFY_POLICY, JSTACK_SOURCE } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 
 export async function waitForTicketLockWaiter(locker: PoolClient): Promise<void> {
@@ -101,8 +101,7 @@ export function fixtureAutonomousObligations(
         gate: verify.gate,
         fresh_context: true,
         author_self_report_excluded: true,
-        allow_deterministic_project_contract: true,
-        required_reports_by_size: { XS: 1, S: 1, M: 1, L: 2, XL: 2 },
+        ...structuredClone(JSTACK_MANAGED_VERIFY_POLICY),
       },
       {
         stage: 'review',

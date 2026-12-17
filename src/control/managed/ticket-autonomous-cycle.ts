@@ -30,6 +30,7 @@ import {
   buildManagedExecutionBinding,
   computeCanonicalExecutionId,
   computeStagePolicyDigest,
+  verifyStageEvidenceRecord,
 } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { observedStageWorker } from './model-call-liveness.js'
@@ -204,6 +205,7 @@ export async function trySynthesizeCleanCommitExecuteReceipt(input: {
 }
 
 async function hasValidStageEvidenceForCommit(input: {
+  readonly task: ManagedTicketClaim['task']
   readonly worktreePath: string
   readonly handoff: unknown
   readonly previous: readonly ManagedTicketStageRecord[]
@@ -220,6 +222,7 @@ async function hasValidStageEvidenceForCommit(input: {
   readonly remoteChecks: readonly string[]
 }): Promise<boolean> {
   const {
+    task,
     worktreePath,
     handoff,
     previous,
@@ -239,13 +242,18 @@ async function hasValidStageEvidenceForCommit(input: {
   const latest = previous.filter((record) => record.stage === stage).at(-1)
   if (
     latest === undefined ||
-    !['SUCCEEDED', 'REUSED'].includes(latest.status) ||
-    latest.package_digest !== packageDigest ||
     latest.input_commit !== inputCommit ||
-    latest.output_commit !== inputCommit ||
     latest.gate_digest !== gateDigest ||
-    latest.evidence_digest === null ||
-    latest.evidence_digest !== sha256CanonicalJson(latest.evidence)
+    !verifyStageEvidenceRecord({
+      record: latest,
+      task,
+      expectedStage: stage,
+      expectedOutputCommit: inputCommit,
+      expectedPackageDigest: packageDigest,
+      expectedDiffDigest: diffDigestValue,
+      expectedPolicyDigest: policyDigest,
+      requireExecutionIdentity: true,
+    }).ok
   ) {
     return false
   }
@@ -393,6 +401,7 @@ export async function runDeterministicLandStage(input: {
     elevatedReview: elevatedSnapshot,
   })
   const hasVerify = await hasValidStageEvidenceForCommit({
+    task: claim.task,
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
     previous,
@@ -416,6 +425,7 @@ export async function runDeterministicLandStage(input: {
     )
   }
   const hasReview = await hasValidStageEvidenceForCommit({
+    task: claim.task,
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
     previous,
@@ -808,6 +818,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     })
 
   const verifySatisfied = await hasValidStageEvidenceForCommit({
+    task: claim.task,
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
     previous,
@@ -824,6 +835,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     remoteChecks,
   })
   let reviewSatisfied = await hasValidStageEvidenceForCommit({
+    task: claim.task,
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
     previous,

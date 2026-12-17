@@ -15,9 +15,9 @@
   `XS`/`S`/`M`，整体 L/XL 由工作流拆成多个节点；
 - `stages`：每个阶段的锁定 `flow:<stage>` provider 引用、provider 源路径、门禁、`tool_profile`（与 `tool_policy.stages` 一一对应，旧过渡字段 `needs` 已移除）、完整 provider 指令与阶段内容摘要；
 - `instructions`：route、阶段表，以及 `must_stop` 全文；
-- `tool_policy`（必需）：锁定 JStack 导出的阶段/能力/harness 映射与自身摘要（`source_commit` 须与 `JSTACK_SOURCE.commit` 一致）；
+- `tool_policy`（必需）：锁定 JStack 导出的阶段/能力/harness 映射；来源提交与摘要必须匹配仓库发布时的可信导出，不接受导入包重新计算摘要来改规则；
 - `must_stop`（必需）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；
-- `obligations`（必需）：声明 `author_turn`、`independent_gates`（含 `verify` 的 `required_reports_by_size` 与 `allow_deterministic_project_contract`）及 `delivery_settlement`（`mode="deterministic_control"`）；
+- `obligations`（必需）：声明 `author_turn`、`independent_gates` 和 `delivery_settlement`。验证份数与确定性检查资格取自锁定 JStack 的生成投影，不在 Keel 再手写一份。更新来源时，先用 `scripts/check-jstack.ts <JStack 路径> --write-verify-policy` 从干净的锁定检出生成，再执行全量检查；
 - `completion_target`：`branch_ready`、`pr_ready` 或 `merged`；后两者必须继续经过受控网关；
 - `protocol_version`：固定为 `"2.0"`（`execution_model="autonomous_cycle"`，`source_commit` 须精确匹配锁定的 `JSTACK_SOURCE.commit`；旧 `1.0` 包与来源不匹配的包直接拒绝）；
 - `sources`：所有固定来源的路径、SHA256 与字节数（须包含 `src/flow/skills/route/tool-policy.json` 且不得包含已移除的 `src/flow/skills/route/must-stop.md`）；
@@ -176,7 +176,12 @@ verify 检查未通过时仍输出 `completed` 并保留失败项与退出码。
 HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败记录携带 result 与 evidence
 摘要供恢复决策，但不作为成功阶段或可复用证明；缺少检查证据或绑定过期时直接暂停。
 
-固定包采用 `flow:verify` 时，独立验证报告数量由包内 `obligations.independent_gates` 的 `required_reports_by_size` 决定（`XS`/`S`/`M` 为 `1` 份，`L`/`XL` 为 `2` 份；若配置了本地项目验证契约，由隔离执行器按该提交直接运行确定性检查）。
+未配置项目验证契约、走 `flow:verify` 时，独立模型报告数量由锁定包的
+`required_reports_by_size` 决定（`XS`/`S`/`M` 一份，`L`/`XL` 两份）。
+受信包声明 `allow_deterministic_project_contract`、且管理员绑定了项目验证契约时，
+由控制面在精确候选上隔离执行全部适用命令一次，生成一份机器验证证据；
+不把相同命令复制成多份独立报告。契约内明确配置的多条命令（包括多环境或重复检查）
+仍全部执行；独立 `review` 与必需远端 CI 不受影响。
 
 每次独立 QA 派发由 Keel 分配独立的临时只读工作树克隆、run 与 context ID（`evidence.reports` 记录各份报告的 `context_id`、`execution_id` 与 `output_digest`），共用阶段墙钟预算，使用同一候选及项目约束，且 QA 上下文省略作者阶段的自报摘要和错误。多份报告合并时任一报告不通过即阻断交付，且负面 `unsatisfied` `obligation_verifications` 结论不被另一份正面报告覆盖；全部报告通过且工作树分支与候选提交一致时，`verify` 才能推进。候选变更后重新派发。
 

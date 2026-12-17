@@ -227,7 +227,7 @@ describe('managed ticket protocol', () => {
     const pollutedRes = validateTicketPackage(polluted)
     expect(pollutedRes.ok).toBe(false)
     if (!pollutedRes.ok) {
-      expect(pollutedRes.error.detail).toContain('不得包含作者写权限')
+      expect(pollutedRes.error.detail).toContain('工具策略与锁定的 JStack 导出不一致')
     }
 
     const v1WithAdvisory = {

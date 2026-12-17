@@ -232,8 +232,14 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
 export async function runVerificationReports(input: VerifyRequest): Promise<VerifyExecRun> {
   const parent = input.stageInput
   const gate = parent.package.obligations.independent_gates.find((g) => g.stage === 'verify')
-  const count = gate?.required_reports_by_size?.[parent.package.route.size]
-  if (!count) throw new Error('固定包未声明独立验证份数')
+  const independentCount = gate?.required_reports_by_size?.[parent.package.route.size]
+  if (!independentCount) throw new Error('固定包未声明独立验证份数')
+  if (input.configuredVerification && gate?.allow_deterministic_project_contract !== true) {
+    throw new Error('固定包未授权项目级确定性检查替代验证报告')
+  }
+  // 项目契约是一组由控制面选定并隔离执行的机器检查，不是同质模型报告。
+  // 同一批命令只运行一次；不生成虚构的独立上下文，明确配置的多条检查仍逐一执行。
+  const count = input.configuredVerification ? 1 : independentCount
   const runs = await Promise.all(
     Array.from({ length: count }, async (_, index) => {
       const context_id = index === 0 ? parent.context.context_id : randomUUID()
