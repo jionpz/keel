@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -275,6 +275,51 @@ describe('git push gateway', () => {
     })
     expect(conflict.ok).toBe(false)
     if (!conflict.ok) expect(conflict.error.kind).toBe('CONFLICT')
+  })
+
+  it('浅历史不能证明非祖先，不覆盖远端；补全历史后可快进', async () => {
+    const { root, remote, head } = await fixture()
+    const parent = await git(root, 'rev-parse', `${head}~1`)
+    const branch = 'ai/ticket-push'
+    await git(
+      root,
+      'push',
+      remote,
+      `${parent}:refs/heads/${branch}`,
+      `${head}:refs/heads/candidate`,
+    )
+    const shallow = join(dirname(root), 'shallow')
+    await git(
+      root,
+      'clone',
+      '--depth=1',
+      '--no-single-branch',
+      '--branch',
+      'candidate',
+      remote,
+      shallow,
+    )
+    const gateway = new GitCliPushGateway(null)
+    const input = {
+      worktreePath: shallow,
+      remoteUrl: remote,
+      headBranch: branch,
+      headSha: head,
+      expectedParentSha: parent,
+    }
+
+    expect(await git(shallow, 'rev-parse', '--is-shallow-repository')).toBe('true')
+    await expect(git(shallow, 'merge-base', '--is-ancestor', parent, head)).rejects.toMatchObject({
+      code: 1,
+    })
+    expect(await gateway.push(input)).toMatchObject({
+      ok: false,
+      error: { kind: 'HARNESS_UNAVAILABLE' },
+    })
+    expect(await gateway.inspect(input)).toMatchObject({ ok: true, value: { headSha: parent } })
+
+    await git(shallow, 'fetch', '--unshallow', remote, 'candidate')
+    expect(await gateway.push(input)).toMatchObject({ ok: true, value: { headSha: head } })
   })
 
   it('受控推送仍可读取 legacy linked worktree 的对象库', async () => {
