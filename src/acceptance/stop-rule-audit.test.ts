@@ -1193,6 +1193,7 @@ it('#590 原生合并队列与基线同步停机间隙已完成静态台账核�
   expect(report.manual_pending.some(({ owner_ticket }) => owner_ticket === 590)).toBe(false)
 })
 
+// 此用例全量扫描所有非测试源码与迁移文件；给并行 CI 负载波动留出余量，不改变断言。
 it('#594 全量非测试源码满足严格停机台账审计（0 未登记 / 0 过期 / 0 pending）', () => {
   const paths = execFileSync(
     'git',
@@ -1226,4 +1227,4 @@ it('#594 全量非测试源码满足严格停机台账审计（0 未登记 / 0 �
   expect(report.invalid_producers).toEqual([])
   expect(report.manual_pending).toEqual([])
   expect(report.classification_counts.pending).toBe(0)
-})
+}, 20_000)
