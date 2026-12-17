@@ -1120,7 +1120,7 @@ describe('自治评测加固：固定队列、历史时点与最终交付证据 
     const wfCreated = await createManagedWorkflow(
       repo.repoId,
       repo.pkgPath,
-      '父工作流拆分覆盖验证',
+      '[Epic] 父工作流拆分覆盖验证',
       {
         scopePaths: ['src'],
         worktreeRoot: repo.worktreeRoot,

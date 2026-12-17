@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeError, ok } from '../../contracts/errors.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
-import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { asOwner, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
@@ -181,7 +181,6 @@ function fixtureDeliveryPolicy(repoId: string, remoteUrl: string): DelegationPol
 }
 
 async function seedRepoAndWorkflow(options: {
-  readonly protocolVersion?: '1.0' | '2.0'
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly request?: string
   readonly externalIssue?: string
@@ -222,7 +221,6 @@ async function seedRepoAndWorkflow(options: {
     pkgPath,
     JSON.stringify(
       fixtureRoutePackage({
-        protocolVersion: options.protocolVersion ?? '2.0',
         completionTarget: options.completionTarget ?? 'branch_ready',
       }),
     ),
@@ -260,7 +258,6 @@ afterAll(closePool)
 describe('protocol 2.0 default autonomous cycle', () => {
   it('skips planner & land LLM sessions on simple tasks and finishes execute + parallel verify/review + deterministic land in one ticket claim', async () => {
     const seeded = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       request:
         '# feat: add health endpoint\n\n- [ ] implement src/health.ts\n- [ ] keep output deterministic',
@@ -418,7 +415,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
     '#589 并行 verify 的真实取舍等待保留同头 review（%s）',
     async (arm) => {
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '2.0',
         completionTarget: 'branch_ready',
       })
       const decisionKey = 'ticket.fixture.parallel-format-preference'
@@ -633,7 +629,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
     for (const target of ['pr_ready', 'merged'] as const) {
       await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '2.0',
         completionTarget: target,
       })
       const recorded = await recordDelegationPolicy(
@@ -848,7 +843,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
 
   it('settles execute from clean git commit on protocol/receipt noise while preserving scope & blocked decision redlines', async () => {
     const seeded = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       scopePaths: ['src'],
     })
@@ -930,7 +924,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
 
     // Negative check: out-of-scope clean commit with broken receipt MUST STILL be blocked by scope gate!
     const outOfScopeSeeded = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       scopePaths: ['src'],
     })
@@ -972,7 +965,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
   ]
   it.each(cases)('并行返工 %j', async ({ prior, blocked }) => {
     const seeded = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
     })
 
@@ -1115,9 +1107,8 @@ describe('protocol 2.0 default autonomous cycle', () => {
     expect(afterRound2.value.attempts).toBe(2)
   })
 
-  it('routes multi-ticket Epic requests through planner DAG in v2.0 and preserves v1.0 sequential compatibility', async () => {
+  it('routes multi-ticket Epic requests through planner DAG in v2.0', async () => {
     const epicSeeded = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       request: '[Epic] 拆分为多个子任务依赖推进：\n- Ticket 1: core\n- Ticket 2: adapter',
     })
@@ -1142,123 +1133,12 @@ describe('protocol 2.0 default autonomous cycle', () => {
     })
     expect(plannedEpic.ok && plannedEpic.value?.action).toBe('planned')
     expect(epicPlanCalls).toBe(1)
-
-    // v1.0 in-flight compatibility check
-    const v1Seeded = await seedRepoAndWorkflow({
-      protocolVersion: '1.0',
-      completionTarget: 'branch_ready',
-    })
-    let v1PlanCalls = 0
-    let v1LandCalls = 0
-    const v1Worker: ManagedWorkflowWorker = withObligationVerifications({
-      harness: 'pi',
-      toolInventory: workerTools,
-      plan: async () => {
-        v1PlanCalls += 1
-        return okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) })
-      },
-      run: async (input) => {
-        if (input.stage === 'execute') {
-          const commit = await commitFile(
-            input.workspace_path,
-            'src/v1.ts',
-            'export const v1 = 1\n',
-          )
-          return okUsage({
-            usage: ZERO_USAGE,
-            output: {
-              schema_version: '1.0',
-              stage: 'execute',
-              status: 'completed',
-              summary: 'v1 execute',
-              commit,
-              worktree_head: commit,
-            } as never,
-          })
-        }
-        const current = await head(input.workspace_path)
-        if (input.stage === 'verify') {
-          return okUsage({
-            usage: ZERO_USAGE,
-            output: {
-              schema_version: '1.0',
-              stage: 'verify',
-              status: 'completed',
-              summary: 'v1 verify',
-              worktree_head: current,
-              checks: [
-                {
-                  command: 'true',
-                  exit_code: 0,
-                  passed: true,
-                  output_digest: sha256Text('ok'),
-                  output_excerpt: 'ok',
-                },
-              ],
-            } as never,
-          })
-        }
-        if (input.stage === 'review') {
-          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
-          if (!digest.ok) throw new Error(digest.error.detail)
-          return okUsage({
-            usage: ZERO_USAGE,
-            output: {
-              schema_version: '1.0',
-              stage: 'review',
-              status: 'completed',
-              summary: 'v1 review',
-              review: {
-                reviewed_commit: current,
-                diff_digest: digest.value,
-                findings: [],
-              },
-            } as never,
-          })
-        }
-        v1LandCalls += 1
-        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
-        return okUsage({
-          usage: ZERO_USAGE,
-          output: {
-            schema_version: '1.0',
-            stage: 'land',
-            status: 'completed',
-            summary: 'v1 land',
-            land: {
-              branch,
-              commit: current,
-              action_intent: {
-                kind: 'push_and_pr',
-                remote: 'origin',
-                pr_title: 'v1 pr',
-                pr_body: 'v1 body',
-              },
-            },
-          } as never,
-        })
-      },
-    })
-    for (let i = 0; i < 8; i++) {
-      const res = await tickManagedWorkflow(v1Worker, v1Seeded.workflowId, { inlineTicket: true })
-      if (!res.ok) throw new Error(res.error.detail)
-      if (res.value?.status === 'DONE') break
-    }
-    const v1Row = await asRole('keel_control', (c) =>
-      c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
-        v1Seeded.workflowId,
-      ]),
-    )
-    expect(v1Row.rows[0]?.status).toBe('DONE')
-    expect(v1PlanCalls).toBe(1)
-    expect(v1LandCalls).toBe(1)
   })
 
-  it('high_autonomy 下独立 verify 返工与协议 1.0 串行返工均可在有实质进展时跨过 3 轮交付，且拦截同错误/diff 回滚震荡 (#507)', async () => {
+  it('high_autonomy 下独立 verify 与 review 返工均可在有实质进展时跨过 3 轮交付，且拦截同错误/diff 回滚震荡 (#507)', async () => {
     // 1. 协议 2.0：仅 verify 失败（review 0 发现）连续 4 轮渐进修复，第 5 轮通过并 DONE
     {
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '2.0',
         completionTarget: 'branch_ready',
       })
       let round = 0
@@ -1346,14 +1226,13 @@ describe('protocol 2.0 default autonomous cycle', () => {
       expect(round).toBe(5)
     }
 
-    // 2. 协议 1.0：串行 review 连续 4 轮新增不同 finding，第 5 轮通过并 DONE
+    // 2. 独立 review 连续 4 轮新增不同 finding，第 5 轮通过并 DONE
     {
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '1.0',
         completionTarget: 'branch_ready',
       })
       let round = 0
-      const v1ReworkWorker: ManagedWorkflowWorker = withObligationVerifications({
+      const reviewReworkWorker: ManagedWorkflowWorker = withObligationVerifications({
         harness: 'pi',
         toolInventory: workerTools,
         plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
@@ -1362,8 +1241,8 @@ describe('protocol 2.0 default autonomous cycle', () => {
             round += 1
             const commit = await commitFile(
               input.workspace_path,
-              'src/v1-rework.ts',
-              `export const v1Round = ${round}\n`,
+              'src/review-rework.ts',
+              `export const reviewRound = ${round}\n`,
             )
             return okUsage({
               usage: ZERO_USAGE,
@@ -1371,7 +1250,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
                 schema_version: '1.0',
                 stage: 'execute',
                 status: 'completed',
-                summary: `v1 round ${round}`,
+                summary: `review round ${round}`,
                 commit,
                 worktree_head: commit,
               } as never,
@@ -1419,8 +1298,8 @@ describe('protocol 2.0 default autonomous cycle', () => {
                           id: `F-${round}`,
                           severity: 'medium',
                           disposition: 'open',
-                          summary: `src/v1-rework.ts: missing guard ${round}`,
-                          reason: `v1 invariant ${round}`,
+                          summary: `src/review-rework.ts: missing guard ${round}`,
+                          reason: `review invariant ${round}`,
                         },
                       ]
                     : [],
@@ -1451,7 +1330,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         },
       })
       for (let i = 0; i < 20; i += 1) {
-        const res = await tickManagedWorkflow(v1ReworkWorker, seeded.workflowId, {
+        const res = await tickManagedWorkflow(reviewReworkWorker, seeded.workflowId, {
           inlineTicket: true,
         })
         if (!res.ok) throw new Error(res.error.detail)
@@ -1465,7 +1344,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
     // 3. 负例 A：独立 verify 仅变更时间戳/耗时且无进展 -> 立即 PAUSED(REWORK_LIMIT) 不空转
     {
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '2.0',
         completionTarget: 'branch_ready',
       })
       let round = 0
@@ -1551,7 +1429,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
     // 4. 负例 B：diff_digest 回滚到已驳回提交快照 -> 即使更换 review 措辞也阻断
     {
       const seeded = await seedRepoAndWorkflow({
-        protocolVersion: '2.0',
         completionTarget: 'branch_ready',
       })
       let round = 0
@@ -1653,7 +1530,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
   it('#593 阶段技术可恢复失败零建单自愈与真实业务偏好单次建单触达对照', async () => {
     // 路径 A：verify 首次可恢复失败自动返工后通过 -> DONE 且 0 DecisionRequest、0 waiting_human 外发
     const techSeed = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       externalIssue: 'acme/stage-touch#593',
     })
@@ -1769,7 +1645,6 @@ describe('protocol 2.0 default autonomous cycle', () => {
 
     // 路径 B：同仓库下 verify 遇到真实业务偏好阻断时建单并保留并行 review，单次外发 -> 答复 1 次即完成
     const bizSeed = await seedRepoAndWorkflow({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
       externalIssue: 'acme/stage-touch#594',
     })

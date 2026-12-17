@@ -8,13 +8,14 @@
 
 ### 1.1 route 包
 
-`jstack managed-export --route` 产出 `JstackRoutePackage`：
+`jstack managed-export --route --protocol-version 2.0` 产出 `JstackRoutePackage`（`protocol_version` 固定 `"2.0"`、`execution_model="autonomous_cycle"`、`source_commit` 须精确匹配锁定的 `JSTACK_SOURCE.commit`）：
 
 - `route_rules`：五档规模与 ticket 数量范围；
-- `stage_templates`：四个固定阶段及 provider、gate、工具能力声明（过渡期支持 `tool_profile` 与 `needs` 并存；新包可只给 `needs`，至少需提供其一）；
-- `instructions`：route、stages、plan，以及可选的 must-stop 全文；
-- `tool_policy`（可选）、`must_stop`（可选，允许 `actions` 为空数组）、`archive_gate`；
-- `sources`：所有来源路径、SHA256、字节数（不再强制要求 `must-stop.md`）；
+- `direct_single_ticket_sizes`：允许零 planner 直通的单节点规模列表；
+- `stage_templates`：四个固定阶段及锁定 `flow:<stage>` provider、gate、`tool_profile`（与 `tool_policy.stages` 一致，旧 `needs` 字段已移除）；
+- `instructions`：route、stages、`must_stop`、plan 全文；
+- `tool_policy`（必需）、`must_stop`（必需，允许 `actions` 为空数组）、`obligations`（必需）、`archive_gate`；
+- `sources`：所有来源路径、SHA256、字节数（须包含 `src/flow/skills/route/tool-policy.json` 且不得包含已移除的 `src/flow/skills/route/must-stop.md`）；
 - `content_digest`：排除本字段后的 canonical JSON SHA256。
 
 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。
@@ -40,7 +41,7 @@
 - `tryBuildDirectAutonomousPlan` 取消 `6000` 字符长度截断（仅保留 `[Epic]`/多节点显式拆票信号判断与工单请求 16000 字符系统容量上界），允许大型单一交付单节点直接入图；
 - `managed_workflow_node.ticket_size`（迁移 `051`）支持持久化 `XS/S/M/L/XL`；
 - DAG 无环、依赖存在性、唯一 `key`/`ticket_id`/`external_issue`、归一化相对 `scope_paths`（落入已授权 `workflow.scope_paths`）、`sources`/`content_digest` 完整性及独立 `verify`/`review` 义务保持强制；
-- 兼容矩阵：未声明 `planning_contract="advisory"` 的既有 `1.0` / `2.0` 包维持既有规则；旧版不支持该字段的 Keel 因 `JstackRoutePackage` schema 禁止额外属性而确定性拒绝，避免静默误读。
+- 兼容矩阵：未声明 `planning_contract="advisory"` 的 `2.0` 包维持 `strict` 规则；旧 `1.0` 包、来源提交不匹配的包或不支持该字段的旧版契约均确定性拒绝，避免静默误读。
 
 ### 1.2 ticket 包
 
@@ -92,7 +93,7 @@ PENDING → READY → RUNNING → WAITING_HUMAN / WAITING_GATEWAY
 
 `tickManagedWorkflow` 默认兼容单步推进模式（`inlineTicket=true`），而在 `keel serve` 的解耦执行池中由编排协调协程以 `inlineTicket=false` 调用：
 
-1. 无图时：若绑定协议 `2.0`（`autonomous_cycle`）且请求不包含 `[Epic]` 或显式多节点依赖拆票标记，`tryBuildDirectAutonomousPlan` 零 planner LLM、零临时克隆直通构建单节点图并在同一轮 `inlineTicket=false` 调用内直接物化为 `READY` ticket（协商 `planning_contract="advisory"` 时放开 `6000` 字符限制并支持 `XS..XL` 估计规模）；多 ticket / `[Epic]` 或 `1.0` 包仍调用 jstack planner 校验并提交图；
+1. 无图时：由于运行时仅接受 `2.0`（`autonomous_cycle`），只要请求不包含 `[Epic]` 或显式多节点依赖拆票标记，`tryBuildDirectAutonomousPlan` 零 planner LLM、零临时克隆直通构建单节点图并在同一轮 `inlineTicket=false` 调用内直接物化为 `READY` ticket（协商 `planning_contract="advisory"` 时放开 `6000` 字符限制并支持 `XS..XL` 估计规模）；多 ticket / `[Epic]` 请求仍调用 jstack planner 校验并提交图；
 2. 图已存在时先同步全部节点状态、对 `PR_READY` 节点执行 `archive`，再物化全部依赖已满足的 `PENDING` 节点并重算工作流状态，不内联等待 `READY` ticket 执行（`claimManagedWorkflow(..., { skipInlineTicket: true })` 会跳过仅剩已物化 `READY`/`RUNNING` ticket 的工作流）；
 3. 单步模式（`workflow-tick` / `workflow-worker`）仍在无未物化节点时推进一个 `READY` 节点的一个阶段；完整状态与优先级见 [managed 状态机](../../managed-state-machine.md)。
 

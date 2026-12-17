@@ -32,7 +32,11 @@ import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../generated/managed.js'
 import { listenTestServer } from '../test-support/http-server.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../test-support/route-test-utils.js'
 
 const repoUrl = 'https://github.example.test/acme/replay'
 const apiRepo = '/api/v3/repos/acme/replay'
@@ -282,6 +286,7 @@ const runMixedTicket: ManagedTicketStageRunner = async (input) => {
     const digest = requireOk(await diffDigest(root, input.baseline_commit, head))
     return success({
       stage: 'review',
+      obligation_verifications: fixtureReviewEvidence(input.context),
       review: { reviewed_commit: head, diff_digest: digest, findings: [] },
     })
   }

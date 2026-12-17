@@ -13,7 +13,11 @@ import * as db from '../../fact/db.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
@@ -109,6 +113,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
   async function seedWorkflow(
     writeback: 'off' | 'comment' | 'comment_and_close',
     options: {
+      readonly request?: string
       readonly externalIssue?: string | null
       readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
       readonly commitPlan?: boolean
@@ -163,11 +168,16 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
 
     const externalIssue =
       options.externalIssue === undefined ? 'acme/widget#42' : options.externalIssue
-    const created = await createManagedWorkflow(repoId, packagePath, 'deliver managed feature', {
-      scopePaths: ['src'],
-      worktreeRoot,
-      ...(externalIssue === null ? {} : { externalIssue }),
-    })
+    const created = await createManagedWorkflow(
+      repoId,
+      packagePath,
+      options.request ?? 'deliver managed feature',
+      {
+        scopePaths: ['src'],
+        worktreeRoot,
+        ...(externalIssue === null ? {} : { externalIssue }),
+      },
+    )
     if (!created.ok) throw new Error(created.error.detail)
     const workflowId = created.value
 
@@ -274,6 +284,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
               output: {
                 schema_version: '1.0',
                 stage: 'review',
+                obligation_verifications: fixtureReviewEvidence(input.context),
                 status: 'completed',
                 summary: 'review done',
                 review: {
@@ -325,7 +336,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
         break
       }
     }
-    expect({ reachedGateway, tickLog }).toMatchObject({ reachedGateway: true })
+    expect(reachedGateway, JSON.stringify(tickLog)).toBe(true)
     const [nodeRow] = (
       await asRole('keel_control', (c) =>
         c.query<{ ticket_task_id: string }>(
@@ -625,7 +636,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
   })
 
   it('真实控制面接线集成（create -> tick -> cancel），自动入队并精准投递到 issue 编号', async () => {
-    const seeded = await seedWorkflow('comment')
+    const seeded = await seedWorkflow('comment', { request: '[Epic] deliver managed feature' })
     const gw = makeGateway()
     const noPlanWorker: ManagedTicketWorker = {
       harness: 'pi',

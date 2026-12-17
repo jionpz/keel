@@ -8,21 +8,22 @@
 
 ## 1. 固定包
 
-事实来源是 jstack 的 `managed-export --ticket-id ...`。包包含：
+事实来源是锁定的 JStack `3.1.0` 导出命令 `jstack managed-export --protocol-version 2.0 --ticket-id ...`。包包含：
 
 - `ticket`：稳定 ticket id、标题与可选正文（`description`，1..20000 字符）；
-- `route`：`XS`/`S`/`M`/`L`/`XL` 与固定四阶段；route 图中的 managed 节点只取
+- `route`：`XS`/`S`/`M`/`L`/`XL` 与固定四阶段；route 图中的 managed 节点在 `strict` 模式下只取
   `XS`/`S`/`M`，整体 L/XL 由工作流拆成多个节点；
-- `stages`：每个阶段的 provider 引用、provider 源路径、门禁、工具能力声明（过渡期支持 `tool_profile` 与 `needs`（`read` / `edit` / `shell` / `network`）并存；新包可只给 `needs`，至少需提供其一）、完整 provider 指令与阶段内容摘要；
-- `instructions`：route、阶段表，以及可选的 must-stop 全文；
-- `tool_policy`（可选）：jstack 旧包导出的阶段/能力/harness 映射与自身摘要；仅提供 `needs` 时可省略；
-- `must_stop`（可选）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；jstack 停用 must-stop 守卫后可省略，由消费方忽略；
+- `stages`：每个阶段的锁定 `flow:<stage>` provider 引用、provider 源路径、门禁、`tool_profile`（与 `tool_policy.stages` 一一对应，旧过渡字段 `needs` 已移除）、完整 provider 指令与阶段内容摘要；
+- `instructions`：route、阶段表，以及 `must_stop` 全文；
+- `tool_policy`（必需）：锁定 JStack 导出的阶段/能力/harness 映射与自身摘要（`source_commit` 须与 `JSTACK_SOURCE.commit` 一致）；
+- `must_stop`（必需）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；
+- `obligations`（必需）：声明 `author_turn`、`independent_gates`（含 `verify` 的 `required_reports_by_size` 与 `allow_deterministic_project_contract`）及 `delivery_settlement`（`mode="deterministic_control"`）；
 - `completion_target`：`branch_ready`、`pr_ready` 或 `merged`；后两者必须继续经过受控网关；
-- `protocol_version`：`1.0`（经典串行四阶段）或 `2.0`（`execution_model=autonomous_cycle`，附带 `autonomy_obligations`，允许 `execute` 回执在工作树干净且存在合法后代提交时按 `optional_on_clean_commit` 确定性结算，`land` 设为确定性零 LLM 交付，`verify` 与独立 `review` 并发执行并合并单轮返工）；
-- `sources`：所有固定来源的路径、SHA256 与字节数（不再强制要求 `must-stop.md`，若存在则仍核验摘要）；
+- `protocol_version`：固定为 `"2.0"`（`execution_model="autonomous_cycle"`，`source_commit` 须精确匹配锁定的 `JSTACK_SOURCE.commit`；旧 `1.0` 包与来源不匹配的包直接拒绝）；
+- `sources`：所有固定来源的路径、SHA256 与字节数（须包含 `src/flow/skills/route/tool-policy.json` 且不得包含已移除的 `src/flow/skills/route/must-stop.md`）；
 - `content_digest`：对整个包（排除该字段本身）做 canonical JSON SHA256。
 
-jstack 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。验证阶段检查本地 shell 能力时优先读取阶段的 `needs`（是否含 `shell`），仅在未声明 `needs` 时回退到 `tool_policy.profiles[tool_profile]`。
+jstack 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。验证阶段检查本地 shell 能力时读取 `tool_policy.profiles[stage.tool_profile].capabilities` 是否包含 `bash`。
 
 jstack 交互式 XS/S 默认路线没有 review；managed 写路径强制加入只读独立 review 安全门：上下文裁剪掉前序阶段的作者自报 `summary`/`error`，完成时向 `evidence.review_gate` 写入 `independent_context_id`、`reviewer_harness`、`author_harness`、`heterogeneous`、`reviewed_commit`、`diff_digest` 与零开放发现校验。
 包和文档都明确这是 managed launcher 的安全覆盖，不声称与交互式 route 完全相同。
@@ -175,14 +176,9 @@ verify 检查未通过时仍输出 `completed` 并保留失败项与退出码。
 HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败记录携带 result 与 evidence
 摘要供恢复决策，但不作为成功阶段或可复用证明；缺少检查证据或绑定过期时直接暂停。
 
-固定包采用 `flow:verify` 时，XS 且已配置项目检查可由隔离执行器直接验收，S/M
-派发一份独立 QA 回执。L/XL 路线及其子票必须提交两份独立回执。Keel 在基线或候选
-启用 must-stop、或阶段历史存在结构化 must-stop 请求时，也要求两份回执。启用策略时
-保守适用于该仓库的所有候选。已注册的项目检查仍由 Keel 执行。
+固定包采用 `flow:verify` 时，独立验证报告数量由包内 `obligations.independent_gates` 的 `required_reports_by_size` 决定（`XS`/`S`/`M` 为 `1` 份，`L`/`XL` 为 `2` 份；若配置了本地项目验证契约，由隔离执行器按该提交直接运行确定性检查）。
 
-每次 QA 派发由 Keel 分配独立的 run 和 context ID。双报告共用阶段墙钟预算，
-使用同一候选及项目约束，且 QA 上下文省略作者阶段的自报摘要和错误。两份回执都
-通过，且出入工作树的分支和候选提交一致时，verify 才能推进。候选变更后重新派发。
+每次独立 QA 派发由 Keel 分配独立的临时只读工作树克隆、run 与 context ID（`evidence.reports` 记录各份报告的 `context_id`、`execution_id` 与 `output_digest`），共用阶段墙钟预算，使用同一候选及项目约束，且 QA 上下文省略作者阶段的自报摘要和错误。多份报告合并时任一报告不通过即阻断交付，且负面 `unsatisfied` `obligation_verifications` 结论不被另一份正面报告覆盖；全部报告通过且工作树分支与候选提交一致时，`verify` 才能推进。候选变更后重新派发。
 
 - [`selectRecovery`](../../../src/control/recovery-policy.ts) 根据结构化失败、目标绑定、
   历史、各类别剩余额度和定向授权选择恢复动作。阶段记录保留失败检查、动作和指纹。
@@ -202,7 +198,7 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
 - verify 自动返工与定向返工均绑定同一恢复门禁，只允许带有实际代码改动的提交继续；
   确认原提交或空提交会停在 `STAGE_GATE_FAILED`。接纳真实修复时计一轮代码返工，
   随后在新提交上运行 verify。`conservative` 模式下 `rework_count` 与 review 共用三轮上限；
-  `high_autonomy` 模式下按 `diff_digest` 变化与归一化故障签名（及 review 未见过 finding）判定实质进展并核对根工作流所有者硬预算，有新进展且未回滚到已失败快照时可跨过 3 轮上限继续（含独立 `verify`、`commit_policy` 与协议 `1.0`/`2.0`），同故障无进展或 `diff_digest` 震荡立即停止（`REWORK_LIMIT`），且同一提交与同一检查点的连续坏回执不重复自动恢复。
+  `high_autonomy` 模式下按 `diff_digest` 变化与归一化故障签名（及 review 未见过 finding）判定实质进展并核对根工作流所有者硬预算，有新进展且未回滚到已失败快照时可跨过 3 轮上限继续（含独立 `verify` 与 `commit_policy`），同故障无进展或 `diff_digest` 震荡立即停止（`REWORK_LIMIT`），且同一提交与同一检查点的连续坏回执不重复自动恢复。
 - `high_autonomy` 下若本地线性提交仅存在可确定规范化的作者身份、空白/全角冒号/大小写或单一可判定 `scope` 标题格式问题，`validateExecuteStageResult` / `verifyWorktreeCommitProvenance` 会通过 `tryAutoNormalizeBranchCommitsMetadata` 保持精确文件树摘要重放提交并记录 `ManagedTicketCommitMetadataNormalized`，随后把 `output_commit` 与下游 `verify`/`review`/`land`/PR 证据精确重绑到新 SHA（若规则相互矛盾或无法唯一确定则诚实失败，不伪造通过）；当 `review` 改动文件超过 20 个时，评审上下文额外生成覆盖 100% 文件的分片清单 `review_diff_segments` 以免大 diff 截断漏审。
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
@@ -222,21 +218,13 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
 每个路径必须落在节点 `scope_paths` 内，否则阶段失败为 `SCOPE_VIOLATION`。
 当阶段发起 `scope_paths` 扩圈类决策请求时：控制面先在外层 `workflow.scope_paths` 内核验目标相对路径；若可扩圈，生成绑定具体路径的批准选项，在 `answerManagedTicketDecision` / `overrideManagedTicketDecision` 同一事务内调用 `expandManagedTicketScopeInTx` 落盘 `ManagedTicketScopeExpanded` / `ManagedWorkflowNodeScopeExpanded` 事件后再恢复派发；若超出外层 `workflow.scope_paths` 或缺少可校验相对路径，禁止提供直接扩圈选项，转为引导调整仓库/工作流范围后重派（校验失败时原子回滚，不置回 `READY`）。
 
-检查分工由固定阶段指令给出，只取决于阶段名，与仓库无关：
+检查分工由 `autonomous_cycle` 阶段指令给出，只取决于阶段名，与仓库无关：
 
-- `execute` 只运行覆盖本次改动的定向检查：受改动影响的测试文件，以及类型检查、
-  lint 等静态检查。不运行项目的完整测试套件或完整检查命令。
-- 完整验证只在 `verify` 运行；项目声明 `check:isolated` 时优先使用它。
+- `execute` 在单个连贯工作轮内自主完成调查、最小实现、按需运行受改动模块/契约的定向或本地检查、失败自修与干净提交。
+- 独立 `verify` 与只读 `review` 随后在隔离上下文中并发复核同一提交；项目声明 `check:isolated` 时 `verify` 优先使用它，随后由确定性零 LLM `land` 结算交付。
 - 任何阶段的检查都不能连接宿主开发库或测试库。
 
-要求在 execute 运行完整检查的来源有三处：固定包里 execute 的 provider 原文（按“一个
-会话做完实现和验证”书写）、仓库自己的规则（例如“提交前必须运行完整检查”）、ticket
-的验收条目。照它们执行会让 execute 和 verify 各跑一遍完整检查；完整检查的耗时接近
-阶段上限时，execute 常在检查中途超时、整轮作废。所以阶段指令写明这三处与它冲突时
-以它为准，这类要求由 verify 在同一提交上满足。少点名一处，那一处就会把完整检查带回
-execute。分工不改变门禁：execute 仍按提交、工作树与 scope 判定，verify 的每条 check
-仍是硬门禁。execute 不再预跑完整检查，完整检查的失败要到 verify 才暴露；这时任务
-按上面的规则自动回到 execute，并带上失败输出。
+仓库规则、阶段模板与固定指令的边界：固定阶段指令明确规定 `execute` 与独立 `verify || review` 的分工，并由 `verify` 对同一提交的每条 check 保持硬门禁；`execute` 完成后无需等待人工，若 `verify` 或 `review` 发现问题则按上述规则自动回流 `execute` 返工并带上失败输出。
 
 ### 项目验证绑定
 

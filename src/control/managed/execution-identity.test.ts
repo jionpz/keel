@@ -372,7 +372,7 @@ describe('跨 Harness 门禁支持矩阵与事件流会话解析 (#390)', () => 
     }
   })
 
-  it('isolated-ticket-worker 累加故障转移 usage，且真实 git 工作树被脏改时拒绝直接切换备用模型重试', async () => {
+  it('isolated-ticket-worker 在只读评审的 git 工作树被脏改时拒绝直接切换备用模型重试', async () => {
     const workDir = await mkdtemp(join(tmpdir(), 'keel-failover-git-'))
     try {
       await runExecFile('git', ['init', '-b', 'main', workDir], { encoding: 'utf8' })
@@ -398,7 +398,7 @@ describe('跨 Harness 门禁支持矩阵与事件流会话解析 (#390)', () => 
             main: {
               claude: {
                 stages: {
-                  execute: {
+                  review: {
                     model: 'primary-model',
                     fallback_models: ['backup-model'],
                   },
@@ -410,7 +410,7 @@ describe('跨 Harness 门禁支持矩阵与事件流会话解析 (#390)', () => 
         allowlist: [],
       }
       const pkg = fixtureTicketPackage()
-      const stageDef = pkg.stages[0]
+      const stageDef = pkg.stages[2]
       if (stageDef === undefined) throw new Error('missing stage')
       const worker = createIsolatedTicketWorker({
         harness: 'claude',
@@ -422,16 +422,16 @@ describe('跨 Harness 门禁支持矩阵与事件流会话解析 (#390)', () => 
         attempt_id: 'stage-failover-1',
         task_id: 'task-failover-1',
         repo_id: 'repo-1',
-        stage: 'execute',
+        stage: 'review',
         context: baseSpec(workDir).context,
         workspace_path: workDir,
         package: pkg,
         stage_definition: stageDef,
         tool_plan: {
           harness: 'claude-code',
-          stage: 'execute',
+          stage: 'review',
           profile: 'default',
-          role: 'developer',
+          role: 'reviewer',
           native_tools: ['read'],
           degradations: [],
           missing_optional: [],
@@ -696,16 +696,12 @@ describe('PostgreSQL 规范执行身份绑定、Control Generation 互斥与门�
         }) satisfies ManagedTicketStageRunner,
       }
 
-      for (const stage of ['execute', 'verify', 'review', 'land'] as const) {
-        const res = await tickManagedTicket(worker, seeded.taskId)
-        if (res.ok && res.value !== null && res.value.status === 'PAUSED') {
-          const snap = await getManagedTicket(seeded.taskId)
-          throw new Error(`stage ${stage} paused: ${snap.ok ? snap.value.last_error : 'unknown'}`)
-        }
-        expect(res).toMatchObject({ ok: true, value: { stage } })
-      }
-      expect(seenBindings.map((b) => b.stage)).toEqual(['execute', 'verify', 'review', 'land'])
-      expect(new Set(seenBindings.map((b) => b.executionId)).size).toBe(4)
+      expect(await tickManagedTicket(worker, seeded.taskId)).toMatchObject({
+        ok: true,
+        value: { stage: 'land', status: 'DONE' },
+      })
+      expect(seenBindings.map((b) => b.stage).sort()).toEqual(['execute', 'review', 'verify'])
+      expect(new Set(seenBindings.map((b) => b.executionId)).size).toBe(3)
 
       const taskRes = await getManagedTicket(seeded.taskId)
       expect(taskRes.ok && taskRes.value.status).toBe('DONE')

@@ -29,7 +29,6 @@ import { extractJson } from './extract-json.js'
 import type { TimeoutStage } from './model-routing.js'
 import {
   parseToolPolicy,
-  resolveNeedsToolPolicy,
   resolveTianwenReadOnlyNativeTools,
   resolveToolPolicy,
 } from './tool-policy.js'
@@ -379,24 +378,14 @@ export function ticketWorkerFromAdapter(
       'managed ticket tianwen',
     )
   const plan: ManagedWorkflowPlanRunner = async (input) => {
-    let resolved: ReturnType<typeof resolveToolPolicy>
-    if (input.package.tool_policy !== undefined) {
-      const policy = parseToolPolicy(input.package.tool_policy)
-      if (!policy.ok) return { ok: false, error: policy.error, usage: ZERO_USAGE }
-      resolved = resolveToolPolicy(policy.value, {
-        stage: 'plan',
-        harness,
-        inventory: toolInventory,
-        allowGrantedSearchFallback: true,
-      })
-    } else {
-      resolved = resolveNeedsToolPolicy(['read'], {
-        stage: 'plan',
-        harness,
-        inventory: toolInventory,
-        allowGrantedSearchFallback: true,
-      })
-    }
+    const policy = parseToolPolicy(input.package.tool_policy)
+    if (!policy.ok) return { ok: false, error: policy.error, usage: ZERO_USAGE }
+    const resolved = resolveToolPolicy(policy.value, {
+      stage: 'plan',
+      harness,
+      inventory: toolInventory,
+      allowGrantedSearchFallback: true,
+    })
     if (!resolved.ok) return { ok: false, error: resolved.error, usage: ZERO_USAGE }
     return runStructured<JstackRoutePlan>(
       adapter,

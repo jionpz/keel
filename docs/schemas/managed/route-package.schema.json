@@ -5,6 +5,11 @@
   "additionalProperties": false,
   "required": [
     "protocol_version",
+    "execution_model",
+    "obligations",
+    "direct_single_ticket_sizes",
+    "tool_policy",
+    "must_stop",
     "workflow_id",
     "mode",
     "source_commit",
@@ -17,7 +22,7 @@
     "content_digest"
   ],
   "properties": {
-    "protocol_version": {"enum": ["1.0", "2.0"]},
+    "protocol_version": {"const": "2.0"},
     "execution_model": {"const": "autonomous_cycle"},
     "planning_contract": {"enum": ["strict", "advisory"]},
     "direct_single_ticket_sizes": {
@@ -118,7 +123,7 @@
             },
             "provider": {"type": "string", "minLength": 1, "maxLength": 300},
             "tool_profile": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
-            "mode": {"enum": ["deterministic_control", "agent_stage"]},
+            "mode": {"const": "deterministic_control"},
             "completion_target": {"enum": ["branch_ready", "pr_ready", "merged"]}
           }
         }
@@ -174,6 +179,7 @@
           "provider",
           "provider_path",
           "gate",
+          "tool_profile",
           "instructions",
           "content_digest"
         ],
@@ -186,14 +192,6 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,63}$"
           },
-          "needs": {
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true,
-            "items": {
-              "enum": ["read", "edit", "shell", "network"]
-            }
-          },
           "instructions": {"type": "string", "minLength": 1, "maxLength": 200000},
           "content_digest": {
             "type": "string",
@@ -205,7 +203,7 @@
     "instructions": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["route", "stages", "plan"],
+      "required": ["route", "stages", "must_stop", "plan"],
       "properties": {
         "route": {"type": "string", "minLength": 1, "maxLength": 200000},
         "stages": {"type": "string", "minLength": 1, "maxLength": 100000},

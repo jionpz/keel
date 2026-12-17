@@ -1,3 +1,4 @@
+import { JSTACK_SOURCE } from '../generated/managed.js'
 /**
  * 候选制品真实 PG/Git 确定性故障回放模块（#515 / #495）。
  *
@@ -93,7 +94,7 @@ import {
   tickManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../execution/adapters/claude-code.js'
-import type { StageNeed, ToolPolicyDocument } from '../execution/tool-policy.js'
+import type { ToolPolicyDocument } from '../execution/tool-policy.js'
 import { asOwner, closePool } from '../fact/db.js'
 import { computeIntegrationProof } from '../fact/git-merge-proof.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
@@ -180,27 +181,18 @@ async function initGitFixture(baseDir: string): Promise<GitFixture> {
   return { remote, remoteUrl, root, mergeScratch, worktreeRoot }
 }
 
-const DEFAULT_STAGE_NEEDS: Readonly<
-  Record<'execute' | 'verify' | 'review' | 'land', readonly StageNeed[]>
-> = {
-  execute: ['read', 'edit', 'shell'],
-  verify: ['read', 'shell'],
-  review: ['read', 'shell'],
-  land: ['read', 'shell', 'network'],
-}
-
 const TICKET_PROVIDERS = [
   { stage: 'execute', provider: 'flow:execute', provider_path: 'src/flow/skills/execute/SKILL.md' },
   {
     stage: 'verify',
-    provider: 'pstack:principle-prove-it-works',
-    provider_path: 'plugins/pstack/skills/principle-prove-it-works/SKILL.md',
+    provider: 'flow:verify',
+    provider_path: 'src/flow/skills/verify/SKILL.md',
   },
   { stage: 'review', provider: 'flow:review', provider_path: 'src/flow/skills/review/SKILL.md' },
   {
     stage: 'land',
-    provider: 'pstack:poteto-mode/playbooks/opening-a-pr.md',
-    provider_path: 'plugins/pstack/skills/poteto-mode/playbooks/opening-a-pr.md',
+    provider: 'flow:land',
+    provider_path: 'src/flow/skills/land/SKILL.md',
   },
 ] as const
 
@@ -214,7 +206,7 @@ function loadToolPolicy(): ToolPolicyDocument {
   }
   const policy = {
     protocol_version: '1.0' as const,
-    source_commit: 'candidate-acceptance',
+    source_commit: JSTACK_SOURCE.commit,
     stages: raw.stages,
     profiles: raw.profiles,
     harnesses: raw.harnesses,
@@ -226,7 +218,6 @@ function loadToolPolicy(): ToolPolicyDocument {
 }
 
 function buildInlineRoutePackage(input: {
-  readonly protocolVersion?: '1.0' | '2.0'
   readonly planningContract?: 'strict' | 'advisory'
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly explicitRoutePackagePath?: string | undefined
@@ -238,9 +229,8 @@ function buildInlineRoutePackage(input: {
     if (!parsed.ok) throw new Error(`显式 route 包校验失败，拒绝回退：${parsed.error.detail}`)
     return parsed.value.package
   }
-  const protocolVersion = input.protocolVersion ?? '2.0'
   const planningContract = input.planningContract ?? 'advisory'
-  const isAdvisory = protocolVersion === '2.0' && planningContract === 'advisory'
+  const isAdvisory = planningContract === 'advisory'
   const completionTarget = input.completionTarget ?? 'merged'
   const instructions = {
     route: '# route\n',
@@ -261,7 +251,6 @@ function buildInlineRoutePackage(input: {
           : p.stage === 'review'
             ? 'reviewer'
             : 'releaser',
-    needs: [...DEFAULT_STAGE_NEEDS[p.stage]],
     instructions: `${p.stage} instructions\n`,
     content_digest: sha256Text(`${p.stage} instructions\n`),
   })) as JstackTicketPackage['stages']
@@ -280,7 +269,7 @@ function buildInlineRoutePackage(input: {
       {
         stage: 'verify' as const,
         after: ['execute'] as const,
-        provider: byStage.get('verify')?.provider ?? 'pstack:principle-prove-it-works',
+        provider: byStage.get('verify')?.provider ?? 'flow:verify',
         tool_profile: 'verifier',
         gate: 'verify gate',
         fresh_context: true,
@@ -302,7 +291,7 @@ function buildInlineRoutePackage(input: {
     delivery_settlement: {
       stage: 'land' as const,
       after: ['verify', 'review'] as const,
-      provider: byStage.get('land')?.provider ?? 'pstack:poteto-mode/playbooks/opening-a-pr.md',
+      provider: byStage.get('land')?.provider ?? 'flow:land',
       tool_profile: 'releaser',
       mode: 'deterministic_control' as const,
       completion_target: completionTarget,
@@ -323,7 +312,7 @@ function buildInlineRoutePackage(input: {
   const sources: Array<[string, string]> = [
     ['src/flow/skills/route/SKILL.md', instructions.route],
     ['src/flow/skills/route/stages.md', instructions.stages],
-    ['src/flow/skills/route/must-stop.md', instructions.must_stop],
+    ['src/flow/skills/route/tool-policy.json', JSON.stringify(loadToolPolicy())],
     ['src/managed/plan-advisory.md', instructions.plan],
     ...TICKET_PROVIDERS.map((p): [string, string] => [
       p.provider_path,
@@ -331,20 +320,16 @@ function buildInlineRoutePackage(input: {
     ]),
   ]
   const raw = {
-    protocol_version: protocolVersion,
-    ...(protocolVersion === '2.0'
-      ? {
-          execution_model: 'autonomous_cycle' as const,
-          ...(planningContract === undefined ? {} : { planning_contract: planningContract }),
-          direct_single_ticket_sizes: isAdvisory
-            ? (['XS', 'S', 'M', 'L', 'XL'] as const)
-            : (['XS', 'S'] as const),
-          obligations,
-        }
-      : {}),
+    protocol_version: '2.0',
+    execution_model: 'autonomous_cycle' as const,
+    ...(planningContract === undefined ? {} : { planning_contract: planningContract }),
+    direct_single_ticket_sizes: isAdvisory
+      ? (['XS', 'S', 'M', 'L', 'XL'] as const)
+      : (['XS', 'S'] as const),
+    obligations,
     workflow_id: 'jstack' as const,
     mode: 'route' as const,
-    source_commit: 'candidate-acceptance',
+    source_commit: JSTACK_SOURCE.commit,
     completion_target: completionTarget,
     route_rules: routeRules.map((r) => ({
       ...r,

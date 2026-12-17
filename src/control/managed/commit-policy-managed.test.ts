@@ -550,7 +550,6 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
 
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -567,7 +566,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     let sawPolicyReworkSection = false
     const stageWorker = {
       harness: 'pi',
-      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
       run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
         if (input.stage === 'execute') {
           executeRound += 1
@@ -823,7 +822,6 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     await recordDelegationPolicy(zeroTouchPolicy(repoId, remoteUrl))
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -844,7 +842,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     const gateway = new FakePrGateway()
     const stageWorker = {
       harness: 'pi',
-      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
       run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
         if (input.stage === 'execute') {
           await writeFile(join(input.workspace_path, 'src', 'file.ts'), 'export const x = 1\n')
@@ -1103,7 +1101,6 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     await recordDelegationPolicy(zeroTouchPolicy(repoId, remoteUrl))
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -1118,7 +1115,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     const gateway = new FakePrGateway()
     const stageWorker = {
       harness: 'pi',
-      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
       run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
         if (input.stage === 'execute') {
           await writeFile(join(input.workspace_path, 'src', 'file.ts'), 'export const x = 1\n')
@@ -1417,7 +1414,6 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
 
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -1437,7 +1433,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
 
     const stageWorker = {
       harness: 'pi',
-      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
       run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
         if (input.stage === 'execute') {
           const full = join(input.workspace_path, 'src', 'batch.ts')

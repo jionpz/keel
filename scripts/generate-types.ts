@@ -42,7 +42,18 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
-  const managedTypes: string[] = []
+  const { jstack } = JSON.parse(readFileSync('.jstack/lock.json', 'utf8')) as {
+    jstack: { commit: string; version: string }
+  }
+  const tools = JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')) as {
+    source_commit: string
+  }
+  if (!/^[0-9a-f]{40}$/.test(jstack.commit) || tools.source_commit !== jstack.commit) {
+    throw new Error('项目 JStack 锁与 config/jstack-tools.json 必须来自同一提交')
+  }
+  const managedTypes: string[] = [
+    `export const JSTACK_SOURCE = ${JSON.stringify({ version: jstack.version, commit: jstack.commit })} as const`,
+  ]
   const managedSchemas: string[] = []
   for (const file of managedFiles) {
     const schema = JSON.parse(readFileSync(join(SCHEMA_DIR, file), 'utf8'))

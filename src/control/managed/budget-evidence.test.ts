@@ -243,10 +243,15 @@ async function seedGitTicketFor537(options: {
       routePackagePath,
       JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
     )
-    const createdWf = await createManagedWorkflow(repoId, routePackagePath, 'deliver 537 fixture', {
-      scopePaths: ['src'],
-      worktreeRoot,
-    })
+    const createdWf = await createManagedWorkflow(
+      repoId,
+      routePackagePath,
+      '[Epic] deliver 537 fixture',
+      {
+        scopePaths: ['src'],
+        worktreeRoot,
+      },
+    )
     if (!createdWf.ok) throw new Error(createdWf.error.detail)
     if (options.importPlan !== false) {
       const committed = await commitManagedWorkflowPlan(createdWf.value, fixtureRoutePlan('S', 1))
@@ -1528,12 +1533,12 @@ describe('#537 瞬态未接纳不扣业务尝试、最后一格先结算、retry
       expect(taskA.ok ? taskA.value : null).toMatchObject({ status: 'DONE', last_error: null })
       expect(taskA.ok && taskA.value.status).toBe('DONE')
       expect(executeCalls).toBe(24)
-      expect(taskA.ok ? taskA.value.attempts : 0).toBe(27)
+      expect(taskA.ok ? taskA.value.attempts : 0).toBe(24)
       await asRole('keel_control', async (c) => {
         const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: fixA.taskId })
-        expect(usage.rawAttempts).toBe(27)
+        expect(usage.rawAttempts).toBe(24)
         expect(usage.exemptedAttempts).toBe(23)
-        expect(usage.knownAttempts).toBe(4)
+        expect(usage.knownAttempts).toBe(1)
         const decisions = await c.query(
           'SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1',
           [fixA.taskId],
@@ -1601,10 +1606,10 @@ describe('#537 瞬态未接纳不扣业务尝试、最后一格先结算、retry
       })
       expect(secondTrySlot7).toMatchObject({
         ok: true,
-        value: { status: 'READY', stage: 'execute' },
+        value: { status: 'DONE', stage: 'land' },
       })
       const slot6Proj = await getManagedTicket(lastSlotPass.taskId)
-      expect(slot6Proj.ok && slot6Proj.value.current_stage).toBe('verify')
+      expect(slot6Proj.ok && slot6Proj.value.current_stage).toBe('land')
 
       // 2b) 最后一格 4 类负例 + 6 次真实执行耗尽后第 7 次不可继续：
       //     (1) 真实业务失败 RUN_TIMEOUT
@@ -1717,8 +1722,8 @@ describe('#537 瞬态未接纳不扣业务尝试、最后一格先结算、retry
         harness: 'pi',
         toolInventory: TEST_TOOLS_537,
         run: async (input) => {
-          real23Calls += 1
           if (input.stage === 'execute') {
+            real23Calls += 1
             const commit = await commitGitFile537(
               input.workspace_path,
               `src/real-${real23Calls}.txt`,
@@ -2039,7 +2044,7 @@ describe('#537 瞬态未接纳不扣业务尝试、最后一格先结算、retry
         now: '2026-12-01T10:16:00.000Z',
         inlineTicket: true,
       })
-      expect(windowCalls).toBe(2)
+      expect(windowCalls).toBe(4)
 
       // 4) 永久配置错误第 1 次即停 PAUSED，不写退避、不热循环
       const permFix = await seedGitTicketFor537({ ticketId: 'S537-PERM', maxAttempts: 6 })

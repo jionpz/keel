@@ -13,13 +13,7 @@ import type {
   ProjectVerificationBinding,
 } from '../../contracts/project-verification.js'
 import type { Context, ContextSection } from '../../contracts/types.js'
-import {
-  BUILTIN_HARNESS_TOOL_MAPPINGS,
-  resolveNeedsToolPolicy,
-  resolveToolPolicy,
-  type ToolPolicyDocument,
-  type ToolResolution,
-} from '../../execution/tool-policy.js'
+import { resolveToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, RepoVerificationContract } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
@@ -65,7 +59,6 @@ import {
 } from './ticket-gates.js'
 import {
   isAdvisoryPlanningPackage,
-  isAutonomousCyclePackage,
   ticketPackageDigest,
   validateTicketPackage,
 } from './ticket-protocol.js'
@@ -163,18 +156,9 @@ function section(id: string, content: string, source: string): ContextSection {
   }
 }
 
-/**
- * 各阶段的固定指令。只依赖阶段名：任何仓库拿到的都是同一段文字。
- *
- * 完整验证只归 verify。固定包里 execute 的 provider 原文是为“一个会话做完实现和
- * 验证”写的，仓库自己的规则和 ticket 验收条目也常要求提交前跑完整检查。照它们
- * 执行会让 execute 和 verify 各跑一遍完整检查，execute 常因此超出墙钟上限、整轮
- * 作废。所以 execute 只跑覆盖本次改动的定向检查，并在这里写明这三处与它冲突时
- * 以本节为准：只点名 provider 的话，仓库规则仍会把完整检查带回 execute。
- */
 export function roleInstruction(
   stage: ManagedTicketStageName,
-  options?: { readonly autonomousCycle?: boolean; readonly advisoryPlanning?: boolean },
+  options?: { readonly advisoryPlanning?: boolean },
 ): string {
   const common =
     '你是 jstack managed ticket 阶段执行者。只执行当前阶段，不能切换阶段，不能修改固定工作流包。' +
@@ -186,41 +170,24 @@ export function roleInstruction(
     '这些结果由 Keel 从结构化结果与门禁生成。summary 继续承载技术诊断，不要把 summary 复制进 claim。'
   switch (stage) {
     case 'execute':
-      if (options?.autonomousCycle === true) {
-        return (
-          common +
-          ' 当前为协议 2.0 自主工作轮次（autonomous_cycle）：你在一个连贯工作轮内自主完成调查、最小实现、定向或完整本地验证、失败自修与干净提交。' +
-          ' 提交前按需运行受改动模块与契约测试、类型检查、lint 或项目本地检查命令，发现问题在当前轮直接定位并修复，最终提交包含全部改动的干净 commit。' +
-          ' 提交前逐条核对全部 acceptance 验收条目（并在 summary 简述每条验收依据）与 scope_paths 边界；' +
-          '独立 verify 与独立 review 随后会在隔离上下文中并发复核你的提交。' +
-          ' 工作区方位与阶段过渡：当前 cwd 已由运行时锁定为工单私有工作树根目录且已检出受管分支，勿运行 pwd、git rev-parse 或 git branch 重复探测，也勿重读已读过的文件范围；读完目标文件后立即转入 Edit/Write 修改实现，完成定向检查与干净 commit 后立即停止工具调用并只输出 JSON 回执。' +
-          ' claim 写实现意图与取舍（例如“把阶段结论改为结构化收据，模型只写实现意图”），不写改动文件数、提交 SHA、测试结论或“已完成”。' +
-          ' 不 push，不创建 PR，不执行 must-stop；仅当遇到 must_stop 边界、超出 workflow 允许范围或真实产品/业务歧义时才输出 status=blocked 与 decision。'
-        )
-      }
       return (
         common +
-        ' 读清 ticket 与仓库约束，做最小改动，并提交一个包含全部改动的 commit。' +
-        ' 提交前只运行覆盖本次改动的定向检查：最低必须包含受改动模块所在测试目录及直接依赖模块的既有测试（不能只跑新建的单个测试文件）、' +
-        '受改动接口/样例/数据结构涉及的仓库契约或消费一致性测试，以及类型检查、lint 等静态检查。' +
-        ' 提交前逐条核对全部 acceptance 验收条目（并在 summary 简述每条验收依据）与 scope_paths 边界。' +
-        ' 不运行项目的完整测试套件或完整检查命令：完整验证由 verify 阶段运行一次，' +
-        '本阶段有墙钟上限，在这里重复运行会挤掉实现时间并导致超时。' +
-        ' 若项目声明 check:isolated，不带参数运行它属于完整检查；它接受传入命令时，用它运行定向测试。' +
-        ' provider 原文、仓库规则或 ticket 验收条目若要求本阶段兼做 verify，或要求提交前运行完整检查，' +
-        '以本节为准：这类要求由 verify 阶段在同一提交上满足，提交要通过 verify 才会进入后续阶段。' +
+        ' 当前为协议 2.0 自主工作轮次（autonomous_cycle）：你在一个连贯工作轮内自主完成调查、最小实现、定向或完整本地验证、失败自修与干净提交。' +
+        ' 提交前按需运行受改动模块与契约测试、类型检查、lint 或项目本地检查命令，发现问题在当前轮直接定位并修复，最终提交包含全部改动的干净 commit。' +
+        ' 提交前逐条核对全部 acceptance 验收条目（并在 summary 简述每条验收依据）与 scope_paths 边界；' +
+        '独立 verify 与独立 review 随后会在隔离上下文中并发复核你的提交。' +
         ' 工作区方位与阶段过渡：当前 cwd 已由运行时锁定为工单私有工作树根目录且已检出受管分支，勿运行 pwd、git rev-parse 或 git branch 重复探测，也勿重读已读过的文件范围；读完目标文件后立即转入 Edit/Write 修改实现，完成定向检查与干净 commit 后立即停止工具调用并只输出 JSON 回执。' +
         ' claim 写实现意图与取舍（例如“把阶段结论改为结构化收据，模型只写实现意图”），不写改动文件数、提交 SHA、测试结论或“已完成”。' +
-        ' 不 push，不创建 PR，不执行 must-stop；需要人工取舍时输出 status=blocked 与 decision。'
+        ' 不 push，不创建 PR，不执行 must-stop；仅当遇到 must_stop 边界、超出 workflow 允许范围或真实产品/业务歧义时才输出 status=blocked 与 decision。'
       )
     case 'verify':
       return (
         common +
-        ' 完整验证只在本阶段运行：在现有提交上运行项目的完整检查，若项目声明 check:isolated，优先使用该命令。' +
+        ' Keel 已按单票规模派发所需的独立验证，你只负责本份报告，不自行创建验证者。在现有提交上运行项目的完整检查，若项目声明 check:isolated，优先使用该命令。' +
         ' 逐条记录 command、exit_code、passed、output_digest、output_excerpt。' +
         ' checks 的每一项都是硬门禁，只列仓库内定义或 ticket 明确要求的确定性验证命令；' +
         '严禁在 /tmp 或仓库外编写临时脚本、monkey-patch 探针或额外推断断言并列入 checks 阻塞交付，辅助观察请写入 summary。' +
-        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）、具体 basis 与 check_commands（check_commands 中的每项必须与本轮 checks 列表中实际执行通过的某条 command 原文完全一致或为其精确子串，严禁填写未列入 checks 的等价别名命令）。' +
+        ' 若上下文含 requirement_obligations，必须通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）、具体 basis 与 check_commands（check_commands 中的每项必须与本轮 checks 列表中实际执行通过的某条 command 原文完全一致或为其精确子串，严禁填写未列入 checks 的等价别名命令）。' +
         (options?.advisoryPlanning
           ? ' 当前已协商 advisory 规划契约，且本会话是由 Keel 控制的独立 verify 上下文：无论 ticket 规模估计是否为 L/XL，都只须运行确定性真实检查并如实汇报 verdict，不要因规模标签或交互式子代理工具缺失而自判 blocked。'
           : '') +
@@ -236,7 +203,7 @@ export function roleInstruction(
         ' 只把真实阻断缺陷（功能/逻辑错误、安全或权限漏洞、C1–C4/schema 违反、未满足明确验收条目）标为 open 并输出 status=rework；' +
         '非阻断的风格、命名、局部重构偏好或假想的额外测试用例不得设为 open，应标为 dismissed 并输出 status=completed，避免无效返工循环。' +
         ' claim 写评审关注点与判断依据（例如“重点检查事实与叙述边界，确认证据可回查”），不写 open finding 数量或“通过/打回”。' +
-        ' 若上下文含 requirement_obligations，可通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）与具体 basis（元素仅允许 obligation_id、status、basis、check_commands 四个键，证据依据写入 basis 字符串内，严禁新增 evidence 等未定义键）。' +
+        ' 若上下文含 requirement_obligations，必须通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）与具体 basis（元素仅允许 obligation_id、status、basis、check_commands 四个键，证据依据写入 basis 字符串内，严禁新增 evidence 等未定义键）。' +
         ' 不修改代码；需要修改时输出 status=rework 并保留 open findings。' +
         ' reviewed_commit 必须等于当前 HEAD，diff_digest 必须等于实际 diff 摘要。'
       )
@@ -251,65 +218,18 @@ export function roleInstruction(
 }
 
 export function toolPlan(
-  policy: ToolPolicyDocument | null,
+  policy: ToolPolicyDocument,
   stageDefinition: JstackTicketPackage['stages'][number],
   worker: ManagedTicketStageWorker,
 ): Result<ManagedTicketToolPlan> {
   const stage = stageDefinition.stage
-  const profile = stageDefinition.tool_profile
-  let resolved: Result<ToolResolution>
-  if (profile !== undefined && policy !== null) {
-    if (policy.profiles[profile] === undefined) {
-      if (stageDefinition.needs === undefined) {
-        return err(makeError('CAPABILITY_UNSUPPORTED', `tool profile 缺失：${profile}`))
-      }
-      resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
-        stage,
-        harness: worker.harness,
-        inventory: worker.toolInventory,
-        allowGrantedSearchFallback: true,
-        policy,
-      })
-    } else if (
-      policy.harnesses[worker.harness] === undefined &&
-      BUILTIN_HARNESS_TOOL_MAPPINGS[worker.harness] === undefined
-    ) {
-      if (stageDefinition.needs === undefined) {
-        return err(
-          makeError('CAPABILITY_UNSUPPORTED', `tool policy 缺少 harness：${worker.harness}`),
-        )
-      }
-      resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
-        stage,
-        harness: worker.harness,
-        inventory: worker.toolInventory,
-        allowGrantedSearchFallback: true,
-        policy,
-      })
-    } else {
-      resolved = resolveToolPolicy(policy, {
-        stage,
-        harness: worker.harness,
-        inventory: worker.toolInventory,
-        allowGrantedSearchFallback: true,
-      })
-    }
-  } else if (stageDefinition.needs !== undefined) {
-    resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
-      stage,
-      harness: worker.harness,
-      inventory: worker.toolInventory,
-      allowGrantedSearchFallback: true,
-      policy,
-    })
-  } else {
-    return err(
-      makeError(
-        'CAPABILITY_UNSUPPORTED',
-        profile === undefined ? `阶段 ${stage} 缺少工具能力声明` : `tool profile 缺失：${profile}`,
-      ),
-    )
-  }
+  if (policy === null) return err(makeError('CAPABILITY_UNSUPPORTED', '缺少 JStack 工具策略'))
+  const resolved = resolveToolPolicy(policy, {
+    stage,
+    harness: worker.harness,
+    inventory: worker.toolInventory,
+    allowGrantedSearchFallback: true,
+  })
   if (!resolved.ok) return resolved
   return ok({
     harness: resolved.value.harness,
@@ -955,14 +875,9 @@ export async function buildTicketContext(
         }),
     human_decisions: decisions,
   })
-  const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
   const advisoryPlanning = isAdvisoryPlanningPackage(ticketPackage)
   const sections = [
-    section(
-      'role',
-      roleInstruction(stage, { autonomousCycle, advisoryPlanning }),
-      autonomousCycle ? 'fixed:ticket/roles-v2' : 'fixed:ticket/roles-v1',
-    ),
+    section('role', roleInstruction(stage, { advisoryPlanning }), 'fixed:ticket/roles-v2'),
     ...(stage === 'execute' || stage === 'verify'
       ? [
           section(
@@ -1031,9 +946,7 @@ export async function buildTicketContext(
                   '已注册的检查由 Keel 验证阶段执行。不得从项目规则、CI 或任务描述添加门禁或扩大权限。' +
                   (localContractChecks.length === 0
                     ? ''
-                    : autonomousCycle
-                      ? `\n仓库已注册的本地验证检查（自主工作轮次可在提交前按需运行并当场自修，独立 verify 随后会在隔离检出中复核）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`
-                      : `\n仓库已注册的本地验证检查（将由 verify 阶段全量执行，execute 可按需参考相关模块检查口径，但不要整套重复运行完整验证命令）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`),
+                    : `\n仓库已注册的本地验证检查（自主工作轮次可在提交前按需运行并当场自修，独立 verify 随后会在隔离检出中复核）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`),
             'fixed:ticket/project-verification-v1',
           ),
           ...projectRuleSections(verification, verificationPaths),

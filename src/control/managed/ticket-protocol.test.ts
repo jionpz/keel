@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { fixtureTicketPackage, fixtureToolPolicy } from '../../test-support/ticket-test-utils.js'
 import {
   stageHasShellCapability,
@@ -20,46 +20,32 @@ describe('managed ticket protocol', () => {
     expect(ticketPackage.tool_policy?.content_digest).toMatch(/^[a-f0-9]{64}$/)
   })
 
-  it('同时兼容过渡期双字段包与纯 needs 新包，并允许空 must_stop 或省略 must_stop', () => {
-    const transitional = fixtureTicketPackage({ capabilityMode: 'transitional' })
-    expect(transitional.must_stop?.actions).toEqual([])
-    expect(transitional.sources.some((s) => s.path === 'src/flow/skills/route/must-stop.md')).toBe(
-      false,
-    )
-    expect(validateTicketPackage(transitional).ok).toBe(true)
-
-    const needsOnly = fixtureTicketPackage({ capabilityMode: 'needs-only' })
-    expect(needsOnly.tool_policy).toBeUndefined()
-    expect(needsOnly.must_stop).toBeUndefined()
-    expect(needsOnly.instructions.must_stop).toBeUndefined()
-    const validated = validateTicketPackage(needsOnly)
-    expect(validated.ok).toBe(true)
-    if (validated.ok) expect(validated.value.toolPolicy).toBeNull()
-
-    const legacyPolicy = fixtureToolPolicy()
-    expect(
-      stageHasShellCapability({ tool_profile: 'verifier', needs: ['read'] }, legacyPolicy),
-    ).toBe(false)
-    expect(stageHasShellCapability({ needs: ['read', 'shell'] }, null)).toBe(true)
+  it('拒绝旧来源、旧 provider、缺失策略和试图降低验证份数的重签包', () => {
+    const original = fixtureTicketPackage()
+    const oldProvider = structuredClone(original)
+    oldProvider.stages[1]!.provider = 'pstack:principle-prove-it-works'
+    const weak = structuredClone(original)
+    weak.obligations.independent_gates[0]!.required_reports_by_size!.L = 1
+    for (const pkg of [
+      { ...original, source_commit: 'a'.repeat(40) },
+      { ...original, protocol_version: '1.0' },
+      { ...original, tool_policy: undefined },
+      oldProvider,
+      weak,
+    ]) {
+      expect(
+        validateTicketPackage({
+          ...pkg,
+          content_digest: ticketPackageDigest(pkg as typeof original),
+        }).ok,
+      ).toBe(false)
+    }
+    expect(stageHasShellCapability({ tool_profile: 'verifier' }, fixtureToolPolicy())).toBe(true)
+    expect(stageHasShellCapability({ tool_profile: 'router' }, fixtureToolPolicy())).toBe(false)
   })
 
-  it('拒绝缺能力声明、缺 tool_policy 的旧包、以及篡改 must_stop 或 must-stop.md', () => {
-    const missingBoth = fixtureTicketPackage({ capabilityMode: 'needs-only' })
-    const stage0 = missingBoth.stages[0]
-    if (stage0 === undefined) throw new Error('missing stage0')
-    const { needs: ignoredNeeds, tool_profile: ignoredProfile, ...stage0Rest } = stage0
-    void ignoredNeeds
-    void ignoredProfile
-    missingBoth.stages[0] = stage0Rest
-    missingBoth.content_digest = ticketPackageDigest(missingBoth)
-    expect(validateTicketPackage(missingBoth).ok).toBe(false)
-
-    const legacyWithoutPolicy = fixtureTicketPackage({ capabilityMode: 'legacy' })
-    delete legacyWithoutPolicy.tool_policy
-    legacyWithoutPolicy.content_digest = ticketPackageDigest(legacyWithoutPolicy)
-    expect(validateTicketPackage(legacyWithoutPolicy).ok).toBe(false)
-
-    const badMustStopDigest = fixtureTicketPackage({ capabilityMode: 'transitional' })
+  it('拒绝篡改的 must_stop 和已移除的 must-stop.md', () => {
+    const badMustStopDigest = fixtureTicketPackage()
     if (badMustStopDigest.must_stop === undefined) throw new Error('missing must_stop')
     badMustStopDigest.must_stop = {
       ...badMustStopDigest.must_stop,
@@ -68,15 +54,12 @@ describe('managed ticket protocol', () => {
     badMustStopDigest.content_digest = ticketPackageDigest(badMustStopDigest)
     expect(validateTicketPackage(badMustStopDigest).ok).toBe(false)
 
-    const badMustStopSource = fixtureTicketPackage({ capabilityMode: 'legacy' })
-    const idx = badMustStopSource.sources.findIndex(
-      (s) => s.path === 'src/flow/skills/route/must-stop.md',
-    )
-    if (idx < 0 || badMustStopSource.sources[idx] === undefined) throw new Error('missing source')
-    badMustStopSource.sources[idx] = {
-      ...badMustStopSource.sources[idx],
+    const badMustStopSource = fixtureTicketPackage()
+    badMustStopSource.sources.push({
+      path: 'src/flow/skills/route/must-stop.md',
       sha256: sha256Text('wrong'),
-    }
+      bytes: 5,
+    })
     badMustStopSource.content_digest = ticketPackageDigest(badMustStopSource)
     expect(validateTicketPackage(badMustStopSource).ok).toBe(false)
   })
@@ -209,7 +192,6 @@ describe('managed ticket protocol', () => {
 
   it('校验协议 2.0 autonomous_cycle 包，显式拒绝未知协议版本与独立门禁越权写能力', () => {
     const v2 = fixtureTicketPackage({
-      protocolVersion: '2.0',
       routeSize: 'M',
       completionTarget: 'merged',
     })
@@ -227,11 +209,21 @@ describe('managed ticket protocol', () => {
       expect(unknownRes.error.detail).toContain('不支持的 managed 协议版本：3.0')
     }
 
-    const polluted = fixtureTicketPackage({
-      protocolVersion: '2.0',
-      capabilityMode: 'transitional',
-      stageNeeds: { review: ['read', 'edit', 'shell'] },
-    })
+    const polluted = fixtureTicketPackage()
+    const policy = fixtureToolPolicy()
+    const { content_digest: _, ...body } = policy
+    const modified = {
+      ...body,
+      profiles: {
+        ...body.profiles,
+        reviewer: { ...body.profiles.reviewer, capabilities: ['read', 'edit'] },
+      },
+    }
+    polluted.tool_policy = {
+      ...modified,
+      content_digest: sha256CanonicalJson(modified),
+    } as typeof polluted.tool_policy
+    polluted.content_digest = ticketPackageDigest(polluted)
     const pollutedRes = validateTicketPackage(polluted)
     expect(pollutedRes.ok).toBe(false)
     if (!pollutedRes.ok) {
@@ -239,7 +231,8 @@ describe('managed ticket protocol', () => {
     }
 
     const v1WithAdvisory = {
-      ...fixtureTicketPackage({ protocolVersion: '1.0' }),
+      ...fixtureTicketPackage(),
+      protocol_version: '1.0',
       planning_contract: 'advisory',
     }
     expect(validateTicketPackage(v1WithAdvisory).ok).toBe(false)

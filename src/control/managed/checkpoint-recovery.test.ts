@@ -26,6 +26,7 @@ import {
   type HumanEscalationReevalState,
 } from './escalation-policy.js'
 import { applyManagedRecovery, diagnoseManagedRecovery } from './recovery-diagnosis.js'
+import { routePackageDigest } from './route-protocol.js'
 import { loadEscalationContextInTx } from './supervisor-human-reeval.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
@@ -131,6 +132,8 @@ async function createWorkflowTask(input: {
   const pkg = fixtureRoutePackage({
     completionTarget: 'branch_ready',
   }) as unknown as JstackRoutePackage
+  pkg.obligations.author_turn.receipt_policy = 'strict'
+  pkg.content_digest = routePackageDigest(pkg)
   const pkgPath = join(input.baseDir, `route-package-${randomUUID()}.json`)
   await writeFile(pkgPath, JSON.stringify(pkg))
 

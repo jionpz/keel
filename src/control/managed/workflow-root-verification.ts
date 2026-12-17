@@ -340,49 +340,6 @@ async function detectTestWeakening(
   return null
 }
 
-function isLegacySingleFixtureCompatible(
-  workflow: ManagedWorkflow,
-  routePackage: JstackRoutePackage,
-  nodes: readonly ManagedWorkflowNode[],
-  activeObligations: readonly RequirementObligationView[],
-): boolean {
-  if (routePackage.protocol_version !== '1.0') {
-    return false
-  }
-  const allUnrevisedIntake = activeObligations.every(
-    (o) => o.min_valid_ledger_revision === 1 && o.source_kind === 'intake',
-  )
-  if (!allUnrevisedIntake) {
-    return false
-  }
-  if (activeObligations.some((o) => extractExplicitRepoFilePaths(o.text).length > 0)) {
-    return false
-  }
-  if (
-    nodes.length >= 1 &&
-    nodes.every((n) => n.acceptance.length === 1 && n.acceptance[0] === 'tests pass') &&
-    activeObligations.length === 1 &&
-    (activeObligations[0]?.origin === 'fallback_title' ||
-      activeObligations[0]?.origin === 'prose_clause')
-  ) {
-    return true
-  }
-  if (nodes.length !== 1 || activeObligations.length !== 1) {
-    return false
-  }
-  const single = activeObligations[0]
-  if (single === undefined) {
-    return false
-  }
-  if (
-    single.origin === 'fallback_title' ||
-    (single.origin === 'prose_clause' && single.text.length <= 60 && workflow.request.length <= 240)
-  ) {
-    return true
-  }
-  return false
-}
-
 interface VerifiedNodeEvidenceRecord {
   readonly ok: true
   readonly archiveEv: ManagedWorkflowEvidence
@@ -2297,6 +2254,9 @@ export async function reconcileWorkflowRootDelivery(
   } = {},
 ): Promise<Result<RootDeliveryReconcileResult>> {
   const workflow = claim.workflow
+  if (routePackage.content_digest !== workflow.package_digest) {
+    return err(makeError('STALE_EVIDENCE', '根验收的路线包与工作流绑定不一致'))
+  }
   const now = options.now ?? new Date().toISOString()
 
   const precheck = await asRole('keel_control', async (c) => {
@@ -2472,15 +2432,9 @@ export async function reconcileWorkflowRootDelivery(
 
   // 逐条核对需求义务覆盖、阶段细粒度验证结论与修订版本号（禁止未单独核验直接放行）
   const activeObligations = ledger.obligations.filter((o) => o.status === 'ACTIVE')
-  const legacyCompatible = isLegacySingleFixtureCompatible(
-    workflow,
-    routePackage,
-    nodes,
-    activeObligations,
-  )
   const missingOrStale: RequirementObligationView[] = []
   const supersededVerifiedBinding = new Map<string, ObligationEvidenceBinding>()
-  if (!legacyCompatible) {
+  {
     const childLedgerCache = new Map<
       string,
       Awaited<ReturnType<typeof queryWorkflowObligationLedgerInTx>>

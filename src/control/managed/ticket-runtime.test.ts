@@ -21,6 +21,7 @@ import {
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
 import { parseProjectVerificationBinding } from '../../shared/project-verification.js'
+import { isolateStageRecovery } from '../../test-support/ticket-recovery.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
@@ -42,7 +43,7 @@ import {
   resumeAfterDecision,
   type VerifyRecoveryEvidence,
 } from './ticket-gates.js'
-import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
+import { stageGateDigest, ticketPackageDigest, validateTicketPackage } from './ticket-protocol.js'
 import { pendingReviewRework, verifyCheckFailure } from './ticket-rework.js'
 import {
   createManagedTicketTask,
@@ -458,12 +459,10 @@ describe('managed ticket runtime', () => {
             }
           : base,
     }
-    for (const stage of ['execute', 'verify', 'review']) {
-      expect(await tickManagedTicket(worker, taskId)).toMatchObject({
-        ok: true,
-        value: { stage, status: 'READY' },
-      })
-    }
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'land', status: 'WAITING_GATEWAY' },
+    })
     expect(reviewed).toEqual(['claude-code'])
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
@@ -1346,19 +1345,22 @@ describe('managed ticket runtime', () => {
   it('按固定包执行 execute→verify→review→land，并持久化证据链', async () => {
     const { root, taskId } = await seed()
     const worker = happyWorker(root)
-    for (let index = 0; index < 4; index++) {
-      const tick = await tickManagedTicket(worker, taskId)
-      expect(tick.ok).toBe(true)
-      if (!tick.ok) throw new Error(tick.error.detail)
-      expect(tick.value?.status).toBe(index === 3 ? 'WAITING_GATEWAY' : 'READY')
-    }
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'land', status: 'WAITING_GATEWAY' },
+    })
     const task = await getManagedTicket(taskId)
     expect(task.ok).toBe(true)
     if (!task.ok) throw new Error(task.error.detail)
     expect(task.value.status).toBe('WAITING_GATEWAY')
     expect(task.value.handoff).toMatchObject({ head_branch: 'ai/ticket-test' })
     const stages = await listManagedTicketStages(taskId)
-    expect(stages.map((stage) => stage.stage)).toEqual(['execute', 'verify', 'review', 'land'])
+    expect(stages.map((stage) => stage.stage).sort()).toEqual([
+      'execute',
+      'land',
+      'review',
+      'verify',
+    ])
     expect(stages.every((stage) => stage.status === 'SUCCEEDED')).toBe(true)
     expect(stages.every((stage) => stage.output_digest !== null)).toBe(true)
     expect(stages.every((stage) => stage.evidence_digest !== null)).toBe(true)
@@ -1369,6 +1371,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 上下文保留任务与约束，但不带入阶段作者摘要或错误标记', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#63', ['feature.txt'])
     const contexts = new Map<string, Parameters<ManagedTicketStageRunner>[0]['context']>()
@@ -1479,7 +1482,7 @@ describe('managed ticket runtime', () => {
     )
   })
 
-  it('阶段指令把完整验证只交给 verify，execute 只跑定向检查', async () => {
+  it('自主工作轮次允许自测自修，独立门禁复核提交，交付不再派发模型', async () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     const roles = new Map<string, string>()
@@ -1491,30 +1494,23 @@ describe('managed ticket runtime', () => {
         return happy.run(input)
       },
     }
-    for (let index = 0; index < 4; index++) {
-      const tick = await tickManagedTicket(worker, taskId)
-      if (!tick.ok) throw new Error(tick.error.detail)
-    }
-    expect([...roles.keys()]).toEqual(['execute', 'verify', 'review', 'land'])
-
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_GATEWAY' },
+    })
+    expect([...roles.keys()].sort()).toEqual(['execute', 'review', 'verify'])
     const execute = roles.get('execute') ?? ''
-    expect(execute).toContain('只运行覆盖本次改动的定向检查')
-    expect(execute).toContain('不运行项目的完整测试套件或完整检查命令')
-    expect(execute).toContain('完整验证由 verify 阶段运行一次')
-    // 要求在 execute 跑完整检查的来源有三处：provider 原文、仓库规则、ticket 验收条目。
-    // 少点名一处，那一处就会把完整检查带回 execute，所以三处都要写明谁优先。
-    expect(execute).toContain('provider 原文、仓库规则或 ticket 验收条目')
-    expect(execute).toContain('以本节为准')
-    expect(execute).toContain('这类要求由 verify 阶段在同一提交上满足')
-
+    expect(execute).toContain('autonomous_cycle')
+    expect(execute).toContain('失败自修与干净提交')
+    expect(execute).toContain('独立 verify 与独立 review')
     const verify = roles.get('verify') ?? ''
-    expect(verify).toContain('完整验证只在本阶段运行')
+    expect(verify).toContain('在现有提交上运行项目的完整检查')
     expect(verify).toContain('若项目声明 check:isolated，优先使用该命令')
     // 失败的检查要以 completed + passed=false 交回，Keel 才能把它当作返工依据。
     expect(verify).toContain('检查未通过时仍输出 status=completed 并保留 passed=false')
 
     // 运行完整检查的指引只出现在 verify，其余阶段不会被它带去重复运行。
-    for (const stage of ['execute', 'review', 'land'])
+    for (const stage of ['execute', 'review'])
       expect(roles.get(stage)).not.toContain('优先使用该命令')
     // 不连宿主库是所有阶段的边界，不随检查分工移动。
     for (const text of roles.values())
@@ -1587,30 +1583,27 @@ describe('managed ticket runtime', () => {
     { routeSize: 'S', workflowSize: undefined, mustStop: false },
     { routeSize: 'M', workflowSize: undefined, mustStop: false },
     { routeSize: 'L', workflowSize: undefined, mustStop: false },
+    { routeSize: 'XL', workflowSize: undefined, mustStop: false },
     { routeSize: 'XS', workflowSize: undefined, mustStop: true },
     { routeSize: 'S', workflowSize: 'XL', mustStop: false },
   ] as const)(
-    'flow:verify 对所有 $routeSize 路线统一派发单份报告（上层=$workflowSize，must-stop=$mustStop）',
+    'flow:verify 根据 $routeSize 单票规模派发独立报告（上层=$workflowSize，must-stop=$mustStop）',
     async ({ routeSize, workflowSize, mustStop }) => {
       const { root, repoId, taskId } = await seed({
         files: { '.jstack/config.json': JSON.stringify({ must_stop_enabled: mustStop }) },
-        ticketPackage: fixtureTicketPackage({ routeSize, independentVerify: true }),
+        ticketPackage: fixtureTicketPackage({ routeSize }),
       })
       if (workflowSize !== undefined)
         await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#1', ['*'], workflowSize)
       const happy = happyWorker(root)
-      await tickManagedTicket(happy, taskId)
-      const candidate = await head(root)
-      const gitStatus = await git(root, 'status', '--porcelain')
       const report = success('verify', {
-        worktree_head: candidate,
         checks: [
           {
             command: 'git status --porcelain',
             exit_code: 0,
-            passed: gitStatus === '',
-            output_digest: sha256Text(gitStatus || 'clean'),
-            output_excerpt: gitStatus || 'clean',
+            passed: true,
+            output_digest: sha256Text('clean'),
+            output_excerpt: 'clean',
           },
         ],
       })
@@ -1628,7 +1621,7 @@ describe('managed ticket runtime', () => {
         awaitResult: async () =>
           ok({
             status: 'SUCCEEDED' as const,
-            text: JSON.stringify(report),
+            text: JSON.stringify({ ...report, worktree_head: await head(root) }),
             proposals: [],
             usage: ZERO_USAGE,
             session_ref: null,
@@ -1638,20 +1631,31 @@ describe('managed ticket runtime', () => {
           ok({ files_changed: [], patch: '', commits: [], is_dirty: false }),
         dispose: async () => ok({ session_ref_retained: false, workspace_cleaned: true }),
       } satisfies HarnessAdapter
-      expect(await tickManagedTicket(ticketWorkerFromAdapter(adapter), taskId)).toMatchObject({
+      const verifyWorker = ticketWorkerFromAdapter(adapter)
+      expect(
+        await tickManagedTicket(
+          { ...happy, selectStage: (stage) => (stage === 'verify' ? verifyWorker : happy) },
+          taskId,
+        ),
+      ).toMatchObject({
         ok: true,
-        value: { status: 'READY', stage: 'verify' },
+        value: { status: 'WAITING_GATEWAY', stage: 'land' },
       })
-      expect(await getManagedTicket(taskId)).toMatchObject({
-        ok: true,
-        value: { current_stage: 'review' },
-      })
+      const candidate = await head(root)
       const specs = adapter.startRun.mock.calls.map(([spec]) => spec)
-      expect(specs).toHaveLength(1)
+      const count = routeSize === 'L' || routeSize === 'XL' ? 2 : 1
+      expect(specs).toHaveLength(count)
+      expect(new Set(specs.map((s) => s.workspace.path)).size).toBe(count)
+      expect(new Set(specs.map((s) => s.run.run_id)).size).toBe(count)
+      expect(new Set(specs.map((s) => s.context.context_id)).size).toBe(count)
+      const verify = (await listManagedTicketStages(taskId)).find((row) => row.stage === 'verify')
+      if (verify === undefined) throw new Error('missing verify stage record')
+      expect(verify.evidence).toMatchObject({ reports: expect.any(Array) })
+      expect((verify.evidence as { reports: unknown[] }).reports).toHaveLength(count)
       const spec = specs[0]
       const workspace = await realpath(root)
       expect(spec?.run).toMatchObject({ stage: 'qa', role: 'QA', task_id: taskId })
-      expect(spec?.workspace.path).toBe(workspace)
+      expect(spec?.workspace.path).not.toBe(workspace)
       expect(spec?.permissions.mode).toBe('deny_unlisted')
       const facts = JSON.parse(
         spec?.context.sections.find(({ id }) => id === 'facts')?.content ?? '{}',
@@ -1667,13 +1671,14 @@ describe('managed ticket runtime', () => {
   it.each(['missing', 'failed', 'wrong candidate'] as const)(
     'flow:verify 报告异常时保持验证门禁（%s）',
     async (fault) => {
+      isolateStageRecovery()
       const { root, taskId } = await seed({
-        ticketPackage: fixtureTicketPackage({ routeSize: 'L', independentVerify: true }),
+        ticketPackage: fixtureTicketPackage({ routeSize: 'L' }),
       })
       const happy = happyWorker(root)
       await tickManagedTicket(happy, taskId)
       const dispatch = vi.fn(happy.run)
-      dispatch.mockImplementationOnce(async (input) => {
+      dispatch.mockImplementationOnce(happy.run).mockImplementationOnce(async (input) => {
         if (fault === 'missing')
           return { ok: true as const, value: { output: success('verify'), usage: ZERO_USAGE } }
         const outcome = await happy.run(input)
@@ -1696,7 +1701,7 @@ describe('managed ticket runtime', () => {
         return { ok: true as const, value }
       })
       await tickManagedTicket({ ...happy, run: dispatch }, taskId)
-      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(dispatch).toHaveBeenCalledTimes(2)
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,
         value: { current_stage: fault === 'failed' ? 'execute' : 'verify' },
@@ -1713,13 +1718,67 @@ describe('managed ticket runtime', () => {
     },
   )
 
+  it('flow:verify 双报告合并时保留负面 obligation_verifications 结论，不被另一份正面报告覆盖', async () => {
+    isolateStageRecovery()
+    const { root, taskId } = await seed({
+      ticketPackage: fixtureTicketPackage({ routeSize: 'L' }),
+    })
+    const happy = happyWorker(root)
+    await tickManagedTicket(happy, taskId)
+    const dispatch = vi.fn(happy.run)
+    dispatch
+      .mockImplementationOnce(async (input) => {
+        const outcome = await happy.run(input)
+        if (!outcome.ok) return outcome
+        return {
+          ok: true as const,
+          value: {
+            usage: ZERO_USAGE,
+            output: {
+              ...outcome.value.output,
+              obligation_verifications: [
+                { obligation_id: 'OB-1', status: 'unsatisfied', basis: 'missing edge case' },
+              ],
+            },
+          },
+        }
+      })
+      .mockImplementationOnce(async (input) => {
+        const outcome = await happy.run(input)
+        if (!outcome.ok) return outcome
+        return {
+          ok: true as const,
+          value: {
+            usage: ZERO_USAGE,
+            output: {
+              ...outcome.value.output,
+              obligation_verifications: [
+                { obligation_id: 'OB-1', status: 'satisfied', basis: 'looks ok' },
+              ],
+            },
+          },
+        }
+      })
+    await tickManagedTicket({ ...happy, run: dispatch }, taskId)
+    expect(dispatch).toHaveBeenCalledTimes(2)
+    const verifyStage = (await listManagedTicketStages(taskId)).find(
+      (row) => row.stage === 'verify',
+    )
+    expect(verifyStage?.result).toMatchObject({
+      obligation_verifications: [
+        { obligation_id: 'OB-1', status: 'unsatisfied', basis: 'missing edge case' },
+      ],
+    })
+  })
+
   it('flow:verify 配置确定性项目检查时跳过冗余 LLM verify，review 返工后按新候选重跑检查', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed({
       contract: {
         version: '1',
         checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
       },
-      ticketPackage: fixtureTicketPackage({ routeSize: 'L', independentVerify: true }),
+      ticketPackage: fixtureTicketPackage({ routeSize: 'L' }),
     })
     const happy = happyWorker(root)
     const projectCheckHeads: string[] = []
@@ -1770,7 +1829,12 @@ describe('managed ticket runtime', () => {
     const secondCandidate = await head(root)
     expect(secondCandidate).not.toBe(firstCandidate)
     await tickManagedTicket(checking, taskId)
-    expect(projectCheckHeads).toEqual([firstCandidate, secondCandidate])
+    expect(projectCheckHeads).toEqual([
+      firstCandidate,
+      firstCandidate,
+      secondCandidate,
+      secondCandidate,
+    ])
     expect(dispatch).not.toHaveBeenCalled()
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
@@ -1779,6 +1843,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 没有真实命令证据时暂停，不把模型自报当完成', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const execute = happyWorker(root)
     await tickManagedTicket(execute, taskId)
@@ -1794,6 +1859,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('check 失败直接免审批回流 execute 返工，无需重复重验', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -1938,7 +2004,7 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { status: 'WAITING_GATEWAY', rework_count: 1 },
     })
-    for (const stage of ['verify', 'review', 'land']) {
+    for (const stage of ['verify', 'review']) {
       const later = contexts.get(stage)?.sections ?? []
       expect(later.some((entry) => entry.id === 'verify_rework')).toBe(false)
       expect(later.find((entry) => entry.id === 'facts')?.content).not.toContain('verify_failure')
@@ -1956,6 +2022,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('固定规则与混合栈检查，verify 只接受隔离执行器的完整证据', async () => {
+    isolateStageRecovery()
     const contract: RepoVerificationContract = {
       version: '1',
       checks: [
@@ -2056,7 +2123,7 @@ describe('managed ticket runtime', () => {
       },
     })
     expect(verifyProject).toHaveBeenCalledTimes(1)
-    expect(modelStages).toEqual(['execute', 'review', 'land'])
+    expect(modelStages).toEqual(['execute', 'review'])
     const intent = await asOwner((client) =>
       client.query('SELECT project_required_checks FROM managed_action_intent WHERE task_id=$1', [
         taskId,
@@ -2068,6 +2135,7 @@ describe('managed ticket runtime', () => {
   it.each(['unexecuted', 'uncovered'] as const)(
     'verify 拒绝缺失的必要检查：%s',
     async (scenario) => {
+      isolateStageRecovery()
       const backend: LocalProjectCheck = {
         id: 'backend',
         kind: 'local',
@@ -2117,6 +2185,7 @@ describe('managed ticket runtime', () => {
   )
 
   it('项目验证的失败摘录在持久化和返工上下文前脱敏', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed({
       contract: { version: '1', checks: [{ id: 'test', kind: 'local', argv: ['test'] }] },
     })
@@ -2200,6 +2269,7 @@ describe('managed ticket runtime', () => {
   it.each(['input_commit', 'package_digest', 'current'] as const)(
     '#589 review 拒绝当前项目验证证据的旧绑定，同一真实当前证据可继续：%s',
     async (field) => {
+      isolateStageRecovery()
       const { root, taskId } = await seed({
         contract: { version: '1', checks: [{ id: 'test', kind: 'local', argv: ['test'] }] },
       })
@@ -2256,6 +2326,7 @@ describe('managed ticket runtime', () => {
   )
 
   it('verify 检查失败时自动回到 execute，失败输出进入下一轮上下文', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2396,7 +2467,7 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { status: 'WAITING_GATEWAY', rework_count: 1 },
     })
-    for (const stage of ['verify', 'review', 'land']) {
+    for (const stage of ['verify', 'review']) {
       const later = contexts.get(stage)?.sections ?? []
       expect(later.some((entry) => entry.id === 'verify_rework')).toBe(false)
       expect(later.find((entry) => entry.id === 'facts')?.content).not.toContain('verify_failure')
@@ -2414,6 +2485,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('同 SHA 重验转绿时保留 execute 证据和代码返工额度', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2460,6 +2532,7 @@ describe('managed ticket runtime', () => {
   it.each([false, true])(
     '同 SHA 重验省略原失败命令时暂停，经历基础设施重试=%s',
     async (infrastructureRetry) => {
+      isolateStageRecovery()
       const { root, taskId } = await seed()
       const happy = happyWorker(root)
       await tickManagedTicket(happy, taskId)
@@ -2497,6 +2570,7 @@ describe('managed ticket runtime', () => {
   )
 
   it('并发认领和过期租约不能再启动一次同 SHA 重验', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2552,6 +2626,7 @@ describe('managed ticket runtime', () => {
   it.each(['AUTH_FAILED', 'PROTOCOL_ERROR'] as const)(
     'verify %s 直接暂停且不会重试或返工',
     async (kind) => {
+      isolateStageRecovery()
       const { root, taskId } = await seed()
       const happy = happyWorker(root)
       await tickManagedTicket(happy, taskId)
@@ -2587,6 +2662,7 @@ describe('managed ticket runtime', () => {
   )
 
   it('verify 基础设施重试与 check 失败直接返工互不混淆', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2623,6 +2699,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 基础设施暂停（HARNESS_UNAVAILABLE 耗尽额度）经 ticket-resume 后允许同提交重跑 verify，若仍失败则单次暂停', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2672,6 +2749,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 反复失败用完返工预算后暂停，并写明原因', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     let round = 0
     const worker = workerWith(async (input) => {
@@ -2741,6 +2819,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 因 REWORK_LIMIT 暂停后经 ticket-resume --reverify 清除旧检查锁定并完成重验', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2810,6 +2889,7 @@ describe('managed ticket runtime', () => {
   it.each([false, true])(
     'verify 后无改动不能进入下一轮验证，创建空提交=%s',
     async (emptyCommit) => {
+      isolateStageRecovery()
       const { root, taskId } = await seed()
       await tickManagedTicket(happyWorker(root), taskId)
       const failing = workerWith(async () =>
@@ -2858,6 +2938,7 @@ describe('managed ticket runtime', () => {
     ['verify 移动了 HEAD', true, undefined],
     ['verify 自报的提交与 HEAD 不符', false, 'f'.repeat(40)],
   ])('失败证据没有绑定输入提交时不触发返工：%s', async (_name, moveHead, reported) => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     await tickManagedTicket(happyWorker(root), taskId)
     const verify = workerWith(async () => {
@@ -2895,6 +2976,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('带给下一轮的失败输出按写进上下文后的长度封顶', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2948,6 +3030,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('verify 失败修复后再遇 review 返工，execute 不再带着旧的 verify 失败', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -3028,6 +3111,7 @@ describe('managed ticket runtime', () => {
   ]
 
   it.each(environmentCases)('环境重验不扣返工额度：$name', async ({ stillFailing, oldCharge }) => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
     const happy = happyWorker(root)
@@ -3228,6 +3312,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('review 返工路径不变：open finding 回到 execute，用完预算按 REWORK_LIMIT 暂停', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -3321,6 +3406,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('review 复用旧 diff 摘要时拒绝', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -3343,6 +3429,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('must-stop 暂停并生成统一 DecisionRequest，人工选择后才可继续', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const mustStop = workerWith(async () =>
       success('execute', {
@@ -3393,6 +3480,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('must-stop 先经过天问；没有匹配授权时升级人工', async () => {
+    isolateStageRecovery()
     const { taskId } = await seed()
     let called = 0
     const worker: ManagedTicketWorker = {
@@ -3417,6 +3505,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('must-stop 在精确委托默认范围内由天问代批并恢复 READY', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     const policyId = randomUUID()
     const now = new Date().toISOString()
@@ -3519,6 +3608,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('must-stop 天问委派到停止选项时任务转为 CANCELLED，不能恢复执行', async () => {
+    isolateStageRecovery()
     const { repoId, taskId } = await seed()
     const policyId = randomUUID()
     const now = new Date().toISOString()
@@ -3667,6 +3757,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('工作流升级不影响已绑定任务，任务仍使用固定包摘要', async () => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     const task = await getManagedTicket(taskId)
     if (!task.ok) throw new Error(task.error.detail)
@@ -3699,6 +3790,7 @@ describe('managed ticket runtime', () => {
     },
     { label: '当前 package 与实际可用的 profile 继续', source: 'current', code: null },
   ])('#589 计划/工具与当前过程证据不是同一暂停条件：$label', async ({ source, code }) => {
+    isolateStageRecovery()
     const { root, taskId } = await seed()
     if (source === 'package') {
       const task = await getManagedTicket(taskId)
@@ -3775,6 +3867,7 @@ describe('managed ticket runtime', () => {
   ] as const)(
     '#589 入场项目验证绑定分开于历史 review 收据：$condition',
     async ({ condition, code }) => {
+      isolateStageRecovery()
       const contract: RepoVerificationContract = {
         version: '1',
         checks: [{ id: 'fixture-check', kind: 'local', argv: ['test'] }],
@@ -3848,6 +3941,7 @@ describe('managed ticket runtime', () => {
     reason: string | null
     writer: ActiveWriterProcessInfo
   }[])('#589 新阶段入场保留未退出 writer 的工作区：$condition', async ({ reason, writer }) => {
+    isolateStageRecovery()
     const { base, root, taskId } = await seed()
     onTestFinished(() => rm(base, { recursive: true, force: true }))
     const originalHead = await head(root)
@@ -3887,6 +3981,7 @@ describe('managed ticket runtime', () => {
   it.each(['当前已批准', '派发后代次变化', '派发后决定作废'] as const)(
     '#589 定向返工已派发但开阶段前按当前决定和代次重核（%s）',
     async (arm) => {
+      isolateStageRecovery()
       const { base, root, taskId, packagePath } = await seed()
       onTestFinished(() => rm(base, { recursive: true, force: true }))
       const worker = happyWorker(root)
@@ -4115,6 +4210,7 @@ describe('managed ticket runtime', () => {
   it.each(['RUN_TIMEOUT', 'RUN_TURN_LIMIT'] as const)(
     'execute %s 后保留用量并从同一工作区继续',
     async (failure) => {
+      isolateStageRecovery()
       const { repoId, root, taskId } = await seed()
       await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
       const usage = { ...ZERO_USAGE, tokens_in: 120, tokens_out: 23 }
@@ -4200,6 +4296,7 @@ describe('managed ticket runtime', () => {
     'outside-scope',
     'preference',
   ] as const)('执行恢复点等待决定后续跑，拒绝决定之外的现场漂移：%s', async (change) => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
     let checkpoint = ''
@@ -4309,6 +4406,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('没有提交恢复点的环境决定仍可从原输入继续实现', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
     await tickManagedTicket(
@@ -4365,6 +4463,7 @@ describe('managed ticket runtime', () => {
   it.each([true, false])(
     'execute 超时后已提交的恢复点可确认完成；需要补实现=%s',
     async (needsMoreWork) => {
+      isolateStageRecovery()
       const { repoId, root, taskId } = await seed()
       await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
       const task = await getManagedTicket(taskId)
@@ -4448,6 +4547,7 @@ describe('managed ticket runtime', () => {
   )
 
   it('没有提交实现时，重复确认原输入仍不能通过 execute', async () => {
+    isolateStageRecovery()
     const { taskId } = await seed()
     const worker = workerWith(async (input) => success('execute', { commit: input.input_commit }))
     await tickManagedTicket(worker, taskId)
@@ -4538,6 +4638,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('HARNESS_UNAVAILABLE 留下范围内 WIP 后出现监督自愈、天问故障切换与 Issue 补充事件仍可恢复续跑', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
     const first = await tickManagedTicket(
@@ -4724,14 +4825,13 @@ describe('managed ticket runtime', () => {
     expect(dirty.ok).toBe(false)
   })
 
-  it('纯 needs 新包（无 tool_profile / tool_policy / must_stop）可完整执行四阶段至 DONE', async () => {
+  it('项目检查与确定性交付不派发额外模型', async () => {
     const { root, taskId } = await seed({
       contract: {
         version: '1',
         checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
       },
       ticketPackage: fixtureTicketPackage({
-        capabilityMode: 'needs-only',
         completionTarget: 'branch_ready',
       }),
     })
@@ -4740,7 +4840,7 @@ describe('managed ticket runtime', () => {
     const worker = workerWith(async (input) => {
       seenToolPlans.push(input.tool_plan)
       if (input.stage === 'execute') {
-        const commit = await commitFile(root, 'feature.txt', 'needs-only\n')
+        const commit = await commitFile(root, 'feature.txt', 'implemented\n')
         return success('execute', { commit, worktree_head: commit })
       }
       const current = await head(root)
@@ -4800,39 +4900,40 @@ describe('managed ticket runtime', () => {
     if (!task.ok) throw new Error(task.error.detail)
     expect(task.value.status).toBe('DONE')
     expect(verifyProjectCalls).toBe(1)
-    expect(seenToolPlans.map((plan) => plan.stage)).toEqual(['execute', 'review', 'land'])
+    expect(seenToolPlans.map((plan) => plan.stage)).toEqual(['execute', 'review'])
   })
 
-  it('verify 优先依据 needs 判断 shell 能力：过渡期包与纯 needs 包缺 shell 时拒绝本地检查', async () => {
-    for (const mode of ['transitional', 'needs-only'] as const) {
-      const { root, taskId } = await seed({
-        contract: {
-          version: '1',
-          checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
-        },
-        ticketPackage: fixtureTicketPackage({
-          ticketId: `JT-NOSHELL-${mode}`,
-          capabilityMode: mode,
-          completionTarget: 'branch_ready',
-          stageNeeds: { verify: ['read'] },
-        }),
-      })
-      const worker = happyWorker(root)
-      const first = await tickManagedTicket(worker, taskId)
-      expect(first).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
-
-      const second = await tickManagedTicket(worker, taskId)
-      expect(second).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'verify' } })
-      const task = await getManagedTicket(taskId)
-      if (!task.ok) throw new Error(task.error.detail)
-      expect(task.value.last_error).toContain('PERMISSION_DENIED')
-      await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+  it('本地检查不能从宿主继承未授予的 shell', async () => {
+    const pkg = fixtureTicketPackage()
+    const { content_digest: _, ...policy } = pkg.tool_policy
+    const modified = {
+      ...policy,
+      profiles: {
+        ...policy.profiles,
+        verifier: { ...policy.profiles.verifier, capabilities: ['read'] },
+      },
     }
+    pkg.tool_policy = {
+      ...modified,
+      content_digest: sha256CanonicalJson(modified),
+    } as typeof pkg.tool_policy
+    pkg.content_digest = ticketPackageDigest(pkg)
+    const { root, taskId } = await seed({
+      ticketPackage: pkg,
+      contract: { version: '1', checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }] },
+    })
+    expect(await tickManagedTicket(happyWorker(root), taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+    const task = await getManagedTicket(taskId)
+    expect(task.ok && task.value.last_error).toContain('PERMISSION_DENIED')
   })
 })
 
 describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   it('elevated_review=on 命中路径时在普通 review 后执行多遍独立加审并写 elevated_review_gate，findings 触发返工', async () => {
+    isolateStageRecovery()
     const base = await mkdtemp(join(tmpdir(), 'keel-t1-elevated-'))
     const remote = join(base, 'remote.git')
     const root = join(base, 'repo')
@@ -4863,7 +4964,6 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       JSON.stringify(
         fixtureTicketPackage({
           ticketId: 'JT-ELEVATED-MULTI',
-          capabilityMode: 'needs-only',
           completionTarget: 'pr_ready',
         }),
       ),
@@ -5001,6 +5101,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('加审模型不可用时不阻塞推进到 land，仅记录 elevated_review_unavailable 供 merge_pr 门禁降级', async () => {
+    isolateStageRecovery()
     const base = await mkdtemp(join(tmpdir(), 'keel-t1-elevated-unavail-'))
     const remote = join(base, 'remote.git')
     const root = join(base, 'repo')
@@ -5031,7 +5132,6 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       JSON.stringify(
         fixtureTicketPackage({
           ticketId: 'JT-ELEVATED-UNAVAIL',
-          capabilityMode: 'needs-only',
           completionTarget: 'pr_ready',
         }),
       ),
@@ -5142,6 +5242,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('阶段失败时将完整 detail 持久化到 last_error 与 ManagedTicketStageFailed 事件并脱敏凭据', async () => {
+    isolateStageRecovery()
     const { taskId } = await seed()
     const worker: ManagedTicketWorker = {
       harness: 'pi',
@@ -5186,6 +5287,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('execute 租约过期（owner lease expired）后保留的 scope 内成品 commit 可自动续跑而非 WORKTREE_DRIFT', async () => {
+    isolateStageRecovery()
     const { taskId, repoId, root } = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
     await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#279', ['src'])
 
@@ -5229,6 +5331,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('ticket-resume 默认拒绝漂移并给出指引，--adopt-commit 校验成品直接推进 verify，--reset-worktree 备份重置', async () => {
+    isolateStageRecovery()
     const { taskId, repoId, root } = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
     await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#279', ['src'])
 
@@ -5309,6 +5412,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('RUN_TIMEOUT 后 WIP 触发支撑面 SCOPE_VIOLATION 返回完整白名单与分级建议，--expand-scope 仅经审计事件扩圈并恢复推进 (#288)', async () => {
+    isolateStageRecovery()
     // 1. RUN_TIMEOUT 留下未提交测试文件（在 workflow scope 内、node scope 外）→ 明确列出允许白名单、级别与 --expand-scope 建议
     const first = await seed({ files: { 'src/main.ts': 'export const ok = true\n' } })
     await bindWorkflowIssue(first.repoId, first.taskId, 'jionpz/keel#288', ['src'], undefined, [
@@ -5472,6 +5576,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('区分验证工具缺失与代码断言失败，补齐工具后允许在原提交上重验通过 (#306)', async () => {
+    isolateStageRecovery()
     // 1. 样本一（缺工具）：check:isolated 因缺 PostgreSQL 工具退出 127
     const missingEnv = await seed({ files: { 'docs/guide.md': '# doc\n' } })
     let docCommit = ''
@@ -5602,6 +5707,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('execute 正常完成附带 push_and_pr 类 requested_action 时不阻塞人工，真实越权或 blocked 仍拦截 (#310)', async () => {
+    isolateStageRecovery()
     // 1. completion_target=pr_ready 下 execute 返回 completed + push_and_pr，应忽略早产 handoff 并推进 verify
     const prReadyPkg = fixtureTicketPackage({ completionTarget: 'pr_ready' })
     const prematureEn = await seed({
@@ -5726,6 +5832,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('PROTOCOL_ERROR 与 SCHEMA_VIOLATION 重试时向下轮上下文注入脱敏失败原因 (#311)', async () => {
+    isolateStageRecovery()
     // 1. PROTOCOL_ERROR（post_validate JSON 提取失败）：自动回退 READY 后下一轮收到 protocol_retry 与 facts.protocol_failure_retry
     const protoSeed = await seed({ files: { 'src/feature.ts': 'export const f = 1\n' } })
     let protoAttempt = 0
@@ -5842,6 +5949,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('非 verify 阶段连续 HARNESS_UNAVAILABLE 写入指数退避并在耗尽退避轮次后转为 PAUSED，ticket-resume 后重置计数', async () => {
+    isolateStageRecovery()
     const { taskId, root } = await seed({ files: { 'src/backoff.ts': 'export const b = 1\n' } })
     let shouldFail = true
     const worker: ManagedTicketWorker = {
@@ -5955,6 +6063,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('阶段长时运行期间自动周期性续约 lease_until，避免多模型切换或长推理触发租约误过期', async () => {
+    isolateStageRecovery()
     const { taskId, root } = await seed()
     const base = happyWorker(root)
     let remainingAfterRenew = 0
@@ -5988,6 +6097,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('verify 首次失败后 execute 附带全绿定向复现检查报告环境抖动时免 WAITING_HUMAN 自动放行重验；二次同提交失败不循环', async () => {
+    isolateStageRecovery()
     const { taskId, root } = await seed()
     const happy = happyWorker(root)
     expect(await tickManagedTicket(happy, taskId)).toMatchObject({
@@ -6084,6 +6194,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('RUN_TIMEOUT / owner lease expired 后中途穿插 HARNESS_UNAVAILABLE 时仍保留原工作区 WIP 恢复点', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#901', ['feature.txt'])
 
@@ -6139,6 +6250,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('HARNESS_UNAVAILABLE 详情包含重置时间时退避 wait 跨越解锁时刻且 REWORK_LIMIT 恢复退还 1 轮返工额度', async () => {
+    isolateStageRecovery()
     const nowMs = Date.parse('2026-12-06T03:20:00.000Z') // 11:20:00 UTC+8
     const parsedDelay = parseQuotaResetDelaySeconds(
       'API Error: not asked again before 11:29 UTC+8 | reset at 2026-12-06 19:49:06 UTC+8',
@@ -6243,6 +6355,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('控制台扩圈决策批准后真实更新节点 scope_paths 并可完成后续阶段（#327）', async () => {
+    isolateStageRecovery()
     const { repoId, root, taskId } = await seed({
       files: { 'docs/guide.md': '# guide\n', 'src/app.ts': 'export const v = 1\n' },
     })
@@ -6533,6 +6646,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('execute 最低自检标准与 acceptance_checklist、远端-only verify 提示及 adopt-commit 失效下游证据 (#350, #352)', async () => {
+    isolateStageRecovery()
     // 1. 远端-only verification_contract：verify 0 本地 + 1 远端正常通过，review 收到 verify_coverage_notice，execute/review 收到 acceptance_checklist
     const remoteOnlyContract: RepoVerificationContract = {
       version: '1',
@@ -6587,8 +6701,8 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     }
 
     const executeRole = seenSections.get('execute')?.get('role') ?? ''
-    expect(executeRole).toContain('受改动模块所在测试目录及直接依赖模块的既有测试')
-    expect(executeRole).toContain('契约或消费一致性测试')
+    expect(executeRole).toContain('受改动模块与契约测试')
+    expect(executeRole).toContain('定向或完整本地验证')
     expect(executeRole).toContain('逐条核对全部 acceptance 验收条目')
 
     const executeAcceptance = seenSections.get('execute')?.get('acceptance_checklist') ?? ''
@@ -6664,6 +6778,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('支撑面越界与 review finding 指向路径免人工自动扩圈，红线与外层范围外仍严格拦截 (#353)', async () => {
+    isolateStageRecovery()
     // 场景 A：execute 改动落在 workflow.scope_paths 内且仅为测试/文档支撑面 → 自动扩圈推进 verify
     const supportSeed = await seed({ files: { 'src/app.ts': 'export const s = 1\n' } })
     await bindWorkflowIssue(
@@ -6912,6 +7027,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('工作轮次交接：保留有进展的阅读探索并续用原生会话，同指纹两次失败阻断第 3 次原样重跑 (#484)', async () => {
+    isolateStageRecovery()
     // 1. 复现连续回合耗尽零提交场景：第 2 轮收到第 1 轮读取集合和诊断，第 2 次同指纹失败后停止盲目第 3 次重跑
     const stallSeed = await seed({ files: { 'src/app.ts': 'export const app = 1\n' } })
     let runCount = 0
@@ -7074,6 +7190,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
   })
 
   it('#551/#552/#553/#559：权威决定阻断反向E1、执行前重验拦截陈旧委派、同义业务控制续跑、无关偏好不挤占检索及确定性E3兑现', async () => {
+    isolateStageRecovery()
     // 1. #551：有效 owner_confirmed 使用中文 + 相反 E1 默认使用英文，模型仅引委托选 option-2 仍必须停在 WAITING_HUMAN
     const { repoId, taskId: task551 } = await seed()
     const explicitZhId = randomUUID()

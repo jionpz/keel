@@ -25,7 +25,11 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../test-support/route-test-utils.js'
 import { serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -478,7 +482,6 @@ async function initFixtureRepos(
 
   const routePkg = fixtureRoutePackage({
     completionTarget: 'merged',
-    capabilityMode: 'needs-only',
   }) as unknown as JstackRoutePackage
   const packagePath = join(base, 'merged-route-package.json')
   await writeFile(packagePath, JSON.stringify(routePkg))
@@ -727,6 +730,7 @@ function createScriptedWorker(opts: {
             output: {
               schema_version: '1.0' as const,
               stage: 'review' as const,
+              obligation_verifications: fixtureReviewEvidence(input.context),
               status: requestRework ? ('rework' as const) : ('completed' as const),
               summary: requestRework
                 ? 'review requested doc template update'

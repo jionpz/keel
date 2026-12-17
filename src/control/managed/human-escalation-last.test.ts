@@ -266,7 +266,6 @@ async function createRepoWorkflowTask(input: {
   readonly highAutonomy?: boolean
   readonly elevatedProfile?: string
   readonly routeSize?: 'XS' | 'M'
-  readonly includeMustStop?: boolean
   readonly title?: string
 }) {
   const args = [
@@ -298,15 +297,13 @@ async function createRepoWorkflowTask(input: {
   }
   const routePkg = fixtureRoutePackage({
     completionTarget: input.completionTarget ?? 'merged',
-    capabilityMode: 'needs-only',
-    ...(input.includeMustStop === undefined ? {} : { includeMustStop: input.includeMustStop }),
   })
   const pkgPath = join(input.baseDir, `route-${randomUUID()}.json`)
   await writeFile(pkgPath, JSON.stringify(routePkg))
   const created = await createManagedWorkflow(
     repoId,
     pkgPath,
-    input.title ?? 'Human Escalation Last',
+    `[Epic] ${input.title ?? 'Human Escalation Last'}`,
     {
       scopePaths: input.scopePaths ?? ['src'],
       worktreeRoot: input.worktreeRoot,
@@ -1897,7 +1894,6 @@ describe('Human Escalation Last (#374)', () => {
       JSON.stringify(
         fixtureRoutePackage({
           completionTarget: 'merged',
-          capabilityMode: 'needs-only',
         }),
       ),
     )
@@ -2216,12 +2212,7 @@ describe('Human Escalation Last (#374)', () => {
     })
     await asOwner((c) => c.query(`UPDATE repo SET issue_writeback='comment' WHERE id=$1`, [repoId]))
     const pkgPath = join(dir, 'pkg-503.json')
-    await writeFile(
-      pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ completionTarget: 'merged', capabilityMode: 'needs-only' }),
-      ),
-    )
+    await writeFile(pkgPath, JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })))
 
     // 1. validateTianwenDecision 禁止在 owner_escalation 中夹带内部 14 项菜单动作
     const badEsc = validateTianwenDecision({

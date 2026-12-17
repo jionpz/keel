@@ -1,7 +1,5 @@
-import { Ajv2020 } from 'ajv/dist/2020.js'
 import { describe, expect, it } from 'vitest'
 import type { JstackRoutePlan } from '../../generated/managed.js'
-import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import {
   buildTicketPackageForNode,
@@ -276,47 +274,30 @@ describe('managed route protocol', () => {
     expect(validateTicketPackage(built.value).ok).toBe(true)
   })
 
-  it('accepts transitional and needs-only route packages and preserves format when building ticket', () => {
-    for (const mode of ['legacy', 'transitional', 'needs-only'] as const) {
-      const routePackage = fixtureRoutePackage({ capabilityMode: mode })
-      const validatedRoute = validateRoutePackage(routePackage)
-      expect(validatedRoute.ok, mode).toBe(true)
-
-      const node = fixtureRoutePlan('M', 2).tickets[0]
-      if (node === undefined) throw new Error('缺少 ticket fixture')
-      const built = buildTicketPackageForNode(routePackage, node)
-      expect(built.ok, mode).toBe(true)
-      if (!built.ok) continue
-      expect(validateTicketPackage(built.value).ok, mode).toBe(true)
-      if (mode === 'needs-only') {
-        expect(built.value.tool_policy).toBeUndefined()
-        expect(built.value.must_stop).toBeUndefined()
-        expect(built.value.instructions.must_stop).toBeUndefined()
-      }
-      if (mode === 'transitional') {
-        expect(built.value.must_stop?.actions).toEqual([])
-      }
+  it('拒绝重新计算了摘要的旧协议、旧来源、缺少工具策略或缺少工具档的路线包', () => {
+    const route = fixtureRoutePackage()
+    for (const pkg of [
+      { ...route, protocol_version: '1.0' },
+      { ...route, source_commit: 'b'.repeat(40) },
+      { ...route, tool_policy: undefined },
+      {
+        ...route,
+        stage_templates: route.stage_templates.map((s) => ({
+          ...s,
+          tool_profile: undefined,
+          needs: ['read'],
+        })),
+      },
+    ]) {
+      expect(
+        validateRoutePackage({ ...pkg, content_digest: routePackageDigest(pkg as typeof route) })
+          .ok,
+      ).toBe(false)
     }
-  })
-
-  it('rejects route stage lacking both tool_profile and needs', () => {
-    const routePackage = fixtureRoutePackage({ capabilityMode: 'needs-only' })
-    const first = routePackage.stage_templates[0]
-    if (first === undefined) throw new Error('缺少 stage template')
-    const { needs: ignoredNeeds, tool_profile: ignoredProfile, ...firstRest } = first
-    void ignoredNeeds
-    void ignoredProfile
-    routePackage.stage_templates[0] = firstRest
-    routePackage.content_digest = routePackageDigest({
-      ...routePackage,
-      content_digest: '',
-    } as typeof routePackage)
-    expect(validateRoutePackage(routePackage).ok).toBe(false)
   })
 
   it('validates v2.0 autonomous_cycle route package and propagates v2.0 obligations to node tickets', () => {
     const v2Route = fixtureRoutePackage({
-      protocolVersion: '2.0',
       completionTarget: 'merged',
     })
     const validated = validateRoutePackage(v2Route)
@@ -339,15 +320,13 @@ describe('managed route protocol', () => {
     }
   })
 
-  it('enforces the 4-cell advisory planning compatibility matrix and structural/security boundaries', () => {
-    const strictV2 = fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'merged' })
+  it('严格规划与自主规划均校验图结构和授权范围', () => {
+    const strictV2 = fixtureRoutePackage({ completionTarget: 'merged' })
     const advisoryV2 = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'merged',
     })
 
-    // 1. new × old: strict 2.0 preserves original route_rules & size constraints
     expect(
       validateRoutePlan(plan('L', [ticket('single', { size: 'L' })]), strictV2, SCOPE).ok,
     ).toBe(false)
@@ -355,20 +334,6 @@ describe('managed route protocol', () => {
       validateRoutePlan(plan('S', [ticket('mismatch', { size: 'M' })]), strictV2, SCOPE).ok,
     ).toBe(false)
 
-    // 2. old × new: frozen pre-#508 strict schema rejects new advisory packages fail-closed
-    const legacyRouteSchema = structuredClone(MANAGED_SCHEMAS.route_package) as unknown as {
-      properties: {
-        planning_contract?: unknown
-        direct_single_ticket_sizes: { items: { enum: string[] } }
-      }
-    }
-    delete legacyRouteSchema.properties.planning_contract
-    legacyRouteSchema.properties.direct_single_ticket_sizes.items.enum = ['XS', 'S', 'M']
-    const legacyValidator = new Ajv2020({ allErrors: true }).compile(legacyRouteSchema)
-    expect(legacyValidator(strictV2)).toBe(true)
-    expect(legacyValidator(advisoryV2)).toBe(false)
-
-    // 3. new × new: advisory accepts single L/XL deliverable, parallel multi-node & XS/S variance
     expect(validateRoutePackage(advisoryV2).ok).toBe(true)
     const singleLarge = validateRoutePlan(
       plan('XL', [ticket('single', { size: 'XL', scope_paths: ['src', 'docs'] })]),
@@ -396,7 +361,6 @@ describe('managed route protocol', () => {
     )
     expect(xsWithMulti.ok).toBe(true)
 
-    // 4. Negative security/structural invariants still reject under advisory
     const tampered = { ...advisoryV2, content_digest: '0'.repeat(64) }
     expect(validateRoutePackage(tampered).ok).toBe(false)
     expect(validateRoutePlan(plan('L', [ticket('a'), ticket('a')]), advisoryV2, SCOPE).ok).toBe(

@@ -1,12 +1,8 @@
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import {
-  parseToolPolicy,
-  stageNeedsHaveShell,
-  type ToolPolicyDocument,
-} from '../../execution/tool-policy.js'
+import { parseToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
-import { MANAGED_SCHEMAS } from '../../generated/managed.js'
+import { JSTACK_SOURCE, MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { sliceUtf8Head, sliceUtf8Tail, utf8ByteLength } from '../../shared/fault-capsule.js'
 
@@ -20,40 +16,26 @@ const stageResultValidator = ajv.compile<ManagedTicketStageResult>(
 
 export interface ValidatedTicketPackage {
   readonly package: JstackTicketPackage
-  readonly toolPolicy: ToolPolicyDocument | null
+  readonly toolPolicy: ToolPolicyDocument
 }
 
 type PackageStageLike = JstackTicketPackage['stages'][number]
 
-/** 计算阶段门禁摘要；未声明 needs 时保持历史字段形状以兼容已有数据库证据。 */
 export function stageGateDigest(
-  stage: Pick<PackageStageLike, 'content_digest' | 'gate' | 'tool_profile' | 'needs'>,
+  stage: Pick<PackageStageLike, 'content_digest' | 'gate' | 'tool_profile'>,
 ): string {
-  if (stage.needs === undefined) {
-    return sha256CanonicalJson({
-      content_digest: stage.content_digest,
-      gate: sha256Text(stage.gate),
-      tool_profile: stage.tool_profile,
-    })
-  }
   return sha256CanonicalJson({
     content_digest: stage.content_digest,
     gate: sha256Text(stage.gate),
-    ...(stage.tool_profile === undefined ? {} : { tool_profile: stage.tool_profile }),
-    needs: stage.needs,
+    tool_profile: stage.tool_profile,
   })
 }
 
-/** 判断阶段是否拥有 shell 执行能力；过渡期内优先消费 needs，回退兼容 tool_policy。 */
 export function stageHasShellCapability(
-  stage: Pick<PackageStageLike, 'tool_profile' | 'needs'>,
-  toolPolicy: ToolPolicyDocument | null,
+  stage: Pick<PackageStageLike, 'tool_profile'>,
+  toolPolicy: ToolPolicyDocument,
 ): boolean {
-  if (stage.needs !== undefined) return stageNeedsHaveShell(stage.needs)
-  return (
-    stage.tool_profile !== undefined &&
-    toolPolicy?.profiles[stage.tool_profile]?.capabilities.includes('bash') === true
-  )
+  return toolPolicy.profiles[stage.tool_profile]?.capabilities.includes('bash') === true
 }
 
 export function ticketPackageDigest(value: JstackTicketPackage): string {
@@ -72,29 +54,22 @@ function findDigest(
 /** 校验 route/ticket 托管包共用的 must_stop、tool_policy、阶段能力声明与固定来源摘要。 */
 export function validateManagedPackageCore(
   pkg: {
-    readonly must_stop?: JstackTicketPackage['must_stop']
+    readonly must_stop: JstackTicketPackage['must_stop']
     readonly instructions: {
       readonly route: string
       readonly stages: string
-      readonly must_stop?: string
+      readonly must_stop: string
     }
-    readonly tool_policy?: unknown
+    readonly tool_policy: unknown
     readonly sources: JstackTicketPackage['sources']
   },
   stages: readonly PackageStageLike[],
   scopePrefix = '',
-): Result<ToolPolicyDocument | null> {
-  if (
-    pkg.must_stop !== undefined &&
-    pkg.must_stop.content_digest !== sha256Text(pkg.must_stop.content)
-  ) {
+): Result<ToolPolicyDocument> {
+  if (pkg.must_stop.content_digest !== sha256Text(pkg.must_stop.content)) {
     return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}must-stop content_digest 不一致`))
   }
-  if (
-    pkg.must_stop !== undefined &&
-    pkg.instructions.must_stop !== undefined &&
-    pkg.instructions.must_stop !== pkg.must_stop.content
-  ) {
+  if (pkg.instructions.must_stop !== pkg.must_stop.content) {
     return err(
       makeError(
         'SCHEMA_VIOLATION',
@@ -103,11 +78,11 @@ export function validateManagedPackageCore(
     )
   }
 
-  let policy: ToolPolicyDocument | null = null
-  if (pkg.tool_policy !== undefined) {
-    const parsedPolicy = parseToolPolicy(pkg.tool_policy)
-    if (!parsedPolicy.ok) return parsedPolicy
-    policy = parsedPolicy.value
+  const parsedPolicy = parseToolPolicy(pkg.tool_policy)
+  if (!parsedPolicy.ok) return parsedPolicy
+  const policy = parsedPolicy.value
+  if (policy.source_commit !== JSTACK_SOURCE.commit) {
+    return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}工具策略与固定包的 JStack 来源不一致`))
   }
 
   for (const stage of stages) {
@@ -116,31 +91,24 @@ export function validateManagedPackageCore(
         makeError('SCHEMA_VIOLATION', `${scopePrefix}阶段 ${stage.stage} 的内容摘要不一致`),
       )
     }
-    if (stage.tool_profile === undefined && stage.needs === undefined) {
+    if (
+      stage.provider !== `flow:${stage.stage}` ||
+      stage.provider_path !== `src/flow/skills/${stage.stage}/SKILL.md`
+    ) {
       return err(
         makeError(
           'SCHEMA_VIOLATION',
-          `${scopePrefix}阶段 ${stage.stage} 必须声明 tool_profile 或 needs`,
+          `${scopePrefix}阶段 ${stage.stage} 不是锁定版本的 flow provider`,
         ),
       )
     }
-    if (stage.tool_profile !== undefined) {
-      if (policy !== null && policy.stages[stage.stage] !== stage.tool_profile) {
-        return err(
-          makeError(
-            'SCHEMA_VIOLATION',
-            `${scopePrefix}阶段 ${stage.stage} 的 tool profile 与 tool_policy 不一致`,
-          ),
-        )
-      }
-      if (policy === null && stage.needs === undefined) {
-        return err(
-          makeError(
-            'SCHEMA_VIOLATION',
-            `${scopePrefix}阶段 ${stage.stage} 使用 tool_profile 时必须提供 tool_policy`,
-          ),
-        )
-      }
+    if (policy.stages[stage.stage] !== stage.tool_profile) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}阶段 ${stage.stage} 的 tool profile 与 tool_policy 不一致`,
+        ),
+      )
     }
     const source = findDigest(pkg.sources, stage.provider_path)
     if (source === undefined || source.sha256 !== stage.content_digest) {
@@ -163,16 +131,14 @@ export function validateManagedPackageCore(
       return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}固定来源 ${path} 的摘要不一致`))
     }
   }
-  const mustStopSource = findDigest(pkg.sources, 'src/flow/skills/route/must-stop.md')
   if (
-    mustStopSource !== undefined &&
-    (pkg.instructions.must_stop === undefined ||
-      mustStopSource.sha256 !== sha256Text(pkg.instructions.must_stop))
+    !findDigest(pkg.sources, 'src/flow/skills/route/tool-policy.json') ||
+    findDigest(pkg.sources, 'src/flow/skills/route/must-stop.md')
   ) {
     return err(
       makeError(
         'SCHEMA_VIOLATION',
-        `${scopePrefix}固定来源 src/flow/skills/route/must-stop.md 的摘要不一致`,
+        `${scopePrefix}来源清单须包含新版 tool-policy.json 且不得包含旧 must-stop.md`,
       ),
     )
   }
@@ -182,36 +148,26 @@ export function validateManagedPackageCore(
   return ok(policy)
 }
 
-export const SUPPORTED_MANAGED_PROTOCOL_VERSIONS = ['1.0', '2.0'] as const
-
-export function isAutonomousCyclePackage(pkg: {
-  readonly protocol_version: string
-  readonly execution_model?: string
-}): boolean {
-  return pkg.protocol_version === '2.0' && pkg.execution_model === 'autonomous_cycle'
-}
-
-export function isAdvisoryPlanningPackage(pkg: {
-  readonly protocol_version: string
-  readonly execution_model?: string
-  readonly planning_contract?: string
-}): boolean {
-  return isAutonomousCyclePackage(pkg) && pkg.planning_contract === 'advisory'
+export function isAdvisoryPlanningPackage(pkg: { readonly planning_contract?: string }): boolean {
+  return pkg.planning_contract === 'advisory'
 }
 
 export function checkProtocolVersionEnvelope(value: unknown, scopePrefix = ''): Result<true> {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const rawVersion = (value as Record<string, unknown>).protocol_version
-    if (
-      typeof rawVersion === 'string' &&
-      !SUPPORTED_MANAGED_PROTOCOL_VERSIONS.includes(
-        rawVersion as (typeof SUPPORTED_MANAGED_PROTOCOL_VERSIONS)[number],
-      )
-    ) {
+    const pkg = value as Record<string, unknown>
+    if (typeof pkg.protocol_version === 'string' && pkg.protocol_version !== '2.0') {
       return err(
         makeError(
           'SCHEMA_VIOLATION',
-          `${scopePrefix}不支持的 managed 协议版本：${rawVersion}（当前 Keel 仅支持 1.0 或 2.0，拒绝静默回退）`,
+          `${scopePrefix}不支持的 managed 协议版本：${pkg.protocol_version}，请使用 JStack ${JSTACK_SOURCE.version} managed-export --protocol-version 2.0 重新导出`,
+        ),
+      )
+    }
+    if (pkg.source_commit !== JSTACK_SOURCE.commit) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}来源不符，必须使用 JStack ${JSTACK_SOURCE.version}（${JSTACK_SOURCE.commit}）重新导出，新建任务后再执行`,
         ),
       )
     }
@@ -221,54 +177,16 @@ export function checkProtocolVersionEnvelope(value: unknown, scopePrefix = ''): 
 
 export function validateProtocolVersionSemantics(
   pkg: {
-    readonly protocol_version: '1.0' | '2.0'
-    readonly execution_model?: 'autonomous_cycle'
     readonly planning_contract?: 'strict' | 'advisory'
     readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
-    readonly obligations?: JstackTicketPackage['obligations']
+    readonly obligations: JstackTicketPackage['obligations']
     readonly direct_single_ticket_sizes?: readonly ('XS' | 'S' | 'M' | 'L' | 'XL')[]
   },
   stages: readonly PackageStageLike[],
-  policy: ToolPolicyDocument | null,
+  policy: ToolPolicyDocument,
   options: { readonly isRoute?: boolean; readonly scopePrefix?: string } = {},
 ): Result<true> {
   const scopePrefix = options.scopePrefix ?? ''
-  if (pkg.protocol_version === '1.0') {
-    if (
-      pkg.execution_model !== undefined ||
-      pkg.planning_contract !== undefined ||
-      pkg.obligations !== undefined ||
-      pkg.direct_single_ticket_sizes !== undefined
-    ) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `${scopePrefix}protocol_version=1.0 不允许携带 2.0 自治契约字段（execution_model / planning_contract / obligations / direct_single_ticket_sizes）`,
-        ),
-      )
-    }
-    return ok(true)
-  }
-
-  if (pkg.execution_model !== 'autonomous_cycle' || pkg.obligations === undefined) {
-    return err(
-      makeError(
-        'SCHEMA_VIOLATION',
-        `${scopePrefix}protocol_version=2.0 必须显式声明 execution_model="autonomous_cycle" 与完整 obligations`,
-      ),
-    )
-  }
-  if (
-    options.isRoute === true &&
-    (pkg.direct_single_ticket_sizes === undefined || pkg.direct_single_ticket_sizes.length === 0)
-  ) {
-    return err(
-      makeError(
-        'SCHEMA_VIOLATION',
-        `${scopePrefix}protocol_version=2.0 的 route 包必须声明 direct_single_ticket_sizes`,
-      ),
-    )
-  }
   if (
     options.isRoute === true &&
     pkg.planning_contract !== 'advisory' &&
@@ -296,7 +214,7 @@ export function validateProtocolVersionSemantics(
   if (
     execStage === undefined ||
     ob.author_turn.provider !== execStage.provider ||
-    (execStage.tool_profile !== undefined && ob.author_turn.tool_profile !== execStage.tool_profile)
+    ob.author_turn.tool_profile !== execStage.tool_profile
   ) {
     return err(
       makeError(
@@ -311,13 +229,24 @@ export function validateProtocolVersionSemantics(
     if (gateStages.has(gate.stage)) {
       return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}重复声明独立门禁：${gate.stage}`))
     }
+    if (
+      gate.stage === 'verify' &&
+      (gate.allow_deterministic_project_contract !== true ||
+        ['XS', 'S', 'M', 'L', 'XL'].some(
+          (size) =>
+            gate.required_reports_by_size?.[size] !== (size === 'L' || size === 'XL' ? 2 : 1),
+        ))
+    )
+      return err(
+        makeError('SCHEMA_VIOLATION', scopePrefix + '独立验证份数或项目检查契约不符合 JStack 3.1'),
+      )
     gateStages.add(gate.stage)
     const def = byStage.get(gate.stage)
     if (
       def === undefined ||
       gate.provider !== def.provider ||
       gate.gate !== def.gate ||
-      (def.tool_profile !== undefined && gate.tool_profile !== def.tool_profile)
+      gate.tool_profile !== def.tool_profile
     ) {
       return err(
         makeError('SCHEMA_VIOLATION', `${scopePrefix}独立门禁 ${gate.stage} 与阶段模板定义不一致`),
@@ -328,15 +257,7 @@ export function validateProtocolVersionSemantics(
         makeError('SCHEMA_VIOLATION', `${scopePrefix}独立门禁 ${gate.stage} 必须依赖 execute 产出`),
       )
     }
-    if (def.needs?.includes('edit')) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `${scopePrefix}独立门禁 ${gate.stage} 的 needs 不得包含作者写权限`,
-        ),
-      )
-    }
-    const prof = policy?.profiles[gate.tool_profile]
+    const prof = policy.profiles[gate.tool_profile]
     if (
       prof !== undefined &&
       (prof.capabilities.includes('edit') || prof.capabilities.includes('write'))
@@ -362,8 +283,7 @@ export function validateProtocolVersionSemantics(
   if (
     landDef === undefined ||
     ob.delivery_settlement.provider !== landDef.provider ||
-    (landDef.tool_profile !== undefined &&
-      ob.delivery_settlement.tool_profile !== landDef.tool_profile) ||
+    ob.delivery_settlement.tool_profile !== landDef.tool_profile ||
     !ob.delivery_settlement.after.includes('verify') ||
     !ob.delivery_settlement.after.includes('review') ||
     ob.delivery_settlement.completion_target !== pkg.completion_target

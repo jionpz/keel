@@ -1267,7 +1267,7 @@ const runtimePauseProducers = [
         ticketRuntime,
         runtimeSymbol,
         "result.status === 'must_stop'",
-        '9180d021a5b31a718c7acb167ef756c7e3c16caea367388bebc91d059206b891',
+        '3509d0b24acab16042eaec4c6c90b7b5fd0b0003c61c2c0e452c372ed4c1e97b',
       ),
     ],
     fixtures: [
@@ -1285,8 +1285,8 @@ const runtimePauseProducers = [
       tsTerm(
         ticketRuntime,
         runtimeSymbol,
-        'requestedAction !== null && !branchReadyHandoff && !nonLandPrematureHandoff',
-        'a0e7e363b4d660ef4e15a7368c2874d7d7578d1ad1beb183b1374e9974d5aae8',
+        'requestedAction !== null && !nonLandPrematureHandoff',
+        'b628d88c04ea1c219e041a46ee35a36e283c1c404e6b1d1d5d58fb5d9466a7d9',
       ),
     ],
     fixtures: [fixture(runtimeTest, '真实越权或 blocked 仍拦截', 'paired_inputs')],
@@ -1322,7 +1322,7 @@ const runtimePauseProducers = [
         ticketRuntime,
         runtimeSymbol,
         "result.status === 'blocked'",
-        '414777bc9ac62a4a1991d068e067f5c1d03f6d0765088ab8df3758b8d26ff6ce',
+        '5e1188d95fa0d67eba52e16491249ff27bd348d873261816a847c8a77b0df8a6',
       ),
       tsTerm(
         ticketGates,

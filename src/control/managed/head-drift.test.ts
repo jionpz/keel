@@ -32,7 +32,12 @@ import { GitCliPushGateway, inspectLocalBranchDrift } from '../../fact/git-push.
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
+import { isolateStageRecovery } from '../../test-support/ticket-recovery.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { reconcileReplanAndAdaptiveWaits } from './adaptive-rescue-store.js'
@@ -379,7 +384,7 @@ function makeWorkflowWorker(
     toolInventory: workerTools,
     pullRequests: controller,
     ...(options.headDriftLimit === undefined ? {} : { headDriftLimit: options.headDriftLimit }),
-    async run({ stage, workspace_path, baseline_commit }) {
+    async run({ context, stage, workspace_path, baseline_commit }) {
       if (stage === 'execute') {
         round += 1
         const sha = await commitFile(
@@ -437,6 +442,7 @@ function makeWorkflowWorker(
             output: {
               schema_version: '1.0',
               stage: 'review',
+              obligation_verifications: fixtureReviewEvidence(context),
               status: 'completed',
               summary: 'review clean',
               review: {
@@ -1071,6 +1077,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
 
     const taskId = await advanceUntil(env.workflowId, worker, (status) => status === 'READY', 5)
     // 让 execute 与 verify 完成，停在 READY / review
+    isolateStageRecovery()
     const reviewTask = await advanceUntil(env.workflowId, worker, (status) => status === 'READY', 4)
     expect(reviewTask).toBe(taskId)
     const beforeTask = await getManagedTicket(taskId)

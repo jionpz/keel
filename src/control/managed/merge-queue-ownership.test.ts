@@ -549,7 +549,6 @@ async function createAndDriveToPrReady(
 ) {
   const pkg = fixtureRoutePackage({
     completionTarget: 'merged',
-    capabilityMode: 'needs-only',
   }) as unknown as JstackRoutePackage
   const pkgPath = join(baseDir, `pkg-${randomUUID()}.json`)
   await writeFile(pkgPath, JSON.stringify(pkg))
@@ -1378,7 +1377,6 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     // 额外验证一条 remote_mirror 入口 workflow 的精确远端 SHA 溯源事件与主工作区零污染
     const mirrorPkg = fixtureRoutePackage({
       completionTarget: 'pr_ready',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const mirrorPkgPath = join(dir, 'mirror-pkg.json')
     await writeFile(mirrorPkgPath, JSON.stringify(mirrorPkg))
