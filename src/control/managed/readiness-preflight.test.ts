@@ -363,7 +363,7 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       })
     const reports = verify([policy]).findings
     expect(reports.find((f) => f.code === 'delegation_scope_push_and_pr')?.fact).toContain(
-      '实际工作分支尚需匹配',
+      '实际工作分支和更严规则尚需匹配',
     )
     expect(reports.find((f) => f.code === 'delegation_scope_supervisor_recovery')?.fact).toContain(
       '具体故障与任务未验证',
@@ -418,6 +418,71 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
     expect(
       verify([tooFew]).findings.find((f) => f.code === 'delegation_scope_push_and_pr'),
     ).toMatchObject({ severity: 'degraded' })
+  })
+
+  it('实际工作分支有更严规则时，仓级候选只标未核验，不声明获准', () => {
+    const policy = preset()
+    const repo = baseRepo()
+    const push = policy.rules.find((r) => r.actions.includes('push_and_pr'))
+    if (!push) throw new Error('缺 fixture push')
+    const restricted = {
+      ...policy,
+      id: '44444444-4444-4444-8444-444444444444',
+      policy_id: 'restricted-topic',
+      rules: [
+        {
+          ...push,
+          id: 'owner-only-topic',
+          mode: 'deny' as const,
+          resource_selectors: [repo.remote_url, 'base:main', 'branch:restricted'],
+        },
+      ],
+    }
+    const policies = [policy, restricted]
+    const diagnosis = evaluateRepoReadiness({
+      repo,
+      policies,
+      routing,
+      env: validEnv,
+      now: NOW,
+      hostTokenAvailable: true,
+    })
+    expect(diagnosis.status).toBe('ready') // 仅配置健康，不是某分支已授权。
+    expect(diagnosis.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'delegation_scope_push_and_pr',
+        severity: 'unverified',
+        fact: expect.stringContaining('更严规则尚需匹配'),
+      }),
+    )
+    expect(
+      authorizeAction(
+        {
+          project_id: repo.id,
+          action: 'push_and_pr',
+          environment: 'production',
+          reversibility: 'reversible',
+          affected_resources: [repo.remote_url, 'base:main', 'branch:restricted'],
+          available_evidence: ['diff', 'verify', 'review'],
+          now: NOW,
+        },
+        policies,
+      ),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining('deny') })
+    const unknown = evaluateRepoReadiness({
+      repo: { ...repo, default_branch: null },
+      policies,
+      routing,
+      env: validEnv,
+      now: NOW,
+    })
+    expect(unknown.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'delegation_scope_push_and_pr',
+        severity: 'unverified',
+        fact: expect.stringContaining('默认分支未知'),
+      }),
+    )
   })
 
   it('ConfigFaultTracker 对重复故障退避消抖，配置/Git 指纹变更后立即恢复重检', () => {

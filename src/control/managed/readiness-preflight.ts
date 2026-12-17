@@ -6,7 +6,7 @@ import { JSTACK_SOURCE } from '../../generated/managed.js'
  *   - 唯一只读真相源：CLI `doctor`、`serve`、`register-repo` 与 Console `/api/doctor`、`/api/readiness`
  *     共用本模块，不新增独立配置事实表，不修改真实业务仓库。
  *   - 分级明确：区分 `blocker`（必需阻断）、`degraded`（可降级）、`optional_unavailable`
- *     （仅影响可选能力，绝不误报基础交付不可用）与 `ready`。
+ *     （仅影响可选能力）、`unverified`（运行事实未核验，不改变配置状态）与 `ready`。
  *   - Git 2.34.1 兼容：当 `probeGitMergeProofCapability` 返回 `ready: true`（`isolated_ort_worktree`
  *     可用而 `merge-tree --write-tree` 不可用）时判定为 `ready`，绝不降级或诱导升级操作系统。
  */
@@ -38,7 +38,12 @@ import { DELEGATION_POLICY_SELECT } from './policy-store.js'
 import { validateRoutePackage } from './route-protocol.js'
 import { parseSystemicTargetReposJson } from './systemic-healing-policy.js'
 
-export type ReadinessSeverity = 'blocker' | 'degraded' | 'optional_unavailable' | 'ready'
+export type ReadinessSeverity =
+  | 'blocker'
+  | 'degraded'
+  | 'optional_unavailable'
+  | 'unverified'
+  | 'ready'
 
 export interface ReadinessFinding {
   readonly repo_id: string | null
@@ -447,16 +452,12 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
         nonexact: '匹配的规则含通配符；合并委托必须精确指定动作、环境和资源',
         owner_required: '匹配的规则要求所有者确认',
         deny: '匹配的规则明确拒绝此动作',
-        candidate: '仓库和目标分支有候选授予规则；实际工作分支尚需匹配',
+        candidate: '仓库和目标分支有候选授予规则；实际工作分支和更严规则尚需匹配',
         covered: '策略覆盖仓库和默认分支；不是执行许可',
       }[coverage]
       pushFinding({
         code: `delegation_scope_${action}`,
-        severity: noDelegation
-          ? 'degraded'
-          : coverage === 'unknown'
-            ? 'optional_unavailable'
-            : 'ready',
+        severity: noDelegation ? 'degraded' : 'unverified',
         fact: `${label}${branch ? `（目标 ${branch}）` : ''}：${summary}`,
         impact: noDelegation
           ? '不会仅凭当前策略自动放行；不阻断本地分支交付'
@@ -471,7 +472,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   const recoveryCandidate = hasSupervisorRecoveryPolicyCandidate(activePolicies)
   pushFinding({
     code: 'delegation_scope_supervisor_recovery',
-    severity: recoveryCandidate ? 'ready' : 'optional_unavailable',
+    severity: recoveryCandidate ? 'unverified' : 'optional_unavailable',
     fact: recoveryCandidate
       ? '天问监督：存在本地监督恢复的显式候选规则，具体故障与任务未验证'
       : '天问监督：没有本地部分可逆恢复所需的显式委托规则',
