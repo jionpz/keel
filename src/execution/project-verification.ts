@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   ProjectCheckResult,
+  ProjectVerificationProgress,
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
 import {
@@ -27,15 +28,24 @@ export const OUTPUT_TRUNCATION_PREFIX = '（输出过长，已截断前部，以
 
 export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const results: ProjectCheckResult[] = []
+  const timeoutAt = performance.now() + input.timeoutMs
   const timeout = AbortSignal.timeout(input.timeoutMs)
   const signal = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
-  for (const check of input.checks) {
+  const report = (event: ProjectVerificationProgress) => {
+    try {
+      input.onProgress?.(event)
+    } catch {
+      // 遥测异常不影响验证结果或清理。
+    }
+  }
+  for (const [step, check] of input.checks.entries()) {
     if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
     // macOS 默认 tmpdir()（/var/folders/.../T）长达 ~49 字节，叠加长前缀会导致被测项目创建的 Unix Domain Socket 超出 sockaddr_un.sun_path 104 字节硬上限（listen EINVAL）。
     const baseTmpDir =
       process.platform !== 'win32' && tmpdir().length > 24 && existsSync('/tmp') ? '/tmp' : tmpdir()
     const tmpdirPath = await mkdtemp(join(baseTmpDir, 'kpct-'))
     try {
+      if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
       const [program, ...args] = check.argv
       if (program === undefined) {
         return err(makeError('SCHEMA_VIOLATION', `项目验证缺少可执行文件：${check.id}`))
@@ -68,12 +78,21 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
             return truncated ? `${OUTPUT_TRUNCATION_PREFIX}${excerpt}` : excerpt
           }
         })
+        let started = false
+        child.once('spawn', () => {
+          if (signal.aborted) return
+          started = true
+          report({ phase: 'started', step, timeoutAt })
+        })
         let settled = false
         let abortInFlight = false
         const settle = (value: Result<ProjectCheckResult>) => {
           if (settled) return
           settled = true
           signal.removeEventListener('abort', killGroup)
+          if (started) {
+            report({ phase: 'finished', step, exitCode: value.ok ? value.value.exit_code : null })
+          }
           resolve(value)
         }
         const killGroup = () => {

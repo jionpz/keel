@@ -45,7 +45,7 @@
 | 状态 | 合法等待条件 | 进展 / 截止期限 | 责任方 | 超期 / 异常下一步动作 |
 |---|---|---|---|---|
 | `READY` | `attempts < max_attempts` 且处于 `infra_backoff` 冷却期或等待 worker 认领 | `handoff.infra_backoff.retry_after` | `ticket_worker` | `attempts >= max_attempts` 时确定性转 `FAILED`（`MT-033`）并同步节点 |
-| `RUNNING` | `lease_until > now` 且距最近有效进展未超 `runningNoProgressMs`（30m） | `min(lease_until, last_meaningful_progress_at + 30m)` | `ticket_worker` | 租约过期按预算恢复/终结或交天问；纯心跳无进展围栏转 `PAUSED`（`MT-006`） |
+| `RUNNING` | `lease_until > now`，且仍有可采信进展或正在等待原期限内的本地验证命令 | 租约、最近有效进展的静默截止时间；本次本地检查仍在运行时，不早于原墙钟期限 | `ticket_worker` | 租约过期按预算恢复/终结或交天问；纯心跳无进展围栏转 `PAUSED`（`MT-006`） |
 | `WAITING_HUMAN` | 存在未过 `expires_at` 的有效活跃 `DecisionRequest` | `decision.expires_at`（监督 `PROCESSING` 另受 `lease_until + 60s` 约束） | `human_operator` / `tianwen_decision` | 孤立或过期请求取消旧单并转 `PAUSED` 重新评估（`MT-035`） |
 | `WAITING_GATEWAY` | 存在未超期 `PENDING` / `LEASED` / 未过期 `EXECUTING` outbox | `outbox.lease_until` 或 `PENDING` 10m 阈值 | `action_gateway` | 过期 `EXECUTING` 转 `UNCERTAIN` 对账；超期 `LEASED`/`PENDING` 重置 `PENDING`；孤立转 `PAUSED` |
 | `PAUSED` | 人工显式暂停或挂载有效 `SYSTEMIC_ISSUE_WAIT:#<N>` | 系统依赖展示 7d 参考期限 | `human_operator` / `systemic_reconciler` | 非人工停滞先走确定性恢复，再交天问诊断救援 |
@@ -57,6 +57,8 @@
 | `MERGED` | PR 已合并，等待 `workflow_archive` 归档收口 | `updated_at + 5m` | `workflow_archive` | 由 `workflow-archive` 完成 `DONE` 归档门禁 |
 
 ---
+
+配置的本地检查只在宿主确认进程启动后成为有界等待：按当前任务、阶段、执行与控制代次匹配；使用原批次硬超时剩余时间，不从每条命令重新计时，不延长租约。正常退出（包括失败的退出码）是新取得的证据；撤回/超时不是。退出、租约失效、旧代次、远端检查、命令原始输出与心跳均不能开启或续期该窗口。
 
 ## 3. 受控恢复动作与前置门禁
 

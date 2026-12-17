@@ -27,10 +27,12 @@ import {
   evaluateTicketLiveness,
   type LivenessAnomalyKind,
   type LivenessThresholds,
+  LOCAL_VERIFICATION_PROGRESS_EVENT,
   MEANINGFUL_PROGRESS_EVENT_TYPES,
   PAUSE_LIFECYCLE_EVENT_TYPES,
   type TicketLivenessProjection,
 } from './liveness-policy.js'
+import { localVerificationWaitJoin } from './stage-progress-event.js'
 import type {
   ComponentVersionSnapshot,
   SystemicFaultProbe,
@@ -155,6 +157,7 @@ export interface CandidateTaskRow extends ManagedTicketTask {
   readonly check_updated_at: unknown
   readonly last_meaningful_progress_at: unknown
   readonly last_heartbeat_at: unknown
+  readonly local_verification_deadline_at: unknown
   readonly has_manual_pause_event: boolean
   readonly reeval_epoch_tag: string
   readonly repo_autonomy_preset?: string
@@ -298,6 +301,8 @@ function progressEventJoin(eventTypes: string): string {
         SELECT
           MAX(occurred_at) FILTER (
             WHERE type = ANY(${eventTypes}::text[])
+               OR (type = '${LOCAL_VERIFICATION_PROGRESS_EVENT}' AND payload->>'phase'='finished'
+                   AND jsonb_typeof(payload->'exitCode')='number')
                OR (type = 'ManagedTicketProgress'
                    AND LOWER(BTRIM(COALESCE(payload->>'kind', ''))) NOT IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn', 'model_stream_meta'))
           ) AS last_meaningful_event_at,
@@ -310,6 +315,7 @@ function progressEventJoin(eventTypes: string): string {
 // 控制台使用扫描器的同一组事实（同一数据库时钟），而不另起前端阈值。
 export const runningConsoleEvidenceJoin = `LEFT JOIN LATERAL (
   SELECT ${lastMeaningfulProgressSql} AS last_progress, ev.last_heartbeat_at AS last_heartbeat,
+         lv.deadline AS local_verification_deadline_at,
          (COALESCE(ob.has_uncertain,false) OR COALESCE(ob.has_expired,false)) AS outbox_preempts
   FROM (VALUES (1)) one(x)
   LEFT JOIN LATERAL (
@@ -319,12 +325,19 @@ export const runningConsoleEvidenceJoin = `LEFT JOIN LATERAL (
   ) ob ON true
   ${latestStageProgressJoin}
   ${latestCheckTargetJoin}
+  ${localVerificationWaitJoin}
   ${progressEventJoin(`ARRAY[${MEANINGFUL_PROGRESS_EVENT_TYPES.map((type) => `'${type}'`).join(',')}]`)}
   WHERE t.status='RUNNING'
 ) ls ON true`
 
-function runningProgressDueSql(progress: string, now: string, delay: '$3' | '$4'): string {
-  return `${progress} <= ${now} - (${delay}::double precision * interval '1 millisecond')`
+function runningProgressDueSql(
+  progress: string,
+  now: string,
+  delay: '$3' | '$4',
+  localDeadline: string,
+): string {
+  return `(${progress} <= ${now} - (${delay}::double precision * interval '1 millisecond')
+           AND (${localDeadline} IS NULL OR ${localDeadline} <= ${now}))`
 }
 
 export async function readHeartbeatStallForFenceInTx(
@@ -348,12 +361,13 @@ export async function readHeartbeatStallForFenceInTx(
        ) ob ON true
        ${latestCheckTargetJoin}
        ${latestStageProgressJoin}
+       ${localVerificationWaitJoin}
        ${progressEventJoin('$4')}
        WHERE t.id=$1 AND t.status='RUNNING' AND t.lease_token IS NOT NULL
          AND t.lease_until > $2::timestamptz
          AND NOT COALESCE(ob.has_uncertain_outbox, false)
          AND NOT COALESCE(ob.has_expired_executing_outbox, false)
-         AND ${runningProgressDueSql(lastMeaningfulProgressSql, '$2::timestamptz', '$3')}`,
+         AND ${runningProgressDueSql(lastMeaningfulProgressSql, '$2::timestamptz', '$3', 'lv.deadline')}`,
       [taskId, now, runningNoProgressMs, [...MEANINGFUL_PROGRESS_EVENT_TYPES]],
     )
   ).rows[0]
@@ -454,6 +468,7 @@ export async function selectAnomalyCandidates(
         ct.updated_at AS check_updated_at,
         ${lastMeaningfulProgressSql} AS last_meaningful_progress_at,
         ev.last_heartbeat_at,
+        lv.deadline AS local_verification_deadline_at,
         COALESCE(lp.is_manual_pause, false) AS has_manual_pause_event,
         COALESCE(dres.has_human_confirmed, false) AS has_human_confirmed,
         ep.reeval_epoch_tag AS reeval_epoch_tag,
@@ -510,6 +525,7 @@ export async function selectAnomalyCandidates(
       ) ob ON true
       ${latestCheckTargetJoin}
       ${latestStageProgressJoin}
+      ${localVerificationWaitJoin}
       ${progressEventJoin('$12')}
       LEFT JOIN LATERAL (
         SELECT (e.type = 'ManagedTicketPaused' AND (e.payload IS NULL OR NOT (e.payload ? 'code') OR COALESCE(e.payload->>'code', '') = '')) AS is_manual_pause
@@ -642,7 +658,7 @@ export async function selectAnomalyCandidates(
             ) THEN 'waiting_human_reeval'
           WHEN status = 'RUNNING' AND (
             NOT lease_active
-            OR ${runningProgressDueSql('last_meaningful_progress_at', 'ref_now', '$4')}
+            OR ${runningProgressDueSql('last_meaningful_progress_at', 'ref_now', '$4', 'local_verification_deadline_at')}
           ) THEN 'running_stall'
           WHEN status IN ('WAITING_GATEWAY', 'MERGING') AND (
             has_stale_outbox
@@ -876,6 +892,7 @@ export async function selectAnomalyCandidates(
         latestCheckUpdatedAt: toIsoString(row.check_updated_at),
         lastMeaningfulProgressAt: toIsoString(row.last_meaningful_progress_at),
         lastHeartbeatAt: toIsoString(row.last_heartbeat_at),
+        localVerificationDeadlineAt: toIsoString(row.local_verification_deadline_at),
         hasManualPauseEvent: row.has_manual_pause_event,
         worktreeAnomalyKind,
         recentFailedStageCount,

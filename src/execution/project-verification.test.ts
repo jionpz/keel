@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ProjectCheckResult } from '../contracts/project-verification.js'
+import type {
+  ProjectCheckResult,
+  ProjectVerificationProgress,
+} from '../contracts/project-verification.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import {
   OUTPUT_TAIL_LIMIT,
@@ -106,6 +109,80 @@ describe('runProjectChecks', () => {
       exit_code: 3,
       output_excerpt: 'bad\n',
     })
+  })
+
+  it('fixture 本地检查仅上报真实命令边界，整个检查批次使用一个原墙钟期限', async () => {
+    const workspace = tempDir()
+    const progress: ProjectVerificationProgress[] = []
+    const checks = [
+      {
+        id: 'blocked',
+        kind: 'local' as const,
+        argv: [
+          process.execPath,
+          '-e',
+          "const fs=require('node:fs'); process.stdout.write('1/2', () => fs.writeFileSync('ready','')); const t=setInterval(() => { if(fs.existsSync('release')) { clearInterval(t); console.log('2/2') } }, 15)",
+        ],
+      },
+      { id: 'fail', kind: 'local' as const, argv: [process.execPath, '-e', 'process.exitCode=3'] },
+    ]
+    const pending = runProjectChecks({
+      workspace,
+      checks,
+      timeoutMs: 10_000,
+      onProgress: (event) => progress.push(event),
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(join(workspace, 'ready'))).toBe(true)
+        expect(progress).toEqual([{ phase: 'started', step: 0, timeoutAt: expect.any(Number) }])
+      })
+    } finally {
+      writeFileSync(join(workspace, 'release'), '')
+    }
+    expect(await pending).toMatchObject({
+      ok: true,
+      value: [{ exit_code: 0, output_excerpt: '1/22/2\n' }, { exit_code: 3 }],
+    })
+    const timeoutAt = progress[0]?.phase === 'started' ? progress[0].timeoutAt : null
+    expect(progress).toEqual([
+      { phase: 'started', step: 0, timeoutAt },
+      { phase: 'finished', step: 0, exitCode: 0 },
+      { phase: 'started', step: 1, timeoutAt },
+      { phase: 'finished', step: 1, exitCode: 3 },
+    ])
+  })
+
+  it('撤回和墙钟中断关闭已启动检查，不生成退出通过证据', async () => {
+    for (const turn of ['revoke', 'timeout'] as const) {
+      const aborted = new AbortController()
+      const progress: ProjectVerificationProgress[] = []
+      const outcome = await runProjectChecks({
+        workspace: tempDir(),
+        checks: [
+          {
+            id: 'blocked',
+            kind: 'local',
+            argv: [
+              process.execPath,
+              '-e',
+              "console.log('still running'); setInterval(() => {}, 100)",
+            ],
+          },
+        ],
+        signal: aborted.signal,
+        timeoutMs: turn === 'timeout' ? 1_000 : 10_000,
+        onProgress: (event) => {
+          progress.push(event)
+          if (turn === 'revoke' && event.phase === 'started') aborted.abort()
+        },
+      })
+      expect(outcome).toMatchObject({ ok: false, error: { kind: 'RUN_TIMEOUT' } })
+      expect(progress).toEqual([
+        { phase: 'started', step: 0, timeoutAt: expect.any(Number) },
+        { phase: 'finished', step: 0, exitCode: null },
+      ])
+    }
   })
 
   it('仅 stdout 超长时保留截断前缀与完整失败行', async () => {

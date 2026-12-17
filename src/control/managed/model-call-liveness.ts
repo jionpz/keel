@@ -3,6 +3,12 @@ import type { ModelCallObservation, ProgressEvent } from '../../contracts/harnes
 import { ModelSilenceInterruption } from '../../contracts/harness-adapter.js'
 import { asRole } from '../../fact/db.js'
 import { isPureHeartbeatProgressKind } from './liveness-policy.js'
+import {
+  boundedStageTelemetry as bounded,
+  stageTelemetryDeadlineSql,
+  STAGE_TELEMETRY_BUDGET_MS as TELEMETRY_BUDGET_MS,
+  writeRunningStageEvent,
+} from './stage-progress-event.js'
 import type { ManagedTicketStageWorker } from './ticket-gates.js'
 import type { ManagedTicketClaim } from './ticket-store.js'
 
@@ -27,9 +33,6 @@ export function callThresholds(samples: readonly Sample[]): Threshold {
   }
 }
 
-const CURRENT = `FROM managed_ticket_task t JOIN managed_ticket_stage s ON s.task_id=t.id
-  WHERE t.id=$1 AND t.lease_token=$2 AND t.control_generation=$3 AND t.status='RUNNING'
-    AND t.lease_until > now() AND s.id=$4 AND s.status='RUNNING' FOR SHARE OF t,s`
 type ObserverDeps = {
   readonly now: () => number
   readonly intervalMs: number
@@ -48,7 +51,6 @@ type ObserverDeps = {
   ) => Promise<boolean>
 }
 
-const TELEMETRY_BUDGET_MS = 1500
 const MAX_PENDING_WRITES = 12
 const NO_THRESHOLDS: Threshold = { first: null, next: null }
 
@@ -60,32 +62,12 @@ export const recentCohortSql = `WITH recent AS MATERIALIZED (
     AND payload->>'repoId'=$1 AND payload->>'stage'=$2 AND payload->>'harness'=$3 AND payload->>'modelRoute'=$4 AND payload->'modelCall'->>'model'=$5
   ORDER BY seq DESC LIMIT 256`
 
-// 尊重更短的操作者配置；在未配置 statement_timeout 的库上，遥测事务也不能长时间持锁。
-const telemetryDeadlineSql = `SELECT set_config('statement_timeout',
-  LEAST(COALESCE(NULLIF(setting::bigint,0),1000),1000)::text,true)
-  FROM pg_settings WHERE name='statement_timeout'`
-
-function bounded<T>(work: Promise<T>, fallback: T): Promise<T> {
-  return new Promise((resolve) => {
-    let settled = false
-    const finish = (v: T) => {
-      if (!settled) {
-        settled = true
-        clearTimeout(timer)
-        resolve(v)
-      }
-    }
-    const timer = setTimeout(() => finish(fallback), TELEMETRY_BUDGET_MS)
-    timer.unref()
-    void work.then(finish, () => finish(fallback))
-  })
-}
 const defaults: ObserverDeps = {
   now: () => performance.now(),
   intervalMs: 1000,
   history: (repo, stage, harness, route, model) =>
     asRole('keel_control', async (c) => {
-      await c.query(telemetryDeadlineSql)
+      await c.query(stageTelemetryDeadlineSql)
       const { rows } = await c.query<{ sample: Sample }>(recentCohortSql, [
         repo,
         stage,
@@ -95,27 +77,7 @@ const defaults: ObserverDeps = {
       ])
       return callThresholds(rows.map((r) => r.sample))
     }),
-  write: (claim, stageId, payload, type) => {
-    const started = performance.now()
-    return asRole('keel_control', async (c) => {
-      await c.query(telemetryDeadlineSql)
-      // 排队等池连接的时间也算；迟到遥测不应给后续执行续命。
-      if (performance.now() - started > TELEMETRY_BUDGET_MS) return false
-      const res = await c.query(
-        `INSERT INTO managed_ticket_event(task_id,type,payload)
-      SELECT t.id,$6,$5::jsonb ${CURRENT}`,
-        [
-          claim.task.id,
-          claim.token,
-          claim.task.control_generation,
-          stageId,
-          JSON.stringify(payload),
-          type,
-        ],
-      )
-      return res.rowCount === 1
-    })
-  },
+  write: writeRunningStageEvent,
 }
 
 /** 只包装真实 run，每个并行 verifier、review 与重试有独立时钟、撤回信号和原生 callId。 */

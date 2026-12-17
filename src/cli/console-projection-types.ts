@@ -41,6 +41,7 @@ export interface WorkflowNodeSummary {
   readonly control_has_lease?: boolean
   readonly control_lease_until?: string | null
   readonly control_heartbeat_at?: string | null
+  readonly control_local_verification_deadline_at?: string | null
   readonly control_outbox_preempts?: boolean
   readonly id?: string
   readonly workflow_id?: string
@@ -361,6 +362,7 @@ export interface TicketDetailInput {
     readonly pr_rework_count?: number
     readonly control_last_progress_at?: string | null
     readonly control_heartbeat_at?: string | null
+    readonly control_local_verification_deadline_at?: string | null
     readonly control_model_event?: Record<string, unknown> | null
     readonly lease_token?: string | null
     readonly lease_until?: string | null

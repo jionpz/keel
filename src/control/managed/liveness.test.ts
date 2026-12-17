@@ -57,14 +57,16 @@ import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
   LIFECYCLE_LIVENESS_MATRIX,
+  LOCAL_VERIFICATION_PROGRESS_EVENT,
   type TicketLivenessFacts,
 } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { recordDelegationPolicy } from './policy-store.js'
+import { writeRunningStageEvent } from './stage-progress-event.js'
 import { reconcileStopRuleCatalog } from './stop-rule-catalog.js'
 import { tryDeterministicRecovery } from './supervisor-deterministic.js'
-import { selectAnomalyCandidates } from './supervisor-scanner.js'
+import { readHeartbeatStallForFenceInTx, selectAnomalyCandidates } from './supervisor-scanner.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -1646,6 +1648,124 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       expect((await claimManagedTicketTask('2026-12-07T12:02:00.000Z'))?.task.id).toBe(healthy)
     },
   )
+
+  it.each([
+    'running',
+    'deadline',
+    'terminated',
+    'completed',
+    'old generation',
+    'old attempt',
+    'sibling terminated',
+    'expired lease',
+  ] as const)('#633 本地验证窗口只保护当前实际运行的阶段（%s）', async (variant) => {
+    const { repoId, digest } = await seedRawRepoAndPackage()
+    const started = new Date(Date.now() - 35 * 60_000)
+    const at = (minutes: number) => new Date(started.getTime() + minutes * 60_000).toISOString()
+    const reviewAt = at(variant === 'deadline' ? 40 : 35)
+    const taskId = await insertRawTask({ repoId, digest, createdAt: at(0), stage: 'verify' })
+    const claim = await claimManagedTicketTask(at(0), taskId, 3600)
+    if (claim === null) throw new Error('未取得实际租约')
+    const stageId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_stage
+          (id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,started_at)
+         VALUES($1,$2,'verify',1,'RUNNING',$3,$4,$4,$3,$5)`,
+        [stageId, taskId, digest, '0'.repeat(40), at(0)],
+      )
+      await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
+        taskId,
+        at(0),
+      ])
+    })
+    const identity = {
+      stageId,
+      executionId: 'local-report',
+      controlGeneration: String(claim.task.control_generation),
+      step: 0,
+    }
+    expect(
+      await writeRunningStageEvent(
+        claim,
+        stageId,
+        { ...identity, phase: 'started', remainingMs: 40 * 60_000 },
+        LOCAL_VERIFICATION_PROGRESS_EVENT,
+      ),
+    ).toBe(true)
+    await asOwner(async (c) => {
+      await c.query('UPDATE managed_ticket_event SET occurred_at=$2 WHERE task_id=$1', [
+        taskId,
+        at(0),
+      ])
+    })
+    const closes = ['terminated', 'completed', 'sibling terminated'].includes(variant)
+    if (closes) {
+      expect(
+        await writeRunningStageEvent(
+          claim,
+          stageId,
+          {
+            ...identity,
+            phase: 'finished',
+            executionId: variant === 'sibling terminated' ? 'other-report' : identity.executionId,
+            exitCode: variant === 'completed' ? 0 : null,
+          },
+          LOCAL_VERIFICATION_PROGRESS_EVENT,
+        ),
+      ).toBe(true)
+      await asOwner((c) =>
+        c.query(
+          "UPDATE managed_ticket_event SET occurred_at=$3 WHERE task_id=$1 AND type=$2 AND payload->>'phase'='finished'",
+          [taskId, LOCAL_VERIFICATION_PROGRESS_EVENT, at(15)],
+        ),
+      )
+    }
+    if (variant === 'expired lease') {
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1', [taskId, at(31)]),
+      )
+    }
+    if (variant === 'old generation') {
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET control_generation=1 WHERE id=$1', [taskId]),
+      )
+    }
+    if (variant === 'old attempt') {
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET attempts=2 WHERE id=$1', [taskId]),
+      )
+    }
+    const canContinue = ['running', 'completed', 'sibling terminated'].includes(variant)
+    const expectedAnomaly =
+      variant === 'expired lease' ? 'expired_lease_stall' : 'heartbeat_only_stall'
+    const scan = await asRole('keel_control', (c) =>
+      selectAnomalyCandidates(c, { now: () => reviewAt }, { taskId }),
+    )
+    expect(scan.candidates.map((x) => x.anomaly)).toEqual(canContinue ? [] : [expectedAnomaly])
+    const projection = await asRole('keel_control', (c) =>
+      readTicketLivenessInTx(c, taskId, reviewAt),
+    )
+    expect(projection).toMatchObject({
+      anomaly: canContinue ? null : expectedAnomaly,
+      last_meaningful_progress_at: at(variant === 'completed' ? 15 : 0),
+    })
+    if (variant === 'running') expect(projection?.deadline_at).toBe(at(40))
+    const fence = await asRole('keel_control', (c) =>
+      readHeartbeatStallForFenceInTx(c, taskId, reviewAt, 30 * 60_000),
+    )
+    expect(fence !== null).toBe(!canContinue && variant !== 'expired lease')
+    if (variant === 'expired lease') {
+      expect(
+        await writeRunningStageEvent(
+          claim,
+          stageId,
+          { ...identity, phase: 'started', remainingMs: 40 * 60_000 },
+          LOCAL_VERIFICATION_PROGRESS_EVENT,
+        ),
+      ).toBe(false)
+    }
+  })
 
   it.each(['heartbeat', 'tool_use'] as const)(
     '#589 心跳策略与当前租约写入栅栏分开（%s）',

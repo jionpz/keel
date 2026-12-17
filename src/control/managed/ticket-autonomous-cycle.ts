@@ -1109,6 +1109,8 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
 
   const runVerifyExec = (branch: PreparedParallelBranch) =>
     runVerificationReports({
+      claim,
+      stageId: branch.stageId,
       stageInput: branch.stageInput,
       stageWorker: branch.stageWorker,
       configuredVerification,

@@ -636,6 +636,8 @@ export async function runManagedStageExecution(input: {
   try {
     if (stage === 'verify') {
       const run = await runVerificationReports({
+        claim,
+        stageId,
         stageInput,
         stageWorker,
         checks,

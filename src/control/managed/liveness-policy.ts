@@ -235,12 +235,15 @@ export interface TicketLivenessFacts {
   readonly latestCheckUpdatedAt: string | null
   readonly lastMeaningfulProgressAt: string | null
   readonly lastHeartbeatAt: string | null
+  readonly localVerificationDeadlineAt?: string | null
   readonly hasManualPauseEvent: boolean
   readonly worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null
   readonly recentFailedStageCount: number
   readonly controlGeneration?: number
   readonly waitingHumanReevalEligible?: boolean
 }
+
+export const LOCAL_VERIFICATION_PROGRESS_EVENT = 'ManagedLocalVerificationProgress'
 
 /** 纯心跳遥测 kind 集合：这些信号只证明进程存活，不算有效业务进展。 */
 export const PURE_HEARTBEAT_PROGRESS_KINDS = new Set([
@@ -417,6 +420,11 @@ export function computeMeaningfulProgressFromRecords(input: {
   for (const ev of input.events) {
     if (MEANINGFUL_EVENT_SET.has(ev.type)) {
       meaningfulCandidates.push(ev.occurred_at ?? null)
+    } else if (ev.type === LOCAL_VERIFICATION_PROGRESS_EVENT) {
+      const payload = asObject(ev.payload)
+      if (payload?.phase === 'finished' && typeof payload.exitCode === 'number') {
+        meaningfulCandidates.push(ev.occurred_at)
+      }
     } else if (ev.type === 'ManagedTicketProgress') {
       const payload = asObject(ev.payload)
       const kind = typeof payload?.kind === 'string' ? payload.kind : null
@@ -1348,7 +1356,12 @@ export function evaluateTicketLiveness(
 export function runningTicketLiveness(
   facts: Pick<
     TicketLivenessFacts,
-    'currentStage' | 'leaseUntil' | 'lastHeartbeatAt' | 'attempts' | 'maxAttempts'
+    | 'currentStage'
+    | 'leaseUntil'
+    | 'lastHeartbeatAt'
+    | 'attempts'
+    | 'maxAttempts'
+    | 'localVerificationDeadlineAt'
   > & { readonly hasLease: boolean },
   lastMeaningful: string,
   nowIso: string,
@@ -1375,7 +1388,10 @@ export function runningTicketLiveness(
       anomaly: 'expired_lease_stall',
     }
   }
-  const noProgressDeadlineMs = lastMeaningfulMs + runningNoProgressMs
+  const ordinaryDeadline = lastMeaningfulMs + runningNoProgressMs
+  const checkDeadline = parseMs(facts.localVerificationDeadlineAt ?? null) ?? 0
+  // 有效的受控等待不改变最后业务进展，也不覆盖租约到期。
+  const noProgressDeadlineMs = Math.max(ordinaryDeadline, checkDeadline)
   if (nowMs >= noProgressDeadlineMs) {
     return {
       status: 'RUNNING',
@@ -1398,7 +1414,10 @@ export function runningTicketLiveness(
     status: 'RUNNING',
     liveness_state: 'active',
     owner: 'ticket_worker',
-    waiting_reason: `正在执行 ${facts.currentStage} 阶段（持有有效租约）`,
+    waiting_reason:
+      nowMs >= ordinaryDeadline
+        ? '正在等待本地验证命令结束（在原执行期限内）'
+        : `正在执行 ${facts.currentStage} 阶段（持有有效租约）`,
     last_meaningful_progress_at: lastMeaningful,
     last_heartbeat_at: facts.lastHeartbeatAt,
     deadline_at: nextDeadline,
