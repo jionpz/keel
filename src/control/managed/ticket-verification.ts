@@ -48,6 +48,7 @@ export interface VerifyExecRun {
   readonly reports?: readonly Report[]
   readonly outcome: Awaited<ReturnType<ManagedTicketStageWorker['run']>>
   readonly projectResults: readonly ProjectCheckResult[] | null
+  readonly projectEnvironmentFingerprint?: string | null
   readonly stageFailureCode?: string
   readonly stageFailureDetail?: string
 }
@@ -130,7 +131,7 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
           projectResults: null,
         }
       }
-      if (!coversLocalProjectChecks(checks, verified.value)) {
+      if (!coversLocalProjectChecks(checks, verified.value.checks)) {
         return {
           outcome: {
             ok: false,
@@ -148,7 +149,7 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
         status: 'completed',
         summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
         worktree_head: inputCommit,
-        checks: verified.value.map((check) => ({
+        checks: verified.value.checks.map((check) => ({
           command: JSON.stringify(check.argv),
           exit_code: check.exit_code,
           passed: check.exit_code === 0,
@@ -161,7 +162,8 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
           ok: true,
           value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome },
         },
-        projectResults: verified.value,
+        projectResults: verified.value.checks,
+        projectEnvironmentFingerprint: verified.value.environmentFingerprint,
       }
     }
 

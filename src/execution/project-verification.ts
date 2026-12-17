@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { createHmac, randomBytes } from 'node:crypto'
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { delimiter, isAbsolute, join } from 'node:path'
+import { err, errorFrom, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
+  ProjectCheck,
   ProjectCheckResult,
   ProjectVerificationProgress,
   ProjectVerificationRunner,
@@ -17,6 +19,57 @@ import { reclaimProcessTree } from '../shared/process-reclamation.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
 
 const KILL_GRACE_MS = 2000
+const projectCheckEpoch = randomBytes(32)
+
+function executableIdentity(program: string, path: string | undefined) {
+  const paths = isAbsolute(program)
+    ? [program]
+    : program.includes('/') || program.includes('\\')
+      ? []
+      : (path ?? '/usr/bin:/bin')
+          .split(delimiter)
+          .filter(isAbsolute)
+          .map((dir) => join(dir, program))
+  for (const candidate of paths) {
+    try {
+      accessSync(candidate, constants.X_OK)
+      const resolved = realpathSync(candidate)
+      const metadata = statSync(resolved, { bigint: true })
+      if (metadata.isFile()) {
+        return [resolved, metadata.dev, metadata.ino, metadata.size, metadata.mtimeNs].map(String)
+      }
+    } catch {
+      // PATH entries can be unavailable; the spawn call still classifies command failure.
+    }
+  }
+  return [program]
+}
+
+/** 只在同一运行进程和当前宿主配置内信任旧本地证明。不存环境变量原文或可离线猜测的摘要。 */
+export function projectCheckEnvironmentFingerprint(checks: readonly ProjectCheck[]): string {
+  const env = sanitizeHostExecutorEnv(process.env)
+  delete env.TMPDIR // 每条命令都由宿主覆盖为新的临时目录。
+  return createHmac('sha256', projectCheckEpoch)
+    .update(
+      JSON.stringify({
+        env: Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+        tools: checks.flatMap((check) =>
+          check.kind === 'local' ? [executableIdentity(check.argv[0] ?? '', env.PATH)] : [],
+        ),
+      }),
+    )
+    .digest('hex')
+}
+
+export function projectCheckEnvironmentMatches(
+  checks: readonly ProjectCheck[],
+  recorded: unknown,
+): boolean {
+  return (
+    !checks.some((check) => check.kind === 'local') ||
+    (typeof recorded === 'string' && recorded === projectCheckEnvironmentFingerprint(checks))
+  )
+}
 
 /**
  * output_excerpt 上限是 16384 字节；stdout、stderr 各保留固定上限的尾部窗口，
@@ -31,6 +84,10 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const timeoutAt = performance.now() + input.timeoutMs
   const timeout = AbortSignal.timeout(input.timeoutMs)
   const signal = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
+  const interruption = (detail: string) =>
+    input.signal?.aborted
+      ? errorFrom(input.signal.reason, 'RUN_CANCELLED', '项目检查被撤回，未到墙钟期限')
+      : makeError('RUN_TIMEOUT', detail)
   const report = (event: ProjectVerificationProgress) => {
     try {
       input.onProgress?.(event)
@@ -39,13 +96,13 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
     }
   }
   for (const [step, check] of input.checks.entries()) {
-    if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
+    if (signal.aborted) return err(interruption('项目验证命令未全部执行'))
     // macOS 默认 tmpdir()（/var/folders/.../T）长达 ~49 字节，叠加长前缀会导致被测项目创建的 Unix Domain Socket 超出 sockaddr_un.sun_path 104 字节硬上限（listen EINVAL）。
     const baseTmpDir =
       process.platform !== 'win32' && tmpdir().length > 24 && existsSync('/tmp') ? '/tmp' : tmpdir()
     const tmpdirPath = await mkdtemp(join(baseTmpDir, 'kpct-'))
     try {
-      if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
+      if (signal.aborted) return err(interruption('项目验证命令未全部执行'))
       const [program, ...args] = check.argv
       if (program === undefined) {
         return err(makeError('SCHEMA_VIOLATION', `项目验证缺少可执行文件：${check.id}`))
@@ -102,7 +159,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           if (pid === undefined) {
             child.stdout?.destroy()
             child.stderr?.destroy()
-            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
+            settle(err(interruption(`项目验证未完成：${check.id}`)))
             return
           }
           void reclaimProcessTree({
@@ -114,12 +171,12 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           }).then(() => {
             child.stdout?.destroy()
             child.stderr?.destroy()
-            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
+            settle(err(interruption(`项目验证未完成：${check.id}`)))
           })
         }
         child.once('close', (code) => {
           if (signal.aborted) {
-            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
+            settle(err(interruption(`项目验证未完成：${check.id}`)))
           } else if (code === null) {
             settle(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证异常终止：${check.id}`)))
           } else {
@@ -152,6 +209,9 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
         if (signal.aborted) killGroup()
       })
       if (!result.ok) return result
+      const candidate = await input.validateCandidate?.()
+      if (candidate !== undefined && !candidate.ok) return candidate
+      if (signal.aborted) return err(interruption(`项目验证未完成：${check.id}`))
       results.push(result.value)
     } finally {
       await rm(tmpdirPath, { recursive: true, force: true })

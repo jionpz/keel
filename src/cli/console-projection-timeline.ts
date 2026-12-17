@@ -108,6 +108,7 @@ export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedMergeRedlineDowngraded: '触发红线门禁（待拍板）',
   ManagedMergeElevatedReviewDowngraded: '触发高危加审门禁（待拍板）',
   ManagedTicketTimeoutRecovery: '超时现场恢复',
+  ManagedProjectVerificationRequeued: '验证环境变化，重新检查候选',
   ManagedTicketProgress: '执行进展',
   ManagedTicketCompleted: '工作项完成',
   ManagedTicketPaused: '人工暂停',
@@ -1166,6 +1167,14 @@ export function describeTimelineEvent(
     }
   }
 
+  if (rawType === 'ManagedProjectVerificationRequeued') {
+    return {
+      ...base,
+      summary: '之前的本地检查执行环境已变化或没有记录。保留现有改动，重新检查同一提交。',
+      facts: [],
+      techFields: techFieldsFor(rawType, payload, stage),
+    }
+  }
   if (rawType === 'ManagedTicketTimeoutRecovery') {
     const previousAttempt = numeric(payload.previousAttempt)
     const files = Array.isArray(payload.changedFiles)

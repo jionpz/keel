@@ -27,6 +27,7 @@ import type {
 } from '../../contracts/project-verification.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { Context, ContextSection } from '../../contracts/types.js'
+import { projectCheckEnvironmentMatches } from '../../execution/project-verification.js'
 import { asRole } from '../../fact/db.js'
 import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import type {
@@ -726,7 +727,10 @@ async function canReuseSingleLeafContractEvidence(input: {
   const requiredLocal = (applicable.ok ? applicable.value : localChecks).filter(
     (ch) => ch.kind === 'local',
   )
-  if (!coversLocalProjectChecks(requiredLocal, pv.local)) {
+  if (
+    !projectCheckEnvironmentMatches(requiredLocal, pv.environment_fingerprint) ||
+    !coversLocalProjectChecks(requiredLocal, pv.local)
+  ) {
     return { matched: false }
   }
   const passedAll = pv.local.every((ch) => ch.exit_code === 0)
@@ -1353,7 +1357,7 @@ async function runCombinedCandidateVerification(
               },
             })
           }
-          executedChecks = verifiedChecks.value
+          executedChecks = verifiedChecks.value.checks
           const failedCheck = executedChecks.find((ch) => ch.exit_code !== 0)
           if (failedCheck !== undefined) {
             return ok({

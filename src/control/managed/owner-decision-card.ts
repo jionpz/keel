@@ -427,6 +427,7 @@ export function deduplicateOwnerDecisionCards(
           primary.request.action_category,
           o.text,
           o.control_effect,
+          'reference-only', // 卡片选项文本仍用于精确匹配；交互层单独呈现控制效果。
         )
         return { id: o.id, text: copy ? `${copy.label}。${copy.consequence}` : o.text }
       }),

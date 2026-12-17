@@ -11,6 +11,7 @@ import type {
   ProjectVerificationBinding,
 } from '../../contracts/project-verification.js'
 import { DETERMINISTIC_STAGE_ZERO_USAGE, type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import { projectCheckEnvironmentMatches } from '../../execution/project-verification.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
@@ -60,6 +61,7 @@ import {
 import {
   failVerifyRunner,
   persistLandCompletionInTx,
+  requeueChangedProjectEnvironment,
   validateLandStageResult,
   validateVerifyStageResult,
 } from './ticket-resume.js'
@@ -84,6 +86,7 @@ import {
   type ManagedTicketClaim,
   objectRecord,
   ticketEvent,
+  watchManagedTicketOwnership,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import { runVerificationReports, type VerifyExecRun } from './ticket-verification.js'
@@ -265,6 +268,7 @@ async function hasValidStageEvidenceForCommit(input: {
       proof === null ||
       proof.contract_digest !== verificationDigest ||
       proof.status !== 'executed' ||
+      !projectCheckEnvironmentMatches(checks, proof.environment_fingerprint) ||
       !coversLocalProjectChecks(checks, proof.local) ||
       proof.local.some((check) => check.exit_code !== 0) ||
       canonicalJson(proof.remote ?? null) !== canonicalJson(remoteChecks) ||
@@ -418,6 +422,16 @@ export async function runDeterministicLandStage(input: {
     remoteChecks,
   })
   if (!hasVerify) {
+    const latest = previous.filter((record) => record.stage === 'verify').at(-1)
+    const proof = objectRecord(objectRecord(latest?.evidence)?.project_verification)
+    if (
+      latest?.output_commit === inputCommit &&
+      (latest.status === 'SUCCEEDED' || latest.status === 'REUSED') &&
+      proof?.status === 'executed' &&
+      !projectCheckEnvironmentMatches(checks, proof.environment_fingerprint)
+    ) {
+      return requeueChangedProjectEnvironment(claim, inputCommit)
+    }
     return pauseTicketWithError(
       claim,
       'STALE_EVIDENCE',
@@ -885,6 +899,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   }
 
   const sharedAbort = new AbortController()
+  const reviewAbort = new AbortController()
   const decisions = await asRole('keel_control', (c) => humanDecisions(c, claim.task.id))
   const reworkNotes = previous
     .filter((record) => record.status === 'REWORK')
@@ -981,7 +996,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           })
         : undefined
     const stageInput: ManagedTicketStageInput = {
-      signal: sharedAbort.signal,
+      signal:
+        stageName === 'review'
+          ? AbortSignal.any([sharedAbort.signal, reviewAbort.signal])
+          : sharedAbort.signal,
       attempt_id: stageId,
       task_id: claim.task.id,
       repo_id: claim.task.repo_id,
@@ -1098,26 +1116,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }),
   }
 
-  let checkingControl = false
-  const controlTimer = setInterval(() => {
-    if (checkingControl || sharedAbort.signal.aborted) return
-    checkingControl = true
-    void asRole('keel_control', (c) =>
-      c.query(
-        `SELECT 1 FROM managed_ticket_task
-         WHERE id=$1 AND status='RUNNING' AND lease_token=$2
-           AND control_generation=$3 AND lease_until > now()`,
-        [claim.task.id, claim.token, claim.task.control_generation],
-      ),
-    )
-      .then((res) => {
-        if (res.rowCount !== 1) sharedAbort.abort()
-      })
-      .catch(() => sharedAbort.abort())
-      .finally(() => {
-        checkingControl = false
-      })
-  }, 500)
+  const stopControl = watchManagedTicketOwnership(claim, sharedAbort, true)
 
   const runVerifyExec = (branch: PreparedParallelBranch) =>
     runVerificationReports({
@@ -1153,12 +1152,34 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   let verifyRun: VerifyExecRun | null = null
   let reviewRun: Awaited<ReturnType<ManagedTicketStageWorker['run']>> | null = null
   try {
-    ;[verifyRun, reviewRun] = await Promise.all([
-      verifyBranch === null ? Promise.resolve(null) : runVerifyExec(verifyBranch),
-      reviewBranch === null ? Promise.resolve(null) : runReviewExec(reviewBranch),
-    ])
+    let reviewPending = reviewBranch !== null
+    const reviewing =
+      reviewBranch === null
+        ? Promise.resolve(null)
+        : runReviewExec(reviewBranch).finally(() => {
+            reviewPending = false
+          })
+    const verifying =
+      verifyBranch === null
+        ? Promise.resolve(null)
+        : runVerifyExec(verifyBranch).then((run) => {
+            // 只有实际本地代码检查的确定性失败才撤回未完成审查。已经完成的审查仍可合并返工意见。
+            const failed =
+              run.outcome.ok && run.projectResults !== null
+                ? (run.outcome.value.output.checks ?? []).filter(
+                    (check) => !check.passed || check.exit_code !== 0,
+                  )
+                : []
+            if (reviewPending && failed.length > 0 && !isVerifyEnvMissingToolsFailure(failed)) {
+              reviewAbort.abort(
+                makeError('RUN_CANCELLED', '本地检查已确认当前候选失败，撤回尚未完成的审查'),
+              )
+            }
+            return run
+          })
+    ;[verifyRun, reviewRun] = await Promise.all([verifying, reviewing])
   } finally {
-    clearInterval(controlTimer)
+    stopControl()
   }
 
   const observedReviewUsage: Usage =
@@ -1445,6 +1466,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
               contract_digest: verificationDigest,
               required_check_ids: checks.map((check) => check.id),
               output_trust: 'untrusted',
+              environment_fingerprint: verifyRun.projectEnvironmentFingerprint ?? null,
               local: verifyRun.projectResults,
               remote: remoteChecks,
             },
@@ -1938,26 +1960,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
 
     const reviewControlAbort = new AbortController()
-    let checkingReviewControl = false
-    const reviewControlTimer = setInterval(() => {
-      if (checkingReviewControl || reviewControlAbort.signal.aborted) return
-      checkingReviewControl = true
-      void asRole('keel_control', (c) =>
-        c.query(
-          `SELECT 1 FROM managed_ticket_task
-           WHERE id=$1 AND status='RUNNING' AND lease_token=$2
-             AND control_generation=$3 AND lease_until > now()`,
-          [claim.task.id, claim.token, claim.task.control_generation],
-        ),
-      )
-        .then((res) => {
-          if (res.rowCount !== 1) reviewControlAbort.abort()
-        })
-        .catch(() => reviewControlAbort.abort())
-        .finally(() => {
-          checkingReviewControl = false
-        })
-    }, 500)
+    const stopReviewControl = watchManagedTicketOwnership(claim, reviewControlAbort, true)
 
     let reviewGate: Awaited<ReturnType<typeof validateReviewStageResult>>
     try {
@@ -1983,7 +1986,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         contextId: reviewBranch.contextId,
       })
     } finally {
-      clearInterval(reviewControlTimer)
+      stopReviewControl()
     }
     if (!reviewGate.ok) return reviewGate
     if (reviewGate.value.tickResult !== undefined) return ok(reviewGate.value.tickResult)

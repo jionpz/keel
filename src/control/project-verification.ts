@@ -2,12 +2,16 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
+  ProjectCheckResult,
   ProjectVerificationBinding,
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
 import type { ContextSection } from '../contracts/types.js'
 import { isControlPlaneSecretKey } from '../execution/host-env.js'
-import { runProjectChecks } from '../execution/project-verification.js'
+import {
+  projectCheckEnvironmentFingerprint,
+  runProjectChecks,
+} from '../execution/project-verification.js'
 import { asRole } from '../fact/db.js'
 import {
   collectConfiguredGitHubSecrets,
@@ -16,8 +20,13 @@ import {
 } from '../fact/github-auth.js'
 import type { RepoVerificationContract } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
+import { formatFaultCapsuleExcerpt, sliceUtf8Head } from '../shared/fault-capsule.js'
 import { applicableProjectRules, parseRepoVerification } from '../shared/project-verification.js'
-import { committedAgentRules, createTicketRepository } from './managed/ticket-workspace.js'
+import {
+  committedAgentRules,
+  createTicketRepository,
+  validateProjectCheckCandidate,
+} from './managed/ticket-workspace.js'
 
 export async function readRepoVerification(
   repoId: string,
@@ -71,8 +80,13 @@ export function projectRuleSections(
 export async function verifyProjectCommit(
   input: Parameters<ProjectVerificationRunner>[0] & { readonly commit: string },
   runner: ProjectVerificationRunner = runProjectChecks,
-): ReturnType<ProjectVerificationRunner> {
-  if (input.checks.length === 0) return ok([])
+): Promise<
+  Result<{
+    readonly checks: readonly ProjectCheckResult[]
+    readonly environmentFingerprint: string | null
+  }>
+> {
+  if (input.checks.length === 0) return ok({ checks: [], environmentFingerprint: null })
   const root = await mkdtemp('/tmp/keel-project-check-source-')
   const secrets = new Set<string>(collectConfiguredGitHubSecrets(process.env))
   for (const [key, value] of Object.entries(process.env)) {
@@ -92,17 +106,39 @@ export async function verifyProjectCommit(
       'ai/project-verification',
       input.commit,
     )
-    const checked = await runner({ ...input, workspace })
+    const environmentFingerprint = projectCheckEnvironmentFingerprint(input.checks)
+    const validateCandidate = async (): Promise<Result<null>> => {
+      const candidate = await validateProjectCheckCandidate(workspace, input.commit)
+      if (!candidate.ok) return candidate
+      return environmentFingerprint === projectCheckEnvironmentFingerprint(input.checks)
+        ? ok(null)
+        : err(makeError('STALE_EVIDENCE', '本地检查期间宿主验证环境变化，不采纳本次结果'))
+    }
+    const before = await validateCandidate()
+    if (!before.ok) return before
+    const checked = await runner({ ...input, workspace, validateCandidate })
     if (!checked.ok)
       return err(makeError(checked.error.kind, redactSecrets(checked.error.detail, redactions)))
-    return ok(
-      checked.value.map((check) => ({
-        id: check.id,
-        argv: check.argv,
-        exit_code: check.exit_code,
-        output_excerpt: redactSecrets(check.output_excerpt, redactions),
-      })),
-    )
+    const after = await validateCandidate()
+    if (!after.ok) return after
+    return ok({
+      environmentFingerprint,
+      checks: checked.value.map((check) => {
+        const faultExcerpt =
+          check.exit_code !== 0 && check.fault_capsule !== undefined
+            ? formatFaultCapsuleExcerpt(check.fault_capsule, 12000)
+            : ''
+        return {
+          id: check.id,
+          argv: check.argv,
+          exit_code: check.exit_code,
+          output_excerpt: sliceUtf8Head(
+            redactSecrets(faultExcerpt || check.output_excerpt, redactions),
+            16000,
+          ),
+        }
+      }),
+    })
   } catch (error) {
     return err(
       makeError(

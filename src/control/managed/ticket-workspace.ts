@@ -149,6 +149,18 @@ export async function worktreeStateFingerprint(path: string): Promise<string | n
   }
 }
 
+/** 确定性检查允许正常未跟踪产物，但不得拿改过的候选当成原提交。 */
+export async function validateProjectCheckCandidate(
+  path: string,
+  commit: string,
+): Promise<Result<null>> {
+  const state = await inspectGitWorktree(path, true, 'no')
+  if (!state.ok) return state
+  return state.value.head === commit && state.value.clean
+    ? ok(null)
+    : err(makeError('STALE_EVIDENCE', '本地检查改变了候选提交或受 Git 跟踪的文件，不采纳本次结果'))
+}
+
 /** 控制层只读源仓库；它不会成为执行器的可写 workspace。 */
 export async function inspectRepositorySource(path: string): Promise<Result<TicketWorktreeState>> {
   return inspectGitWorktree(path, false)
@@ -157,6 +169,7 @@ export async function inspectRepositorySource(path: string): Promise<Result<Tick
 async function inspectGitWorktree(
   path: string,
   privateGit: boolean,
+  untracked: 'normal' | 'no' = 'normal',
 ): Promise<Result<TicketWorktreeState>> {
   if (!path.startsWith('/'))
     return err(makeError('WORKSPACE_ERROR', 'ticket worktree 必须是绝对路径'))
@@ -186,7 +199,7 @@ async function inspectGitWorktree(
           makeError('WORKSPACE_ERROR', 'ticket worktree 的 index 不能使用隐藏工作区修改的标记'),
         )
     }
-    status = await git(canonical, ['status', '--porcelain', '--untracked-files=normal'])
+    status = await git(canonical, ['status', '--porcelain', `--untracked-files=${untracked}`])
   } catch (error) {
     return err(
       makeError(

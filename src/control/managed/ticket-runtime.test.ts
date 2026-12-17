@@ -61,6 +61,7 @@ import { workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   claimManagedTicketTask,
   listManagedTicketStages,
+  watchManagedTicketOwnership,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
@@ -4907,6 +4908,172 @@ describe('managed ticket runtime', () => {
       },
     })
     expect(seenToolPlans.map((plan) => plan.stage)).toEqual(['execute', 'review'])
+  })
+
+  it('只读租约观察允许一次连接暂障，确认失租马上撤回', async () => {
+    const { taskId } = await seed()
+    const claim = await claimManagedTicketTask(new Date().toISOString(), taskId)
+    if (claim === null) throw new Error('缺少测试认领')
+    const reset = Object.assign(new Error('测试连接短抖'), { code: 'ECONNRESET' })
+    const probe = vi
+      .fn<() => Promise<number | null>>()
+      .mockRejectedValueOnce(reset)
+      .mockResolvedValueOnce(60_000)
+      .mockResolvedValueOnce(null)
+    const abort = new AbortController()
+    vi.useFakeTimers()
+    const stop = watchManagedTicketOwnership(claim, abort, true, probe)
+    try {
+      await vi.advanceTimersByTimeAsync(500)
+      expect(abort.signal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(abort.signal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(abort.signal.reason).toMatchObject({ kind: 'RUN_CANCELLED' })
+      expect(probe).toHaveBeenCalledTimes(3)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([true, false])('连续不可观测与写入阶段分别按边界撤回（只读=%s）', async (readOnly) => {
+    const { taskId } = await seed()
+    const claim = await claimManagedTicketTask(new Date().toISOString(), taskId)
+    if (claim === null) throw new Error('缺少测试认领')
+    const error = Object.assign(new Error('测试连接异常'), { code: 'ECONNRESET' })
+    const probe = vi.fn<() => Promise<number | null>>().mockRejectedValue(error)
+    const abort = new AbortController()
+    vi.useFakeTimers()
+    const stop = watchManagedTicketOwnership(claim, abort, readOnly, probe)
+    try {
+      await vi.advanceTimersByTimeAsync(500)
+      expect(abort.signal.aborted).toBe(!readOnly)
+      if (readOnly) await vi.advanceTimersByTimeAsync(500)
+      expect(abort.signal.reason).toMatchObject({ kind: 'CONFLICT' })
+      expect(probe).toHaveBeenCalledTimes(readOnly ? 2 : 1)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('重新认领后环境变了，不借旧绿灯且同一轮实际重验并推进', async () => {
+    vi.stubEnv('KEEL_TEST_VERIFY_ENV', 'before')
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
+    const { root, taskId } = await seed({
+      contract: {
+        version: '1',
+        checks: [
+          {
+            id: 'local',
+            kind: 'local',
+            argv: [process.execPath, '-e', 'console.log(process.env.KEEL_TEST_VERIFY_ENV)'],
+          },
+        ],
+      },
+      ticketPackage: fixtureTicketPackage({ completionTarget: 'pr_ready' }),
+    })
+    let checks = 0
+    let reviewAvailable = false
+    const base = happyWorker(root)
+    const worker: ManagedTicketWorker = {
+      ...base,
+      verifyProject: (input) => {
+        checks++
+        return runProjectChecks(input)
+      },
+      run: async (input) =>
+        input.stage === 'review' && !reviewAvailable
+          ? {
+              ok: false,
+              error: makeError('HARNESS_UNAVAILABLE', '测试审查服务暂不可用'),
+              usage: ZERO_USAGE,
+            }
+          : base.run(input),
+    }
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({ ok: true })
+    expect(checks).toBe(1)
+    expect(
+      (await listManagedTicketStages(taskId)).some(
+        (stage) => stage.stage === 'verify' && stage.status === 'SUCCEEDED',
+      ),
+    ).toBe(true)
+    // 模拟尚未产生交付动作时，审查服务已恢复并重新领取。
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET status='READY', current_stage='review', last_error=NULL, handoff=handoff - 'infra_backoff' WHERE id=$1",
+        [taskId],
+      ),
+    )
+    reviewAvailable = true
+    vi.stubEnv('KEEL_TEST_VERIFY_ENV', 'after')
+    const outcome = await tickManagedTicket(worker, taskId)
+    const settled = await getManagedTicket(taskId)
+    expect(outcome, JSON.stringify(settled)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_GATEWAY' },
+    })
+    expect(checks).toBe(2)
+  })
+
+  it('确定性代码检查失败时主动撤回尚未返回的 review，不生成 land 证据', async () => {
+    const { root, taskId } = await seed({
+      contract: {
+        version: '1',
+        checks: [
+          {
+            id: 'local',
+            kind: 'local',
+            argv: [
+              process.execPath,
+              '-e',
+              "console.error('fixture assertion failed'); process.exitCode=1",
+            ],
+          },
+        ],
+      },
+      ticketPackage: fixtureTicketPackage({ completionTarget: 'branch_ready' }),
+    })
+    let reviewAborted = false
+    let reviews = 0
+    const base = happyWorker(root)
+    const worker = {
+      ...base,
+      run: (async (input) => {
+        if (input.stage !== 'review') return base.run(input)
+        reviews++
+        await new Promise<void>((resolve) => {
+          if (input.signal?.aborted) {
+            reviewAborted = true
+            resolve()
+            return
+          }
+          const timer = setTimeout(resolve, 5000)
+          input.signal?.addEventListener(
+            'abort',
+            () => {
+              reviewAborted = true
+              clearTimeout(timer)
+              resolve()
+            },
+            { once: true },
+          )
+        })
+        return reviewAborted
+          ? { ok: false, error: makeError('RUN_CANCELLED', '测试审查已撤回'), usage: ZERO_USAGE }
+          : base.run(input)
+      }) satisfies ManagedTicketStageRunner,
+    }
+    expect((await tickManagedTicket(worker, taskId)).ok).toBe(true)
+    expect((await tickManagedTicket(worker, taskId)).ok).toBe(true)
+    expect(reviews).toBe(1)
+    expect(reviewAborted).toBe(true)
+    const stages = await listManagedTicketStages(taskId)
+    expect(stages.some((stage) => stage.stage === 'land')).toBe(false)
+    expect(stages.find((stage) => stage.stage === 'review')?.status).not.toBe('SUCCEEDED')
   })
 
   it.each(['valid', 'identity missing', 'invalidated during claim'] as const)(
