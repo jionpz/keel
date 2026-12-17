@@ -759,8 +759,12 @@ describe('managed ticket runtime', () => {
         [taskId],
       ),
     )
-    expect(events.rows).toHaveLength(1)
-    expect(events.rows[0]?.payload).toMatchObject({ stage: 'execute', kind: 'tool_start' })
+    // 每个真实执行各有节流器；并行 verify/review 不再默默丢失进展，也不互相抑制。
+    expect(events.rows.map((r) => [r.payload.stage, r.payload.kind]).sort()).toEqual([
+      ['execute', 'tool_start'],
+      ['review', 'tool_start'],
+      ['verify', 'tool_start'],
+    ])
   })
   it('租约覆盖阶段超时及清理，失去租约时不谎报失败状态已落库', async () => {
     const { taskId } = await seed()

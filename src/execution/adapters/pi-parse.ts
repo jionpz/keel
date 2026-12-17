@@ -3,6 +3,7 @@ import type {
   ProgressEvent as RunProgressEvent,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+import type { NativeModelStream } from './model-stream.js'
 
 export type PiProgressKind =
   | 'session'
@@ -149,9 +150,12 @@ export class PiStreamParser {
   private autoRetryPending = false
   private autoRetryFailed = false
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    private readonly stream?: NativeModelStream,
+  ) {}
 
-  push(chunk: string): PiProgressEvent[] {
+  push(chunk: string, emit?: (event: PiProgressEvent) => void): PiProgressEvent[] {
     this.buffer += chunk
     const events: PiProgressEvent[] = []
 
@@ -163,11 +167,14 @@ export class PiStreamParser {
 
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: PiProgressEvent = {
         kind,
+        ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.now(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
 
     return events
@@ -192,6 +199,7 @@ export class PiStreamParser {
 
   end(): ParsedPiRun {
     if (this.buffer.trim() !== '') this.consume(this.buffer)
+    this.stream?.close()
     this.buffer = ''
 
     if (this.inFlight && this.inFlightUsage !== null) {
@@ -222,6 +230,7 @@ export class PiStreamParser {
     const line = raw.trim()
     if (line === '') return null
     if (!line.startsWith('{')) {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -230,10 +239,12 @@ export class PiStreamParser {
     try {
       e = JSON.parse(line) as PiEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
 
+    this.stream?.observe(e)
     const type = e.type
 
     if (type === 'session') {

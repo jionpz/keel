@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import type { RunSpec } from '../../contracts/harness-adapter.js'
+import type { ProgressEvent, RunSpec } from '../../contracts/harness-adapter.js'
 import {
   buildPiArgv,
   discoverPiSubagentsExtension,
@@ -894,7 +894,7 @@ describe('进展遥测（liveness）', () => {
     ].join('\n')
     const { spawnFn } = recordingSpawn(stream)
     const a = new PiAdapter({ spawnFn })
-    const events: Array<{ kind: string; pid?: number; pgid?: number }> = []
+    const events: ProgressEvent[] = []
     const started = await a.startRun(spec(), { onProgress: (e) => events.push(e) })
     expect(started.ok).toBe(true)
     if (!started.ok) return
@@ -904,6 +904,16 @@ describe('进展遥测（liveness）', () => {
     expect(events[0]?.pid).toBe(41000)
     expect(events[0]?.pgid).toBe(41000)
     expect(events[1]?.kind).toBe('session')
+    expect(events.flatMap((e) => (e.modelCall ? [e.modelCall.phase] : []))).toEqual([
+      'open',
+      'output',
+      'output',
+      'complete',
+    ])
+    expect(events.findLast((e) => e.modelCall)?.modelCall).toMatchObject({
+      outputDeltas: 2,
+      outputTokens: 2,
+    })
     expect(events.filter((e) => e.kind === 'message_update')).toHaveLength(1)
     expect(events.some((e) => e.kind === 'tool_execution_start')).toBe(true)
     expect(events[1]?.pid).toBeUndefined()

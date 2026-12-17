@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  modelCallSummary,
   projectTicketViewModel,
   projectWorkflowFallbackViewModel,
   projectWorkItems,
@@ -613,6 +614,9 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
             ticket_task_id: 't-stuck',
             ticket_id: '340-2',
             ticket_title: '长时间无进展任务',
+            control_has_lease: true,
+            control_lease_until: '2026-12-02T00:00:00Z',
+            last_progress_at: '2026-12-01T09:00:00Z',
             ticket_status: 'RUNNING',
             stage_started_at: '2026-12-01T09:40:00Z',
             updated_at: '2026-12-01T09:40:00Z',
@@ -834,4 +838,22 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
       anomaly: 'uncertain_action',
     })
   })
+})
+it('控制台不把缺少可观测性翻译成 provider 失联', () => {
+  const m = 60_000
+  const base = {
+    phase: 'open',
+    streamStartedAt: new Date(0).toISOString(),
+    firstOutputAt: null,
+    lastOutputAt: null,
+    outputTokens: null,
+  }
+
+  expect(modelCallSummary({ modelCall: base, modelSilenceLimitMs: null }, 12 * m)).toContain(
+    '无足量同类样本',
+  )
+  expect(modelCallSummary({ modelCall: base, modelSilenceLimitMs: 20 * m }, 12 * m)).toContain(
+    '距静默复核 8 分钟',
+  )
+  expect(modelCallSummary(null, 12 * m)).toBeNull()
 })

@@ -41,7 +41,6 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
-import { loadLastViewedMs, persistLastViewedMs } from './utils/lastViewed.js'
 import {
   buildRecentStatusUpdates,
   loadStatusTrackerState,
@@ -51,7 +50,6 @@ import {
 } from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
 import {
-  applyLastViewedLiveness,
   groupByRepo,
   groupWorkItems,
   recordIsRedline,
@@ -360,21 +358,6 @@ function ConsoleWorkspace({
   readonly onToggleTheme: () => void
 }) {
   const initial = useMemo(() => parseInitialHash(), [])
-  // 上次打开控制台的时间：本会话内固定，只在离开页面时写回
-  const lastViewedMs = useMemo(() => loadLastViewedMs(), [])
-  const sessionStartMs = useMemo(() => Date.now(), [])
-  useEffect(() => {
-    const onHidden = () => {
-      if (document.visibilityState === 'hidden') persistLastViewedMs()
-    }
-    const onPageHide = () => persistLastViewedMs()
-    document.addEventListener('visibilitychange', onHidden)
-    window.addEventListener('pagehide', onPageHide)
-    return () => {
-      document.removeEventListener('visibilitychange', onHidden)
-      window.removeEventListener('pagehide', onPageHide)
-    }
-  }, [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -663,80 +646,75 @@ function ConsoleWorkspace({
     selectedWorkflowId,
   ])
 
-  const loadRecords = useCallback(
-    async (silent = false) => {
-      if (silent && recordsInFlightRef.current) return
-      const nextSeq = recordsSeqRef.current + 1
-      recordsSeqRef.current = nextSeq
-      recordsInFlightRef.current = true
-      if (!silent) setSyncing(true)
-      try {
-        const sinceParam =
-          silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
-        const res = await fetchJSON<{
-          unchanged?: boolean
-          watermark?: string
-          workflows?: WorkflowRecord[]
-          repos?: RepoRecord[]
-          work_items?: readonly WorkItem[]
-          owner_decision_cards?: readonly OwnerDecisionCard[]
-        }>(`/api/workflows${sinceParam}`)
-        if (recordsSeqRef.current !== nextSeq) return
-        if (typeof res.watermark === 'string' && res.watermark !== '') {
-          watermarkRef.current = res.watermark
-        }
-        if (!res.unchanged) {
-          setWorkflows(res.workflows ?? [])
-          setRepos(res.repos ?? [])
-          const page = Array.isArray(res.work_items)
-            ? applyLastViewedLiveness(res.work_items, lastViewedMs, Date.now(), sessionStartMs)
-            : workItems(res.workflows ?? [], lastViewedMs, sessionStartMs)
-          const mergedItems = withOwnerDecisionCards(
-            page,
-            res.owner_decision_cards ?? [],
-            res.repos ?? [],
-          )
-          setItems(mergedItems)
-          for (const it of mergedItems) {
-            if (
-              it.status === 'WAITING_HUMAN' ||
-              it.decision_status === 'WAITING_HUMAN' ||
-              it.is_redline === true
-            ) {
-              seenWaitingKeysRef.current.add(workItemKey(it))
-            }
-          }
-          setResolvedTriageItems(
-            mergedItems.filter(
-              (it) =>
-                seenWaitingKeysRef.current.has(workItemKey(it)) &&
-                it.status !== 'WAITING_HUMAN' &&
-                it.decision_status !== 'WAITING_HUMAN' &&
-                it.is_redline !== true,
-            ),
-          )
-        }
-        setWorkflowsError('')
-        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-        setLastSyncText(`已同步 · ${nowClock}`)
-        setRecordsComplete(true)
-      } catch (err) {
-        if (recordsSeqRef.current !== nextSeq) return
-        setWorkflowsError(
-          err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
-        )
-        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-        setLastSyncText(`同步异常 · ${nowClock}`)
-        setRecordsComplete(false)
-      } finally {
-        if (recordsSeqRef.current === nextSeq) {
-          recordsInFlightRef.current = false
-          setSyncing(false)
-        }
+  const loadRecords = useCallback(async (silent = false) => {
+    if (silent && recordsInFlightRef.current) return
+    const nextSeq = recordsSeqRef.current + 1
+    recordsSeqRef.current = nextSeq
+    recordsInFlightRef.current = true
+    if (!silent) setSyncing(true)
+    try {
+      const sinceParam =
+        silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
+      const res = await fetchJSON<{
+        unchanged?: boolean
+        watermark?: string
+        workflows?: WorkflowRecord[]
+        repos?: RepoRecord[]
+        work_items?: readonly WorkItem[]
+        owner_decision_cards?: readonly OwnerDecisionCard[]
+      }>(`/api/workflows${sinceParam}`)
+      if (recordsSeqRef.current !== nextSeq) return
+      if (typeof res.watermark === 'string' && res.watermark !== '') {
+        watermarkRef.current = res.watermark
       }
-    },
-    [lastViewedMs, sessionStartMs],
-  )
+      if (!res.unchanged) {
+        setWorkflows(res.workflows ?? [])
+        setRepos(res.repos ?? [])
+        const page = Array.isArray(res.work_items) ? res.work_items : workItems(res.workflows ?? [])
+        const mergedItems = withOwnerDecisionCards(
+          page,
+          res.owner_decision_cards ?? [],
+          res.repos ?? [],
+        )
+        setItems(mergedItems)
+        for (const it of mergedItems) {
+          if (
+            it.status === 'WAITING_HUMAN' ||
+            it.decision_status === 'WAITING_HUMAN' ||
+            it.is_redline === true
+          ) {
+            seenWaitingKeysRef.current.add(workItemKey(it))
+          }
+        }
+        setResolvedTriageItems(
+          mergedItems.filter(
+            (it) =>
+              seenWaitingKeysRef.current.has(workItemKey(it)) &&
+              it.status !== 'WAITING_HUMAN' &&
+              it.decision_status !== 'WAITING_HUMAN' &&
+              it.is_redline !== true,
+          ),
+        )
+      }
+      setWorkflowsError('')
+      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setLastSyncText(`已同步 · ${nowClock}`)
+      setRecordsComplete(true)
+    } catch (err) {
+      if (recordsSeqRef.current !== nextSeq) return
+      setWorkflowsError(
+        err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
+      )
+      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setLastSyncText(`同步异常 · ${nowClock}`)
+      setRecordsComplete(false)
+    } finally {
+      if (recordsSeqRef.current === nextSeq) {
+        recordsInFlightRef.current = false
+        setSyncing(false)
+      }
+    }
+  }, [])
 
   const loadStats = useCallback(async () => {
     try {

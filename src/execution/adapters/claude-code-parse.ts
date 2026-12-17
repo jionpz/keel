@@ -18,8 +18,8 @@ import type {
   TurnObservation,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
-
 import { ClaudeProbeHistory } from './claude-code-probes.js'
+import type { NativeModelStream } from './model-stream.js'
 
 export type ClaudeProgressKind = 'system' | 'assistant' | 'message_update' | 'result'
 
@@ -129,6 +129,7 @@ export class ClaudeStreamParser {
   constructor(
     private readonly nowMs: () => number = () => performance.now(),
     workspacePath?: string,
+    private readonly stream?: NativeModelStream,
   ) {
     this.probes = new ClaudeProbeHistory(workspacePath, nowMs)
   }
@@ -137,7 +138,7 @@ export class ClaudeStreamParser {
     return this.probes.shouldInterruptStalledProbe(limit)
   }
 
-  push(chunk: string): ClaudeProgressEvent[] {
+  push(chunk: string, emit?: (event: ClaudeProgressEvent) => void): ClaudeProgressEvent[] {
     this.buffer += chunk
     const events: ClaudeProgressEvent[] = []
     for (;;) {
@@ -147,11 +148,14 @@ export class ClaudeStreamParser {
       this.buffer = this.buffer.slice(newline + 1)
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: ClaudeProgressEvent = {
         kind,
+        ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.nowMs(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
     return events
   }
@@ -174,6 +178,7 @@ export class ClaudeStreamParser {
 
   end(): ParsedClaudeRun {
     if (this.buffer.trim() !== '') this.consume(this.buffer)
+    this.stream?.close()
     this.buffer = ''
     return {
       sessionRef: this.sessionRef,
@@ -248,6 +253,7 @@ export class ClaudeStreamParser {
     const line = raw.trim()
     if (line === '') return null
     if (!line.startsWith('{')) {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -256,10 +262,12 @@ export class ClaudeStreamParser {
     try {
       e = JSON.parse(line) as ClaudeResultEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
 
+    this.stream?.observe(e)
     this.observeSessionRef(e.session_id)
     if (e.parent_tool_use_id == null && (e.type === 'assistant' || e.type === 'user'))
       this.probes.observe(e.type, e.session_id, e.message?.id, e.message?.content)

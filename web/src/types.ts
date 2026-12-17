@@ -83,6 +83,8 @@ export interface RepoRecord {
 }
 
 export interface WorkflowNodeSummary {
+  readonly control_has_lease?: boolean
+  readonly control_lease_until?: string | null
   readonly pending_decision_id?: string | null
   readonly pending_decision_revision?: number | null
   readonly id?: string
@@ -192,6 +194,7 @@ export interface WorkItem {
   readonly check_status?: string | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
+  readonly model_call_summary?: string | null
   readonly liveness_tone?: LivenessTone
   readonly ticket_error?: string | null
   readonly work_branch?: string | null

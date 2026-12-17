@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ok, type Result } from '../contracts/errors.js'
 import type { HarnessAdapter, RunResult } from '../contracts/harness-adapter.js'
+import { ModelSilenceInterruption } from '../contracts/harness-adapter.js'
 import { MANAGED_STAGE_CLEANUP_MS, MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import { fixtureStageInput as stageInput } from '../test-support/ticket-test-utils.js'
@@ -198,6 +199,35 @@ describe('managed ticket Harness 生命周期', () => {
     controller.abort()
     expect(await result).toEqual(ok(cancelled))
     expect(adapter.interrupt).toHaveBeenCalledExactlyOnceWith(handle, 'cancelled')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('已校准的模型静默只撤回本次原生调用，以实际退出回执区分通用取消和 RUN_STALLED', async () => {
+    const controller = new AbortController()
+    let settle!: (v: Result<RunResult>) => void
+    const result = new Promise<Result<RunResult>>((r) => {
+      settle = r
+    })
+    const adapter = {
+      ...recordingAdapter(timedOut),
+      awaitResult: () => result,
+      interrupt: vi.fn(async () => {
+        settle(ok({ ...timedOut, status: 'TIMEOUT', interrupt_reason: 'stalled' }))
+        return ok(undefined)
+      }),
+    }
+    const run = ticketWorkerFromAdapter(adapter).run({
+      ...stageInput('verify'),
+      signal: controller.signal,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    controller.abort(new ModelSilenceInterruption('fixture calibrated silence'))
+    const final = await run
+    expect(adapter.interrupt).toHaveBeenCalledExactlyOnceWith(handle, 'stalled')
+    expect(final).toMatchObject({
+      ok: false,
+      error: { kind: 'RUN_STALLED', detail: 'fixture calibrated silence' },
+    })
     expect(vi.getTimerCount()).toBe(0)
   })
 

@@ -7,6 +7,8 @@ import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeError, ok } from '../../contracts/errors.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
+import { NativeModelStream } from '../../execution/adapters/model-stream.js'
+import { OmpStreamParser } from '../../execution/adapters/omp-parse.js'
 import { asOwner, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedTicketStageResult } from '../../generated/managed.js'
@@ -429,6 +431,34 @@ describe('protocol 2.0 default autonomous cycle', () => {
         harness: 'pi',
         toolInventory: workerTools,
         run: async (input) => {
+          // #626：穿过实际 tick/双分支/隔离 verify clone，不经真实模型或生产库。
+          if (input.stage === 'verify' || input.stage === 'review') {
+            if (!input.onProgress) throw new Error('并行原生进展未接入')
+            const native = new NativeModelStream('pi', input.onProgress)
+            const parser = new OmpStreamParser(undefined, native)
+            const frames = [
+              {
+                type: 'message_start',
+                message: { role: 'assistant', model: 'fixture', provider: 'local' },
+              },
+              {
+                type: 'message_update',
+                assistantMessageEvent: { type: 'text_delta', delta: 'synthetic' },
+              },
+              {
+                type: 'message_end',
+                message: {
+                  role: 'assistant',
+                  model: 'fixture',
+                  stopReason: 'stop',
+                  usage: { output: 7 },
+                },
+              },
+            ]
+            for (const frame of frames)
+              for (const event of parser.push(JSON.stringify(frame) + '\n')) input.onProgress(event)
+            parser.end()
+          }
           let output: ManagedTicketStageResult
           if (input.stage === 'execute') {
             selectedCommit = await commitFile(
@@ -521,6 +551,26 @@ describe('protocol 2.0 default autonomous cycle', () => {
       })
       expect(verifyHeads).toEqual([selectedCommit])
       expect(reviewHeads).toEqual([selectedCommit])
+      const callRows = await asOwner(async (c) =>
+        (
+          await c.query(
+            "SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND payload->'modelCall'->>'phase'='complete' ORDER BY payload->>'stage'",
+            [taskId],
+          )
+        ).rows.map((r) => r.payload),
+      )
+      expect(callRows.map((p) => p.stage)).toEqual(['review', 'verify'])
+      expect(new Set(callRows.map((p) => p.executionId)).size).toBe(2)
+      expect(new Set(callRows.map((p) => p.modelCall.callId)).size).toBe(2)
+      expect(
+        callRows.every(
+          (p) =>
+            p.modelCall.outputTokens === 7 &&
+            p.modelCall.outputDeltas === 1 &&
+            p.modelSilenceLimitMs === null,
+        ),
+      ).toBe(true)
+      expect(JSON.stringify(callRows)).not.toContain('synthetic')
 
       const saved = (await listManagedTicketStages(taskId)).find(({ stage }) => stage === 'review')
       expect(saved).toMatchObject({

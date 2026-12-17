@@ -32,6 +32,7 @@ import {
   computeStagePolicyDigest,
 } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { observedStageWorker } from './model-call-liveness.js'
 import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
 import { buildTicketContext, humanDecisions, toolPlan } from './ticket-context.js'
 import {
@@ -992,7 +993,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       stage: stageName,
       stageId,
       stageDefinition,
-      stageWorker,
+      stageWorker: observedStageWorker(stageWorker, claim, stageId),
       policyDigest,
       inputDigest,
       gateDigest,

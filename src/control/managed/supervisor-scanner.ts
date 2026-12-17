@@ -271,7 +271,7 @@ const lastMeaningfulProgressSql = `GREATEST(
           t.created_at,
           st.last_stage_at,
           ev.last_meaningful_event_at,
-          ct.last_observed_at,
+          ct.last_evidence_at,
           ob.last_succeeded_at
         )`
 const lastSucceededActionSql = `MAX(o.updated_at) FILTER (WHERE o.status = 'SUCCEEDED')`
@@ -281,7 +281,7 @@ function hasExpiredExecutingOutboxSql(now: '$2::timestamptz' | 'p.ref_now'): str
   return `bool_or(o.status = 'EXECUTING' AND o.lease_until <= ${now})`
 }
 const latestCheckTargetJoin = `LEFT JOIN LATERAL (
-        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
+        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, MAX(last_observed_at) OVER () AS last_evidence_at, updated_at
         FROM managed_check_target
         WHERE task_id = t.id
         ORDER BY updated_at DESC
@@ -293,19 +293,35 @@ const latestStageProgressJoin = `LEFT JOIN LATERAL (
         WHERE task_id = t.id
       ) st ON true`
 
-function progressEventJoin(eventTypes: '$4' | '$12'): string {
+function progressEventJoin(eventTypes: string): string {
   return `LEFT JOIN LATERAL (
         SELECT
           MAX(occurred_at) FILTER (
             WHERE type = ANY(${eventTypes}::text[])
                OR (type = 'ManagedTicketProgress'
-                   AND LOWER(COALESCE(payload->>'kind', '')) NOT IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn'))
+                   AND LOWER(BTRIM(COALESCE(payload->>'kind', ''))) NOT IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn', 'model_stream_meta'))
           ) AS last_meaningful_event_at,
           MAX(occurred_at) FILTER (WHERE type = 'ManagedTicketProgress') AS last_heartbeat_at
         FROM managed_ticket_event
         WHERE task_id = t.id
       ) ev ON true`
 }
+
+// 控制台使用扫描器的同一组事实（同一数据库时钟），而不另起前端阈值。
+export const runningConsoleEvidenceJoin = `LEFT JOIN LATERAL (
+  SELECT ${lastMeaningfulProgressSql} AS last_progress, ev.last_heartbeat_at AS last_heartbeat,
+         (COALESCE(ob.has_uncertain,false) OR COALESCE(ob.has_expired,false)) AS outbox_preempts
+  FROM (VALUES (1)) one(x)
+  LEFT JOIN LATERAL (
+    SELECT ${lastSucceededActionSql} AS last_succeeded_at, ${hasUncertainOutboxSql} AS has_uncertain,
+           bool_or(o.status='EXECUTING' AND o.lease_until<=now()) AS has_expired
+    FROM managed_action_intent i JOIN managed_action_outbox o ON o.action_intent_id=i.id WHERE i.task_id=t.id
+  ) ob ON true
+  ${latestStageProgressJoin}
+  ${latestCheckTargetJoin}
+  ${progressEventJoin(`ARRAY[${MEANINGFUL_PROGRESS_EVENT_TYPES.map((type) => `'${type}'`).join(',')}]`)}
+  WHERE t.status='RUNNING'
+) ls ON true`
 
 function runningProgressDueSql(progress: string, now: string, delay: '$3' | '$4'): string {
   return `${progress} <= ${now} - (${delay}::double precision * interval '1 millisecond')`

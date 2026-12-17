@@ -11,6 +11,8 @@ import {
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
+  isManualPauseError,
+  runningTicketLiveness,
 } from '../control/managed/liveness-policy.js'
 import {
   MANAGED_TICKET_STATUSES,
@@ -29,7 +31,6 @@ import {
   completionTargetLabel,
   EVENT_LABELS,
   enrichTimelineDetails,
-  evaluateLiveness,
   evaluateWorkflowRetry,
   extractIssueRefNumber,
   fmtCost,
@@ -84,9 +85,6 @@ import type {
   WorkItem,
   WorkspaceDetailModel,
 } from './console-projection-types.js'
-
-/** RUNNING 阶段超过 5 分钟无进展信号即标为可能卡死。 */
-export const STUCK_SILENCE_THRESHOLD_MS = 5 * 60 * 1000
 
 function laterTimestamp(
   current: string | null | undefined,
@@ -416,14 +414,27 @@ export function projectWorkItems(
           ? workflowDisplayTitle(node.workflow_request, `工作流 ${shortId(wf.id)}`)
           : null
       const progressIso = isoText(node.last_progress_at)
-      const liveness =
-        effectiveStatus === 'RUNNING'
-          ? evaluateLiveness(
-              progressIso ?? isoText(node.stage_started_at),
-              STUCK_SILENCE_THRESHOLD_MS,
-              nowMs,
-            ).tone
-          : 'none'
+      const controlTime = isoText(node.control_last_progress_at) ?? progressIso
+      const running =
+        effectiveStatus === 'RUNNING' &&
+        node.control_has_lease !== undefined &&
+        controlTime !== null &&
+        !node.control_outbox_preempts &&
+        !isManualPauseError(node.ticket_error ?? null)
+          ? runningTicketLiveness(
+              {
+                currentStage: node.current_stage ?? '',
+                hasLease: node.control_has_lease,
+                leaseUntil: isoText(node.control_lease_until),
+                lastHeartbeatAt: isoText(node.control_heartbeat_at),
+                attempts: node.ticket_attempts ?? 0,
+                maxAttempts: node.ticket_max_attempts ?? 5,
+              },
+              controlTime,
+              new Date(nowMs).toISOString(),
+            )
+          : null
+      const liveness = running === null ? 'none' : running.anomaly === null ? 'active' : 'stuck'
       const waitingHuman =
         node.decision_status === 'WAITING_HUMAN' ||
         (effectiveStatus === 'WAITING_HUMAN' &&
@@ -489,6 +500,8 @@ export function projectWorkItems(
         outbox_status: node.outbox_status ?? null,
         outbox_action: node.outbox_action ?? null,
         liveness_tone: liveness,
+        model_call_summary:
+          effectiveStatus === 'RUNNING' ? modelCallSummary(node.control_model_event, nowMs) : null,
         ticket_error: resolvedTicketError,
         run_count: node.run_count ?? null,
         updated_at:
@@ -1776,16 +1789,18 @@ export function projectTicketViewModel(
   )
 
   const currentStageName = stageDisplayName(ticket.current_stage)
-  const lastProgressEv = [...events].reverse().find((e) => e.type === 'ManagedTicketProgress')
-  const lastProgressIso =
-    (typeof lastProgressEv?.payload?.observedAt === 'string'
-      ? lastProgressEv.payload.observedAt
-      : isoText(lastProgressEv?.occurred_at)) ??
-    (latestStage?.status === 'RUNNING' ? isoText(latestStage.started_at) : null)
-
-  const liveness = evaluateLiveness(
-    lastProgressIso,
-    ticket.status === 'RUNNING' ? STUCK_SILENCE_THRESHOLD_MS : null,
+  const runningStageIds = new Set(stages.filter((s) => s.status === 'RUNNING').map((s) => s.id))
+  const modelEv = [...events]
+    .reverse()
+    .find(
+      (e) =>
+        e.type === 'ManagedTicketProgress' &&
+        typeof e.payload.stageId === 'string' &&
+        runningStageIds.has(e.payload.stageId) &&
+        e.payload.modelCall,
+    )
+  const modelStatus = modelCallSummary(
+    ticket.control_model_event === undefined ? modelEv?.payload : ticket.control_model_event,
     nowMs,
   )
   const latestAction = actions[0] ?? null
@@ -1882,14 +1897,24 @@ export function projectTicketViewModel(
       latestCheckReobserveDeadlineAt: isoText(latestCt?.reobserve_deadline_at),
       latestCheckLeaseUntil: isoText(latestCt?.lease_until),
       latestCheckUpdatedAt: isoText(latestCt?.updated_at),
-      lastMeaningfulProgressAt: progressFacts.lastMeaningfulProgressAt,
-      lastHeartbeatAt: progressFacts.lastHeartbeatAt,
+      lastMeaningfulProgressAt:
+        isoText(ticket.control_last_progress_at) ?? progressFacts.lastMeaningfulProgressAt,
+      lastHeartbeatAt: isoText(ticket.control_heartbeat_at) ?? progressFacts.lastHeartbeatAt,
       hasManualPauseEvent,
       worktreeAnomalyKind: null,
       recentFailedStageCount: stages.slice(-2).filter((s) => s.status === 'FAILED').length,
     },
     new Date(nowMs).toISOString(),
   )
+  // 投影器只翻译控制面结论；没有观测不是「模型无响应」。
+  const liveness = {
+    tone:
+      ticketLiveness.anomaly === 'heartbeat_only_stall' ||
+      ticketLiveness.anomaly === 'expired_lease_stall'
+        ? 'stuck'
+        : 'none',
+    label: ticketLiveness.waiting_reason,
+  }
   const statusLabel = humanStatusLabel(ticket.status, meta, {
     completionTarget: effectiveTarget,
     decisionStatus: activeDecision?.status ?? null,
@@ -2020,9 +2045,10 @@ export function projectTicketViewModel(
       kind: 'running',
       title: `正在执行「${currentStageName}」`,
       detail:
-        latestStage?.attempt != null
+        modelStatus ??
+        (latestStage?.attempt != null
           ? `第 ${latestStage.attempt} 次尝试${liveness.tone === 'stuck' ? ` · ${liveness.label}` : ''}；AI 正在自动执行，如需干预可点击上方「暂停」。`
-          : 'AI 正在自动执行，如需干预可点击上方「暂停」。',
+          : 'AI 正在自动执行，如需干预可点击上方「暂停」。'),
       href: null,
       linkLabel: null,
     }
@@ -2142,6 +2168,7 @@ export function projectTicketViewModel(
             ? humanizeStatusPrefix(ticket.last_error)
             : `当前处于 ${currentStageName} 阶段（${statusLabel}）`
 
+  const lastProgressEv = [...events].reverse().find((e) => e.type === 'ManagedTicketProgress')
   const summaryText =
     summarizeStageResult(latestStage?.result ?? null) ??
     (activeDecision
@@ -2768,4 +2795,34 @@ export function projectWorkflowFallbackViewModel(
       logsPayload: data,
     },
   }
+}
+
+// 仅展示已观测事实；时间倒数来自记录的控制策略，不触发任何状态转移。
+export function modelCallSummary(
+  payload: Record<string, unknown> | null | undefined,
+  nowMs: number,
+): string | null {
+  const call = payload?.modelCall
+  if (!call || typeof call !== 'object' || Array.isArray(call)) return null
+  const c = call as Record<string, unknown>
+  if (typeof c.streamStartedAt !== 'string') return null
+  if (c.phase === 'complete') return '最近一次模型输出流已结束。'
+  if (c.phase === 'abandoned') return '最近一次模型输出流已关闭，未获得完整结束信号。'
+  if (c.phase !== 'open' && c.phase !== 'output') return null
+  const seen = typeof c.lastOutputAt === 'string'
+  const at = Date.parse(seen ? String(c.lastOutputAt) : c.streamStartedAt)
+  if (!Number.isFinite(at)) return null
+  const age = Math.max(0, nowMs - at)
+  const duration = (ms: number) =>
+    ms < 60000 ? `${Math.floor(ms / 1000)} 秒` : `${Math.floor(ms / 60000)} 分钟`
+  const count =
+    typeof c.outputTokens === 'number' ? `原生计数 ${c.outputTokens} token` : 'token 数未上报'
+  const stop = payload?.modelSilenceLimitMs
+  const next =
+    typeof stop !== 'number'
+      ? '无足量同类样本，按任务期限兜底'
+      : stop > age
+        ? `距静默复核 ${duration(stop - age)}`
+        : '已到静默复核时间，等待控制面处理'
+  return `最近一次模型调用：${seen ? '距最近记录的输出' : '已见流开始、尚未观测到输出'} ${duration(age)}；${count}；${next}。`
 }

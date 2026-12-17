@@ -10,6 +10,7 @@
 
 import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+import type { NativeModelStream } from './model-stream.js'
 
 /** 实测到的事件类型（顶层） */
 export type OmpEventType =
@@ -137,10 +138,13 @@ export class OmpStreamParser {
    * @param now 单调时钟。控制面注入；默认 `performance.now()`（同进程单调）。
    *            parser 不读系统墙钟 —— 墙钟跳变不得影响 liveness。
    */
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    private readonly stream?: NativeModelStream,
+  ) {}
 
   /** 消费一个 chunk，返回其中完整行产生的进展事件 */
-  push(chunk: string): ProgressEvent[] {
+  push(chunk: string, emit?: (event: ProgressEvent) => void): ProgressEvent[] {
     this.buffer += chunk
     const events: ProgressEvent[] = []
 
@@ -152,11 +156,14 @@ export class OmpStreamParser {
 
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: ProgressEvent = {
         kind,
+        ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.now(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
 
     return events
@@ -165,6 +172,7 @@ export class OmpStreamParser {
   /** 冲刷残留行，返回与 `parseOmpStream(完整 stdout)` 等价的最终结果 */
   end(): ParsedRun {
     if (this.buffer.trim() !== '') this.consume(this.buffer)
+    this.stream?.close()
     this.buffer = ''
 
     // agent_end 是整轮汇总：有它就不再累加逐轮事件，保证同一消息只计一次。
@@ -192,6 +200,7 @@ export class OmpStreamParser {
     if (line === '') return null
     if (!line.startsWith('{')) {
       // omp 的错误信息走这里（如 "Error: Session ... not found."）
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -200,10 +209,12 @@ export class OmpStreamParser {
     try {
       e = JSON.parse(line) as OmpEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
 
+    this.stream?.observe(e)
     const type = e.type
 
     if (type === 'session') {

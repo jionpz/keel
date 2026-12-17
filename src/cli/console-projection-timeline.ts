@@ -8,7 +8,6 @@ import { supervisorActionLabel, supervisorTriggerLabel } from '../shared/rescue-
 import type {
   ConsoleMeta,
   DecisionRequestRecord,
-  LivenessTone,
   StageReceipt,
   StageReceiptFact,
   StageReceiptTone,
@@ -347,28 +346,6 @@ export function fmtRelativeSince(iso: string | null | undefined, nowMs = Date.no
   const diff = Math.max(0, nowMs - ms)
   if (diff < 60_000) return `${Math.floor(diff / 1000)} 秒前更新`
   return `${fmtDurationMs(diff)}前更新`
-}
-
-export function evaluateLiveness(
-  lastProgressAt: string | null | undefined,
-  silenceThresholdMs: number | null | undefined,
-  nowMs = Date.now(),
-): { tone: LivenessTone; label: string } {
-  if (!lastProgressAt) return { tone: 'none', label: '暂无进展信号' }
-  const ms = Date.parse(lastProgressAt)
-  if (!Number.isFinite(ms)) return { tone: 'none', label: '暂无进展信号' }
-  const age = Math.max(0, nowMs - ms)
-  if (
-    silenceThresholdMs !== null &&
-    silenceThresholdMs !== undefined &&
-    age >= silenceThresholdMs
-  ) {
-    return { tone: 'stuck', label: `可能卡死 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
-  }
-  if (age > 30_000) {
-    return { tone: 'silent', label: `沉默 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
-  }
-  return { tone: 'active', label: `执行中 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
 }
 
 export function humanStatusLabel(

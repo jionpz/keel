@@ -23,6 +23,7 @@ import {
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
+import { NativeModelStream } from './model-stream.js'
 import { OmpStreamParser, type ProgressEvent } from './omp-parse.js'
 import { tierOf } from './tier.js'
 
@@ -128,7 +129,10 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
 
     // 增量解析：边读边把进展交给控制面；最终结果仍由 end() 给出，
     // 与整段解析逐字段一致（parseOmpStream 也走同一个 parser）。
-    const parser = new OmpStreamParser()
+    const parser = new OmpStreamParser(
+      undefined,
+      hooks?.onProgress && new NativeModelStream('omp', hooks.onProgress),
+    )
     const progress = createCliProgressTracker<ProgressEvent>(
       hooks,
       'message_update',
@@ -143,7 +147,7 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       // 子进程创建后立即持有引用 —— interrupt 需要 kill 它
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
-        for (const event of parser.push(chunk)) progress.emit(event)
+        parser.push(chunk, (event) => progress.emit(event))
       },
       this.opts.env,
     )
@@ -161,6 +165,9 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       const parsed = parser.end()
       return ok({
         status: state.timeout ? 'TIMEOUT' : 'CANCELLED',
+        ...(state.timeout && state.interruptReason !== undefined
+          ? { interrupt_reason: state.interruptReason }
+          : {}),
         text: null,
         proposals: [],
         usage: parsed.usage,

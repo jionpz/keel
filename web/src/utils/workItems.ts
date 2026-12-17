@@ -9,7 +9,7 @@ import type {
   WorkItemKind,
 } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
-import { computeLivenessTone, humanStatusLabel, isRedlineCategory } from './statusText.js'
+import { humanStatusLabel, isRedlineCategory } from './statusText.js'
 import { workflowDisplayTitle } from './workflowRequest.js'
 
 export function withOwnerDecisionCards(
@@ -138,40 +138,8 @@ export function parseSubTicketRef(ref: string | null | undefined): ParsedSubTick
   return null
 }
 
-/**
- * 按「上次查看」收紧服务端的卡住判定：服务端用固定 5 分钟阈值，
- * 新规则阈值只会更长，所以只需把服务端判为 stuck、但上次查看后仍有进展的项降为 silent。
- */
-export function applyLastViewedLiveness(
-  items: readonly WorkItem[],
-  lastViewedMs: number | null,
-  nowMs: number = Date.now(),
-  sessionStartMs: number = nowMs,
-): readonly WorkItem[] {
-  if (lastViewedMs === null) return items
-  return items.map((item) => {
-    if (item.liveness_tone !== 'stuck') return item
-    const tone = computeLivenessTone(
-      'RUNNING',
-      item.last_progress_at,
-      item.updated_at,
-      nowMs,
-      lastViewedMs,
-      sessionStartMs,
-    )
-    return tone === 'stuck' ? item : { ...item, liveness_tone: 'silent' }
-  })
-}
-
-export function workItems(
-  workflows: readonly WorkflowRecord[],
-  lastViewedMs: number | null = null,
-  sessionStartMs?: number,
-): WorkItem[] {
+export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
   const out: WorkItem[] = []
-  const nowMs = Date.now()
-  const sessionStart = sessionStartMs ?? nowMs
-
   for (const wf of workflows) {
     const wfTitle = wf.request
       ? workflowDisplayTitle(wf.request, `工作流 ${shortId(wf.id)}`)
@@ -252,14 +220,7 @@ export function workItems(
         check_status: node.check_status ?? null,
         outbox_status: node.outbox_status ?? null,
         outbox_action: node.outbox_action ?? null,
-        liveness_tone: computeLivenessTone(
-          effectiveStatus,
-          node.last_progress_at ?? node.stage_started_at,
-          updatedAt,
-          nowMs,
-          lastViewedMs,
-          sessionStart,
-        ),
+        liveness_tone: 'none', // 老接口无控制面结论，保持未知。
         ticket_error: node.ticket_error ?? node.last_error ?? null,
         run_count: node.run_count ?? null,
         updated_at: updatedAt,

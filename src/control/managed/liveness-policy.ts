@@ -249,6 +249,7 @@ export const PURE_HEARTBEAT_PROGRESS_KINDS = new Set([
   'keepalive',
   'lease_renewed',
   'spawn',
+  'model_stream_meta',
 ])
 
 /** 代表有效业务进展的控制面事件类型。 */
@@ -420,7 +421,7 @@ export function computeMeaningfulProgressFromRecords(input: {
       const payload = asObject(ev.payload)
       const kind = typeof payload?.kind === 'string' ? payload.kind : null
       const observedAt =
-        typeof payload?.observedAt === 'string' ? payload.observedAt : (ev.occurred_at ?? null)
+        ev.occurred_at ?? (typeof payload?.observedAt === 'string' ? payload.observedAt : null)
       heartbeatCandidates.push(observedAt)
       if (!isPureHeartbeatProgressKind(kind)) {
         meaningfulCandidates.push(observedAt)
@@ -453,7 +454,6 @@ export function evaluateTicketLiveness(
   const thresholds: LivenessThresholds = { ...DEFAULT_LIVENESS_THRESHOLDS, ...overrides }
   const nowMs = parseMs(nowIso) ?? 0
   const lastMeaningful = facts.lastMeaningfulProgressAt ?? facts.createdAt
-  const lastMeaningfulMs = parseMs(lastMeaningful) ?? parseMs(facts.createdAt) ?? nowMs
   const updatedMs = parseMs(facts.updatedAt) ?? nowMs
 
   if (facts.status === 'DONE' || facts.status === 'FAILED' || facts.status === 'CANCELLED') {
@@ -565,58 +565,13 @@ export function evaluateTicketLiveness(
       }
     }
 
-    case 'RUNNING': {
-      const leaseUntilMs = parseMs(facts.leaseUntil)
-      const leaseActive = facts.leaseToken !== null && leaseUntilMs !== null && leaseUntilMs > nowMs
-      if (!leaseActive) {
-        return {
-          status: facts.status,
-          liveness_state: 'expired_wait',
-          owner: 'tianwen_supervisor',
-          waiting_reason: 'RUNNING 阶段租约已过期，原执行者可能崩溃或失联',
-          last_meaningful_progress_at: lastMeaningful,
-          last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: facts.leaseUntil,
-          next_eligible_action:
-            facts.attempts >= facts.maxAttempts
-              ? 'fail_expired_lease_budget_exhausted'
-              : 'recover_expired_lease',
-          next_eligible_at: nowIso,
-          anomaly: 'expired_lease_stall',
-        }
-      }
-      const noProgressDeadlineMs = lastMeaningfulMs + thresholds.runningNoProgressMs
-      if (nowMs >= noProgressDeadlineMs) {
-        return {
-          status: facts.status,
-          liveness_state: 'anomalous',
-          owner: 'tianwen_supervisor',
-          waiting_reason: '租约仍在续期或仅见纯心跳，但超过阈值未产生有效业务进展',
-          last_meaningful_progress_at: lastMeaningful,
-          last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: new Date(noProgressDeadlineMs).toISOString(),
-          next_eligible_action: 'fence_heartbeat_only_stall',
-          next_eligible_at: nowIso,
-          anomaly: 'heartbeat_only_stall',
-        }
-      }
-      const nextDeadline =
-        leaseUntilMs !== null && leaseUntilMs < noProgressDeadlineMs
-          ? facts.leaseUntil
-          : new Date(noProgressDeadlineMs).toISOString()
-      return {
-        status: facts.status,
-        liveness_state: 'active',
-        owner: 'ticket_worker',
-        waiting_reason: `正在执行 ${facts.currentStage} 阶段（持有有效租约）`,
-        last_meaningful_progress_at: lastMeaningful,
-        last_heartbeat_at: facts.lastHeartbeatAt,
-        deadline_at: nextDeadline,
-        next_eligible_action: 'continue_stage_execution',
-        next_eligible_at: null,
-        anomaly: null,
-      }
-    }
+    case 'RUNNING':
+      return runningTicketLiveness(
+        { ...facts, hasLease: facts.leaseToken !== null },
+        lastMeaningful,
+        nowIso,
+        thresholds.runningNoProgressMs,
+      )
 
     case 'WAITING_HUMAN': {
       const hasActiveDecision =
@@ -1387,5 +1342,68 @@ export function evaluateTicketLiveness(
         anomaly,
       }
     }
+  }
+}
+
+export function runningTicketLiveness(
+  facts: Pick<
+    TicketLivenessFacts,
+    'currentStage' | 'leaseUntil' | 'lastHeartbeatAt' | 'attempts' | 'maxAttempts'
+  > & { readonly hasLease: boolean },
+  lastMeaningful: string,
+  nowIso: string,
+  runningNoProgressMs = DEFAULT_LIVENESS_THRESHOLDS.runningNoProgressMs,
+): TicketLivenessProjection {
+  const nowMs = parseMs(nowIso) ?? 0
+  const lastMeaningfulMs = parseMs(lastMeaningful) ?? nowMs
+  const leaseUntilMs = parseMs(facts.leaseUntil)
+  const leaseActive = facts.hasLease && leaseUntilMs !== null && leaseUntilMs > nowMs
+  if (!leaseActive) {
+    return {
+      status: 'RUNNING',
+      liveness_state: 'expired_wait',
+      owner: 'tianwen_supervisor',
+      waiting_reason: 'RUNNING 阶段租约已过期，原执行者可能崩溃或失联',
+      last_meaningful_progress_at: lastMeaningful,
+      last_heartbeat_at: facts.lastHeartbeatAt,
+      deadline_at: facts.leaseUntil,
+      next_eligible_action:
+        facts.attempts >= facts.maxAttempts
+          ? 'fail_expired_lease_budget_exhausted'
+          : 'recover_expired_lease',
+      next_eligible_at: nowIso,
+      anomaly: 'expired_lease_stall',
+    }
+  }
+  const noProgressDeadlineMs = lastMeaningfulMs + runningNoProgressMs
+  if (nowMs >= noProgressDeadlineMs) {
+    return {
+      status: 'RUNNING',
+      liveness_state: 'anomalous',
+      owner: 'tianwen_supervisor',
+      waiting_reason: '租约仍在续期或仅见纯心跳，但超过阈值未产生有效业务进展',
+      last_meaningful_progress_at: lastMeaningful,
+      last_heartbeat_at: facts.lastHeartbeatAt,
+      deadline_at: new Date(noProgressDeadlineMs).toISOString(),
+      next_eligible_action: 'fence_heartbeat_only_stall',
+      next_eligible_at: nowIso,
+      anomaly: 'heartbeat_only_stall',
+    }
+  }
+  const nextDeadline =
+    leaseUntilMs !== null && leaseUntilMs < noProgressDeadlineMs
+      ? facts.leaseUntil
+      : new Date(noProgressDeadlineMs).toISOString()
+  return {
+    status: 'RUNNING',
+    liveness_state: 'active',
+    owner: 'ticket_worker',
+    waiting_reason: `正在执行 ${facts.currentStage} 阶段（持有有效租约）`,
+    last_meaningful_progress_at: lastMeaningful,
+    last_heartbeat_at: facts.lastHeartbeatAt,
+    deadline_at: nextDeadline,
+    next_eligible_action: 'continue_stage_execution',
+    next_eligible_at: null,
+    anomaly: null,
   }
 }

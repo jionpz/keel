@@ -30,6 +30,7 @@ import {
   spawnCliProcess,
 } from './base-cli-adapter.js'
 import { type ClaudeProgressEvent, ClaudeStreamParser } from './claude-code-parse.js'
+import { NativeModelStream } from './model-stream.js'
 import { tierOf } from './tier.js'
 
 /**
@@ -197,7 +198,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
-    const parser = new ClaudeStreamParser(undefined, spec.workspace.path)
+    const parser = new ClaudeStreamParser(
+      undefined,
+      spec.workspace.path,
+      hooks?.onProgress && new NativeModelStream('claude', hooks.onProgress),
+    )
     state.parser = parser
     const progress = createCliProgressTracker<ClaudeProgressEvent>(
       hooks,
@@ -212,7 +217,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       this.opts.spawnFn,
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
-        for (const event of parser.push(chunk)) progress.emit(event)
+        parser.push(chunk, (event) => progress.emit(event))
         if (!state.aborted && parser.shouldInterruptStalledProbe()) {
           void this.interrupt(state.handle, 'stalled')
         }
