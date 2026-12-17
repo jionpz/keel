@@ -14,6 +14,7 @@ import {
   decisionScopeMatchesRequest,
   evaluateApplicableProjectDecisions,
   decisionFieldMatches as fieldMatches,
+  isDelegationPolicyActiveAt,
   resolveProjectDecisionOption,
   decisionResourcesMatch as resourcesMatch,
 } from './decision-applicability.js'
@@ -85,30 +86,64 @@ function timestamp(value: string): number | null {
 
 const REVERSIBILITY_RANK = { reversible: 0, partially_reversible: 1, irreversible: 2 } as const
 
+/** 仓库预检只看已知范围；实际接纳还需覆盖全部资源。 */
+function policyRuleMatchesKnownImpact(
+  rule: DelegationPolicyVersion['rules'][number],
+  request: Pick<DecisionRequest, 'kind' | 'action_category'> & {
+    readonly impact: Pick<DecisionRequest['impact'], 'environment' | 'reversibility'>
+  },
+  resourceCount: number,
+): boolean {
+  const impact = request.impact
+  const limits = rule.impact_limits
+  return (
+    fieldMatches(rule.decision_kinds, request.kind) &&
+    fieldMatches(rule.actions, request.action_category) &&
+    fieldMatches(rule.environments, impact.environment) &&
+    REVERSIBILITY_RANK[impact.reversibility] <= REVERSIBILITY_RANK[rule.reversibility] &&
+    limits.environments.includes(impact.environment) &&
+    limits.reversibilities.includes(impact.reversibility) &&
+    (limits.max_affected_resources === undefined || resourceCount <= limits.max_affected_resources)
+  )
+}
+
 function policyRuleMatches(
   rule: DelegationPolicyVersion['rules'][number],
   request: DecisionRequest,
 ): boolean {
   return (
-    fieldMatches(rule.decision_kinds, request.kind) &&
-    fieldMatches(rule.actions, request.action_category) &&
-    fieldMatches(rule.environments, request.impact.environment) &&
-    REVERSIBILITY_RANK[request.impact.reversibility] <= REVERSIBILITY_RANK[rule.reversibility] &&
-    resourcesMatch(rule.resource_selectors, request.impact.affected_resources) &&
-    policyImpactLimitsMatch(rule, request)
+    policyRuleMatchesKnownImpact(rule, request, request.impact.affected_resources.length) &&
+    resourcesMatch(rule.resource_selectors, request.impact.affected_resources)
   )
 }
 
-function policyImpactLimitsMatch(
-  rule: DelegationPolicyVersion['rules'][number],
-  request: DecisionRequest,
-): boolean {
-  const limits = rule.impact_limits
+function isExplicitSupervisorRecoveryRule(rule: DelegationPolicyVersion['rules'][number]): boolean {
   return (
-    limits.environments.includes(request.impact.environment) &&
-    limits.reversibilities.includes(request.impact.reversibility) &&
-    (limits.max_affected_resources === undefined ||
-      request.impact.affected_resources.length <= limits.max_affected_resources)
+    !rule.actions.includes('*') &&
+    rule.actions.includes('supervisor_recovery') &&
+    REVERSIBILITY_RANK[rule.reversibility] >= REVERSIBILITY_RANK.partially_reversible
+  )
+}
+
+/** 标准本地监督路径的必要条件，不代表任意任务已获委托。 */
+export function hasSupervisorRecoveryPolicyCandidate(
+  policies: readonly DelegationPolicyVersion[],
+): boolean {
+  return policies.some((policy) =>
+    policy.rules.some(
+      (rule) =>
+        rule.mode === 'delegated' &&
+        isExplicitSupervisorRecoveryRule(rule) &&
+        policyRuleMatchesKnownImpact(
+          rule,
+          {
+            kind: 'recovery',
+            action_category: 'supervisor_recovery',
+            impact: { environment: 'local', reversibility: 'partially_reversible' },
+          },
+          1,
+        ),
+    ),
   )
 }
 
@@ -255,13 +290,7 @@ function usablePolicy(
   projectId: string,
   now: number,
 ): DelegationPolicyVersion | null {
-  if (
-    policy === null ||
-    policy.project_id !== projectId ||
-    policy.approved_by_owner.trim().length === 0 ||
-    !activeAt(policy.valid_from, policy.valid_until, policy.revoked_at, policy.superseded_by, now)
-  )
-    return null
+  if (policy === null || !isDelegationPolicyActiveAt(policy, projectId, now)) return null
   return policy
 }
 
@@ -773,12 +802,7 @@ function evaluateDecision(
       isSupervisoryRecovery &&
       input.request.impact.reversibility === 'partially_reversible' &&
       delegated.length > 0 &&
-      delegated.every(
-        (rule) =>
-          !rule.actions.includes('*') &&
-          rule.actions.includes('supervisor_recovery') &&
-          REVERSIBILITY_RANK[rule.reversibility] >= REVERSIBILITY_RANK.partially_reversible,
-      )
+      delegated.every(isExplicitSupervisorRecoveryRule)
     if (
       !approvalRequest &&
       !isExpandableScopeExpansion &&

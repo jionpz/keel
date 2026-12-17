@@ -6,7 +6,7 @@ import { JSTACK_SOURCE } from '../../generated/managed.js'
  *   - 唯一只读真相源：CLI `doctor`、`serve`、`register-repo` 与 Console `/api/doctor`、`/api/readiness`
  *     共用本模块，不新增独立配置事实表，不修改真实业务仓库。
  *   - 分级明确：区分 `blocker`（必需阻断）、`degraded`（可降级）、`optional_unavailable`
- *     （仅影响可选能力，绝不误报基础交付不可用）与 `ready`。
+ *     （仅影响可选能力）、`unverified`（运行事实未核验，不改变配置状态）与 `ready`。
  *   - Git 2.34.1 兼容：当 `probeGitMergeProofCapability` 返回 `ready: true`（`isolated_ort_worktree`
  *     可用而 `merge-tree --write-tree` 不可用）时判定为 `ready`，绝不降级或诱导升级操作系统。
  */
@@ -27,14 +27,23 @@ import {
 } from '../../fact/git-merge-proof.js'
 import { resolveGitHubToken } from '../../fact/github-auth.js'
 import { parseRemoteUrl } from '../../fact/github-remote.js'
-import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { redactSecretsInText } from '../../shared/redact.js'
 import { type RuntimeManifestStatus, readRuntimeIdentity } from '../../shared/runtime-version.js'
+import { inspectActionPolicyScope } from './action-authorization.js'
 import type { QueryRunner } from './autonomy-evaluation.js'
+import { hasSupervisorRecoveryPolicyCandidate } from './decision-acceptor.js'
+import { isDelegationPolicyActiveAt } from './decision-applicability.js'
+import { DELEGATION_POLICY_SELECT } from './policy-store.js'
 import { validateRoutePackage } from './route-protocol.js'
 import { parseSystemicTargetReposJson } from './systemic-healing-policy.js'
 
-export type ReadinessSeverity = 'blocker' | 'degraded' | 'optional_unavailable' | 'ready'
+export type ReadinessSeverity =
+  | 'blocker'
+  | 'degraded'
+  | 'optional_unavailable'
+  | 'unverified'
+  | 'ready'
 
 export interface ReadinessFinding {
   readonly repo_id: string | null
@@ -95,6 +104,7 @@ export interface ReadinessRepoRow {
   readonly id: string
   readonly provider: string
   readonly remote_url: string
+  readonly default_branch?: string | null
   readonly enabled?: boolean
   readonly ingress_engine?: string | null
   readonly local_path?: string | null
@@ -147,45 +157,19 @@ export interface EvaluateRepoReadinessInput {
   readonly readFileFn?: (path: string) => string
 }
 
-function activePolicyStatus(
-  policies: readonly DelegationPolicyVersion[],
-  nowIso: string,
-): {
-  readonly activePolicy: DelegationPolicyVersion | null
-  readonly issueCode: 'none' | 'missing' | 'revoked' | 'expired'
-  readonly detail: string
+function inactivePolicyReason(policies: readonly DelegationPolicyVersion[]): {
+  readonly code:
+    | 'delegation_policy_missing'
+    | 'delegation_policy_revoked'
+    | 'delegation_policy_expired'
+  readonly fact: string
 } {
-  if (policies.length === 0) {
-    return {
-      activePolicy: null,
-      issueCode: 'missing',
-      detail: '尚未发布任何有效 DelegationPolicy 授权策略',
-    }
-  }
-  const nowMs = Date.parse(nowIso)
-  const nonSuperseded = policies.filter((p) => !p.superseded_by)
-  const current = nonSuperseded.length > 0 ? nonSuperseded : policies
-  for (const policy of current) {
-    if (policy.revoked_at) continue
-    const fromMs = Date.parse(policy.valid_from)
-    if (Number.isFinite(fromMs) && fromMs > nowMs) continue
-    if (policy.valid_until) {
-      const untilMs = Date.parse(policy.valid_until)
-      if (Number.isFinite(untilMs) && untilMs <= nowMs) continue
-    }
-    return { activePolicy: policy, issueCode: 'none', detail: '授权策略有效' }
-  }
-  if (current.some((p) => Boolean(p.revoked_at))) {
-    return {
-      activePolicy: null,
-      issueCode: 'revoked',
-      detail: '最近 DelegationPolicy 已被所有者撤销（revoked_at 非空）',
-    }
-  }
+  if (policies.length === 0) return { code: 'delegation_policy_missing', fact: '未发布委托策略' }
+  if (policies.some((p) => p.superseded_by === undefined && p.revoked_at !== undefined))
+    return { code: 'delegation_policy_revoked', fact: '现有委托策略已撤销或无可用版本' }
   return {
-    activePolicy: null,
-    issueCode: 'expired',
-    detail: '既有 DelegationPolicy 已超过有效期（valid_until 已过期）或尚未生效',
+    code: 'delegation_policy_expired',
+    fact: '委托策略未生效、已过期或没有所有者批准的当前版本',
   }
 }
 
@@ -350,6 +334,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   }
 
   // 3. jstack route package 与版本检验
+  let completionTarget: JstackRoutePackage['completion_target'] | undefined
   const routePath =
     (repo.route_package_path?.trim() || '') !== ''
       ? (repo.route_package_path?.trim() ?? '')
@@ -379,6 +364,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
         remediation: '确认路线包路径存在且为合法 JSON，然后重新绑定',
       })
     }
+    if (parsedPkg?.ok) completionTarget = parsedPkg.value.package.completion_target
     if (parsedPkg !== undefined && !parsedPkg.ok) {
       pushFinding({
         code: 'route_package_invalid',
@@ -405,34 +391,97 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     }
   }
 
-  // 4. high_autonomy 预设与 DelegationPolicy 有效授权
-  const policyState = activePolicyStatus(input.policies ?? [], now)
+  // 4. 存在有效策略不等于覆盖当前交付动作。仓库预检不会申请许可或推断某个任务已获授权。
+  const policies = (input.policies ?? []).filter((p) => p.project_id === repo.id)
+  const activePolicies = policies.filter((p) =>
+    isDelegationPolicyActiveAt(p, repo.id, Date.parse(now)),
+  )
+  const inspectPolicy = `只读查看：\`keel managed policy-list --project ${repo.id}\`；仅当确需无人值守时，请所有者核对所需动作与范围，不要扩大其他权限`
   if (autonomyPreset === 'conservative') {
     pushFinding({
       code: 'autonomy_conservative_mode',
       severity: 'degraded',
-      fact: '仓库当前仍处于 conservative 保守预设（升级 Keel 不会自动扩大旧仓自治权限）',
-      impact: '高风险动作（如自动建 PR、合并或放宽审批）会转人工闸门，基础开发与验证交付仍正常',
-      remediation: `如需开启高自治，需所有者显式确认执行：\`keel register-repo ${repo.remote_url} --autonomy-preset high_autonomy --autonomy-owner <owner>\``,
+      fact: '仓库使用 conservative 预设；此预设本身不会增加自动交付和故障恢复授权',
+      impact: '本地分支交付不需要远程委托，远程动作与监督恢复依实际策略判定',
+      remediation: inspectPolicy,
       requires_owner_confirmation: true,
     })
-  } else {
-    if (policyState.issueCode !== 'none') {
-      const codeMap = {
-        missing: 'delegation_policy_missing',
-        revoked: 'delegation_policy_revoked',
-        expired: 'delegation_policy_expired',
-      } as const
+  } else if (activePolicies.length === 0) {
+    const inactive = inactivePolicyReason(policies)
+    pushFinding({
+      code: inactive.code,
+      severity: 'degraded',
+      fact: `仓库设为 high_autonomy，但${inactive.fact}`,
+      impact: '没有可用的项目委托；不会凭预设自动放行',
+      remediation: inspectPolicy,
+      requires_owner_confirmation: true,
+    })
+  }
+
+  // branch_ready 并不经过远程交付；pr_ready 不需要自动合并。这里只说明当前路线包目标，不判断已绑定旧包的工单。
+  if (
+    repo.provider === 'github' &&
+    completionTarget !== undefined &&
+    completionTarget !== 'branch_ready'
+  ) {
+    const branch = repo.default_branch
+    for (const action of completionTarget === 'merged'
+      ? (['push_and_pr', 'merge_pr'] as const)
+      : (['push_and_pr'] as const)) {
+      const isPush = action === 'push_and_pr'
+      const label = isPush ? '推送并建 PR' : '合并 PR'
+      const coverage = branch
+        ? inspectActionPolicyScope(
+            {
+              project_id: repo.id,
+              action,
+              environment: 'production',
+              reversibility: isPush ? 'reversible' : 'partially_reversible',
+              affected_resources: [repo.remote_url, `base:${branch}`],
+              now,
+            },
+            activePolicies,
+            isPush ? 1 : 0,
+          )
+        : 'unknown'
+      const noDelegation =
+        coverage !== 'candidate' && coverage !== 'covered' && coverage !== 'unknown'
+      const summary = {
+        unknown: '默认分支未知，无法判断委托范围',
+        not_covered: '没有覆盖此交付动作和默认分支的有效委托规则',
+        nonexact: '匹配的规则含通配符；合并委托必须精确指定动作、环境和资源',
+        owner_required: '匹配的规则要求所有者确认',
+        deny: '匹配的规则明确拒绝此动作',
+        candidate: '仓库和目标分支有候选授予规则；实际工作分支和更严规则尚需匹配',
+        covered: '策略覆盖仓库和默认分支；不是执行许可',
+      }[coverage]
       pushFinding({
-        code: codeMap[policyState.issueCode],
-        severity: 'degraded',
-        fact: `仓库设为 high_autonomy，但 ${policyState.detail}`,
-        impact: '高风险动作无法自动放行并会暂停等待人工确认；基础非高风险步骤仍继续运行',
-        remediation: `需所有者显式确认并发布新策略：\`keel managed policy-publish <policy.json> --owner <owner> --confirm\` 或 \`keel register-repo ${repo.remote_url} --autonomy-preset high_autonomy --autonomy-owner <owner>\``,
-        requires_owner_confirmation: true,
+        code: `delegation_scope_${action}`,
+        severity: noDelegation ? 'degraded' : 'unverified',
+        fact: `${label}${branch ? `（目标 ${branch}）` : ''}：${summary}`,
+        impact: noDelegation
+          ? '不会仅凭当前策略自动放行；不阻断本地分支交付'
+          : '当前工单证据、预算、GitHub 权限、分支保护和检查结果未验证',
+        remediation: noDelegation
+          ? inspectPolicy
+          : '工单证据、预算、GitHub 权限、分支保护与检查结果未验证，仍由动作网关核验',
+        ...(noDelegation ? { requires_owner_confirmation: true } : {}),
       })
     }
   }
+  const recoveryCandidate = hasSupervisorRecoveryPolicyCandidate(activePolicies)
+  pushFinding({
+    code: 'delegation_scope_supervisor_recovery',
+    severity: recoveryCandidate ? 'unverified' : 'optional_unavailable',
+    fact: recoveryCandidate
+      ? '天问监督：存在本地监督恢复的显式候选规则，具体故障与任务未验证'
+      : '天问监督：没有本地部分可逆恢复所需的显式委托规则',
+    impact: recoveryCandidate
+      ? '是否可执行仍需匹配当前任务资源、恢复选项、证据与预算'
+      : '需要这类委托的恢复提案不会自动放行；确定性自愈和正常开发不受这条预检影响',
+    remediation: recoveryCandidate ? '遇到具体故障时查看工单的实际恢复结果' : inspectPolicy,
+    ...(!recoveryCandidate ? { requires_owner_confirmation: true } : {}),
+  })
 
   // 5. 模型路由、门禁兼容性、加强评审与备用模型检查
   const selectedHarness = input.selectedHarness ?? 'omp'
@@ -527,14 +576,16 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     })
   }
   const hasUpgradeRule = Boolean(
-    policyState.activePolicy?.rules.some(
-      (rule) =>
-        rule.mode === 'delegated' &&
-        (rule.actions.includes('repo_pr_merge') || rule.actions.includes('*')) &&
-        rule.resource_selectors.some((p) => p.includes('upgrade') || p === '*'),
+    activePolicies.some((policy) =>
+      policy.rules.some(
+        (rule) =>
+          rule.mode === 'delegated' &&
+          (rule.actions.includes('repo_pr_merge') || rule.actions.includes('*')) &&
+          rule.resource_selectors.some((p) => p.includes('upgrade') || p === '*'),
+      ),
     ),
   )
-  if (autonomyPreset === 'high_autonomy' && policyState.activePolicy !== null && !hasUpgradeRule) {
+  if (autonomyPreset === 'high_autonomy' && activePolicies.length > 0 && !hasUpgradeRule) {
     pushFinding({
       code: 'optional_upgrade_authorization_absent',
       severity: 'optional_unavailable',
@@ -580,8 +631,12 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     autonomyPreset,
     repo.elevated_review ?? 'off',
     repo.elevated_review_profile ?? '',
-    policyState.activePolicy?.id ?? policyState.issueCode,
-    String(policyState.activePolicy?.version ?? 0),
+    repo.default_branch ?? '',
+    completionTarget ?? '',
+    activePolicies
+      .map((policy) => `${policy.id}@${policy.version}`)
+      .sort()
+      .join(','),
     input.routing.ok ? (input.routing.value.profile ?? '') : 'invalid_routing',
     String(input.hostTokenAvailable ?? true),
     systemic.configured ? 'sys_on' : 'sys_off',
@@ -808,7 +863,7 @@ export async function collectAutonomyReadinessWithQuery(
   const tokenResolver = opts.resolveToken ?? ((host: string) => resolveGitHubToken(host, { env }))
 
   const repoRows = (await query(
-    `SELECT id, provider, remote_url, ingress_engine, local_path,
+    `SELECT id, provider, remote_url, default_branch, ingress_engine, local_path,
             route_package_path, autonomy_preset, max_auto_merge_files,
             verification_contract, elevated_review,
             elevated_review_profile, protected_paths
@@ -825,11 +880,8 @@ export async function collectAutonomyReadinessWithQuery(
   if (repoIds.length > 0) {
     const [policyRows, decisionRows] = await Promise.all([
       query(
-        `SELECT id, project_id, policy_id, version, valid_from, valid_until, revoked_at,
-                superseded_by, approved_by_owner, rules
-         FROM managed_delegation_policy
-         WHERE project_id = ANY($1::uuid[])
-         ORDER BY version DESC`,
+        `SELECT ${DELEGATION_POLICY_SELECT}
+         WHERE p.project_id = ANY($1::uuid[]) ORDER BY p.version DESC`,
         [repoIds],
       ),
       query(
@@ -847,11 +899,11 @@ export async function collectAutonomyReadinessWithQuery(
 
     policiesByRepo = new Map<string, DelegationPolicyVersion[]>()
     for (const raw of policyRows) {
-      const pid = typeof raw.project_id === 'string' ? raw.project_id : ''
-      if (pid === '') continue
-      const existing = policiesByRepo.get(pid) ?? []
-      existing.push(raw as unknown as DelegationPolicyVersion)
-      policiesByRepo.set(pid, existing)
+      const policy = raw.body as DelegationPolicyVersion | null | undefined
+      if (policy == null) continue
+      const existing = policiesByRepo.get(policy.project_id) ?? []
+      existing.push(policy)
+      policiesByRepo.set(policy.project_id, existing)
     }
 
     decisions = decisionRows.map((raw) => ({

@@ -29,7 +29,7 @@ const DECISION_JSON = `jsonb_strip_nulls(to_jsonb(d)) AS body
     FROM managed_project_decision
   ) d`
 
-const POLICY_JSON = `jsonb_strip_nulls(to_jsonb(p)) AS body, p.policy_id AS policy_key,
+export const DELEGATION_POLICY_SELECT = `jsonb_strip_nulls(to_jsonb(p)) AS body, p.policy_id AS policy_key,
   p.version AS policy_version
   FROM (
     SELECT id, '1.0'::text AS schema_version, policy_id, version, project_id,
@@ -78,7 +78,7 @@ export async function listDelegationPoliciesInTx(
   projectId: string,
 ): Promise<DelegationPolicyVersion[]> {
   const rows = await c.query<{ body: unknown }>(
-    `SELECT ${POLICY_JSON} WHERE p.project_id=$1 ORDER BY p.policy_id, p.version`,
+    `SELECT ${DELEGATION_POLICY_SELECT} WHERE p.project_id=$1 ORDER BY p.policy_id, p.version`,
     [projectId],
   )
   return rows.rows.map((row) => row.body as DelegationPolicyVersion)
@@ -95,7 +95,7 @@ export async function currentPolicies(
   projectId: string,
 ): Promise<DelegationPolicyVersion[]> {
   const rows = await c.query<{ body: unknown }>(
-    `SELECT ${POLICY_JSON}
+    `SELECT ${DELEGATION_POLICY_SELECT}
      WHERE p.project_id=$1 AND p.revoked_at IS NULL AND p.superseded_by IS NULL
      ORDER BY p.policy_id, p.version`,
     [projectId],
