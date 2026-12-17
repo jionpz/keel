@@ -158,3 +158,60 @@ it('迟到的静默复核、已撤销租约以及冷启动都不能中断活跃�
   resume()
   await result
 })
+it.each(['history', 'write'])(
+  '遥测 %s 永不应答也最多等待 1.5 秒；不发出无限排队写入',
+  async (stuck) => {
+    vi.useFakeTimers()
+    let writes = 0,
+      returned = false
+    const never = new Promise<never>(() => {})
+    const worker = observedStageWorker(
+      {
+        harness: 'fixture',
+        toolInventory: [],
+        run: async (input) => {
+          for (let i = 0; i < 100; i++) {
+            input.onProgress?.({
+              kind: 'model_call',
+              at: i,
+              modelCall: { ...base, callId: String(i) },
+            })
+            input.onProgress?.({
+              kind: 'model_call',
+              at: i,
+              modelCall: { ...base, callId: String(i), phase: 'abandoned' },
+            })
+          }
+          return {
+            ok: false,
+            error: makeError('BUDGET_EXCEEDED', 'original cause'),
+            usage: ZERO_USAGE,
+          }
+        },
+      },
+      { task: { id: 't' } } as ManagedTicketClaim,
+      's',
+      {
+        now: () => Date.now(),
+        intervalMs: 100,
+        history: async () => (stuck === 'history' ? never : { first: null, next: null }),
+        write: async () => {
+          writes++
+          return stuck === 'write' ? never : true
+        },
+      },
+    )
+    const run = worker
+      .run({ stage: 'verify', repo_id: 'r', attempt_id: 'v' } as ManagedTicketStageInput)
+      .then((v) => {
+        returned = true
+        return v
+      })
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(1499)
+    expect(returned).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await run).toMatchObject({ ok: false, error: { kind: 'BUDGET_EXCEEDED' } })
+    expect(writes).toBeLessThanOrEqual(12)
+  },
+)

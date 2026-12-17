@@ -189,7 +189,7 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       this.opts.spawnFn,
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
-        for (const event of parser.push(chunk)) progress.emit(event)
+        parser.push(chunk, (event) => progress.emit(event))
       },
       this.opts.env,
     )

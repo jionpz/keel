@@ -138,7 +138,7 @@ export class ClaudeStreamParser {
     return this.probes.shouldInterruptStalledProbe(limit)
   }
 
-  push(chunk: string): ClaudeProgressEvent[] {
+  push(chunk: string, emit?: (event: ClaudeProgressEvent) => void): ClaudeProgressEvent[] {
     this.buffer += chunk
     const events: ClaudeProgressEvent[] = []
     for (;;) {
@@ -148,12 +148,14 @@ export class ClaudeStreamParser {
       this.buffer = this.buffer.slice(newline + 1)
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: ClaudeProgressEvent = {
         kind,
         ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.nowMs(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
     return events
   }
@@ -251,6 +253,7 @@ export class ClaudeStreamParser {
     const line = raw.trim()
     if (line === '') return null
     if (!line.startsWith('{')) {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -259,6 +262,7 @@ export class ClaudeStreamParser {
     try {
       e = JSON.parse(line) as ClaudeResultEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }

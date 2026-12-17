@@ -84,7 +84,11 @@ describe('原生模型流，不解析自由文本或工具输出', () => {
       delta: { type: 'thinking_delta', thinking: 'not logged' },
     })
     frame({ type: 'message_delta', usage: { output_tokens: 34 } })
-    frame({ type: 'message_delta', usage: { output_tokens: 42 } })
+    frame({
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: { output_tokens: 42 },
+    })
     frame({ type: 'message_stop' })
     expect(observations.at(-1)).toMatchObject({
       phase: 'complete',
@@ -110,4 +114,51 @@ describe('原生模型流，不解析自由文本或工具输出', () => {
     p.end()
     expect(observations.map((x) => x.phase)).toEqual(['open', 'abandoned'])
   })
+})
+it('未知/error/max_tokens 结束、坏帧、独立 session 和传输中断不产生可学习样本', () => {
+  const starts = { type: 'message_start', message: { role: 'assistant', model: 'm' } }
+  const good = {
+    type: 'message_end',
+    message: { role: 'assistant', stopReason: 'stop', usage: { output: 1 } },
+  }
+  const line = (v: unknown) => JSON.stringify(v) + '\n'
+  for (const fail of [
+    line({ type: 'message_end', message: { role: 'assistant' } }),
+    line({ type: 'message_end', message: { role: 'assistant', stopReason: 'length' } }),
+    line({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'stop', errorMessage: 'failed' },
+    }),
+    line({ type: 'error' }) + line(good),
+    '{malformed\n' + line(good),
+    line({ type: 'session', id: 'other' }) + line(good),
+  ]) {
+    const calls: ModelCallObservation[] = []
+    const p = new OmpStreamParser(
+      undefined,
+      new NativeModelStream('omp', (e) => {
+        if (e.modelCall) calls.push(e.modelCall)
+      }),
+    )
+    p.push(line({ type: 'session', id: 'first' }) + line(starts) + fail)
+    p.end()
+    expect(calls.map((e) => e.phase)).toEqual(['open', 'abandoned'])
+  }
+  for (const stop of ['max_tokens', 'refusal', undefined]) {
+    const calls: ModelCallObservation[] = []
+    const p = new ClaudeStreamParser(
+      undefined,
+      undefined,
+      new NativeModelStream('claude', (e) => {
+        if (e.modelCall) calls.push(e.modelCall)
+      }),
+    )
+    for (const event of [
+      { type: 'message_start', message: { model: 'm' } },
+      { type: 'message_delta', delta: { stop_reason: stop } },
+      { type: 'message_stop' },
+    ])
+      p.push(line({ type: 'stream_event', event, session_id: 'a' }))
+    expect(calls.map((e) => e.phase)).toEqual(['open', 'abandoned'])
+  }
 })

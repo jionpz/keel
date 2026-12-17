@@ -155,7 +155,7 @@ export class PiStreamParser {
     private readonly stream?: NativeModelStream,
   ) {}
 
-  push(chunk: string): PiProgressEvent[] {
+  push(chunk: string, emit?: (event: PiProgressEvent) => void): PiProgressEvent[] {
     this.buffer += chunk
     const events: PiProgressEvent[] = []
 
@@ -167,12 +167,14 @@ export class PiStreamParser {
 
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: PiProgressEvent = {
         kind,
         ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.now(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
 
     return events
@@ -228,6 +230,7 @@ export class PiStreamParser {
     const line = raw.trim()
     if (line === '') return null
     if (!line.startsWith('{')) {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -236,6 +239,7 @@ export class PiStreamParser {
     try {
       e = JSON.parse(line) as PiEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }

@@ -15,6 +15,8 @@ function tokens(v: unknown): number | null {
 /** 单次原生 adapter 调用的流观察器。输出仅时间、身份、计数，无 prompt/内容。 */
 export class NativeModelStream {
   private current: ModelCallObservation | null = null
+  private session: string | null = null
+  private goodStop = false
   private previousTick: number | null = null
   private openedTick = 0
   constructor(
@@ -38,6 +40,7 @@ export class NativeModelStream {
     this.emit('abandoned')
   }
   private open(message: Obj) {
+    this.goodStop = false
     this.emit('abandoned')
     const model = message.model
     this.current = {
@@ -87,8 +90,18 @@ export class NativeModelStream {
   }
   observe(value: unknown) {
     const e = obj(value)
+    if (this.protocol === 'claude' && e.parent_tool_use_id != null) return
+    const session = this.protocol === 'claude' ? e.session_id : e.type === 'session' ? e.id : null
+    if (typeof session === 'string' && session !== '' && session !== this.session) {
+      this.close()
+      this.session = session
+    }
+    if (e.type === 'error' || (e.type === 'result' && e.is_error === true)) {
+      this.close()
+      return
+    }
     if (this.protocol === 'claude') {
-      if (e.type !== 'stream_event' || e.parent_tool_use_id != null) return
+      if (e.type !== 'stream_event') return
       const v = obj(e.event)
       const msg = obj(v.message)
       const d = obj(v.delta)
@@ -103,8 +116,13 @@ export class NativeModelStream {
           (d.type === 'input_json_delta' && nonempty(d.partial_json)))
       )
         this.delta()
-      if (v.type === 'message_delta') this.usage(obj(v.usage).output_tokens)
-      if (v.type === 'message_stop') this.emit('complete')
+      if (v.type === 'error') this.close()
+      if (v.type === 'message_delta') {
+        this.usage(obj(v.usage).output_tokens)
+        if (typeof d.stop_reason === 'string')
+          this.goodStop = ['end_turn', 'stop_sequence', 'tool_use'].includes(d.stop_reason)
+      }
+      if (v.type === 'message_stop') this.emit(this.goodStop ? 'complete' : 'abandoned')
       return
     }
     const msg = obj(e.message)
@@ -120,7 +138,9 @@ export class NativeModelStream {
     if (e.type === 'message_end' && msg.role === 'assistant') {
       this.usage(obj(msg.usage).output)
       this.emit(
-        msg.stopReason === 'error' || msg.stopReason === 'aborted' ? 'abandoned' : 'complete',
+        (msg.stopReason === 'stop' || msg.stopReason === 'toolUse') && !nonempty(msg.errorMessage)
+          ? 'complete'
+          : 'abandoned',
       )
     }
     if (e.type === 'turn_end' || e.type === 'agent_end') this.emit('abandoned')

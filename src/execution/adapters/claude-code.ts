@@ -217,7 +217,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       this.opts.spawnFn,
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
-        for (const event of parser.push(chunk)) progress.emit(event)
+        parser.push(chunk, (event) => progress.emit(event))
         if (!state.aborted && parser.shouldInterruptStalledProbe()) {
           void this.interrupt(state.handle, 'stalled')
         }

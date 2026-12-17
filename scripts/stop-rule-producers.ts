@@ -626,11 +626,38 @@ const supervisorProducers = [
     guards: [
       guard(
         'src/control/managed/liveness-policy.ts',
-        'evaluateTicketLiveness',
-        '4b6a2bc5c30d19897380da32e9d6ab905fd2778f30233592753179da56271651',
+        'runningTicketLiveness',
+        'dfffadc2c25643c6bb0c1c33ca8ae2118ae7236c645f0bdee83362e11a53f257',
       ),
     ],
     fixtures: [heartbeatFenceFixture],
+  },
+  {
+    producer_id: 'MODEL-CALL-CALIBRATED-SILENCE',
+    rule_id: 'BASE-LIVENESS-FENCE',
+    classification: 'soft',
+    owner_ticket: 626,
+    rationale: '仅可信原生流、足量同类样本、过本次静默期限才撤回该调用，不推断厂商挂死。',
+    recheck: '当前代次/阶段/租约再确认；新输出、会话切换、撤销或不透明均不得终止其他活跃执行。',
+    guards: [
+      guard(
+        'src/control/managed/model-call-liveness.ts',
+        'observedStageWorker',
+        'c5dab3b7b2ec89b187031f8d2a61eebf088d927c2bf5fca7b3950d3349029f43',
+      ),
+    ],
+    fixtures: [
+      fixture(
+        'src/control/managed/model-call-liveness.test.ts',
+        '迟到的静默复核、已撤销租约以及冷启动',
+        'paired_inputs',
+      ),
+      fixture(
+        'src/control/managed/model-call-liveness.test.ts',
+        '并发调用：只收回已校准且仍持本次身份的静默执行',
+        'paired_inputs',
+      ),
+    ],
   },
   {
     producer_id: 'TICKET-WRITE-CURRENT-LEASE-AND-GENERATION',

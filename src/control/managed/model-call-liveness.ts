@@ -2,6 +2,7 @@ import { makeError } from '../../contracts/errors.js'
 import type { ModelCallObservation, ProgressEvent } from '../../contracts/harness-adapter.js'
 import { ModelSilenceInterruption } from '../../contracts/harness-adapter.js'
 import { asRole } from '../../fact/db.js'
+import { isPureHeartbeatProgressKind } from './liveness-policy.js'
 import type { ManagedTicketStageWorker } from './ticket-gates.js'
 import type { ManagedTicketClaim } from './ticket-store.js'
 
@@ -46,22 +47,60 @@ type ObserverDeps = {
     type: string,
   ) => Promise<boolean>
 }
+
+const TELEMETRY_BUDGET_MS = 1500
+const MAX_PENDING_WRITES = 12
+const NO_THRESHOLDS: Threshold = { first: null, next: null }
+
+// 限界来自 seq 主键的近期窗口。不改历史事件表，不用等待用户的生产库建索引。
+export const recentCohortSql = `WITH recent AS MATERIALIZED (
+    SELECT seq,type,payload FROM managed_ticket_event ORDER BY seq DESC LIMIT 8192
+  ) SELECT payload->'modelCall' AS sample FROM recent
+  WHERE type='ManagedTicketProgress' AND payload->'modelCall'->>'phase'='complete'
+    AND payload->>'repoId'=$1 AND payload->>'stage'=$2 AND payload->>'harness'=$3 AND payload->>'modelRoute'=$4 AND payload->'modelCall'->>'model'=$5
+  ORDER BY seq DESC LIMIT 256`
+
+// 尊重更短的操作者配置；在未配置 statement_timeout 的库上，遥测事务也不能长时间持锁。
+const telemetryDeadlineSql = `SELECT set_config('statement_timeout',
+  LEAST(COALESCE(NULLIF(setting::bigint,0),1000),1000)::text,true)
+  FROM pg_settings WHERE name='statement_timeout'`
+
+function bounded<T>(work: Promise<T>, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (v: T) => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolve(v)
+      }
+    }
+    const timer = setTimeout(() => finish(fallback), TELEMETRY_BUDGET_MS)
+    timer.unref()
+    void work.then(finish, () => finish(fallback))
+  })
+}
 const defaults: ObserverDeps = {
   now: () => performance.now(),
   intervalMs: 1000,
   history: (repo, stage, harness, route, model) =>
     asRole('keel_control', async (c) => {
-      const { rows } = await c.query<{ sample: Sample }>(
-        `SELECT payload->'modelCall' AS sample
-      FROM managed_ticket_event WHERE type='ManagedTicketProgress' AND payload->'modelCall'->>'phase'='complete'
-        AND payload->>'repoId'=$1 AND payload->>'stage'=$2 AND payload->>'harness'=$3 AND payload->>'modelRoute'=$4 AND payload->'modelCall'->>'model'=$5
-      ORDER BY seq DESC LIMIT 256`,
-        [repo, stage, harness, route, model],
-      )
+      await c.query(telemetryDeadlineSql)
+      const { rows } = await c.query<{ sample: Sample }>(recentCohortSql, [
+        repo,
+        stage,
+        harness,
+        route,
+        model,
+      ])
       return callThresholds(rows.map((r) => r.sample))
     }),
-  write: (claim, stageId, payload, type) =>
-    asRole('keel_control', async (c) => {
+  write: (claim, stageId, payload, type) => {
+    const started = performance.now()
+    return asRole('keel_control', async (c) => {
+      await c.query(telemetryDeadlineSql)
+      // 排队等池连接的时间也算；迟到遥测不应给后续执行续命。
+      if (performance.now() - started > TELEMETRY_BUDGET_MS) return false
       const res = await c.query(
         `INSERT INTO managed_ticket_event(task_id,type,payload)
       SELECT t.id,$6,$5::jsonb ${CURRENT}`,
@@ -75,7 +114,8 @@ const defaults: ObserverDeps = {
         ],
       )
       return res.rowCount === 1
-    }),
+    })
+  },
 }
 
 /** 只包装真实 run，每个并行 verifier、review 与重试有独立时钟、撤回信号和原生 callId。 */
@@ -91,7 +131,10 @@ export function observedStageWorker(
       let closed = false
       let lastOutputWrite = -Infinity
       let lastOther = -Infinity
+      let lastHeartbeat = -Infinity
       let queue = Promise.resolve()
+      let acceptingWrites = true
+      let queued = 0
       const abort = new AbortController()
       const signal = input.signal ? AbortSignal.any([abort.signal, input.signal]) : abort.signal
       const base = {
@@ -106,6 +149,9 @@ export function observedStageWorker(
       let interrupted: string | null = null
       let checking = false
       const save = (event: ProgressEvent) => {
+        if (!acceptingWrites || queued >= MAX_PENDING_WRITES) return
+        queued++
+        const enqueued = deps.now()
         const wall = new Date().toISOString()
         const call = event.modelCall
         const route = call ? JSON.stringify([call.protocol, call.provider]) : ''
@@ -123,6 +169,7 @@ export function observedStageWorker(
         queue = queue
           .then(async () => {
             const policy = (await limits?.catch(() => null)) ?? null
+            if (!acceptingWrites || deps.now() - enqueued > TELEMETRY_BUDGET_MS) return
             await deps.write(
               claim,
               stageId,
@@ -142,6 +189,9 @@ export function observedStageWorker(
             )
           })
           .catch(() => {})
+          .finally(() => {
+            queued--
+          })
       }
       const timer = setInterval(() => {
         const entry = live
@@ -150,14 +200,17 @@ export function observedStageWorker(
         if (ms === null || deps.now() - entry.tick < ms) return
         checking = true
         // 锁代次/阶段复核后，再检查同一调用、同一输出快照。延迟的检查不能中断新调用或相邻 verifier。
-        void deps
-          .write(
+        void bounded(
+          deps.write(
             claim,
             stageId,
             { ...base, callId: entry.call.callId, limitMs: ms },
             'ManagedModelCallSilenceObserved',
-          )
+          ),
+          false,
+        )
           .then((current) => {
+            if (!current && live === entry) entry.limit = null
             if (
               current &&
               !closed &&
@@ -205,12 +258,9 @@ export function observedStageWorker(
                   const key = JSON.stringify([route, call.model])
                   let limits = thresholds.get(key)
                   if (!limits) {
-                    limits = deps.history(
-                      input.repo_id,
-                      input.stage,
-                      worker.harness,
-                      route,
-                      call.model,
+                    limits = bounded(
+                      deps.history(input.repo_id, input.stage, worker.harness, route, call.model),
+                      NO_THRESHOLDS,
                     )
                     thresholds.set(key, limits)
                   }
@@ -233,6 +283,11 @@ export function observedStageWorker(
                 deps.now() - lastOutputWrite >= 10_000
               ) {
                 if (call.phase === 'output') lastOutputWrite = deps.now()
+                save(event)
+              }
+            } else if (isPureHeartbeatProgressKind(event.kind)) {
+              if (deps.now() - lastHeartbeat >= 10_000) {
+                lastHeartbeat = deps.now()
                 save(event)
               }
             } else if (deps.now() - lastOther >= 10_000) {
@@ -264,7 +319,8 @@ export function observedStageWorker(
             at: deps.now(),
             modelCall: { ...unfinished.call, phase: 'abandoned' },
           })
-        await queue
+        await bounded(queue, undefined)
+        acceptingWrites = false
       }
     },
   }

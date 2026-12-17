@@ -86,8 +86,6 @@ import type {
   WorkspaceDetailModel,
 } from './console-projection-types.js'
 
-/** RUNNING 阶段超过 5 分钟无进展信号即标为可能卡死。 */
-
 function laterTimestamp(
   current: string | null | undefined,
   candidate: string | null | undefined,

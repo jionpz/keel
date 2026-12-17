@@ -144,7 +144,7 @@ export class OmpStreamParser {
   ) {}
 
   /** 消费一个 chunk，返回其中完整行产生的进展事件 */
-  push(chunk: string): ProgressEvent[] {
+  push(chunk: string, emit?: (event: ProgressEvent) => void): ProgressEvent[] {
     this.buffer += chunk
     const events: ProgressEvent[] = []
 
@@ -156,12 +156,14 @@ export class OmpStreamParser {
 
       const kind = this.consume(line)
       if (kind === null) continue
-      events.push({
+      const event: ProgressEvent = {
         kind,
         ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.now(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
-      })
+      }
+      if (emit) emit(event)
+      else events.push(event)
     }
 
     return events
@@ -198,6 +200,7 @@ export class OmpStreamParser {
     if (line === '') return null
     if (!line.startsWith('{')) {
       // omp 的错误信息走这里（如 "Error: Session ... not found."）
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
@@ -206,6 +209,7 @@ export class OmpStreamParser {
     try {
       e = JSON.parse(line) as OmpEvent
     } catch {
+      this.stream?.close()
       this.nonJsonLines.push(line)
       return null
     }
