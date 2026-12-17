@@ -14,6 +14,7 @@ import {
   PAUSE_LIFECYCLE_EVENT_TYPES,
   type TicketLivenessProjection,
 } from './liveness-policy.js'
+import { localVerificationWaitJoin } from './stage-progress-event.js'
 import { toIsoString } from './ticket-store.js'
 
 export async function hasManualPauseEventInTx(c: PoolClient, taskId: string): Promise<boolean> {
@@ -34,8 +35,9 @@ export async function readTicketLivenessInTx(
   taskId: string,
   nowIso: string = new Date().toISOString(),
 ): Promise<TicketLivenessProjection | null> {
-  const taskRes = await c.query<ManagedTicketTask>(
-    'SELECT * FROM managed_ticket_task WHERE id=$1',
+  const taskRes = await c.query<ManagedTicketTask & { local_verification_deadline_at: unknown }>(
+    `SELECT t.*, lv.deadline AS local_verification_deadline_at
+     FROM managed_ticket_task t ${localVerificationWaitJoin} WHERE t.id=$1`,
     [taskId],
   )
   const task = taskRes.rows[0]
@@ -191,6 +193,7 @@ export async function readTicketLivenessInTx(
       latestCheckUpdatedAt: toIsoString(latestCheck?.updated_at),
       lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
       lastHeartbeatAt: progress.lastHeartbeatAt,
+      localVerificationDeadlineAt: toIsoString(task.local_verification_deadline_at),
       hasManualPauseEvent,
       worktreeAnomalyKind: null,
       recentFailedStageCount,

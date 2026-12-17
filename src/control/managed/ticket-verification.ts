@@ -4,18 +4,31 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeError } from '../../contracts/errors.js'
 import type { ManagedTicketStageInput } from '../../contracts/managed.js'
-import type { ProjectCheck, ProjectCheckResult } from '../../contracts/project-verification.js'
+import type {
+  ProjectCheck,
+  ProjectCheckResult,
+  ProjectVerificationProgress,
+} from '../../contracts/project-verification.js'
 import { DETERMINISTIC_STAGE_ZERO_USAGE, mergeUsage, ZERO_USAGE } from '../../contracts/types.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import type { ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { coversLocalProjectChecks } from '../../shared/project-verification.js'
 import { verifyProjectCommit } from '../project-verification.js'
+import { LOCAL_VERIFICATION_PROGRESS_EVENT } from './liveness-policy.js'
+import {
+  boundedStageTelemetry,
+  STAGE_TELEMETRY_BUDGET_MS,
+  writeRunningStageEvent,
+} from './stage-progress-event.js'
 import type { ManagedTicketStageWorker } from './ticket-gates.js'
 import { stageHasShellCapability, validateTicketStageResult } from './ticket-protocol.js'
+import type { ManagedTicketClaim } from './ticket-store.js'
 import { createTicketRepository, inspectTicketWorktree } from './ticket-workspace.js'
 
 interface VerifyRequest {
+  readonly claim: ManagedTicketClaim
+  readonly stageId: string
   readonly stageInput: ManagedTicketStageInput
   readonly stageWorker: ManagedTicketStageWorker
   readonly configuredVerification: boolean
@@ -37,6 +50,38 @@ export interface VerifyExecRun {
   readonly projectResults: readonly ProjectCheckResult[] | null
   readonly stageFailureCode?: string
   readonly stageFailureDetail?: string
+}
+
+function observeLocalChecks(branch: VerifyRequest) {
+  const identity = {
+    stageId: branch.stageId,
+    executionId: branch.stageInput.attempt_id,
+    controlGeneration: String(branch.claim.task.control_generation),
+  }
+  let queued = Promise.resolve()
+  return {
+    report(progress: ProjectVerificationProgress) {
+      const enqueuedAt = performance.now()
+      queued = queued
+        .then(async () => {
+          if (performance.now() - enqueuedAt > STAGE_TELEMETRY_BUDGET_MS) return
+          await writeRunningStageEvent(
+            branch.claim,
+            branch.stageId,
+            () => {
+              const payload = { ...identity, phase: progress.phase, step: progress.step }
+              if (progress.phase === 'finished') return { ...payload, exitCode: progress.exitCode }
+              // 每条命令使用同一批检查的原始硬期限，进展不能给下一条命令续时。
+              const remainingMs = Math.floor(progress.timeoutAt - performance.now())
+              return remainingMs > 0 ? { ...payload, remainingMs } : null
+            },
+            LOCAL_VERIFICATION_PROGRESS_EVENT,
+          )
+        })
+        .catch(() => {})
+    },
+    drain: () => boundedStageTelemetry(queued, undefined),
+  }
 }
 
 async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
@@ -67,6 +112,7 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
           stageFailureDetail: 'verify 工具策略没有授予命令执行能力',
         }
       }
+      const progress = observeLocalChecks(branch)
       const verified = await verifyProjectCommit(
         {
           workspace,
@@ -74,9 +120,10 @@ async function runOne(branch: VerifyRequest): Promise<VerifyExecRun> {
           checks: localChecks,
           signal: branch.stageInput.signal ?? new AbortController().signal,
           timeoutMs: verifyTimeoutMs,
+          onProgress: progress.report,
         },
         branch.stageWorker.verifyProject,
-      )
+      ).finally(progress.drain)
       if (!verified.ok) {
         return {
           outcome: { ok: false, error: verified.error, usage: ZERO_USAGE },

@@ -433,6 +433,7 @@ export function projectWorkItems(
                 hasLease: node.control_has_lease,
                 leaseUntil: isoText(node.control_lease_until),
                 lastHeartbeatAt: isoText(node.control_heartbeat_at),
+                localVerificationDeadlineAt: isoText(node.control_local_verification_deadline_at),
                 attempts: node.ticket_attempts ?? 0,
                 maxAttempts: node.ticket_max_attempts ?? 5,
               },
@@ -1906,6 +1907,7 @@ export function projectTicketViewModel(
       lastMeaningfulProgressAt:
         isoText(ticket.control_last_progress_at) ?? progressFacts.lastMeaningfulProgressAt,
       lastHeartbeatAt: isoText(ticket.control_heartbeat_at) ?? progressFacts.lastHeartbeatAt,
+      localVerificationDeadlineAt: isoText(ticket.control_local_verification_deadline_at),
       hasManualPauseEvent,
       worktreeAnomalyKind: null,
       recentFailedStageCount: stages.slice(-2).filter((s) => s.status === 'FAILED').length,

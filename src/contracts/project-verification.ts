@@ -25,9 +25,15 @@ export interface ProjectCheckResult {
   readonly fault_capsule?: FaultCapsule
 }
 
+// 仅宿主验证器上报，不能从检查命令的 stdout / stderr 生成。
+export type ProjectVerificationProgress =
+  | { readonly phase: 'started'; readonly step: number; readonly timeoutAt: number }
+  | { readonly phase: 'finished'; readonly step: number; readonly exitCode: number | null }
+
 export type ProjectVerificationRunner = (input: {
   readonly workspace: string
   readonly checks: readonly LocalProjectCheck[]
   readonly signal?: AbortSignal
   readonly timeoutMs: number
+  readonly onProgress?: (progress: ProjectVerificationProgress) => void
 }) => Promise<Result<readonly ProjectCheckResult[]>>
