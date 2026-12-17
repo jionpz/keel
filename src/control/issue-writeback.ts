@@ -9,6 +9,7 @@ import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import { asRole } from '../fact/db.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
+import { ownerRecoveryChoiceCopy } from '../shared/rescue-causality-labels.js'
 
 export type ManagedWorkflowWritebackEvent =
   | 'accepted'
@@ -409,7 +410,10 @@ function managedWritebackDetails(
         headline,
         input.question,
         ...govLines,
-        ...input.options.map((opt, index) => `${index + 1}. ${opt}`),
+        ...input.options.map((opt, index) => {
+          const copy = ownerRecoveryChoiceCopy(input.actionCategory, opt)
+          return `${index + 1}. ${copy ? `${copy.label}。${copy.consequence}` : opt}`
+        }),
         ...(rationale ? [`说明：${rationale}`] : []),
         `请前往控制台或通过自动化 API 处理决策请求 \`${input.requestId.split(':', 1)[0]}\`（revision ${input.revision}）。`,
       ].join('\n\n')
