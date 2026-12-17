@@ -637,7 +637,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     gh.requireUpToDateCiTitles.add('[T10-BEHIND]')
     const pushGateway = new GitCliPushGateway()
     const routePkg = fixtureRoutePackage({
-      protocolVersion: '2.0',
       completionTarget: 'merged',
     })
 
@@ -1158,7 +1157,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
 
     const baseline = await git(repo.remote, 'rev-parse', 'refs/heads/main')
     const routePkg = fixtureRoutePackage({
-      protocolVersion: '2.0',
       completionTarget: 'merged',
     })
     const routePkgPath = join(repo.baseDir, 'route-v2-ledger.json')
@@ -1285,7 +1283,10 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     const v1RoutePath = join(repo.baseDir, 'legacy-v1-route.json')
     await writeFile(
       v1RoutePath,
-      JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })),
+      JSON.stringify({
+        ...fixtureRoutePackage({ completionTarget: 'merged' }),
+        protocol_version: '1.0',
+      }),
       'utf8',
     )
     const readiness = evaluateRepoReadiness({
@@ -1309,12 +1310,15 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       now: '2026-12-09T05:00:00.000Z',
     })
     const codes = readiness.findings.map((f) => f.code)
-    expect(codes).toContain('legacy_v1_route_package')
+    expect(codes).toContain('route_package_invalid')
     expect(codes).toContain('conservative_threshold_residue')
     expect(codes).toContain('verification_contract_unconfigured')
-    const v1Finding = readiness.findings.find((f) => f.code === 'legacy_v1_route_package')
+    const v1Finding = readiness.findings.find((f) => f.code === 'route_package_invalid')
     expect(v1Finding?.remediation).toContain('--protocol-version 2.0')
-    expect(v1Finding?.remediation).toContain('--max-auto-merge-files 0')
+    expect(v1Finding?.severity).toBe('blocker')
+    expect(
+      readiness.findings.find((f) => f.code === 'conservative_threshold_residue')?.remediation,
+    ).toContain('--max-auto-merge-files 0')
   })
 
   it('#504 10 个并发任务（同文件无冲突 / 真实冲突 / 跨文件共享接口回归）：非 strict 远端强制新基线重验并零人工收敛 DONE', async () => {
@@ -1399,7 +1403,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
 
     const pushGateway = new GitCliPushGateway()
     const routePkg = fixtureRoutePackage({
-      protocolVersion: '2.0',
       completionTarget: 'merged',
     })
     const routePkgPath = join(repo.baseDir, 'route-v2-504.json')
@@ -1514,16 +1517,16 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     }
 
     // 核验：在 10 个活跃兄弟共享 src 范围时，high_autonomy 就地扩圈不被静态重叠拦停，conservative 仍拦停
-    const probePkgPath = join(repo.baseDir, 'route-v1-probe.json')
+    const probePkgPath = join(repo.baseDir, 'route-probe.json')
     await writeFile(
       probePkgPath,
-      JSON.stringify(fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'merged' })),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })),
       'utf8',
     )
     const probeWf = await createManagedWorkflow(
       repo.repoId,
       probePkgPath,
-      'feat(probe): 窄节点作用域扩圈校验',
+      '[Epic] 窄节点作用域扩圈校验',
       { scopePaths: ['src'], worktreeRoot: repo.worktreeRoot },
     )
     expect(probeWf.ok).toBe(true)

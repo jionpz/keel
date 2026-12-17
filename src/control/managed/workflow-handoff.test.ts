@@ -346,15 +346,19 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
 
     const pkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const pkgPath = join(dir, 'pkg-chain.json')
     await writeFile(pkgPath, JSON.stringify(pkg))
 
-    const created = await createManagedWorkflow(repo.repoId, pkgPath, 'two stage squash chain', {
-      scopePaths: ['src'],
-      worktreeRoot: repo.worktreeRoot,
-    })
+    const created = await createManagedWorkflow(
+      repo.repoId,
+      pkgPath,
+      '[Epic] two stage squash chain',
+      {
+        scopePaths: ['src'],
+        worktreeRoot: repo.worktreeRoot,
+      },
+    )
     if (!created.ok) throw new Error(created.error.detail)
     const workflowId = created.value
 
@@ -782,13 +786,12 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
 
     const pkgPrReady = fixtureRoutePackage({
       completionTarget: 'pr_ready',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const pkgPath = join(dir, 'pkg-fan.json')
     await writeFile(pkgPath, JSON.stringify(pkgPrReady))
 
     // 1. 无冲突汇聚：A 与 B 并行在不同提交线完成后，C 自动合入两者生成集成基线并交付 DONE
-    const wfClean = await createManagedWorkflow(repoClean.repoId, pkgPath, 'clean diamond', {
+    const wfClean = await createManagedWorkflow(repoClean.repoId, pkgPath, '[Epic] clean diamond', {
       scopePaths: ['src'],
       worktreeRoot: repoClean.worktreeRoot,
     })
@@ -820,7 +823,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
     const wfConflict = await createManagedWorkflow(
       repoConflict.repoId,
       pkgPath,
-      'conflict diamond',
+      '[Epic] conflict diamond',
       {
         scopePaths: ['src'],
         worktreeRoot: repoConflict.worktreeRoot,
@@ -862,7 +865,6 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
 
     const pkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const pkgPath = join(dir, 'pkg-sync.json')
     await writeFile(pkgPath, JSON.stringify(pkg))

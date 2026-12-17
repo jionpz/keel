@@ -34,7 +34,11 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { HIGH_AUTONOMY_SENSITIVE_CODE_PATHS } from '../../shared/redline-policy.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
 import { authorizeAction } from './action-authorization.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import {
@@ -440,7 +444,6 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
 
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -448,7 +451,7 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     const created = await createManagedWorkflow(
       repoId,
       packagePath,
-      'Autonomy First 敏感代码交付',
+      '[Epic] Autonomy First 敏感代码交付',
       {
         scopePaths: ['.github', 'migrations', 'docs', 'src'],
         worktreeRoot,
@@ -621,6 +624,7 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
               output: {
                 schema_version: '1.0',
                 stage: 'review',
+                obligation_verifications: fixtureReviewEvidence(input.context),
                 status: 'completed',
                 summary: '0 findings after sensitive review checklist',
                 review: {
@@ -785,9 +789,6 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     // 2. must_stop 与工作流外 scope 扩圈即使在 high-autonomy 下也停在 WAITING_HUMAN
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
-      includeMustStop: true,
-      includeMustStopSource: true,
       mustStopActions: [{ action: 'git push --force', hook: 'force-push' }],
     }) as unknown as JstackRoutePackage
     const pkgPath = join(base, 'route-must-stop.json')
@@ -1232,7 +1233,6 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
 
     const routePkg = fixtureRoutePackage({
       completionTarget: 'pr_ready',
-      capabilityMode: 'needs-only',
     })
     const pkgPath = join(base, 'route-pr.json')
     await writeFile(pkgPath, JSON.stringify(routePkg))
@@ -1600,18 +1600,22 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     // 正例：planner 预估 scope_paths=['src/backend']，高自治全仓接入下同时改 src/backend + web/src + tests -> 零子工作流、零人工交付
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const pkgPath = join(base, 'route-package.json')
     await writeFile(pkgPath, JSON.stringify(routePkg))
 
-    const wfCreated = await createManagedWorkflow(repoId, pkgPath, '后端需求需同步前端与测试', {
-      scopePaths: ['*'],
-      scopeOrigin: 'repo_default_unrestricted',
-      ownerAuthorizedScopePaths: ['*'],
-      worktreeRoot,
-      externalIssue: 'acme/app#502',
-    })
+    const wfCreated = await createManagedWorkflow(
+      repoId,
+      pkgPath,
+      '[Epic] 后端需求需同步前端与测试',
+      {
+        scopePaths: ['*'],
+        scopeOrigin: 'repo_default_unrestricted',
+        ownerAuthorizedScopePaths: ['*'],
+        worktreeRoot,
+        externalIssue: 'acme/app#502',
+      },
+    )
     if (!wfCreated.ok) throw new Error(wfCreated.error.detail)
 
     const gateway = new FakeAutonomyGitHubGateway()
@@ -1705,6 +1709,7 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
               output: {
                 schema_version: '1.0',
                 stage: 'review',
+                obligation_verifications: fixtureReviewEvidence(input.context),
                 status: 'completed',
                 summary: '0 findings',
                 review: {

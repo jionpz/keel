@@ -459,7 +459,6 @@ async function prepareAcceptanceRepo(opts: {
     JSON.stringify(
       fixtureRoutePackage({
         completionTarget: 'merged',
-        capabilityMode: 'needs-only',
       }) as unknown as JstackRoutePackage,
     ),
   )

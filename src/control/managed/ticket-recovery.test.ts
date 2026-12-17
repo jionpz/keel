@@ -11,6 +11,7 @@ import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { isolateStageRecovery } from '../../test-support/ticket-recovery.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import {
   answerManagedTicketDecision,
@@ -92,6 +93,7 @@ function worker(
 }
 
 beforeEach(async () => {
+  isolateStageRecovery()
   await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
 })
 

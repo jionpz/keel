@@ -408,7 +408,7 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
       },
       allowlist: [],
     }
-    const pkgV2 = fixtureTicketPackage({ protocolVersion: '2.0' })
+    const pkgV2 = fixtureTicketPackage()
     const stageDef = pkgV2.stages[0]
     if (!stageDef) throw new Error('missing stage')
 
@@ -491,9 +491,7 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
     const pkgPath = join(base, 'route-v2.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
     )
 
     const wfA = await createManagedWorkflow(repoId, pkgPath, '# feat: hotspot A', {
@@ -695,9 +693,9 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
         [repoId, `file://${repo}`, repo],
       ),
     )
-    const pkgPath = join(base, 'route-v1.json')
-    await writeFile(pkgPath, JSON.stringify(fixtureRoutePackage({ protocolVersion: '1.0' })))
-    const wf = await createManagedWorkflow(repoId, pkgPath, 'slow plan task', {
+    const pkgPath = join(base, 'route.json')
+    await writeFile(pkgPath, JSON.stringify(fixtureRoutePackage()))
+    const wf = await createManagedWorkflow(repoId, pkgPath, '[Epic] slow plan task', {
       scopePaths: ['src'],
       worktreeRoot: join(base, 'wt'),
     })
@@ -784,9 +782,7 @@ describe('#557 热点持有者健康重观测、释放自动唤醒与保守重�
     const pkgPath = join(base, 'route-v2.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
     )
 
     const wfA = await createManagedWorkflow(repoId, pkgPath, '# feat: hotspot A', {
@@ -1942,9 +1938,7 @@ describe('#591 开放授权内 GitHub 观测注入、安全边界与消融对照
     const pkgPath = join(base, 'route-v2.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
     )
     const wfPending = await createManagedWorkflow(repoId, pkgPath, '# feat: mq pending', {
       scopePaths: ['src'],

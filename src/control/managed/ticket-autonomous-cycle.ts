@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -10,7 +8,6 @@ import type {
 } from '../../contracts/managed.js'
 import type {
   ProjectCheck,
-  ProjectCheckResult,
   ProjectVerificationBinding,
 } from '../../contracts/project-verification.js'
 import { DETERMINISTIC_STAGE_ZERO_USAGE, type Usage, ZERO_USAGE } from '../../contracts/types.js'
@@ -25,7 +22,6 @@ import {
   coversLocalProjectChecks,
 } from '../../shared/project-verification.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
-import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryBinding } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import type { RepoActionBinding } from './action-store.js'
@@ -55,9 +51,7 @@ import {
   workflowEvidenceTarget,
 } from './ticket-gates.js'
 import {
-  isAutonomousCyclePackage,
   stageGateDigest,
-  stageHasShellCapability,
   tryRepairCosmeticStageReceipt,
   validateTicketStageResult,
 } from './ticket-protocol.js'
@@ -90,11 +84,11 @@ import {
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
+import { runVerificationReports, type VerifyExecRun } from './ticket-verification.js'
 import {
   type ActiveWriterProcessInfo,
   changedFiles,
   confirmWriterProcessExited,
-  createTicketRepository,
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
@@ -165,8 +159,7 @@ export async function trySynthesizeCleanCommitExecuteReceipt(input: {
     outcomeErrorKind,
     rawOutput,
   } = input
-  if (!isAutonomousCyclePackage(ticketPackage)) return null
-  if (ticketPackage.obligations?.author_turn.receipt_policy !== 'optional_on_clean_commit') {
+  if (ticketPackage.obligations.author_turn.receipt_policy !== 'optional_on_clean_commit') {
     return null
   }
   if (aborted) return null
@@ -382,7 +375,7 @@ export async function runDeterministicLandStage(input: {
   )
   const verifyPolicyDigest = computeStagePolicyDigest({
     stageDefinition: verifyDefinition,
-    toolPolicyDigest: ticketPackage.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: ticketPackage.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding?.protected_paths ?? null,
@@ -391,7 +384,7 @@ export async function runDeterministicLandStage(input: {
   })
   const reviewPolicyDigest = computeStagePolicyDigest({
     stageDefinition: reviewDefinition,
-    toolPolicyDigest: ticketPackage.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: ticketPackage.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding?.protected_paths ?? null,
@@ -452,7 +445,7 @@ export async function runDeterministicLandStage(input: {
   const gateDigest = stageGateDigest(landDefinition)
   const policyDigest = computeStagePolicyDigest({
     stageDefinition: landDefinition,
-    toolPolicyDigest: ticketPackage.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: ticketPackage.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding.protected_paths ?? null,
@@ -680,11 +673,19 @@ async function closeSupersededRunningStage(
  * 在同一 `claim` / `attempt` 内并发运行独立 `verify`（隔离检出）与独立 `review`（只读新鲜上下文），
  * 合并失败返工反馈；若双门禁同时通过，紧接执行零 LLM 的 `runDeterministicLandStage`。
  */
+export function shouldStartParallelGates(
+  latestStatus: string | undefined,
+  retrying: boolean,
+  priorAttempts: number,
+): boolean {
+  return latestStatus !== 'MUST_STOP' && !retrying && priorAttempts === 0
+}
+
 export async function runAutonomousVerifyReviewLandCycle(input: {
   readonly worker: ManagedTicketWorker
   readonly claim: ManagedTicketClaim
   readonly ticketPackage: JstackTicketPackage
-  readonly toolPolicy: ToolPolicyDocument | null
+  readonly toolPolicy: ToolPolicyDocument
   readonly verification: ProjectVerificationBinding | null
   readonly verificationDigest: string | undefined
   readonly configuredVerification: boolean
@@ -768,7 +769,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   )
   const verifyPolicyDigest = computeStagePolicyDigest({
     stageDefinition: verifyDefinition,
-    toolPolicyDigest: ticketPackage.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: ticketPackage.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding?.protected_paths ?? null,
@@ -777,7 +778,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   })
   const reviewPolicyDigest = computeStagePolicyDigest({
     stageDefinition: reviewDefinition,
-    toolPolicyDigest: ticketPackage.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: ticketPackage.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding?.protected_paths ?? null,
@@ -805,7 +806,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       })),
     })
 
-  let verifySatisfied = await hasValidStageEvidenceForCommit({
+  const verifySatisfied = await hasValidStageEvidenceForCommit({
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
     previous,
@@ -821,23 +822,6 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     checks,
     remoteChecks,
   })
-  if (!verifySatisfied && verifyDefinition.provider !== 'flow:verify') {
-    const reusedVerify = await tryReuseStage(
-      claim,
-      workflowNode,
-      randomUUID(),
-      'verify',
-      verifyDefinition,
-      inputCommit,
-      buildStageInputDigest('verify', verifyPolicyDigest),
-      claim.task.package_digest,
-      verifyPolicyDigest,
-      { keepClaimRunning: true },
-    )
-    if (!reusedVerify.ok) return reusedVerify
-    verifySatisfied = reusedVerify.value
-  }
-
   let reviewSatisfied = await hasValidStageEvidenceForCommit({
     worktreePath: claim.task.worktree_path,
     handoff: claim.task.handoff,
@@ -1122,149 +1106,16 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       })
   }, 500)
 
-  interface VerifyExecRun {
-    readonly outcome: Awaited<ReturnType<ManagedTicketStageWorker['run']>>
-    readonly projectResults: readonly ProjectCheckResult[] | null
-    readonly permissionDeniedErrorCode?: string
-    readonly permissionDeniedDetail?: string
-  }
-
-  const runVerifyExec = async (branch: PreparedParallelBranch): Promise<VerifyExecRun> => {
-    const verifyTimeoutMs =
-      branch.stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
-    try {
-      if (configuredVerification) {
-        const localChecks = checks.filter((check) => check.kind === 'local')
-        if (localChecks.length > 0 && !stageHasShellCapability(verifyDefinition, toolPolicy)) {
-          return {
-            outcome: {
-              ok: false,
-              error: makeError('PERMISSION_DENIED', 'verify 工具策略没有授予命令执行能力'),
-              usage: ZERO_USAGE,
-            },
-            projectResults: null,
-            permissionDeniedErrorCode: 'PERMISSION_DENIED',
-            permissionDeniedDetail: 'verify 工具策略没有授予命令执行能力',
-          }
-        }
-        const verified = await verifyProjectCommit(
-          {
-            workspace: claim.task.worktree_path,
-            commit: inputCommit,
-            checks: localChecks,
-            signal: sharedAbort.signal,
-            timeoutMs: verifyTimeoutMs,
-          },
-          branch.stageWorker.verifyProject,
-        )
-        if (!verified.ok) {
-          return {
-            outcome: { ok: false, error: verified.error, usage: ZERO_USAGE },
-            projectResults: null,
-          }
-        }
-        if (!coversLocalProjectChecks(checks, verified.value)) {
-          return {
-            outcome: {
-              ok: false,
-              error: makeError('PROTOCOL_ERROR', '隔离执行器结果未覆盖已绑定的全部本地检查'),
-              usage: ZERO_USAGE,
-            },
-            projectResults: null,
-            permissionDeniedErrorCode: 'VERIFICATION_EVIDENCE_MISSING',
-            permissionDeniedDetail: '隔离执行器结果未覆盖已绑定的全部本地检查',
-          }
-        }
-        const projectOutcome: ManagedTicketStageResult = {
-          schema_version: '1.0',
-          stage: 'verify',
-          status: 'completed',
-          summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
-          worktree_head: inputCommit,
-          checks: verified.value.map((check) => ({
-            command: JSON.stringify(check.argv),
-            exit_code: check.exit_code,
-            passed: check.exit_code === 0,
-            output_digest: sha256Text(check.output_excerpt),
-            output_excerpt: check.output_excerpt,
-          })),
-        }
-        return {
-          outcome: {
-            ok: true,
-            value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome },
-          },
-          projectResults: verified.value,
-        }
-      }
-
-      // flow:verify 与独立 review 并发运行时使用独立临时克隆检出，杜绝构建产物污染只读评审工作树。
-      const tempParent = await mkdtemp(join(tmpdir(), 'keel-verify-'))
-      const isolatedVerifyPath = join(tempParent, 'repo')
-      try {
-        await createTicketRepository(
-          claim.task.worktree_path,
-          isolatedVerifyPath,
-          `${worktree.value.branch}-verify`,
-          inputCommit,
-        )
-        const outcome = await branch.stageWorker.run({
-          ...branch.stageInput,
-          workspace_path: isolatedVerifyPath,
-        })
-        const isolatedAfter = await inspectTicketWorktree(isolatedVerifyPath)
-        if (
-          outcome.ok &&
-          (!isolatedAfter.ok ||
-            !isolatedAfter.value.clean ||
-            isolatedAfter.value.head !== inputCommit)
-        ) {
-          const failureDetail = !isolatedAfter.ok
-            ? isolatedAfter.error.detail
-            : !isolatedAfter.value.clean
-              ? 'verify 隔离工作树在检查后遗留未清理改动'
-              : `verify 期间隔离工作区 HEAD（${isolatedAfter.value.head}）偏离输入提交（${inputCommit}）`
-          const failureStageCode = !isolatedAfter.ok
-            ? isolatedAfter.error.kind
-            : !isolatedAfter.value.clean
-              ? 'WORKTREE_DIRTY'
-              : 'STALE_EVIDENCE'
-          return {
-            outcome: {
-              ok: false,
-              error: makeError(
-                !isolatedAfter.ok
-                  ? isolatedAfter.error.kind
-                  : !isolatedAfter.value.clean
-                    ? 'WORKSPACE_ERROR'
-                    : 'STALE_EVIDENCE',
-                failureDetail,
-              ),
-              usage: outcome.value.usage,
-            },
-            projectResults: null,
-            permissionDeniedErrorCode: failureStageCode,
-            permissionDeniedDetail: failureDetail,
-          }
-        }
-        return { outcome, projectResults: null }
-      } finally {
-        await rm(tempParent, { recursive: true, force: true }).catch(() => undefined)
-      }
-    } catch (error) {
-      return {
-        outcome: {
-          ok: false,
-          error: makeError(
-            'HARNESS_UNAVAILABLE',
-            error instanceof Error ? error.message : 'verify worker 启动失败',
-          ),
-          usage: ZERO_USAGE,
-        },
-        projectResults: null,
-      }
-    }
-  }
+  const runVerifyExec = (branch: PreparedParallelBranch) =>
+    runVerificationReports({
+      stageInput: branch.stageInput,
+      stageWorker: branch.stageWorker,
+      configuredVerification,
+      checks,
+      remoteChecks,
+      toolPolicy,
+      timeoutMs: branch.stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS,
+    })
 
   const runReviewExec = async (
     branch: PreparedParallelBranch,
@@ -1465,7 +1316,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
 
   // 第一步：结算 verify 分支（若本轮执行了 verify）
   if (verifyBranch !== null && verifyRun !== null) {
-    if (verifyRun.permissionDeniedDetail !== undefined && !verifyRun.outcome.ok) {
+    if (verifyRun.stageFailureDetail !== undefined && !verifyRun.outcome.ok) {
       if (reviewBranch !== null) {
         await closeSupersededRunningStage(
           claim,
@@ -1477,10 +1328,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       return failStage(
         claim,
         verifyBranch.stageId,
-        verifyRun.permissionDeniedErrorCode ?? verifyRun.outcome.error.kind,
+        verifyRun.stageFailureCode ?? verifyRun.outcome.error.kind,
         verifyRun.outcome.usage,
         true,
-        verifyRun.permissionDeniedDetail,
+        verifyRun.stageFailureDetail,
       )
     }
     if (!verifyRun.outcome.ok) {
@@ -1548,6 +1399,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
     const verifyUsage: Usage = verifyRun.outcome.value.usage
     const verifyEvidence: Record<string, unknown> = {
+      reports: verifyRun.reports,
       execution_identity: buildCanonicalExecutionIdentity({
         binding: verifyBranch.executionBinding,
         stage: 'verify',

@@ -773,11 +773,16 @@ async function createTaskInRepo(
   }) as unknown as JstackRoutePackage
   await writeFile(pkgPath, JSON.stringify(pkg))
 
-  const created = await createManagedWorkflow(repo.repoId, pkgPath, opts.title ?? '任务', {
-    scopePaths: ['src'],
-    worktreeRoot: repo.worktreeRoot,
-    ...(opts.externalIssue === undefined ? {} : { externalIssue: opts.externalIssue }),
-  })
+  const created = await createManagedWorkflow(
+    repo.repoId,
+    pkgPath,
+    `[Epic] ${opts.title ?? '任务'}`,
+    {
+      scopePaths: ['src'],
+      worktreeRoot: repo.worktreeRoot,
+      ...(opts.externalIssue === undefined ? {} : { externalIssue: opts.externalIssue }),
+    },
+  )
   if (!created.ok) throw new Error(created.error.detail)
   const worker = createScriptedWorker(stub, 'src/work', opts.multiNode === true)
   const ticks = opts.multiNode === true ? 3 : 2

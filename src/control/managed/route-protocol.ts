@@ -28,7 +28,7 @@ const PER_TICKET_SIZES = new Set(['XS', 'S', 'M'])
 
 export interface ValidatedRoutePackage {
   readonly package: JstackRoutePackage
-  readonly toolPolicy: ToolPolicyDocument | null
+  readonly toolPolicy: ToolPolicyDocument
 }
 
 export type RouteSize = (typeof SIZE_ORDER)[number]
@@ -248,23 +248,11 @@ export function buildTicketPackageForNode(
 ): Result<JstackTicketPackage> {
   const ticketPackage: JstackTicketPackage = {
     protocol_version: routePackage.protocol_version,
-    ...(routePackage.execution_model === undefined
-      ? {}
-      : { execution_model: routePackage.execution_model }),
+    execution_model: routePackage.execution_model,
     ...(routePackage.planning_contract === undefined
       ? {}
       : { planning_contract: routePackage.planning_contract }),
-    ...(routePackage.obligations === undefined
-      ? {}
-      : {
-          obligations: {
-            ...routePackage.obligations,
-            delivery_settlement: {
-              ...routePackage.obligations.delivery_settlement,
-              completion_target: routePackage.completion_target,
-            },
-          },
-        }),
+    obligations: routePackage.obligations,
     ...(routePackage.stage_tiers === undefined ? {} : { stage_tiers: routePackage.stage_tiers }),
     workflow_id: 'jstack',
     mode: 'ticket',
@@ -282,12 +270,10 @@ export function buildTicketPackageForNode(
     instructions: {
       route: routePackage.instructions.route,
       stages: routePackage.instructions.stages,
-      ...(routePackage.instructions.must_stop === undefined
-        ? {}
-        : { must_stop: routePackage.instructions.must_stop }),
+      must_stop: routePackage.instructions.must_stop,
     },
-    ...(routePackage.tool_policy === undefined ? {} : { tool_policy: routePackage.tool_policy }),
-    ...(routePackage.must_stop === undefined ? {} : { must_stop: routePackage.must_stop }),
+    tool_policy: routePackage.tool_policy,
+    must_stop: routePackage.must_stop,
     completion_target: routePackage.completion_target,
     sources: routePackage.sources,
     content_digest: '',

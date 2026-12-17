@@ -302,7 +302,6 @@ async function driveTicketToPrReady(opts: {
 }) {
   const pkg = fixtureRoutePackage({
     completionTarget: 'merged',
-    capabilityMode: 'needs-only',
   }) as unknown as JstackRoutePackage
   const pkgPath = join(opts.baseDir, `pkg-${randomUUID()}.json`)
   await writeFile(pkgPath, JSON.stringify(pkg))

@@ -1,13 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
+import { fixtureToolPolicy } from '../test-support/ticket-test-utils.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_337 } from './adapters/claude-code.js'
-import {
-  parseToolPolicy,
-  resolveNeedsToolPolicy,
-  resolveToolPolicy,
-  stageNeedsHaveShell,
-  type ToolPolicyDocument,
-} from './tool-policy.js'
+import { parseToolPolicy, resolveToolPolicy, type ToolPolicyDocument } from './tool-policy.js'
 
 function makePolicy(): ToolPolicyDocument {
   const body = {
@@ -216,65 +211,19 @@ describe('tool policy 解析与解析器', () => {
     ).toBe(false)
   })
 
-  it('resolveNeedsToolPolicy 支持 pi、claude-code 与 omp 且未知 harness 拒绝', () => {
-    const pi = resolveNeedsToolPolicy(['read', 'edit', 'shell', 'network'], {
-      stage: 'execute',
-      harness: 'pi',
-      inventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
-    })
-    expect(pi.ok).toBe(true)
-    if (pi.ok) {
-      expect(pi.value.native_tools).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'])
-      expect(pi.value.missing_optional).toEqual(['web_search', 'web_fetch'])
-    }
-
-    const claude = resolveNeedsToolPolicy(['read', 'shell'], {
-      stage: 'verify',
-      harness: 'claude-code',
-      inventory: ['Read', 'Bash'],
-      allowGrantedSearchFallback: true,
-    })
-    expect(claude.ok).toBe(true)
-    if (claude.ok) {
-      expect(claude.value.native_tools).toEqual(['Read', 'Bash'])
-      expect(claude.value.degradations).toHaveLength(3)
-    }
-
-    const omp = resolveNeedsToolPolicy(['read', 'shell'], {
-      stage: 'verify',
-      harness: 'omp',
-      inventory: ['read', 'grep', 'glob', 'bash'],
-    })
-    expect(omp.ok).toBe(true)
-    if (omp.ok) {
-      expect(omp.value.native_tools).toEqual(['read', 'grep', 'glob', 'bash'])
-    }
-
-    const codex = resolveNeedsToolPolicy(['read', 'edit', 'shell', 'network'], {
-      stage: 'execute',
-      harness: 'codex',
-      inventory: ['exec_command', 'apply_patch', 'spawn_agent', 'web_search', 'view_image'],
-    })
-    expect(codex.ok).toBe(true)
-    if (codex.ok) {
-      expect(codex.value.native_tools).toEqual(['exec_command', 'apply_patch', 'web_search'])
-    }
-
-    const unknown = resolveNeedsToolPolicy(['read'], {
-      stage: 'verify',
-      harness: 'unknown-harness',
-      inventory: ['read'],
-    })
-    expect(unknown.ok).toBe(false)
-    if (!unknown.ok) expect(unknown.error.kind).toBe('CAPABILITY_UNSUPPORTED')
-
-    expect(stageNeedsHaveShell(['read', 'shell'])).toBe(true)
-    expect(stageNeedsHaveShell(['read', 'network'])).toBe(false)
+  it('缺失 harness 的工具策略不能获得默认权限', () => {
+    expect(
+      resolveToolPolicy(makePolicy(), {
+        stage: 'execute',
+        harness: 'unknown',
+        inventory: ['read', 'write', 'bash'],
+      }),
+    ).toMatchObject({ ok: false })
   })
 
-  it('#488：Claude 2.1.337 清单下 plan/review 只读与 execute 搜索均原生解析为 Read/Grep/Glob（0 降级）', () => {
-    const planReadOnly = resolveNeedsToolPolicy(['read'], {
-      stage: 'plan',
+  it('#488：Claude 2.1.337 清单下 size 只读与 execute 搜索均原生解析为 Read/Grep/Glob（0 降级）', () => {
+    const planReadOnly = resolveToolPolicy(fixtureToolPolicy(), {
+      stage: 'size',
       harness: 'claude-code',
       inventory: [...CLAUDE_TOOL_INVENTORY_2_1_337],
       allowShellFallback: false,
@@ -286,7 +235,7 @@ describe('tool policy 解析与解析器', () => {
       expect(planReadOnly.value.degradations).toEqual([])
     }
 
-    const executeTools = resolveNeedsToolPolicy(['read', 'edit', 'shell'], {
+    const executeTools = resolveToolPolicy(fixtureToolPolicy(), {
       stage: 'execute',
       harness: 'claude-code',
       inventory: [...CLAUDE_TOOL_INVENTORY_2_1_337],
@@ -301,6 +250,7 @@ describe('tool policy 解析与解析器', () => {
         'Edit',
         'Write',
         'Bash',
+        'Task',
       ])
       expect(executeTools.value.degradations).toEqual([])
     }

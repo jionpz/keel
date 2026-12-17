@@ -1,10 +1,6 @@
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 
-export const STAGE_NEEDS = ['read', 'edit', 'shell', 'network'] as const
-
-export type StageNeed = (typeof STAGE_NEEDS)[number]
-
 export const TOOL_CAPABILITIES = [
   'read',
   'grep',
@@ -408,43 +404,6 @@ function harnessMapping(
   return err(makeError('CAPABILITY_UNSUPPORTED', `工具策略没有 harness 映射：${harness}`))
 }
 
-const NEED_REQUIRED_CAPABILITIES: Readonly<Record<StageNeed, readonly ToolCapability[]>> = {
-  read: ['read', 'grep', 'find', 'ls'],
-  edit: ['edit', 'write'],
-  shell: ['bash'],
-  network: [],
-}
-
-const NEED_OPTIONAL_CAPABILITIES: Readonly<Record<StageNeed, readonly ToolCapability[]>> = {
-  read: [],
-  edit: [],
-  shell: [],
-  network: ['web_search', 'web_fetch'],
-}
-
-/** 将阶段能力声明（read/edit/shell/network）展开为必需与可选的底层工具能力集合。 */
-function expandStageNeeds(needs: readonly StageNeed[]): {
-  readonly capabilities: readonly ToolCapability[]
-  readonly optional_capabilities: readonly ToolCapability[]
-} {
-  const required: ToolCapability[] = []
-  const optional: ToolCapability[] = []
-  for (const need of needs) {
-    for (const cap of NEED_REQUIRED_CAPABILITIES[need]) {
-      if (!required.includes(cap)) required.push(cap)
-    }
-    for (const cap of NEED_OPTIONAL_CAPABILITIES[need]) {
-      if (!optional.includes(cap)) optional.push(cap)
-    }
-  }
-  return { capabilities: required, optional_capabilities: optional }
-}
-
-/** 判断阶段能力声明是否包含 shell 执行能力。 */
-export function stageNeedsHaveShell(needs: readonly StageNeed[]): boolean {
-  return needs.includes('shell')
-}
-
 function resolveCapabilities(input: {
   readonly stage: string | null
   readonly role: string
@@ -564,42 +523,6 @@ export function resolveToolPolicy(
     subjectLabel: `profile ${profileName.value}`,
     capabilities: profile.capabilities,
     optionalCapabilities: profile.optional_capabilities,
-    mapping: mapping.value,
-    harness: opts.harness,
-    inventory: opts.inventory,
-    ...(opts.allowShellFallback === undefined
-      ? {}
-      : { allowShellFallback: opts.allowShellFallback }),
-    ...(opts.allowGrantedSearchFallback === undefined
-      ? {}
-      : { allowGrantedSearchFallback: opts.allowGrantedSearchFallback }),
-  })
-}
-
-export interface ResolveNeedsToolPolicyOptions {
-  readonly stage: string
-  readonly harness: string
-  readonly inventory: readonly string[]
-  readonly allowShellFallback?: boolean
-  readonly allowGrantedSearchFallback?: boolean
-  readonly policy?: ToolPolicyDocument | null
-}
-
-/** 直接基于阶段能力声明（needs）解析当前 harness 可用的原生工具集合。 */
-export function resolveNeedsToolPolicy(
-  needs: readonly StageNeed[],
-  opts: ResolveNeedsToolPolicyOptions,
-): Result<ToolResolution> {
-  const mapping = harnessMapping(opts.policy, opts.harness)
-  if (!mapping.ok) return mapping
-  const expanded = expandStageNeeds(needs)
-  return resolveCapabilities({
-    stage: opts.stage,
-    role: opts.stage,
-    profile: opts.stage,
-    subjectLabel: `阶段 ${opts.stage}`,
-    capabilities: expanded.capabilities,
-    optionalCapabilities: expanded.optional_capabilities,
     mapping: mapping.value,
     harness: opts.harness,
     inventory: opts.inventory,

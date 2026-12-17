@@ -77,7 +77,7 @@ import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
 } from './spec-supplement-sync.js'
-import { isAdvisoryPlanningPackage, isAutonomousCyclePackage } from './ticket-protocol.js'
+import { isAdvisoryPlanningPackage } from './ticket-protocol.js'
 import {
   assessTicketResumeWorktree,
   type ManagedTicketWorker,
@@ -516,9 +516,8 @@ export function tryBuildDirectAutonomousPlan(
   routePackage: JstackRoutePackage,
   fullRequest?: string,
 ): Result<{ readonly plan: JstackRoutePlan; readonly digest: string }> | null {
-  if (!isAutonomousCyclePackage(routePackage)) return null
   const advisory = isAdvisoryPlanningPackage(routePackage)
-  const allowedSizes = routePackage.direct_single_ticket_sizes ?? []
+  const allowedSizes = routePackage.direct_single_ticket_sizes
   if (allowedSizes.length === 0) return null
   const request = (fullRequest ?? workflow.request).trim()
   if (!advisory && request.length > 6000) return null

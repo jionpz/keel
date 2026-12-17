@@ -974,11 +974,10 @@ describe('停机规则全量台账与双端遮挡/假阳性复现 (#500)', () =>
       await asOwner((c) =>
         c.query(
           `INSERT INTO managed_ticket_event(task_id, seq, type, payload, occurred_at)
-           VALUES($1, 9001, 'ManagedTicketStageCompleted', $2::jsonb, $3::timestamptz)`,
+           VALUES($1, 9001, 'ManagedSupervisorUsageRecorded', $2::jsonb, $3::timestamptz)`,
           [
             taskId,
             JSON.stringify({
-              stage: 'execute',
               usage: { tokens_in: 1000, tokens_out: 500, cost_usd: 1.0, cost_basis: 'billed' },
             }),
             NOW,

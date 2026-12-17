@@ -37,6 +37,7 @@ import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from '.
 import {
   runAutonomousVerifyReviewLandCycle,
   runDeterministicLandStage,
+  shouldStartParallelGates,
   trySynthesizeCleanCommitExecuteReceipt,
 } from './ticket-autonomous-cycle.js'
 import {
@@ -70,7 +71,6 @@ import {
   tryReuseStage,
 } from './ticket-gates.js'
 import {
-  isAutonomousCyclePackage,
   stageGateDigest,
   TICKET_STAGE_ORDER,
   ticketStageAt,
@@ -82,10 +82,8 @@ import {
   adoptManagedTicketCommitInTx,
   assessTicketResumeWorktree,
   failVerifyRunner,
-  persistLandCompletionInTx,
   runManagedStageExecution,
   type TicketResumeWorktreeAssessment,
-  validateLandStageResult,
   validateVerifyStageResult,
 } from './ticket-resume.js'
 import {
@@ -242,11 +240,7 @@ async function runClaimedManagedTicket(
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined)
     return pauseTicketWithError(claim, 'PROTOCOL_ERROR', `固定包缺少阶段 ${stage}`)
-  const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
-  const deterministicLand =
-    autonomousCycle &&
-    stage === 'land' &&
-    ticketPackage.obligations?.delivery_settlement.mode === 'deterministic_control'
+  const deterministicLand = stage === 'land'
   const stageWorker = worker.selectStage?.(stage) ?? worker
   const plan = deterministicLand
     ? ok({
@@ -357,7 +351,6 @@ async function runClaimedManagedTicket(
     return pauseTicketWithError(claim, 'WORKSPACE_ERROR', STAGE_PREFLIGHT_CLEAN_DETAIL)
   const inputCommit = recovery?.inputCommit ?? expectedInput
   const configuredVerification = verification !== null && verification.contract !== null
-  const flowVerify = stage === 'verify' && stageDefinition.provider === 'flow:verify'
   let checks: readonly ProjectCheck[] = []
   let paths: readonly string[] = workflowNode?.scope_paths ?? ['.']
   if (verification !== null && stage !== 'execute') {
@@ -568,13 +561,12 @@ async function runClaimedManagedTicket(
     })
   }
   if (
-    autonomousCycle &&
     stage === 'verify' &&
-    latestVerify?.status !== 'MUST_STOP' &&
-    !retryingVerify &&
-    !resumedInfraVerify &&
-    !resumedManualReverify &&
-    verifyHistory.length === 0
+    shouldStartParallelGates(
+      latestVerify?.status,
+      retryingVerify || resumedInfraVerify || resumedManualReverify,
+      verifyHistory.length,
+    )
   ) {
     return runAutonomousVerifyReviewLandCycle({
       worker,
@@ -593,7 +585,7 @@ async function runClaimedManagedTicket(
   }
   const policyDigest = computeStagePolicyDigest({
     stageDefinition,
-    toolPolicyDigest: loaded.value.package.tool_policy?.content_digest ?? null,
+    toolPolicyDigest: loaded.value.package.tool_policy.content_digest,
     verificationDigest: verificationDigest ?? null,
     repoCommitPolicy,
     protectedPaths: repoBinding?.protected_paths ?? null,
@@ -640,7 +632,7 @@ async function runClaimedManagedTicket(
   }
 
   if (
-    !flowVerify &&
+    stage !== 'verify' &&
     recovery === null &&
     commitPolicyRework === null &&
     !retryingVerify &&
@@ -1288,16 +1280,6 @@ async function runClaimedManagedTicket(
     claim.task.baseline_commit,
     after.value.head,
   )
-  if (stage === 'land' && repoBinding === null) {
-    return failStage(
-      claim,
-      stageId,
-      'WORKSPACE_ERROR',
-      stageUsage,
-      true,
-      '缺少仓库绑定配置，无法完成 land',
-    )
-  }
   const failedVerifyChecks =
     stage === 'verify'
       ? (result.checks ?? []).filter((check) => !check.passed || check.exit_code !== 0)
@@ -1307,16 +1289,8 @@ async function runClaimedManagedTicket(
   const requestedIsMustStop =
     requestedAction !== null &&
     isMustStopAction(requestedAction, ticketPackage.must_stop?.actions ?? [])
-  const branchReadyHandoff =
-    result.status === 'completed' &&
-    stage === 'land' &&
-    ticketPackage.completion_target === 'branch_ready' &&
-    result.land !== undefined &&
-    requestedAction !== null &&
-    isPushAndPullRequestAction(requestedAction)
   const nonLandPrematureHandoff =
     result.status === 'completed' &&
-    stage !== 'land' &&
     requestedAction !== null &&
     !requestedIsMustStop &&
     isPushAndPullRequestAction(requestedAction)
@@ -1374,6 +1348,7 @@ async function runClaimedManagedTicket(
   })
   let evidence: Record<string, unknown> = {
     execution_identity: stageExecutionIdentity,
+    ...(execution.value.reports ? { reports: execution.value.reports } : {}),
     git: {
       baseline_commit: claim.task.baseline_commit,
       input_commit: inputCommit,
@@ -1411,7 +1386,7 @@ async function runClaimedManagedTicket(
     !autoProvenFlakeReverify &&
     (result.status === 'must_stop' ||
       result.status === 'blocked' ||
-      (requestedAction !== null && !branchReadyHandoff && !nonLandPrematureHandoff))
+      (requestedAction !== null && !nonLandPrematureHandoff))
   ) {
     const paused = await pauseForDecision(
       claim,
@@ -1612,20 +1587,6 @@ async function runClaimedManagedTicket(
     elevatedUnavailable = reviewGate.value.elevatedUnavailable
     reviewScopeDelta = reviewGate.value.reviewScopeDelta
   }
-  if (stage === 'land') {
-    const landGate = await validateLandStageResult({
-      claim,
-      stageId,
-      stageUsage,
-      finalResult,
-      after: after.value,
-      inputCommit,
-      repoBinding,
-    })
-    if (!landGate.ok) return landGate
-    if (landGate.value !== null) return ok(landGate.value)
-  }
-
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   const rework = finalResult.status === 'rework'
   const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
@@ -1767,7 +1728,7 @@ async function runClaimedManagedTicket(
         stageDefinition,
         after.value.head,
         changedDiff.value,
-        stage === 'land' ? after.value.branch : '',
+        '',
         finalResult,
         finalEvidence,
         claim.task.package_digest,
@@ -1850,21 +1811,7 @@ async function runClaimedManagedTicket(
           return 'PR_READY'
         }
       }
-      if (stage === 'land' && finalResult.land !== undefined && repoBinding !== null) {
-        return persistLandCompletionInTx(c, {
-          claim,
-          stageId,
-          finalResult,
-          ticketPackage,
-          repoBinding,
-          workflowNode,
-          head: after.value.head,
-          changedDiffDigest: changedDiff.value,
-          remoteChecks,
-        })
-      }
-      const continueInSameClaim =
-        autonomousCycle && (stage === 'execute' || stage === 'review') && nextStage !== null
+      const continueInSameClaim = (stage === 'execute' || stage === 'review') && nextStage !== null
       if (continueInSameClaim) {
         if (elevatedUnavailable !== null) {
           await c.query(

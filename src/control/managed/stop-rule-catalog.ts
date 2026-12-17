@@ -448,7 +448,7 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
   },
   {
     id: 'SR-010',
-    title: '独立 verify、协议 1.0、远端 CI(2)、外部 review(2) 与 head_drift(3) 固定次数停机',
+    title: '独立 verify、远端 CI(2)、外部 review(2) 与 head_drift(3) 固定次数停机',
     layer: 'remote_ci_and_review',
     producers: [
       'MANAGED_TICKET_REWORK_LIMIT=3',
@@ -525,7 +525,7 @@ export const STOP_RULE_CATALOG: readonly StopRuleEntry[] = [
     ],
     appliesTo: 'high_autonomy',
     configOrigin: '固定规模与票数映射规则',
-    protectedRisk: '保留 DAG 无环、依赖存在、唯一 ID、容量上界与旧包 1.0/2.0 语义向后兼容',
+    protectedRisk: '保留 DAG 无环、依赖存在、唯一 ID、容量上界与 managed 2.0 的规划约束',
     recoveryOwner: 'control_deterministic',
     status: 'verified_in_step',
     assignedStep: 508,

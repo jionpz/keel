@@ -31,7 +31,11 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
@@ -273,7 +277,6 @@ async function setupPrWorkflow(options: {
 
   const routePkg = fixtureRoutePackage({
     completionTarget: 'merged',
-    capabilityMode: 'needs-only',
   }) as unknown as JstackRoutePackage
   const packagePath = join(base, 'route-package.json')
   await writeFile(packagePath, JSON.stringify(routePkg))
@@ -289,7 +292,7 @@ async function setupPrWorkflow(options: {
   let capturedPrReworkFeedback: string | null = null
   const stageWorker = {
     harness: 'pi',
-    toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+    toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
     run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
       if (input.stage === 'execute') {
         executeRound += 1
@@ -375,6 +378,7 @@ async function setupPrWorkflow(options: {
             output: {
               schema_version: '1.0' as const,
               stage: 'review' as const,
+              obligation_verifications: fixtureReviewEvidence(input.context),
               status: 'completed' as const,
               summary: 'review ok',
               review: {
@@ -794,7 +798,6 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
 
     const routePkg = fixtureRoutePackage({
       completionTarget: 'merged',
-      capabilityMode: 'needs-only',
     }) as unknown as JstackRoutePackage
     const packagePath = join(base, 'route-package.json')
     await writeFile(packagePath, JSON.stringify(routePkg))
@@ -934,7 +937,7 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
 
     const worker: ManagedWorkflowWorker = {
       harness: 'pi',
-      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent'],
       pullRequests: gateway,
       run: async (input) => {
         if (input.stage === 'execute') {
@@ -1017,6 +1020,7 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
               output: {
                 schema_version: '1.0' as const,
                 stage: 'review' as const,
+                obligation_verifications: fixtureReviewEvidence(input.context),
                 status: 'completed' as const,
                 summary: 'review ok',
                 review: {

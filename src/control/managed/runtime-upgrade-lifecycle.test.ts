@@ -1531,7 +1531,6 @@ setTimeout(() => {
         JSON.stringify(
           fixtureTicketPackage({
             ticketId: 'JT-418-LATE',
-            capabilityMode: 'needs-only',
             completionTarget: 'branch_ready',
           }),
         ),
@@ -1540,6 +1539,18 @@ setTimeout(() => {
       if (!createdLate.ok) throw new Error(createdLate.error.detail)
       const lateTaskId = createdLate.value
 
+      // 独立 pi shim 同时模拟 JStack developer 要求的 Agent 扩展清单。
+      const agentDir = join(dir, 'late-pi-agent')
+      const extensionDir = join(
+        agentDir,
+        'npm',
+        'node_modules',
+        '@tintinweb',
+        'pi-subagents',
+        'dist',
+      )
+      await mkdir(extensionDir, { recursive: true })
+      await writeFile(join(extensionDir, 'index.js'), 'export {}\n')
       const v1LateChild: ChildProcess = spawn(
         process.execPath,
         [
@@ -1557,7 +1568,7 @@ setTimeout(() => {
         ],
         {
           cwd: serviceCwd,
-          env: process.env,
+          env: { ...process.env, PI_AGENT_DIR: agentDir },
           stdio: 'ignore',
         },
       )

@@ -3,16 +3,17 @@
   "entry_mode": "minimal",
   "vendor_mode": "cas",
   "jstack": {
-    "version": "2.3.0",
-    "commit": "d7b0a62d30f6f607680d862817d373c8652530fa"
+    "version": "3.1.0",
+    "commit": "9e750ebdaf65b86b2b92ace4d25ba45b7c0cbb40",
+    "tag": "v3.1.0"
   },
   "vendor": {
-    "tree": "cb1720b2725465da9fb37dcd656e18452c0d5ae453dd9519fc20b49c6a680114",
-    "integrity": "31b2d77abc953bcc0e4c0e030993892eec57c4c8e7cdb1722e4f026aeb0ab0a1"
+    "tree": "c3c5fef27be32df06f13ad2f225839340b4a5f7f8b8a182f054bd11a6f91bd70",
+    "integrity": "d8fe9a045afa1581b45a383985901c4374106745776a8e143fa0765910f0b83f"
   },
   "upstream": {
-    "pstack": "b7b93c36be9bcc36a74db438e0fd385d660bc559",
-    "spec": "bbadaa631c37af594e5a05c9cefacd9956136b18"
+    "pstack": "517abfc0311ccf5c1270b638da08229cf3bf140b",
+    "spec": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3"
   },
   "upstream_repositories": {
     "pstack": "https://github.com/cursor/plugins.git",
@@ -20,13 +21,13 @@
   },
   "plugins": {
     "pstack": {
-      "version": "0.15.48+jstack.8f017ab"
+      "version": "0.15.51+jstack.97c13ca"
     },
     "spec": {
-      "version": "1.3.2+jstack.ea62521"
+      "version": "1.3.2+jstack.fb83440"
     },
     "flow": {
-      "version": "2.3.0+jstack.aceabfe"
+      "version": "3.1.0+jstack.6683517"
     }
   },
   "harnesses": {
@@ -114,7 +115,7 @@
     },
     ".claude/settings.json": {
       "kind": "hooks",
-      "sha256": "f043116737c131abcb966c94337846164cd1c1a34fd7a23230adb4fb6659ab24",
+      "sha256": "8c9daa69508d12265ef9d54c48fa48202d5194971e4075ad488291192a56c466",
       "fragments": [
         [
           "UserPromptSubmit",
@@ -124,21 +125,11 @@
             "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
             "timeout": 10
           }
-        ],
-        [
-          "Stop",
-          {},
-          {
-            "type": "command",
-            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/stop.sh\"",
-            "timeout": 10
-          }
         ]
       ],
       "created_file": false,
       "created_hooks": true,
       "created_events": [
-        "Stop",
         "UserPromptSubmit"
       ]
     },
@@ -158,7 +149,7 @@
     },
     ".codex/hooks.json": {
       "kind": "hooks",
-      "sha256": "d119466df985e45198fcc48584305fe4a10c5299ba1e6266a4193393498e955f",
+      "sha256": "8669a52df7a5063c08860577574c0dd085e812cc6826b4ae0da85daf6d00190a",
       "fragments": [
         [
           "UserPromptSubmit",
@@ -168,21 +159,11 @@
             "command": "input=$(cat); cwd=; if command -v jq >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | jq -r '.cwd // empty' 2>/dev/null || true); elif command -v python3 >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | python3 -IB -c 'import json,sys; print(json.load(sys.stdin).get(\"cwd\") or \"\")' 2>/dev/null || true); fi; d=${cwd:-$PWD}; [ -d \"$d\" ] || d=$PWD; d=$(cd \"$d\" 2>/dev/null && pwd -P) || d=$PWD; r=; c=$d; while :; do [ -x \"$c/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] && { r=$c; break; }; [ \"$c\" = / ] && break; c=$(dirname \"$c\"); done; [ -n \"$r\" ] || r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null || true); [ -n \"$r\" ] && [ -x \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] || exit 0; printf '%s' \"$input\" | exec \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
             "timeout": 10
           }
-        ],
-        [
-          "Stop",
-          {},
-          {
-            "type": "command",
-            "command": "input=$(cat); cwd=; if command -v jq >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | jq -r '.cwd // empty' 2>/dev/null || true); elif command -v python3 >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | python3 -IB -c 'import json,sys; print(json.load(sys.stdin).get(\"cwd\") or \"\")' 2>/dev/null || true); fi; d=${cwd:-$PWD}; [ -d \"$d\" ] || d=$PWD; d=$(cd \"$d\" 2>/dev/null && pwd -P) || d=$PWD; r=; c=$d; while :; do [ -x \"$c/.jstack/vendor/plugins/flow/hooks/stop.sh\" ] && { r=$c; break; }; [ \"$c\" = / ] && break; c=$(dirname \"$c\"); done; [ -n \"$r\" ] || r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null || true); [ -n \"$r\" ] && [ -x \"$r/.jstack/vendor/plugins/flow/hooks/stop.sh\" ] || exit 0; printf '%s' \"$input\" | exec \"$r/.jstack/vendor/plugins/flow/hooks/stop.sh\"",
-            "timeout": 10
-          }
         ]
       ],
       "created_file": true,
       "created_hooks": true,
       "created_events": [
-        "Stop",
         "UserPromptSubmit"
       ]
     },
@@ -198,7 +179,7 @@
     },
     ".cursor/hooks.json": {
       "kind": "hooks",
-      "sha256": "90744ab8b8d26103a24a1ed0fbcead6e4afdb9341ebb81e369b08c9c7312ce07",
+      "sha256": "99ff586084466369e68a66dc0944b55c6b16b2b419212844fe2ae3cbb0dd6a3c",
       "fragments": [
         [
           "beforeSubmitPrompt",
@@ -207,22 +188,12 @@
             "command": "\"${CURSOR_PROJECT_DIR}/.jstack/vendor/plugins/flow\"/hooks/prompt.sh",
             "timeout": 10
           }
-        ],
-        [
-          "stop",
-          {},
-          {
-            "command": "\"${CURSOR_PROJECT_DIR}/.jstack/vendor/plugins/flow\"/hooks/stop.sh",
-            "timeout": 10,
-            "loop_limit": 3
-          }
         ]
       ],
       "created_file": true,
       "created_hooks": true,
       "created_events": [
-        "beforeSubmitPrompt",
-        "stop"
+        "beforeSubmitPrompt"
       ],
       "version": 1,
       "created_version": true

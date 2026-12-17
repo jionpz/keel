@@ -469,9 +469,7 @@ console.log('check-packaging: OK');
     const pkgPath = join(baseDir, 'route-v2-branch.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
       'utf8',
     )
 
@@ -1147,9 +1145,7 @@ console.log('verify-ledger-invariants: OK');
     const pkgPath = join(baseDir, 'route-v2-branch.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
       'utf8',
     )
 
@@ -1593,7 +1589,7 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
     const pkgPath = join(baseDir, 'route-v2-merged.json')
     await writeFile(
       pkgPath,
-      JSON.stringify(fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'merged' })),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })),
       'utf8',
     )
     const wf = await createManagedWorkflow(

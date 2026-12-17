@@ -223,9 +223,7 @@ async function seedHotspotRepoWithTrio(prefix: string, nowIso: string) {
   const pkgPath = join(base, 'route-package.json')
   await writeFile(
     pkgPath,
-    JSON.stringify(
-      fixtureRoutePackage({ protocolVersion: '2.0', completionTarget: 'branch_ready' }),
-    ),
+    JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
   )
 
   const wfA = await createManagedWorkflow(repoId, pkgPath, '# feat: hotspot holder A', {
@@ -874,12 +872,25 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
       },
     }
 
-    let budgetLandCalls = 0
+    let budgetExecuteCalls = 0
     const worker: ManagedWorkflowWorker = {
       harness: 'pi',
       toolInventory: TEST_TOOLS,
       run: async (input) => {
         if (input.stage === 'execute') {
+          if (input.workspace_path.includes(budgetBase)) {
+            budgetExecuteCalls += 1
+            if (budgetExecuteCalls === 1) {
+              return {
+                ok: false as const,
+                error: makeError(
+                  'HARNESS_UNAVAILABLE',
+                  'HTTP 429 rate limit exceeded, Retry-After: 1800',
+                ),
+                usage: ZERO_USAGE,
+              }
+            }
+          }
           const isHotspot = input.package.ticket.title.includes('hotspot')
           const commit = isHotspot
             ? await commitGitFile(
@@ -970,19 +981,6 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
           }
         }
         const branch = await runGit(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
-        if (input.workspace_path.includes(budgetBase)) {
-          budgetLandCalls += 1
-          if (budgetLandCalls === 1) {
-            return {
-              ok: false as const,
-              error: makeError(
-                'HARNESS_UNAVAILABLE',
-                'HTTP 429 rate limit exceeded, Retry-After: 1800',
-              ),
-              usage: ZERO_USAGE,
-            }
-          }
-        }
         return {
           ok: true as const,
           value: {
@@ -1028,7 +1026,9 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
       ).rows[0]
       const backoff = budgetRow?.handoff?.infra_backoff as { retry_after?: string } | undefined
       return (
-        budgetLandCalls === 1 && budgetRow?.status === 'READY' && backoff?.retry_after !== undefined
+        budgetExecuteCalls === 1 &&
+        budgetRow?.status === 'READY' &&
+        backoff?.retry_after !== undefined
       )
     })
 
@@ -1078,7 +1078,7 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
     clockMs += 60_000
     const phase2 = startTestServe({ worker, now: () => new Date(clockMs).toISOString() })
     await new Promise((resolve) => setTimeout(resolve, 250))
-    expect(budgetLandCalls).toBe(1)
+    expect(budgetExecuteCalls).toBe(1)
 
     const mergedShaA = await commitGitFile(
       hotspotFixture.repoDir,
@@ -1179,10 +1179,10 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
       mixedBHead,
     )
 
-    // 单 2 语义：未接纳 429 免扣，真实尝试精确计 4 次（Execute+Verify+Review+Land）
-    expect(mixedSummary.budgetUsage.rawAttempts).toBe(5)
+    // 单 2 语义：未接纳 429 免扣，自主执行、并行门禁与交付共用一次认领
+    expect(mixedSummary.budgetUsage.rawAttempts).toBe(2)
     expect(mixedSummary.budgetUsage.exemptedAttempts).toBe(1)
-    expect(mixedSummary.budgetUsage.knownAttempts).toBe(4)
+    expect(mixedSummary.budgetUsage.knownAttempts).toBe(1)
     expect(mixedSummary.budgetUsage.activeReservationCount).toBe(0)
 
     // 单 3 语义：PR reject 终态保持 CANCELLED、不重开、0 活跃待决、0 活跃 claim，且不会被 PR 未合并重驱动

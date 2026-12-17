@@ -35,7 +35,11 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { JstackRoutePackage } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
@@ -2785,7 +2789,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         maxRunMs: 15_000,
         pullRequests: gateway,
         plan: async () => ({ ok: true, value: { output: fixedPlan, usage: ZERO_USAGE } }),
-        run: async ({ stage, baseline_commit, input_commit, workspace_path }) => {
+        run: async ({ context, stage, baseline_commit, input_commit, workspace_path }) => {
           if (stage === 'execute') {
             await writeFile(join(workspace_path, 'src', 'index.ts'), 'export const value = 512\n')
             await git(workspace_path, 'add', '-A')
@@ -2849,6 +2853,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
                 output: {
                   schema_version: '1.0',
                   stage: 'review',
+                  obligation_verifications: fixtureReviewEvidence(context),
                   status: 'completed',
                   summary: 'reviewed',
                   review: {

@@ -99,7 +99,6 @@ function createMockInstallBundle(
 function createRoutePackageFile(dir: string, tag: string): string {
   const pkgPath = join(dir, `route-${tag}.json`)
   const body = fixtureRoutePackage({
-    protocolVersion: '2.0',
     planningContract: tag === 'v1' ? 'advisory' : 'strict',
     completionTarget: 'merged',
   })

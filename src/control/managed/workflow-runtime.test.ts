@@ -27,6 +27,10 @@ import type {
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  interruptAfterAuthorTurn,
+  isolateStageRecovery,
+} from '../../test-support/ticket-recovery.js'
 import { waitForTicketLockWaiter } from '../../test-support/ticket-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
@@ -166,6 +170,10 @@ function workerWith(
 }
 
 function happyWorker(reworkRound = 0): ManagedTicketWorker {
+  return obligationVerifyingWorker(stageWorker(reworkRound))
+}
+
+function stageWorker(reworkRound = 0): ManagedTicketWorker {
   return workerWith(async (input) => {
     if (input.stage === 'execute') {
       const safe = input.package.ticket.id.replace(/[^A-Za-z0-9._-]/g, '-')
@@ -342,11 +350,16 @@ async function seedWorkflow(
       ),
     ),
   )
-  const created = await createManagedWorkflow(repoId, routePackagePath, 'deliver fixture', {
-    scopePaths: ['src'],
-    worktreeRoot,
-    ...(options.externalIssue === undefined ? {} : { externalIssue: options.externalIssue }),
-  })
+  const created = await createManagedWorkflow(
+    repoId,
+    routePackagePath,
+    options.importPlan === false ? '[Epic] deliver fixture' : 'deliver fixture',
+    {
+      scopePaths: ['src'],
+      worktreeRoot,
+      ...(options.externalIssue === undefined ? {} : { externalIssue: options.externalIssue }),
+    },
+  )
   if (!created.ok) throw new Error(created.error.detail)
   if (options.importPlan !== false) {
     const committed = await commitManagedWorkflowPlan(created.value, plan)
@@ -1598,25 +1611,22 @@ describe('managed workflow runtime', () => {
     expect(whileRunning?.ticket).toBeLessThanOrEqual(floor + 60)
   })
 
-  it.each(['execute', 'land'] as const)(
+  it.each(['execute', 'review'] as const)(
     'returns CONFLICT when its workflow lease expires during %s',
     async (stage) => {
       const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
         completionTarget: 'branch_ready',
       })
       await tickUntil(seeded.workflowId, happyWorker(), (r) => r.action === 'materialized')
-      if (stage === 'land') {
-        for (let index = 0; index < 3; index += 1) {
-          const advanced = await tickManagedWorkflow(happyWorker(), seeded.workflowId)
-          if (!advanced.ok) throw new Error(advanced.error.detail)
-        }
-      }
+
       const worker = workerWith(async (input) => {
-        await asOwner((c) =>
-          c.query(`UPDATE managed_workflow SET lease_until=now()-interval '1 second' WHERE id=$1`, [
-            seeded.workflowId,
-          ]),
-        )
+        if (input.stage === stage)
+          await asOwner((c) =>
+            c.query(
+              `UPDATE managed_workflow SET lease_until=now()-interval '1 second' WHERE id=$1`,
+              [seeded.workflowId],
+            ),
+          )
         const result = await happyWorker().run(input)
         if (!result.ok) throw new Error(result.error.detail)
         return result.value.output as unknown as Record<string, unknown>
@@ -1666,7 +1676,13 @@ describe('managed workflow runtime', () => {
         node.ticket_task_id,
       ]),
     )
-    expect(stages.rows).toEqual([{ stage: 'execute', status: 'SUCCEEDED' }])
+    expect(stages.rows.map((row) => row.stage).sort()).toEqual([
+      'execute',
+      'land',
+      'review',
+      'verify',
+    ])
+    expect(stages.rows.every((row) => row.status === 'SUCCEEDED')).toBe(true)
   })
 
   it('workflow 租约在等待 ticket 行锁时过期，旧 worker 不能同步节点', async () => {
@@ -1844,12 +1860,9 @@ describe('managed workflow runtime', () => {
     expect(secondNode.status).not.toBe('PENDING')
     firstNode = await nodeRow(seeded.workflowId, 'ticket-1')
     expect(firstNode.status).toBe('WAITING_HUMAN')
-    const completed = await tickUntil(
-      seeded.workflowId,
-      worker,
-      (result) => result.status === 'WAITING_HUMAN',
-    )
-    expect(completed.at(-1)?.status).toBe('WAITING_HUMAN')
+    await tickUntil(seeded.workflowId, worker, (result) => result.status === 'WAITING_HUMAN')
+    const waiting = await getManagedWorkflowProjection(seeded.workflowId)
+    expect(waiting.ok && waiting.value.workflow.status).toBe('WAITING_HUMAN')
     expect((await nodeRow(seeded.workflowId, 'ticket-2')).status).toBe('ARCHIVED')
     const idle = await tickManagedWorkflow(worker, seeded.workflowId)
     expect(idle).toEqual({ ok: true, value: null })
@@ -2298,7 +2311,8 @@ describe('managed workflow runtime', () => {
     expect(reobserveMs).toBeLessThanOrEqual(Date.now() + windowMs + 5_000)
   })
 
-  it('reuses valid verify evidence for the same node binding and input', async () => {
+  it('flow:verify 即使同一输入已有证据仍须重新派发', async () => {
+    interruptAfterAuthorTurn()
     const plan = fixtureRoutePlan('S', 1)
     const seeded = await seedWorkflow(plan, { completionTarget: 'branch_ready' })
     const worker = workerWith(async (input) => {
@@ -2306,7 +2320,9 @@ describe('managed workflow runtime', () => {
         const commit = await commitFile(input.workspace_path, 'src/feature.txt', 'feature\n')
         return success('execute', { commit, worktree_head: commit })
       }
-      throw new Error(`stage ${input.stage} should have been reused`)
+      const fresh = await happyWorker().run(input)
+      if (!fresh.ok) throw new Error(fresh.error.detail)
+      return fresh.value.output as unknown as Record<string, unknown>
     })
 
     await tickUntil(seeded.workflowId, worker, (result) => result.action === 'materialized')
@@ -2391,8 +2407,8 @@ describe('managed workflow runtime', () => {
       ),
     )
     const verify = stages.rows.find((record) => record.stage === 'verify')
-    expect(verify?.status).toBe('REUSED')
-    expect(verify?.reused_from_evidence_id).toBe(evidenceResult.id)
+    expect(verify?.status).toBe('SUCCEEDED')
+    expect(verify?.reused_from_evidence_id).toBeNull()
   })
 
   it('allows replanning only before nodes execute and preserves graph versions', async () => {
@@ -2646,11 +2662,16 @@ describe('managed ingress remote mirror baseline', () => {
 
   it('规划阶段检出临时基线工作区供 worker.plan 读取并在结束后清理', async () => {
     const f = await seedRemoteMirrorFixture()
-    const created = await createManagedWorkflow(f.repoId, f.routePackagePath, 'ingress plan', {
-      baselineSource: 'remote_mirror',
-      scopePaths: ['src'],
-      worktreeRoot: f.worktreeRoot,
-    })
+    const created = await createManagedWorkflow(
+      f.repoId,
+      f.routePackagePath,
+      '[Epic] ingress plan',
+      {
+        baselineSource: 'remote_mirror',
+        scopePaths: ['src'],
+        worktreeRoot: f.worktreeRoot,
+      },
+    )
     expect(created.ok).toBe(true)
     if (!created.ok) return
 
@@ -2690,7 +2711,7 @@ describe('managed ingress remote mirror baseline', () => {
     const plan = fixtureRoutePlan('S', 1)
     const workflowIds = []
     for (const issue of ['fixture/repo#381', 'fixture/repo#382']) {
-      const created = await createManagedWorkflow(f.repoId, f.routePackagePath, issue, {
+      const created = await createManagedWorkflow(f.repoId, f.routePackagePath, `[Epic] ${issue}`, {
         baselineSource: 'remote_mirror',
         scopePaths: ['src'],
         worktreeRoot: f.worktreeRoot,
@@ -3585,7 +3606,7 @@ describe('managed ingress remote mirror baseline', () => {
     const created = await createManagedWorkflow(
       seeded.repoId,
       join(dirname(seeded.repo), 'route-package.json'),
-      'routing backoff test',
+      '[Epic] routing backoff test',
       { scopePaths: ['src'], worktreeRoot: join(seeded.worktreeRoot, 'routing-backoff') },
     )
     if (!created.ok) throw new Error(created.error.detail)
@@ -3655,11 +3676,9 @@ describe('managed ingress remote mirror baseline', () => {
       externalIssue: 'acme/widget#5079',
     })
     const strictV2 = fixtureRoutePackage({
-      protocolVersion: '2.0',
       completionTarget: 'branch_ready',
     })
     const advisoryV2 = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'branch_ready',
     })
@@ -3807,7 +3826,6 @@ describe('managed ingress remote mirror baseline', () => {
     })
     const baselineCommit = await head(seeded.repo)
     const advisoryV2 = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'branch_ready',
     })
@@ -4107,7 +4125,6 @@ describe('managed ingress remote mirror baseline', () => {
       importPlan: false,
     })
     const advisoryV2 = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'branch_ready',
     })
@@ -4459,7 +4476,6 @@ describe('managed ingress remote mirror baseline', () => {
 
     // 验证 merged 契约下未合并 open PR 无法绕过 root verification 结案
     const mergedPkg = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'merged',
     })
@@ -4588,14 +4604,10 @@ describe('managed ingress remote mirror baseline', () => {
     })
     const wfId2 = seeded2.workflowId
     const pkgV2 = fixtureRoutePackage({
-      protocolVersion: '1.0',
       completionTarget: 'branch_ready',
     })
-    // 先把 ticket 推进到 review 结束（4 ticks: materialize -> execute -> verify -> review；第 5 次 tick 即 land -> archive -> verifyRootIntegration）
-    for (let i = 0; i < 4; i += 1) {
-      const stepRes = await tickManagedWorkflow(baseWorker, wfId2)
-      expect(stepRes.ok).toBe(true)
-    }
+    // 仅物化节点，下一次认领将完成自主执行、确定性交付和根验收。
+    await tickUntil(wfId2, baseWorker, (result) => result.action === 'materialized')
 
     let resolveDelayedA!: () => void
     let notifyEnteredVerifyA!: () => void
@@ -4657,10 +4669,7 @@ describe('managed ingress remote mirror baseline', () => {
       externalIssue: 'acme/widget#5403',
     })
     const wfId3 = seeded3.workflowId
-    for (let i = 0; i < 4; i += 1) {
-      const stepRes = await tickManagedWorkflow(baseWorker, wfId3)
-      expect(stepRes.ok).toBe(true)
-    }
+    await tickUntil(wfId3, baseWorker, (result) => result.action === 'materialized')
     // 场景 3a：在有效租约期间推进需求修订版本（snapshot 漂移），应返回 CONFLICT 并立即释放租约回 READY，且不写 PASSED
     const workerDriftInLease: ManagedWorkflowWorker = {
       ...baseWorker,
@@ -4709,10 +4718,7 @@ describe('managed ingress remote mirror baseline', () => {
       externalIssue: 'acme/widget#5404',
     })
     const wfId4 = seeded4.workflowId
-    for (let i = 0; i < 4; i += 1) {
-      const stepRes = await tickManagedWorkflow(baseWorker, wfId4)
-      expect(stepRes.ok).toBe(true)
-    }
+    await tickUntil(wfId4, baseWorker, (result) => result.action === 'materialized')
     const workerBlockedExpired: ManagedWorkflowWorker = {
       ...baseWorker,
       verifyRootIntegration: async () => {
@@ -4818,7 +4824,6 @@ describe('managed ingress remote mirror baseline', () => {
       advPkgPath,
       JSON.stringify(
         fixtureRoutePackage({
-          protocolVersion: '2.0',
           planningContract: 'advisory',
           completionTarget: 'branch_ready',
         }),
@@ -5060,7 +5065,7 @@ describe('managed ingress remote mirror baseline', () => {
         token: timeoutToken,
         attempt: 1,
       },
-      advPkgParsed,
+      fixtureRoutePackage({ completionTarget: projTimeout.value.workflow.completion_target }),
       {
         deferPassedSettlement: true,
         verificationTimeoutMs: 250,
@@ -5221,7 +5226,7 @@ describe('managed ingress remote mirror baseline', () => {
         token: missingToken,
         attempt: 1,
       },
-      fixtureRoutePackage(),
+      fixtureRoutePackage({ completionTarget: 'branch_ready' }),
     )
     expect(missingRes.ok).toBe(true)
     if (missingRes.ok) {
@@ -5492,7 +5497,7 @@ describe('managed ingress remote mirror baseline', () => {
         token: badContractToken,
         attempt: 1,
       },
-      fixtureRoutePackage(),
+      fixtureRoutePackage({ completionTarget: 'branch_ready' }),
     )
     expect(badContractRes.ok).toBe(true)
     if (badContractRes.ok) {
@@ -5504,7 +5509,7 @@ describe('managed ingress remote mirror baseline', () => {
   })
 
   it('#541 逐项核验原始需求：拦截仅凭节点归档判定全部满足、支持 1-to-many 与受信补充定向重验及 work inspect 追溯', async () => {
-    const baseWorker = happyWorker()
+    const baseWorker = stageWorker()
     const seed = await seedWorkflow(fixtureRoutePlan('S', 1), {
       completionTarget: 'branch_ready',
       externalIssue: 'acme/widget#5410',
@@ -5517,7 +5522,6 @@ describe('managed ingress remote mirror baseline', () => {
       ),
     )
     const advPkg = fixtureRoutePackage({
-      protocolVersion: '2.0',
       planningContract: 'advisory',
       completionTarget: 'branch_ready',
     })
@@ -5813,9 +5817,7 @@ describe('managed ingress remote mirror baseline', () => {
     const suppPkgPath = join(dirname(seed.repo), 'pkg-541-supp.json')
     await writeFile(
       suppPkgPath,
-      JSON.stringify(
-        fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' }),
-      ),
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
       'utf8',
     )
     const wfSuppRes = await createManagedWorkflow(
@@ -5905,6 +5907,7 @@ describe('managed ingress remote mirror baseline', () => {
       if (!res.ok) throw new Error(res.error.detail)
       return res.value.output as unknown as Record<string, unknown>
     })
+    isolateStageRecovery()
     // 推进到 part-1 已归档、part-2 的 verify 刚完成（两项均 SATISFIED 且工作流未 DONE）
     for (let i = 0; i < 12; i += 1) {
       await tickManagedWorkflow(suppWorkerV1, wfSuppId)
@@ -6020,14 +6023,13 @@ describe('managed ingress remote mirror baseline', () => {
     if (!projSuppFinal.ok) throw new Error(projSuppFinal.error.detail)
     expect(projSuppFinal.value.workflow.external_issue).toBe('acme/widget#5414')
 
-    // 5. 旧 1.0 包已有实现代码但初始 verify 缺细粒度回执时：delta-repair-r1 可直接补验并通过，无需伪造新提交
+    // 5. 已有实现代码但初始 verify 缺细粒度回执时：delta-repair-r1 可直接补验并通过，无需伪造新提交
     const legacySeed = await seedWorkflow(fixtureRoutePlan('S', 1), {
       completionTarget: 'branch_ready',
       externalIssue: 'acme/widget#5415',
       importPlan: false,
     })
     const legacyPkg = fixtureRoutePackage({
-      protocolVersion: '1.0',
       completionTarget: 'branch_ready',
     })
     const legacyPkgPath = join(dirname(legacySeed.repo), 'pkg-541-legacy.json')
@@ -6036,7 +6038,7 @@ describe('managed ingress remote mirror baseline', () => {
       legacySeed.repoId,
       legacyPkgPath,
       [
-        'GitHub issue acme/widget#5415：旧包补验路径',
+        'GitHub issue acme/widget#5415：已有提交补验路径',
         '',
         '## 验收标准',
         '- [ ] 导出模块 alpha',
@@ -6048,7 +6050,7 @@ describe('managed ingress remote mirror baseline', () => {
     const legacyPlan: JstackRoutePlan = {
       schema_version: '1.0',
       route_size: 'S',
-      summary: 'legacy v1 node',
+      summary: '已有实现节点',
       tickets: [
         {
           key: 'main',
@@ -6087,7 +6089,7 @@ describe('managed ingress remote mirror baseline', () => {
           obligation_verifications: snap.obligations.map((o) => ({
             obligation_id: o.obligation_id,
             status: 'satisfied',
-            basis: 're-verified existing implementation for legacy package',
+            basis: 're-verified existing implementation',
             check_commands: ['pnpm test:legacy-reverify'],
           })),
         })
@@ -6133,10 +6135,8 @@ describe('managed ingress remote mirror baseline', () => {
       advisoryPath,
       JSON.stringify(
         fixtureRoutePackage({
-          protocolVersion: '2.0',
           planningContract: 'advisory',
           completionTarget: 'branch_ready',
-          capabilityMode: 'needs-only',
         }),
       ),
     )
@@ -6496,11 +6496,7 @@ describe('managed ingress remote mirror baseline', () => {
         token: rematToken,
         attempt: 1,
       },
-      JSON.parse(
-        JSON.stringify(
-          fixtureRoutePackage({ completionTarget: 'branch_ready', capabilityMode: 'needs-only' }),
-        ),
-      ),
+      JSON.parse(JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' }))),
     )
     expect(remat).toEqual({ ok: true, value: null })
     await asOwner((c) =>
@@ -8570,6 +8566,8 @@ describe('managed ingress remote mirror baseline', () => {
             PATH: process.env.PATH ?? '/usr/bin:/bin',
             TMPDIR: tmpdir(),
             KEEL_DATABASE_URL: databaseUrl,
+            ...(process.env.USER === undefined ? {} : { USER: process.env.USER }),
+            ...(process.env.PGUSER === undefined ? {} : { PGUSER: process.env.PGUSER }),
           },
         },
       )

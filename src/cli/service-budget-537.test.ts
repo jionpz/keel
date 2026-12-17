@@ -1,3 +1,4 @@
+import { fixtureReviewEvidence } from '../test-support/route-test-utils.js'
 /**
  * #537 / #556 普通服务运行（serveMain）跨重启实测与双对照负例：
  * 1) 主路径：同一根单保留最后一格预算给真实执行，先遇已证实未接纳 429 并跨 serveMain 重启退避，
@@ -320,16 +321,28 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
     const seeded = await seedServeWorkflow({
       prefix: '537-serve-pass',
       nowIso: new Date(clockMs).toISOString(),
-      maxAttempts: 4,
+      maxAttempts: 1,
       maxCostUsd: 1.0,
     })
 
-    let landCalls = 0
+    let executeCalls = 0
     const worker: ManagedWorkflowWorker = {
       harness: 'pi',
       toolInventory: TEST_TOOLS,
       run: async (input) => {
         if (input.stage === 'execute') {
+          executeCalls += 1
+          if (executeCalls === 1) {
+            return {
+              ok: false as const,
+              error: makeError(
+                'HARNESS_UNAVAILABLE',
+                'HTTP 429 rate limit exceeded, Retry-After: 30',
+              ),
+              usage: ZERO_USAGE,
+            }
+          }
+
           const commit = await commitGitFile(
             input.workspace_path,
             'src/feature.ts',
@@ -384,6 +397,7 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
               output: {
                 schema_version: '1.0',
                 stage: 'review',
+                obligation_verifications: fixtureReviewEvidence(input.context),
                 status: 'completed',
                 summary: 'review clean',
                 review: {
@@ -396,44 +410,7 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
             },
           }
         }
-        landCalls += 1
-        if (landCalls === 1) {
-          return {
-            ok: false as const,
-            error: makeError(
-              'HARNESS_UNAVAILABLE',
-              'HTTP 429 rate limit exceeded, Retry-After: 30',
-            ),
-            usage: ZERO_USAGE,
-          }
-        }
-        const branch = await runGit(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
-        return {
-          ok: true as const,
-          value: {
-            output: {
-              schema_version: '1.0',
-              stage: 'land',
-              status: 'completed',
-              summary: 'land completed',
-              land: {
-                branch,
-                commit: current,
-                action_intent: {
-                  kind: 'push_and_pr',
-                  remote: 'origin',
-                  pr_title: 'serve 537 budget proof',
-                  pr_body: '537 serveMain proof',
-                },
-              },
-              requested_action: {
-                action: 'push fixture branch to origin and open a pull request',
-                reason: 'branch_ready test completion',
-              },
-            },
-            usage: BILLED_STAGE_USAGE,
-          },
-        }
+        throw new Error('land 应由控制面结算')
       },
     }
 
@@ -453,9 +430,9 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
       ).rows[0]
       const backoff = row?.handoff?.infra_backoff as { retry_after?: string } | undefined
       return (
-        landCalls === 1 &&
+        executeCalls === 1 &&
         row?.status === 'READY' &&
-        row.attempts === 4 &&
+        row.attempts === 1 &&
         backoff?.retry_after !== undefined
       )
     })
@@ -463,19 +440,19 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
 
     const midLedger = await readWorkflowLedger(seeded.workflowId, new Date(clockMs).toISOString())
     expect(midLedger.taskRow.status).toBe('READY')
-    expect(midLedger.taskRow.attempts).toBe(4)
-    expect(midLedger.reservedCount).toBe(4)
-    expect(midLedger.settledCount).toBe(4)
+    expect(midLedger.taskRow.attempts).toBe(1)
+    expect(midLedger.reservedCount).toBe(1)
+    expect(midLedger.settledCount).toBe(1)
     expect(midLedger.usage.activeReservationCount).toBe(0)
-    expect(midLedger.usage.rawAttempts).toBe(4)
+    expect(midLedger.usage.rawAttempts).toBe(1)
     expect(midLedger.usage.exemptedAttempts).toBe(1)
-    expect(midLedger.usage.knownAttempts).toBe(3)
+    expect(midLedger.usage.knownAttempts).toBe(0)
 
     // Phase 2：重启 serveMain，在退避窗内（+10s）严禁提前重试；越过退避窗（+45s）自动完成至 DONE
     clockMs += 10_000
     const phase2 = startTestServe({ worker, now: () => new Date(clockMs).toISOString() })
     await new Promise((resolve) => setTimeout(resolve, 250))
-    expect(landCalls).toBe(1)
+    expect(executeCalls).toBe(1)
 
     clockMs += 35_000
     await waitUntil(async () => {
@@ -491,17 +468,17 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
     await phase2.stop()
 
     const finalLedger = await readWorkflowLedger(seeded.workflowId, new Date(clockMs).toISOString())
-    expect(landCalls).toBe(2)
+    expect(executeCalls).toBe(2)
     expect(finalLedger.wfRow?.status).toBe('DONE')
     expect(finalLedger.taskRow.status).toBe('DONE')
-    expect(finalLedger.usage.rawAttempts).toBe(5)
+    expect(finalLedger.usage.rawAttempts).toBe(2)
     expect(finalLedger.usage.exemptedAttempts).toBe(1)
-    expect(finalLedger.usage.knownAttempts).toBe(4)
+    expect(finalLedger.usage.knownAttempts).toBe(1)
     expect(finalLedger.usage.activeReservationCount).toBe(0)
-    expect(finalLedger.reservedCount).toBe(5)
-    expect(finalLedger.settledCount).toBe(5)
-    expect(finalLedger.usage.knownCostUsd).toBe(0.05)
-    expect(finalLedger.usage.knownTokens).toBe(300)
+    expect(finalLedger.reservedCount).toBe(2)
+    expect(finalLedger.settledCount).toBe(2)
+    expect(finalLedger.usage.knownCostUsd).toBe(0.04)
+    expect(finalLedger.usage.knownTokens).toBe(250)
     expect(finalLedger.usage.hasUnobservableCost).toBe(false)
     expect(finalLedger.usage.hasUnobservableTokens).toBe(false)
     expect(finalLedger.ticketResumedCount).toBe(0)
@@ -523,7 +500,7 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
       harness: 'pi',
       toolInventory: TEST_TOOLS,
       run: async (input) => {
-        workerCalls += 1
+        if (input.stage === 'execute') workerCalls += 1
         if (input.stage === 'execute') {
           const commit = await commitGitFile(
             input.workspace_path,
@@ -606,83 +583,16 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
     const seeded = await seedServeWorkflow({
       prefix: '537-serve-unverified',
       nowIso: new Date(clockMs).toISOString(),
-      maxAttempts: 4,
+      maxAttempts: 1,
       maxCostUsd: 1.0,
     })
 
-    let landCalls = 0
+    let executeCalls = 0
     const worker: ManagedWorkflowWorker = {
       harness: 'pi',
       toolInventory: TEST_TOOLS,
-      run: async (input) => {
-        if (input.stage === 'execute') {
-          const commit = await commitGitFile(
-            input.workspace_path,
-            'src/unverified.ts',
-            'export const x = 1\n',
-          )
-          return {
-            ok: true as const,
-            value: {
-              output: {
-                schema_version: '1.0',
-                stage: 'execute',
-                status: 'completed',
-                summary: 'execute committed',
-                commit,
-                worktree_head: commit,
-              },
-              usage: BILLED_EXECUTE_USAGE,
-            },
-          }
-        }
-        const current = await runGit(input.workspace_path, 'rev-parse', 'HEAD')
-        if (input.stage === 'verify') {
-          return {
-            ok: true as const,
-            value: {
-              output: {
-                schema_version: '1.0',
-                stage: 'verify',
-                status: 'completed',
-                summary: 'verify green',
-                worktree_head: current,
-                checks: [
-                  {
-                    command: 'pnpm test',
-                    exit_code: 0,
-                    passed: true,
-                    output_digest: sha256Text('ok'),
-                    output_excerpt: 'ok',
-                  },
-                ],
-              },
-              usage: BILLED_STAGE_USAGE,
-            },
-          }
-        }
-        if (input.stage === 'review') {
-          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
-          if (!digest.ok) throw new Error(digest.error.detail)
-          return {
-            ok: true as const,
-            value: {
-              output: {
-                schema_version: '1.0',
-                stage: 'review',
-                status: 'completed',
-                summary: 'review clean',
-                review: {
-                  reviewed_commit: current,
-                  diff_digest: digest.value,
-                  findings: [],
-                },
-              },
-              usage: BILLED_STAGE_USAGE,
-            },
-          }
-        }
-        landCalls += 1
+      run: async () => {
+        executeCalls += 1
         return {
           ok: false as const,
           error: makeError('HARNESS_UNAVAILABLE', 'worker socket closed'),
@@ -708,22 +618,22 @@ describe('#537/#556 serveMain 普通服务运行交付证据与双对照负例',
     })
     await phase1.stop()
 
-    // 跨重启推进时间后仍保持 PAUSED，不误唤醒、不再调 land
+    // 跨重启推进时间后仍保持 PAUSED，不误唤醒、不再调 execute
     clockMs += 60_000
     const phase2 = startTestServe({ worker, now: () => new Date(clockMs).toISOString() })
     await new Promise((resolve) => setTimeout(resolve, 250))
     await phase2.stop()
 
     const ledger = await readWorkflowLedger(seeded.workflowId, new Date(clockMs).toISOString())
-    expect(landCalls).toBe(1)
+    expect(executeCalls).toBe(1)
     expect(ledger.taskRow.status).toBe('PAUSED')
     expect(ledger.taskRow.last_error).toContain('OWNER_BUDGET_EXHAUSTED:')
-    expect(ledger.usage.rawAttempts).toBe(4)
+    expect(ledger.usage.rawAttempts).toBe(1)
     expect(ledger.usage.exemptedAttempts).toBe(0)
-    expect(ledger.usage.knownAttempts).toBe(4)
+    expect(ledger.usage.knownAttempts).toBe(1)
     expect(ledger.usage.hasUnobservableCost).toBe(true)
     expect(ledger.usage.activeReservationCount).toBe(0)
-    expect(ledger.reservedCount).toBe(4)
-    expect(ledger.settledCount).toBe(4)
+    expect(ledger.reservedCount).toBe(1)
+    expect(ledger.settledCount).toBe(1)
   })
 })

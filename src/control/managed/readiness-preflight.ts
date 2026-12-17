@@ -1,3 +1,4 @@
+import { JSTACK_SOURCE } from '../../generated/managed.js'
 /**
  * 自治配置就绪预检、Git 能力探测缓存、故障去重退避与人工注意力统计（#392）。
  *
@@ -349,7 +350,6 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   }
 
   // 3. jstack route package 与版本检验
-  let detectedRouteProtocolVersion: string | undefined
   const routePath =
     (repo.route_package_path?.trim() || '') !== ''
       ? (repo.route_package_path?.trim() ?? '')
@@ -366,23 +366,8 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     const absPath = resolve(routePath)
     const reader = input.readFileFn ?? ((p: string) => readFileSync(p, 'utf8'))
     let parsedPkg: ReturnType<typeof validateRoutePackage> | undefined
-    let pkgJsonVersion: string | undefined
     try {
-      const rawText = reader(absPath)
-      const parsedJson = JSON.parse(rawText) as {
-        schema_version?: unknown
-        package_version?: unknown
-        source_commit?: unknown
-      }
-      if (typeof parsedJson.package_version === 'string') {
-        pkgJsonVersion = parsedJson.package_version
-      } else if (typeof parsedJson.source_commit === 'string') {
-        pkgJsonVersion = parsedJson.source_commit
-      }
-      parsedPkg = validateRoutePackage(parsedJson)
-      if (parsedPkg.ok) {
-        detectedRouteProtocolVersion = parsedPkg.value.package.protocol_version
-      }
+      parsedPkg = validateRoutePackage(JSON.parse(reader(absPath)))
     } catch (error) {
       pushFinding({
         code: 'route_package_unreadable',
@@ -400,21 +385,22 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
         severity: 'blocker',
         fact: `路线包校验失败：${parsedPkg.error.detail}`,
         impact: 'managed 接单预检会拒绝为该仓库建单',
-        remediation: '使用有效 jstack route package 替换并确认 content_digest 一致',
+        remediation:
+          '使用锁定版本运行 ./jstack managed-export --route --protocol-version 2.0，保留原 completion-target 与规划设置，校验新文件后重新绑定',
       })
     } else if (
       input.jstackVersion &&
       input.jstackVersion.trim() !== '' &&
-      pkgJsonVersion &&
-      pkgJsonVersion.trim() !== '' &&
-      pkgJsonVersion.trim() !== input.jstackVersion.trim()
+      ![JSTACK_SOURCE.commit, JSTACK_SOURCE.version].some(
+        (version) => input.jstackVersion?.trim() === version,
+      )
     ) {
       pushFinding({
         code: 'jstack_version_mismatch',
         severity: 'degraded',
-        fact: `路线包版本标识为 ${pkgJsonVersion}，与当前环境 jstack ${input.jstackVersion} 不一致`,
+        fact: `路线包版本标识为 ${JSTACK_SOURCE.version}，与当前环境 jstack ${input.jstackVersion} 不一致`,
         impact: '可能出现新增阶段/字段行为差异，建议尽快重生成路线包',
-        remediation: `使用当前 jstack ${input.jstackVersion} 更新路线包并执行 \`keel register-repo ${repo.remote_url} --route-package <file>\``,
+        remediation: `使用锁定版本 JStack ${JSTACK_SOURCE.version} 导出 managed 2.0 包并执行 \`keel register-repo ${repo.remote_url} --route-package <file>\``,
       })
     }
   }
@@ -559,41 +545,20 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     })
   }
   if (autonomyPreset === 'high_autonomy') {
-    const legacyV1Route = detectedRouteProtocolVersion === '1.0'
     const conservativeThreshold =
       typeof repo.max_auto_merge_files === 'number' &&
       repo.max_auto_merge_files > 0 &&
       repo.max_auto_merge_files <= 5
-    if (legacyV1Route || conservativeThreshold) {
-      const mergedRemediation = [
-        legacyV1Route
-          ? `jstack managed export --route --protocol-version 2.0 --planning-contract advisory --completion-target merged --output ${routePath || '<route-package.json>'}`
-          : null,
-        `keel register-repo ${repo.remote_url}${routePath ? ` --route-package ${routePath}` : ''} --autonomy-preset high-autonomy --owner <owner> --confirm${conservativeThreshold ? ' --max-auto-merge-files 0' : ''}`,
-      ]
-        .filter((cmd): cmd is string => cmd !== null)
-        .join(' && ')
-      if (legacyV1Route) {
-        pushFinding({
-          code: 'legacy_v1_route_package',
-          severity: 'optional_unavailable',
-          fact: `仓库已设为 high_autonomy，但绑定的路线包仍为 protocol_version=1.0（${routePath}）`,
-          impact:
-            '在途与新任务仍按 1.0 串行阶段兼容运行；升级到 2.0 自主轮次包后可启用零 planner 接单、单租约连续推进与并发 verify/review',
-          remediation: `执行合并升级命令：\`${mergedRemediation}\``,
-          requires_owner_confirmation: true,
-        })
-      }
-      if (conservativeThreshold) {
-        pushFinding({
-          code: 'conservative_threshold_residue',
-          severity: 'optional_unavailable',
-          fact: `仓库已设为 high_autonomy，但 max_auto_merge_files=${repo.max_auto_merge_files} 仍保留保守低阈值残留`,
-          impact: '超过该文件数的常规重构或跨模块 PR 会提前降级等待人工批准合并',
-          remediation: `确认后执行合并对齐命令：\`${mergedRemediation}\``,
-          requires_owner_confirmation: true,
-        })
-      }
+    if (conservativeThreshold) {
+      const mergedRemediation = `keel register-repo ${repo.remote_url} --autonomy-preset high-autonomy --owner <owner> --confirm --max-auto-merge-files 0`
+      pushFinding({
+        code: 'conservative_threshold_residue',
+        severity: 'optional_unavailable',
+        fact: `仓库已设为 high_autonomy，但 max_auto_merge_files=${repo.max_auto_merge_files} 仍保留保守低阈值残留`,
+        impact: '超过该文件数的常规重构或跨模块 PR 会提前降级等待人工批准合并',
+        remediation: `确认后执行合并对齐命令：\`${mergedRemediation}\``,
+        requires_owner_confirmation: true,
+      })
     }
   }
   if (repo.verification_contract === null) {

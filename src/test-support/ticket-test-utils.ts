@@ -3,18 +3,10 @@ import type { PoolClient } from 'pg'
 import { expect } from 'vitest'
 import type { ManagedTicketStageInput, ManagedTicketStageName } from '../contracts/managed.js'
 import { ticketPackageDigest } from '../control/managed/ticket-protocol.js'
-import type { StageNeed, ToolPolicyDocument } from '../execution/tool-policy.js'
+import type { ToolPolicyDocument } from '../execution/tool-policy.js'
 import type { JstackTicketPackage } from '../generated/managed.js'
+import { JSTACK_SOURCE } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
-
-export type PackageCapabilityMode = 'legacy' | 'transitional' | 'needs-only'
-
-export const DEFAULT_STAGE_NEEDS: Readonly<Record<ManagedTicketStageName, readonly StageNeed[]>> = {
-  execute: ['read', 'edit', 'shell'],
-  verify: ['read', 'shell'],
-  review: ['read', 'shell'],
-  land: ['read', 'shell', 'network'],
-}
 
 export async function waitForTicketLockWaiter(locker: PoolClient): Promise<void> {
   await expect
@@ -48,8 +40,8 @@ export const TICKET_PROVIDERS = [
   },
   {
     stage: 'verify',
-    provider: 'pstack:principle-prove-it-works',
-    provider_path: 'plugins/pstack/skills/principle-prove-it-works/SKILL.md',
+    provider: 'flow:verify',
+    provider_path: 'src/flow/skills/verify/SKILL.md',
   },
   {
     stage: 'review',
@@ -58,8 +50,8 @@ export const TICKET_PROVIDERS = [
   },
   {
     stage: 'land',
-    provider: 'pstack:poteto-mode/playbooks/opening-a-pr.md',
-    provider_path: 'plugins/pstack/skills/poteto-mode/playbooks/opening-a-pr.md',
+    provider: 'flow:land',
+    provider_path: 'src/flow/skills/land/SKILL.md',
   },
 ] as const
 
@@ -69,7 +61,7 @@ export function fixtureToolPolicy(): ToolPolicyDocument {
   ) as RawToolPolicy
   const policy = {
     protocol_version: '1.0' as const,
-    source_commit: 'fixture',
+    source_commit: JSTACK_SOURCE.commit,
     stages: raw.stages,
     profiles: raw.profiles,
     harnesses: raw.harnesses,
@@ -136,34 +128,23 @@ export function fixtureAutonomousObligations(
 
 export function fixtureTicketPackage(
   overrides: {
-    protocolVersion?: '1.0' | '2.0'
     ticketId?: string
     ticketTitle?: string
     ticketDescription?: string
     routeSize?: JstackTicketPackage['route']['size']
     completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
-    independentVerify?: boolean
-    capabilityMode?: PackageCapabilityMode
-    includeMustStop?: boolean
-    includeMustStopSource?: boolean
     mustStopActions?: NonNullable<JstackTicketPackage['must_stop']>['actions']
-    stageNeeds?: Partial<Readonly<Record<ManagedTicketStageName, readonly StageNeed[]>>>
     execute?: string
     verify?: string
     review?: string
     land?: string
   } = {},
 ): JstackTicketPackage {
-  const protocolVersion = overrides.protocolVersion ?? '1.0'
-  const capabilityMode = overrides.capabilityMode ?? 'legacy'
-  const includeMustStop = overrides.includeMustStop ?? capabilityMode !== 'needs-only'
-  const includeMustStopSource =
-    overrides.includeMustStopSource ?? (includeMustStop && capabilityMode === 'legacy')
   const mustStopText = '# must stop\n'
   const instructions = {
     route: '# route\n',
     stages: '# stages\n',
-    ...(includeMustStop ? { must_stop: mustStopText } : {}),
+    must_stop: mustStopText,
   }
   const stageText: Record<string, string> = {
     execute: overrides.execute ?? 'execute instructions\n',
@@ -171,15 +152,7 @@ export function fixtureTicketPackage(
     review: overrides.review ?? 'review instructions\n',
     land: overrides.land ?? 'land instructions\n',
   }
-  const providers = TICKET_PROVIDERS.map((provider) =>
-    provider.stage === 'verify' && overrides.independentVerify
-      ? {
-          stage: provider.stage,
-          provider: 'flow:verify',
-          provider_path: 'src/flow/skills/verify/SKILL.md',
-        }
-      : provider,
-  )
+  const providers = TICKET_PROVIDERS
   const profileMap: Readonly<Record<ManagedTicketStageName, string>> = {
     execute: 'developer',
     verify: 'verifier',
@@ -187,16 +160,12 @@ export function fixtureTicketPackage(
     land: 'releaser',
   }
   const stages = providers.map((provider) => {
-    const needs = overrides.stageNeeds?.[provider.stage] ?? DEFAULT_STAGE_NEEDS[provider.stage]
     return {
       stage: provider.stage,
       provider: provider.provider,
       provider_path: provider.provider_path,
       gate: `${provider.stage} gate`,
-      ...(capabilityMode === 'needs-only' ? {} : { tool_profile: profileMap[provider.stage] }),
-      ...(capabilityMode === 'legacy' && overrides.stageNeeds?.[provider.stage] === undefined
-        ? {}
-        : { needs: [...needs] }),
+      tool_profile: profileMap[provider.stage],
       instructions: stageText[provider.stage] ?? '',
       content_digest: sha256Text(stageText[provider.stage] ?? ''),
     }
@@ -204,9 +173,7 @@ export function fixtureTicketPackage(
   const sourceEntries: Array<[string, string]> = [
     ['src/flow/skills/route/SKILL.md', instructions.route],
     ['src/flow/skills/route/stages.md', instructions.stages],
-    ...(includeMustStopSource
-      ? ([['src/flow/skills/route/must-stop.md', mustStopText]] as Array<[string, string]>)
-      : []),
+    ['src/flow/skills/route/tool-policy.json', JSON.stringify(fixtureToolPolicy())],
     ...providers.map((provider): [string, string] => [
       provider.provider_path,
       stageText[provider.stage] ?? '',
@@ -219,16 +186,12 @@ export function fixtureTicketPackage(
   }))
   const completionTarget = overrides.completionTarget ?? ('pr_ready' as const)
   const ticketPackage = {
-    protocol_version: protocolVersion,
-    ...(protocolVersion === '2.0'
-      ? {
-          execution_model: 'autonomous_cycle' as const,
-          obligations: fixtureAutonomousObligations(stages, completionTarget),
-        }
-      : {}),
+    protocol_version: '2.0',
+    execution_model: 'autonomous_cycle' as const,
+    obligations: fixtureAutonomousObligations(stages, completionTarget),
     workflow_id: 'jstack' as const,
     mode: 'ticket' as const,
-    source_commit: 'fixture',
+    source_commit: JSTACK_SOURCE.commit,
     ticket: {
       id: overrides.ticketId ?? 'JT-TEST',
       title: overrides.ticketTitle ?? 'fixture ticket',
@@ -242,21 +205,12 @@ export function fixtureTicketPackage(
     },
     stages,
     instructions,
-    ...(capabilityMode === 'needs-only' ? {} : { tool_policy: fixtureToolPolicy() }),
-    ...(includeMustStop
-      ? {
-          must_stop: {
-            content: mustStopText,
-            actions: (overrides.mustStopActions ??
-              (capabilityMode === 'transitional'
-                ? []
-                : [{ action: 'sudo', hook: 'sudo' }])) as NonNullable<
-              JstackTicketPackage['must_stop']
-            >['actions'],
-            content_digest: sha256Text(mustStopText),
-          },
-        }
-      : {}),
+    tool_policy: fixtureToolPolicy(),
+    must_stop: {
+      content: mustStopText,
+      actions: overrides.mustStopActions ?? [{ action: 'sudo', hook: 'sudo' }],
+      content_digest: sha256Text(mustStopText),
+    },
     completion_target: completionTarget,
     sources,
   }

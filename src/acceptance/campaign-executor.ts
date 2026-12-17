@@ -841,7 +841,7 @@ function resolveRoutePackage(
   }
   const jstackBin = context.env.KEEL_JSTACK_BIN?.trim() || 'jstack'
   try {
-    let out = execFileSync(
+    const out = execFileSync(
       jstackBin,
       [
         'managed-export',
@@ -855,13 +855,6 @@ function resolveRoutePackage(
       ],
       { encoding: 'utf8', env: context.env, timeout: 15_000 },
     )
-    if (!out.trimStart().startsWith('{')) {
-      out = execFileSync(
-        jstackBin,
-        ['managed-export', '--route', '--protocol-version', '2.0', '--completion-target', 'merged'],
-        { encoding: 'utf8', env: context.env, timeout: 15_000 },
-      )
-    }
     if (!out.trimStart().startsWith('{')) {
       return {
         ok: false,

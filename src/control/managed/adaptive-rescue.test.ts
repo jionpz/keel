@@ -16,6 +16,7 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { JstackRoutePackage, TianwenDecision } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { interruptAfterAuthorTurn } from '../../test-support/ticket-recovery.js'
 import { computeStableFaultFingerprint, normalizeErrorSignature } from './adaptive-rescue-policy.js'
 import {
   readIndependentBudgetLedgerInTx,
@@ -341,10 +342,15 @@ async function createWorkflowWithTasks(
     completionTarget: 'branch_ready',
   }) as unknown as JstackRoutePackage
   await writeFile(pkgPath, JSON.stringify(pkg))
-  const wfRes = await createManagedWorkflow(repo.repoId, pkgPath, opts.title ?? '自适应救援测试', {
-    scopePaths: opts.scopePaths ?? ['*'],
-    worktreeRoot: repo.worktreeRoot,
-  })
+  const wfRes = await createManagedWorkflow(
+    repo.repoId,
+    pkgPath,
+    `[Epic] ${opts.title ?? '自适应救援测试'}`,
+    {
+      scopePaths: opts.scopePaths ?? ['*'],
+      worktreeRoot: repo.worktreeRoot,
+    },
+  )
   if (!wfRes.ok) throw new Error(wfRes.error.detail)
   const worker = createScriptedWorker(opts.customPlan ? { customPlan: opts.customPlan } : {})
   const count = opts.nodeCount ?? 1
@@ -435,6 +441,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
 
     // 先跑 1 次 execute 生成 commit1，然后注入 failed verify 阶段与相同错误签名
     const worker = createScriptedWorker()
+    interruptAfterAuthorTurn()
     await tickManagedTicket(worker, taskId)
     await asOwner((c) =>
       c.query(
@@ -465,6 +472,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     expect(r1.ok && r1.value?.kind).toBe('rescued')
     expect(seenEffectiveCap).toBe(4)
 
+    interruptAfterAuthorTurn()
     await tickManagedTicket(worker, taskId) // execute 生成新 commit SHA
     const ctId = randomUUID()
     const intentId = randomUUID()
@@ -535,6 +543,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     expect(outcomeEvents[0]?.payload.progressReason).toBe('new_sha_same_error_no_acceptance_gain')
 
     // 再次产出新 SHA 与更高轮询后依然无进展 -> 若模型执意第 3 次重复同一策略 rework，必须被确定性拒绝（same_strategy_no_progress_limit），绝不延长预算
+    interruptAfterAuthorTurn()
     await tickManagedTicket(worker, taskId)
     await asOwner((c) => c.query(`UPDATE managed_check_target SET attempts=15 WHERE id=$1`, [ctId]))
     await asOwner((c) =>
@@ -577,6 +586,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
       }))
       const rAlt = await tickTianwenSupervisor({ decide: decideAlt }, { taskId })
       expect(rAlt.ok && rAlt.value?.kind).toBe('rescued')
+      interruptAfterAuthorTurn()
       await tickManagedTicket(worker, taskId)
     }
 
@@ -751,6 +761,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     for (let round = 1; round <= 3; round += 1) {
       const r = await tickTianwenSupervisor(supervisorDeps, { taskId })
       expect(r.ok && r.value?.kind).toBe('rescued')
+      interruptAfterAuthorTurn()
       await tickManagedTicket(failingWorker, taskId)
       await asOwner((c) =>
         c.query(
@@ -836,6 +847,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     const expensiveWorker = createScriptedWorker({
       usage: { tokens_in: 1000, tokens_out: 1000, cost_usd: 55.0, cost_basis: 'billed' },
     })
+    interruptAfterAuthorTurn()
     await tickManagedTicket(expensiveWorker, costTaskId)
     await asOwner((c) =>
       c.query(
@@ -981,6 +993,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     const seedWorker = createScriptedWorker({
       usage: { tokens_in: 1200, tokens_out: 800, cost_usd: 0.4, cost_basis: 'billed' },
     })
+    interruptAfterAuthorTurn()
     await tickManagedTicket(seedWorker, taskAId)
     await asOwner((c) =>
       c.query(

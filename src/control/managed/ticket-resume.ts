@@ -10,25 +10,18 @@ import type {
   ManagedTicketTask,
 } from '../../contracts/managed.js'
 import type { ProjectCheck, ProjectCheckResult } from '../../contracts/project-verification.js'
-import {
-  type Context,
-  DETERMINISTIC_STAGE_ZERO_USAGE,
-  type Usage,
-  ZERO_USAGE,
-} from '../../contracts/types.js'
+import { type Context, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
-import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { COMMIT_POLICY_COLUMNS, commitPolicyFromRow } from '../../shared/commit-policy.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../../shared/managed-limits.js'
 import {
-  coversLocalProjectChecks,
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
 import { normalizeIssueReferenceKey, pullRequestTitle, ticketPrBody } from '../pr-description.js'
-import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { enqueueActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
@@ -53,7 +46,7 @@ import {
   type VerifyRecoveryEvidence,
   verifyFailureSummary,
 } from './ticket-gates.js'
-import { stageGateDigest, stageHasShellCapability } from './ticket-protocol.js'
+import { stageGateDigest } from './ticket-protocol.js'
 import {
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
@@ -79,6 +72,7 @@ import {
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
+import { runVerificationReports, type VerifyExecRun } from './ticket-verification.js'
 import {
   inspectTicketWorktree,
   isAncestor,
@@ -571,6 +565,7 @@ export async function adoptManagedTicketCommitInTx(
 }
 
 export interface ManagedStageExecutionOutcome {
+  readonly reports?: VerifyExecRun['reports']
   readonly tickResult?: ManagedTicketTickResult
   readonly outcome?: Awaited<ReturnType<ManagedTicketStageRunner>>
   readonly projectResults: readonly ProjectCheckResult[] | null
@@ -585,7 +580,7 @@ export async function runManagedStageExecution(input: {
   readonly stage: ManagedTicketStageName
   readonly stageId: string
   readonly stageDefinition: JstackTicketPackage['stages'][number]
-  readonly toolPolicy: ToolPolicyDocument | null
+  readonly toolPolicy: ToolPolicyDocument
   readonly checks: readonly ProjectCheck[]
   readonly remoteChecks: readonly string[]
   readonly configuredVerification: boolean
@@ -603,7 +598,6 @@ export async function runManagedStageExecution(input: {
     claim,
     stage,
     stageId,
-    stageDefinition,
     toolPolicy,
     checks,
     remoteChecks,
@@ -638,76 +632,32 @@ export async function runManagedStageExecution(input: {
       })
   }, 500)
   let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
-  let projectResults: readonly ProjectCheckResult[] | null = null
-  const verifyTimeoutMs = stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
   const preRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
   try {
-    let projectOutcome: ManagedTicketStageResult | null = null
-    if (stage === 'verify' && configuredVerification) {
-      const localChecks = checks.filter((check) => check.kind === 'local')
-      if (localChecks.length > 0 && !stageHasShellCapability(stageDefinition, toolPolicy)) {
+    if (stage === 'verify') {
+      const run = await runVerificationReports({
+        stageInput,
+        stageWorker,
+        checks,
+        remoteChecks,
+        configuredVerification,
+        toolPolicy,
+        timeoutMs: stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS,
+      })
+      if (run.stageFailureDetail !== undefined && !run.outcome.ok) {
         const failed = await failStage(
           claim,
           stageId,
-          'PERMISSION_DENIED',
-          ZERO_USAGE,
+          run.stageFailureCode ?? run.outcome.error.kind,
+          run.outcome.usage,
           true,
-          'verify 工具策略没有授予命令执行能力',
+          run.stageFailureDetail,
         )
         return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
       }
-      const verified = await verifyProjectCommit(
-        {
-          workspace: claim.task.worktree_path,
-          commit: inputCommit,
-          checks: localChecks,
-          signal: abort.signal,
-          timeoutMs: verifyTimeoutMs,
-        },
-        stageWorker.verifyProject,
-      )
-      if (!verified.ok) {
-        const failed = await failVerifyRunner(
-          claim,
-          stageId,
-          verified.error,
-          ZERO_USAGE,
-          binding,
-          verifyHistory,
-        )
-        return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
-      }
-      if (!coversLocalProjectChecks(checks, verified.value)) {
-        const failed = await failStage(
-          claim,
-          stageId,
-          'VERIFICATION_EVIDENCE_MISSING',
-          ZERO_USAGE,
-          true,
-          '隔离执行器结果未覆盖已绑定的全部本地检查',
-        )
-        return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
-      }
-      projectResults = verified.value
-      projectOutcome = {
-        schema_version: '1.0',
-        stage: 'verify',
-        status: 'completed',
-        summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
-        worktree_head: inputCommit,
-        checks: projectResults.map((check) => ({
-          command: JSON.stringify(check.argv),
-          exit_code: check.exit_code,
-          passed: check.exit_code === 0,
-          output_digest: sha256Text(check.output_excerpt),
-          output_excerpt: check.output_excerpt,
-        })),
-      }
+      return ok({ ...run, preRunFingerprint })
     }
-    outcome =
-      projectOutcome !== null
-        ? { ok: true, value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome } }
-        : await stageWorker.run(stageInput)
+    outcome = await stageWorker.run(stageInput)
   } catch (error) {
     const postRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
     const worktreeUnchangedInAttempt =
@@ -742,7 +692,7 @@ export async function runManagedStageExecution(input: {
     clearInterval(controlTimer)
     setProgressClosed(true)
   }
-  return ok({ outcome, projectResults, preRunFingerprint })
+  return ok({ outcome, projectResults: null, preRunFingerprint })
 }
 
 /** 校验并处理 `verify` 阶段输出：头部/分支绑定、失败恢复策略与自动/定向返工分流。 */

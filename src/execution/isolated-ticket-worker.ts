@@ -108,10 +108,7 @@ export function createIsolatedTicketWorker(
           ? {}
           : { jstackStateDir: input.execution.jstack_state_dir }),
       })
-      const allowWipContinuation =
-        input.stage === 'execute' &&
-        input.package.protocol_version === '2.0' &&
-        input.package.execution_model === 'autonomous_cycle'
+      const allowWipContinuation = input.stage === 'execute'
       return await runWithModelFallbacks(
         options.harness,
         route.value,

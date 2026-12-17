@@ -32,7 +32,11 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { resolveHighAutonomySensitiveGovernance } from '../../shared/redline-policy.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import {
+  fixtureReviewEvidence,
+  fixtureRoutePackage,
+  fixtureRoutePlan,
+} from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   type ManagedActionGatewayDeps,
@@ -304,7 +308,6 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
 
   const routePkg = fixtureRoutePackage({
     completionTarget: 'merged',
-    capabilityMode: 'needs-only',
   }) as unknown as JstackRoutePackage & {
     readonly scopePaths?: string[]
   }
@@ -436,6 +439,7 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
             output: {
               schema_version: '1.0' as const,
               stage: 'review' as const,
+              obligation_verifications: fixtureReviewEvidence(input.context),
               status: 'completed' as const,
               summary: 'independent review passed with 0 open findings',
               review: {

@@ -51,6 +51,7 @@ import type {
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { interruptAfterAuthorTurn } from '../../test-support/ticket-recovery.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
@@ -300,7 +301,7 @@ async function createSingleNodeTask(input: {
   const created = await createManagedWorkflow(
     input.repoId,
     pkgPath,
-    input.title ?? '测试工作流请求',
+    `[Epic] ${input.title ?? '测试工作流请求'}`,
     {
       scopePaths: [...(input.workflowScopes ?? ['src'])],
       worktreeRoot: input.worktreeRoot,
@@ -972,6 +973,7 @@ describe('天问主动自治监督者 (#364)', () => {
       { status: 'RESOLVED', disposition: 'delegated', policy: policy.id, version: policy.version },
     ])
     expect((await queryOwnerAttentionProjection({ repoId })).needs_owner).toEqual([])
+    interruptAfterAuthorTurn()
     const stages: string[] = []
     const ticked = await tickManagedTicket(
       {
@@ -1120,6 +1122,7 @@ describe('天问主动自治监督者 (#364)', () => {
         }
       },
     }
+    interruptAfterAuthorTurn()
     const execTick = await tickManagedTicket(stageWorker, taskId)
     expect(execTick.ok).toBe(true)
     expect(seenGuidanceSection).toBe(true)
