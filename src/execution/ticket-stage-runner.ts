@@ -8,6 +8,7 @@ import type {
   RunResult,
   RunSpec,
 } from '../contracts/harness-adapter.js'
+import { ModelSilenceInterruption } from '../contracts/harness-adapter.js'
 import type {
   ManagedExecutionProvenance,
   ManagedTicketDecisionRunner,
@@ -90,13 +91,14 @@ export async function awaitTicketResult(
   let cleanupTimer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
   const timeout = new Promise<null>((resolve) => {
-    const interrupt = (reason: 'timeout' | 'cancelled') => {
+    const interrupt = (reason: 'timeout' | 'cancelled' | 'stalled') => {
       if (cleanupTimer !== undefined) return
       void adapter.interrupt(handle, reason).catch(() => undefined)
       cleanupTimer = setTimeout(() => resolve(null), MANAGED_STAGE_CLEANUP_MS)
     }
     timer = setTimeout(() => interrupt('timeout'), timeoutMs)
-    onAbort = () => interrupt('cancelled')
+    onAbort = () =>
+      interrupt(signal?.reason instanceof ModelSilenceInterruption ? 'stalled' : 'cancelled')
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) onAbort()
   })
@@ -200,7 +202,9 @@ async function runStructured<T>(
             ? 'RUN_TIMEOUT'
             : 'PROTOCOL_ERROR',
         isStalled
-          ? `${label} 连续无进展只读探测已提前终止`
+          ? signal?.reason instanceof ModelSilenceInterruption
+            ? signal.reason.message
+            : `${label} 连续无进展只读探测已提前终止`
           : `${label} harness ${result.value.status}`,
       )
       if (limit === 'max_turns')

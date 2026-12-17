@@ -3,6 +3,7 @@ import type {
   ProgressEvent as RunProgressEvent,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+import type { NativeModelStream } from './model-stream.js'
 
 export type PiProgressKind =
   | 'session'
@@ -149,7 +150,10 @@ export class PiStreamParser {
   private autoRetryPending = false
   private autoRetryFailed = false
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    private readonly stream?: NativeModelStream,
+  ) {}
 
   push(chunk: string): PiProgressEvent[] {
     this.buffer += chunk
@@ -165,6 +169,7 @@ export class PiStreamParser {
       if (kind === null) continue
       events.push({
         kind,
+        ...(kind === 'message_update' && this.stream ? { transportOnly: true } : {}),
         at: this.now(),
         ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
       })
@@ -192,6 +197,7 @@ export class PiStreamParser {
 
   end(): ParsedPiRun {
     if (this.buffer.trim() !== '') this.consume(this.buffer)
+    this.stream?.close()
     this.buffer = ''
 
     if (this.inFlight && this.inFlightUsage !== null) {
@@ -234,6 +240,7 @@ export class PiStreamParser {
       return null
     }
 
+    this.stream?.observe(e)
     const type = e.type
 
     if (type === 'session') {

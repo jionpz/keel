@@ -33,6 +33,7 @@ import {
 } from './execution-identity.js'
 import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { observedStageWorker } from './model-call-liveness.js'
 import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
 import {
   runAutonomousVerifyReviewLandCycle,
@@ -813,8 +814,6 @@ async function runClaimedManagedTicket(
   if (!recorded.value)
     return pauseTicketWithError(claim, 'PERMISSION_DENIED', '定向返工决定的控制代次或授权已失效')
 
-  let lastProgressAt = 0
-  let progressWrite: Promise<unknown> | null = null
   let progressClosed = false
   let observedWriter: ActiveWriterProcessInfo | null = null
   const abort = new AbortController()
@@ -870,35 +869,6 @@ async function runClaimedManagedTicket(
         }).catch(() => console.warn('[managed-ticket] spawn writer write failed', { stageId }))
         return
       }
-      if (progressWrite !== null || now - lastProgressAt < 10_000) return
-      lastProgressAt = now
-      progressWrite = asRole('keel_control', (c) =>
-        c.query(
-          `INSERT INTO managed_ticket_event(task_id,type,payload)
-           SELECT t.id,'ManagedTicketProgress',$3::jsonb FROM managed_ticket_task t
-           JOIN managed_ticket_stage s ON s.task_id=t.id
-           WHERE t.id=$1 AND t.lease_token=$2 AND t.control_generation=$5 AND t.status='RUNNING'
-             AND s.id=$4 AND s.status='RUNNING'`,
-          [
-            claim.task.id,
-            claim.token,
-            JSON.stringify({
-              stageId,
-              stage,
-              executionId,
-              ...(event.sessionRef === undefined ? {} : { sessionRef: event.sessionRef }),
-              kind: event.kind,
-              observedAt: new Date(now).toISOString(),
-            }),
-            stageId,
-            claim.task.control_generation,
-          ],
-        ),
-      )
-        .catch(() => console.warn('[managed-ticket] progress write failed', { stageId }))
-        .finally(() => {
-          progressWrite = null
-        })
     },
     attempt_id: stageId,
     task_id: claim.task.id,
@@ -924,7 +894,7 @@ async function runClaimedManagedTicket(
   }
   const execution = await runManagedStageExecution({
     worker,
-    stageWorker,
+    stageWorker: observedStageWorker(stageWorker, claim, stageId),
     claim,
     stage,
     stageId,

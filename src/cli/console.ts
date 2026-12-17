@@ -62,6 +62,7 @@ import {
   MANAGED_WORKFLOW_TERMINAL_STATUSES,
   MANAGED_WORKFLOW_TRANSITIONS,
 } from '../control/managed/state-machine.js'
+import { runningConsoleEvidenceJoin } from '../control/managed/supervisor-scanner.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
@@ -112,6 +113,12 @@ const DEFAULT_HOST = '127.0.0.1'
 const URL_BASE = 'http://127.0.0.1'
 
 /** 列表与详情共用节点读模型；ticket、决策、PR 检查与网关状态一次到位。 */
+const runningModelEventJoin = `LEFT JOIN LATERAL (
+    SELECT e.payload FROM managed_ticket_event e
+    JOIN managed_ticket_stage ms ON ms.task_id=t.id AND ms.status='RUNNING' AND e.payload->>'stageId'=ms.id::text
+    WHERE t.status='RUNNING' AND e.task_id=t.id AND e.type='ManagedTicketProgress' AND e.payload ? 'modelCall'
+    ORDER BY e.seq DESC LIMIT 1
+  ) mc ON true`
 const WORKFLOW_NODE_SELECT = `
   SELECT n.*, t.status AS ticket_status, t.current_stage,
          t.completion_target AS ticket_completion_target,
@@ -127,6 +134,9 @@ const WORKFLOW_NODE_SELECT = `
          s.attempt AS stage_attempt, s.error AS stage_error,
          s.started_at AS stage_started_at, s.ended_at AS stage_ended_at,
          p.payload->>'observedAt' AS last_progress_at,
+         ls.last_progress AS control_last_progress_at, ls.last_heartbeat AS control_heartbeat_at,
+         (t.lease_token IS NOT NULL) AS control_has_lease, t.lease_until AS control_lease_until,
+         ls.outbox_preempts AS control_outbox_preempts, mc.payload AS control_model_event,
          GREATEST(n.updated_at, t.updated_at, d.updated_at, ct.updated_at,
                   ao.outbox_updated_at, le.occurred_at) AS status_updated_at,
          le.type AS last_status_event,
@@ -134,6 +144,8 @@ const WORKFLOW_NODE_SELECT = `
                   ao.outbox_updated_at, s.started_at, s.ended_at, p.occurred_at) AS activity_at
   FROM managed_workflow_node n
   LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+  ${runningConsoleEvidenceJoin}
+  ${runningModelEventJoin}
   LEFT JOIN managed_decision_request d
     ON d.id = t.pending_decision_id AND d.revision = t.pending_decision_revision
   LEFT JOIN LATERAL (
@@ -2551,6 +2563,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
             t.baseline_commit, t.worktree_path, t.current_stage, t.status,
             t.completion_target, t.attempts, t.max_attempts, t.rework_count,
             t.pr_rework_count, t.lease_token, t.lease_until,
+            ls.last_progress AS control_last_progress_at, ls.last_heartbeat AS control_heartbeat_at,
+            mc.payload AS control_model_event,
             t.pending_decision_id, t.pending_decision_revision,
             t.last_error, t.handoff, t.created_at, t.updated_at,
             r.remote_url AS repo, r.provider AS repo_provider, r.default_branch,
@@ -2560,6 +2574,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
             r.max_auto_merge_files, r.elevated_review, r.elevated_paths,
             r.elevated_review_profile, r.elevated_review_passes
      FROM managed_ticket_task t
+     ${runningConsoleEvidenceJoin}
+     ${runningModelEventJoin}
      JOIN repo r ON r.id = t.repo_id
      WHERE t.id = $1`,
     [id],

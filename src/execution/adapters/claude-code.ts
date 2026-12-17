@@ -30,6 +30,7 @@ import {
   spawnCliProcess,
 } from './base-cli-adapter.js'
 import { type ClaudeProgressEvent, ClaudeStreamParser } from './claude-code-parse.js'
+import { NativeModelStream } from './model-stream.js'
 import { tierOf } from './tier.js'
 
 /**
@@ -197,7 +198,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
-    const parser = new ClaudeStreamParser(undefined, spec.workspace.path)
+    const parser = new ClaudeStreamParser(
+      undefined,
+      spec.workspace.path,
+      hooks?.onProgress && new NativeModelStream('claude', hooks.onProgress),
+    )
     state.parser = parser
     const progress = createCliProgressTracker<ClaudeProgressEvent>(
       hooks,

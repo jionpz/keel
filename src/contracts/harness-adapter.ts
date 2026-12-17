@@ -172,8 +172,32 @@ export type InterruptReason = 'cancelled' | 'budget' | 'takeover' | 'timeout' | 
  * `kind` 由 adapter 定义（OMP 用 `--mode=json` 的事件类型）；控制面只记录，
  * 不据此判定业务含义，也不把事件重放建立在这些数据上。
  */
+/** 仅指当前观测器撤回这次执行，不与人工撤回或墙钟超时混淆。 */
+export class ModelSilenceInterruption extends Error {}
+
+export interface ModelCallObservation {
+  readonly protocol: 'pi' | 'omp' | 'claude'
+  readonly provider: string | null
+  readonly callId: string
+  readonly model: string | null
+  readonly phase: 'open' | 'output' | 'complete' | 'abandoned'
+  /** CLI 不暴露 HTTP 发送时刻；严禁把 turn_start/spawn 当作请求发出。 */
+  readonly requestSentAt: null
+  readonly streamStartedAt: string
+  readonly firstOutputAt: string | null
+  readonly lastOutputAt: string | null
+  readonly outputDeltas: number
+  /** 原生累计输出 token 数；无上报为 null，绝不按字符或分片估算。 */
+  readonly outputTokens: number | null
+  /** 仅测量首输出以后，两次非空输出间的最大间隔。 */
+  readonly firstOutputLatencyMs: number | null
+  readonly maxInterOutputMs: number | null
+}
+
 export interface ProgressEvent {
   readonly kind: string
+  readonly modelCall?: ModelCallObservation
+  readonly transportOnly?: boolean
   /**
    * 单调时钟读数（毫秒），控制面注入。用于「多久没有新进展」，
    * 不受系统墙钟跳变影响；持久化时间戳另用注入的 `now`。

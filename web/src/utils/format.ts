@@ -156,28 +156,6 @@ export function fmtRelativeSince(iso: string | null | undefined, nowMs = Date.no
 
 export type LivenessTone = 'active' | 'silent' | 'stuck' | 'none'
 
-export function evaluateLiveness(
-  lastProgressAt: string | null | undefined,
-  silenceThresholdMs: number | null | undefined,
-  nowMs = Date.now(),
-): { tone: LivenessTone; label: string } {
-  if (!lastProgressAt) return { tone: 'none', label: '暂无进展信号' }
-  const ms = Date.parse(lastProgressAt)
-  if (!Number.isFinite(ms)) return { tone: 'none', label: '暂无进展信号' }
-  const age = Math.max(0, nowMs - ms)
-  if (
-    silenceThresholdMs !== null &&
-    silenceThresholdMs !== undefined &&
-    age >= silenceThresholdMs
-  ) {
-    return { tone: 'stuck', label: `可能卡死 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
-  }
-  if (age > 30_000) {
-    return { tone: 'silent', label: `沉默 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
-  }
-  return { tone: 'active', label: `执行中 · ${fmtRelativeSince(lastProgressAt, nowMs)}` }
-}
-
 export function extractIssueRefNumber(externalIssue: string | null | undefined): string | null {
   if (!externalIssue) return null
   const match = /#(\d+)/.exec(externalIssue)

@@ -9,7 +9,7 @@ import {
   NodeIndexOutlined,
   SearchOutlined,
 } from '@ant-design/icons'
-import { Button, Collapse, Empty, Input, Tag } from 'antd'
+import { Button, Collapse, Empty, Input, Tag, Tooltip } from 'antd'
 import { type UIEvent, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ConsoleMeta,
@@ -108,9 +108,14 @@ function renderItemInlineBadges(item: WorkItem) {
           PR 待核对
         </Tag>
       )}
+      {item.model_call_summary && !isStuck && (
+        <Tooltip title={item.model_call_summary}>
+          <Tag className="keel-compact-tag">模型观测</Tag>
+        </Tooltip>
+      )}
       {!uncertain && isStuck && (
         <Tag color="error" className="keel-compact-tag">
-          无响应
+          控制面待恢复
         </Tag>
       )}
       {prNum != null && (

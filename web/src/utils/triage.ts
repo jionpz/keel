@@ -76,7 +76,7 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'anomaly',
       priority: 30,
-      badgeLabel: '超 5 分钟无进展',
+      badgeLabel: '控制面已判定待恢复',
       badgeColor: 'warning',
       reasonText: humanizeStatusPrefix(
         item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展`,

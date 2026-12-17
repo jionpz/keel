@@ -41,7 +41,6 @@ import {
   resolveDefaultGateOption,
 } from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
-import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import {
@@ -546,12 +545,12 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
 
 describe('三栏工作台、父子树与关键用户交互', () => {
   it.each([true, false])(
-    '拍板中心排除离开期间有进展的任务（服务端提供工作项：%s）',
+    '拍板中心只报控制面判定，不从上次查看或时间戳推断异常（服务端提供工作项：%s）',
     async (includeWorkItems) => {
       setTokenMeta()
       const now = Date.now()
       const hour = 3_600_000
-      persistLastViewedMs(now - 2 * hour)
+      localStorage.setItem('keel-console-last-viewed-ms', String(now - 2 * hour))
       mockConsoleApi({
         includeWorkItems,
         workflows: [
@@ -559,13 +558,17 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             tickets: [
               {
                 ticket_id: 'stalled',
+                control_has_lease: true,
+                control_lease_until: new Date(now + hour).toISOString(),
                 ticket_status: 'RUNNING',
                 last_progress_at: new Date(now - 3 * hour).toISOString(),
               },
               {
                 ticket_id: 'progressed',
+                control_has_lease: true,
+                control_lease_until: new Date(now + hour).toISOString(),
                 ticket_status: 'RUNNING',
-                last_progress_at: new Date(now - hour).toISOString(),
+                last_progress_at: new Date(now - 6 * 60_000).toISOString(),
               },
             ],
           }),
@@ -573,7 +576,11 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       })
       window.location.hash = '#mode=triage'
       render(<App />)
-      await screen.findByTestId('triage-row-stalled')
+      if (includeWorkItems) await screen.findByTestId('triage-row-stalled')
+      else {
+        await screen.findByTestId('triage-inbox-view')
+        expect(screen.queryByTestId('triage-row-stalled')).toBeNull()
+      }
       expect(screen.queryByTestId('triage-row-progressed')).toBeNull()
     },
   )

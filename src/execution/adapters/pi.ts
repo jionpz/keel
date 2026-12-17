@@ -22,6 +22,7 @@ import {
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
+import { NativeModelStream } from './model-stream.js'
 import { type PiProgressEvent, PiStreamParser } from './pi-parse.js'
 import { tierOf } from './tier.js'
 
@@ -170,7 +171,10 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       prompt,
     })
 
-    const parser = new PiStreamParser()
+    const parser = new PiStreamParser(
+      undefined,
+      hooks?.onProgress && new NativeModelStream('pi', hooks.onProgress),
+    )
     state.parser = parser
     const progress = createCliProgressTracker<PiProgressEvent>(
       hooks,
@@ -196,6 +200,9 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
     if (state.aborted) {
       return ok({
         status: state.timeout ? 'TIMEOUT' : 'CANCELLED',
+        ...(state.timeout && state.interruptReason !== undefined
+          ? { interrupt_reason: state.interruptReason }
+          : {}),
         text: null,
         proposals: [],
         usage: parsed.usage,

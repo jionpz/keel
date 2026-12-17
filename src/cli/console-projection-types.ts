@@ -36,6 +36,12 @@ export interface ConsoleMeta {
 }
 
 export interface WorkflowNodeSummary {
+  readonly control_last_progress_at?: string | null
+  readonly control_model_event?: Record<string, unknown> | null
+  readonly control_has_lease?: boolean
+  readonly control_lease_until?: string | null
+  readonly control_heartbeat_at?: string | null
+  readonly control_outbox_preempts?: boolean
   readonly id?: string
   readonly workflow_id?: string
   readonly graph_version?: number
@@ -144,6 +150,7 @@ export interface WorkItem {
   readonly check_status?: string | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
+  readonly model_call_summary?: string | null
   readonly liveness_tone?: LivenessTone
   readonly ticket_error?: string | null
   readonly work_branch?: string | null
@@ -352,6 +359,9 @@ export interface TicketDetailInput {
     readonly max_attempts: number
     readonly rework_count: number
     readonly pr_rework_count?: number
+    readonly control_last_progress_at?: string | null
+    readonly control_heartbeat_at?: string | null
+    readonly control_model_event?: Record<string, unknown> | null
     readonly lease_token?: string | null
     readonly lease_until?: string | null
     readonly pending_decision_id: string | null
