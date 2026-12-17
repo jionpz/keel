@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -2288,6 +2288,107 @@ describe('managed action gateway', () => {
       }
     },
   )
+
+  it('祖先证据不可用时不推送，批量回查冷却；证据恢复后以新许可快进', async () => {
+    const seed = await seedAction()
+    const priorPath = process.env.PATH
+    const gateway = new GitCliPushGateway(null)
+    const pullRequests = new FakePullRequests()
+    const create = vi.fn(pullRequests.createPullRequest.bind(pullRequests))
+    const find = vi.fn(async () => ok(null))
+    const dep = (now: string): ManagedActionGatewayDeps => ({
+      push: gateway,
+      pullRequests: { createPullRequest: create, findExistingPullRequest: find },
+      now: () => now,
+    })
+
+    try {
+      const parent = await git(seed.root, 'rev-parse', `${seed.head}~1`)
+      await git(seed.root, 'push', seed.remote, 'main', `${parent}:refs/heads/ai/ticket-gateway`)
+      await git(seed.root, 'merge-base', '--is-ancestor', parent, seed.head)
+      await asRole('keel_control', (c) =>
+        c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload)
+           VALUES($1,'ManagedHeadDriftAdopted',$2::jsonb)`,
+          [seed.taskId, JSON.stringify({ adoptedHeadSha: parent })],
+        ),
+      )
+      const remoteHead = async () =>
+        (await git(seed.root, 'ls-remote', seed.remote, 'refs/heads/ai/ticket-gateway')).split(
+          '\t',
+        )[0]
+      const shimDir = join(dirname(seed.root), 'git-fixture')
+      await mkdir(shimDir)
+      const realGit = (await run('which', ['git'], { encoding: 'utf8' })).stdout.trim()
+      await writeFile(
+        join(shimDir, 'git'),
+        [
+          '#!/bin/sh',
+          'case " $* " in *" merge-base --is-ancestor "*) exit 128;; esac',
+          `exec "${realGit}" "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o700 },
+      )
+      process.env.PATH = `${shimDir}:${priorPath ?? '/usr/bin:/bin'}`
+
+      expect(requireResult(await runActionGatewayOnce(dep(NOW)))).toMatchObject({
+        status: 'UNCERTAIN',
+        error: expect.stringContaining('祖先'),
+      })
+      const failed = await getActionOutbox(seed.outboxId)
+      if (failed?.permit_id == null) throw new Error('夹具缺少首次执行许可')
+      expect(await remoteHead()).toBe(parent)
+
+      const next = '2026-11-11T00:02:00.000Z'
+      expect(await reconcileUncertainActionsDetailed(dep(LATER))).toMatchObject({
+        ok: true,
+        value: {
+          results: [{ outboxId: seed.outboxId, status: 'UNCERTAIN' }],
+          metrics: { attempted: 1, blocked: 1, nextObservationAt: { [seed.outboxId]: next } },
+        },
+      })
+      expect(
+        await reconcileUncertainActionsDetailed(dep('2026-11-11T00:01:30.000Z')),
+      ).toMatchObject({
+        ok: true,
+        value: { results: [], metrics: { attempted: 0 } },
+      })
+      expect(await getActionOutbox(seed.outboxId)).toMatchObject({
+        status: 'UNCERTAIN',
+        attempts: failed.attempts,
+        fence: failed.fence,
+        permit_id: failed.permit_id,
+      })
+      expect(find).toHaveBeenCalledTimes(1)
+      expect(create).not.toHaveBeenCalled()
+      expect(await remoteHead()).toBe(parent)
+
+      if (priorPath === undefined) delete process.env.PATH
+      else process.env.PATH = priorPath
+      expect(await reconcileUncertainActions(dep(next))).toMatchObject({
+        ok: true,
+        value: [{ outboxId: seed.outboxId, status: 'PENDING' }],
+      })
+      expect(await getExecutionPermit(failed.permit_id)).toMatchObject({ status: 'REVOKED' })
+      expect(create).not.toHaveBeenCalled()
+      expect(await remoteHead()).toBe(parent)
+
+      expect(requireResult(await runActionGatewayOnce(dep(next)))).toMatchObject({
+        status: 'SUCCEEDED',
+      })
+      const finished = await getActionOutbox(seed.outboxId)
+      expect(finished).toMatchObject({ status: 'SUCCEEDED', attempts: failed.attempts + 1 })
+      expect(finished?.permit_id).not.toBe(failed.permit_id)
+      expect(Number(finished?.fence)).toBeGreaterThan(Number(failed.fence))
+      expect(await remoteHead()).toBe(seed.head)
+      expect(create).toHaveBeenCalledTimes(1)
+    } finally {
+      if (priorPath === undefined) delete process.env.PATH
+      else process.env.PATH = priorPath
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
 
   it('reconcile 发现远端已在前序新提交 H2 而当前 intent 为旧提交 H1 时，标记 FAILED 不回退也不重排 (#442)', async () => {
     const seeded = await seedAction()

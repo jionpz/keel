@@ -20,7 +20,7 @@ import type {
   PullRequestStateGateway,
 } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
-import { syncTicketBranchWithBase } from '../../fact/git-push.js'
+import { readLocalGitAncestry, syncTicketBranchWithBase } from '../../fact/git-push.js'
 import { parseRemoteUrl, pullRequestUrlFor } from '../../fact/github-remote.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 import {
@@ -2311,18 +2311,22 @@ async function reconcileClaim(
     claim.intent.head_branch,
     claim.intent.id,
   )
-  if (
-    inspect.value.headSha !== null &&
-    knownParentShas.includes(inspect.value.headSha) &&
-    (await isAncestor(task.worktree_path, inspect.value.headSha, claim.intent.head_sha))
-  ) {
-    const retried = await markReconciledRetry(
-      claim,
-      '远端分支仍指向前序提交；新提交尚未推送且无对应 PR，安全重排',
-      now,
+  if (inspect.value.headSha !== null && knownParentShas.includes(inspect.value.headSha)) {
+    const ancestry = await readLocalGitAncestry(
+      task.worktree_path,
+      inspect.value.headSha,
+      claim.intent.head_sha,
     )
-    if (!retried.ok) return retried
-    return ok(result(claim, retried.value.status))
+    if (!ancestry.ok) return unknownObservation(claim, ancestry.error, recordHint)
+    if (ancestry.value) {
+      const retried = await markReconciledRetry(
+        claim,
+        '远端分支仍指向前序提交；新提交尚未推送且无对应 PR，安全重排',
+        now,
+      )
+      if (!retried.ok) return retried
+      return ok(result(claim, retried.value.status))
+    }
   }
   const detail = `远端分支指向 ${inspect.value.headSha ?? '未知 SHA'}，不是 intent SHA`
   const failed = await markReconciledFailure(claim, detail, now)
