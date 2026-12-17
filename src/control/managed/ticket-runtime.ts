@@ -8,6 +8,7 @@ import type {
 } from '../../contracts/managed.js'
 import type { ProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
+import { projectCheckEnvironmentMatches } from '../../execution/project-verification.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedTicketStageResult } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
@@ -121,6 +122,7 @@ import {
   objectRecord,
   renewManagedTicketLease,
   ticketEvent,
+  watchManagedTicketOwnership,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
@@ -379,6 +381,27 @@ async function runClaimedManagedTicket(
       'VERIFICATION_EVIDENCE_MISSING',
       '项目声明远端必要检查，完成目标必须为 pr_ready',
     )
+  const elevatedSnapshot = elevatedReviewSnapshotFromHandoff(claim.task.handoff)
+  const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
+  const diagnosticProfileOverride =
+    typeof diagnosticProfileRaw === 'string' && diagnosticProfileRaw.trim() !== ''
+      ? diagnosticProfileRaw.trim()
+      : undefined
+  const runCurrentCandidateGates = () =>
+    runAutonomousVerifyReviewLandCycle({
+      worker,
+      claim,
+      ticketPackage,
+      toolPolicy: loaded.value.toolPolicy,
+      verification,
+      verificationDigest,
+      configuredVerification,
+      repoBinding,
+      repoCommitPolicy,
+      elevatedSnapshot,
+      inputCommit,
+      ...(diagnosticProfileOverride === undefined ? {} : { diagnosticProfileOverride }),
+    })
   if (configuredVerification && (stage === 'review' || stage === 'land')) {
     const verified = previous.filter((record) => record.stage === 'verify').at(-1)
     const git = objectRecord(objectRecord(verified?.evidence)?.git)
@@ -405,6 +428,16 @@ async function runClaimedManagedTicket(
         'STALE_EVIDENCE',
         '缺少当前提交、固定包与必要检查覆盖的可信 verify 证据',
       )
+    if (!projectCheckEnvironmentMatches(checks, proof.environment_fingerprint)) {
+      // 在本次认领重验并推进，不令逐次启动的 CLI 在 verify / land 间来回。
+      const reverify = await withManagedTicketClaim(claim, (c) =>
+        ticketEvent(c, claim.task.id, 'ManagedProjectVerificationRequeued', {
+          reason: 'verification_environment_changed_or_unrecorded',
+          candidate: inputCommit,
+        }),
+      )
+      return reverify.ok ? runCurrentCandidateGates() : reverify
+    }
   }
 
   const stageId = randomUUID()
@@ -540,12 +573,6 @@ async function runClaimedManagedTicket(
     }
   }
 
-  const elevatedSnapshot = elevatedReviewSnapshotFromHandoff(claim.task.handoff)
-  const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
-  const diagnosticProfileOverride =
-    typeof diagnosticProfileRaw === 'string' && diagnosticProfileRaw.trim() !== ''
-      ? diagnosticProfileRaw.trim()
-      : undefined
   if (deterministicLand) {
     return runDeterministicLandStage({
       claim,
@@ -569,20 +596,7 @@ async function runClaimedManagedTicket(
       verifyHistory.length,
     )
   ) {
-    return runAutonomousVerifyReviewLandCycle({
-      worker,
-      claim,
-      ticketPackage,
-      toolPolicy: loaded.value.toolPolicy,
-      verification,
-      verificationDigest,
-      configuredVerification,
-      repoBinding,
-      repoCommitPolicy,
-      elevatedSnapshot,
-      inputCommit,
-      ...(diagnosticProfileOverride === undefined ? {} : { diagnosticProfileOverride }),
-    })
+    return runCurrentCandidateGates()
   }
   const policyDigest = computeStagePolicyDigest({
     stageDefinition,
@@ -1343,6 +1357,7 @@ async function runClaimedManagedTicket(
             contract_digest: verificationDigest,
             required_check_ids: checks.map((check) => check.id),
             output_trust: 'untrusted',
+            environment_fingerprint: execution.value.projectEnvironmentFingerprint ?? null,
             local: projectResults,
             remote: remoteChecks,
           },
@@ -1503,26 +1518,7 @@ async function runClaimedManagedTicket(
   let reviewScopeDelta: readonly string[] = []
   if (stage === 'review') {
     const reviewControlAbort = new AbortController()
-    let checkingReviewControl = false
-    const reviewControlTimer = setInterval(() => {
-      if (checkingReviewControl || reviewControlAbort.signal.aborted) return
-      checkingReviewControl = true
-      void asRole('keel_control', (c) =>
-        c.query(
-          `SELECT 1 FROM managed_ticket_task
-           WHERE id=$1 AND status='RUNNING' AND lease_token=$2
-             AND control_generation=$3 AND lease_until > now()`,
-          [claim.task.id, claim.token, claim.task.control_generation],
-        ),
-      )
-        .then((res) => {
-          if (res.rowCount !== 1) reviewControlAbort.abort()
-        })
-        .catch(() => reviewControlAbort.abort())
-        .finally(() => {
-          checkingReviewControl = false
-        })
-    }, 500)
+    const stopReviewControl = watchManagedTicketOwnership(claim, reviewControlAbort, true)
     let reviewGate: Awaited<ReturnType<typeof validateReviewStageResult>>
     try {
       reviewGate = await validateReviewStageResult({
@@ -1547,7 +1543,7 @@ async function runClaimedManagedTicket(
         contextId: context.context_id,
       })
     } finally {
-      clearInterval(reviewControlTimer)
+      stopReviewControl()
     }
     if (!reviewGate.ok) return reviewGate
     if (reviewGate.value.tickResult !== undefined) return ok(reviewGate.value.tickResult)

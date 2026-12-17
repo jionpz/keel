@@ -36,4 +36,6 @@ export type ProjectVerificationRunner = (input: {
   readonly signal?: AbortSignal
   readonly timeoutMs: number
   readonly onProgress?: (progress: ProjectVerificationProgress) => void
+  /** 由控制面提供，检查之间确认 HEAD 和受 Git 跟踪的候选没有变。 */
+  readonly validateCandidate?: () => Promise<Result<null>>
 }) => Promise<Result<readonly ProjectCheckResult[]>>

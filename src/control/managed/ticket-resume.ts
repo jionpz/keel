@@ -70,6 +70,7 @@ import {
   type ManagedTicketClaim,
   readLiveConflictBaselineAnchor,
   ticketEvent,
+  watchManagedTicketOwnership,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import { runVerificationReports, type VerifyExecRun } from './ticket-verification.js'
@@ -564,8 +565,30 @@ export async function adoptManagedTicketCommitInTx(
   return ok({ commit: head, attempt })
 }
 
+/** 只销毁推进资格，不清历史。复用审查与外部授权仍走现有门禁。 */
+export async function requeueChangedProjectEnvironment(
+  claim: ManagedTicketClaim,
+  candidate: string,
+): Promise<Result<ManagedTicketTickResult>> {
+  return withManagedTicketClaim(claim, async (c) => {
+    assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
+    await c.query(
+      `UPDATE managed_ticket_task SET status='READY', current_stage='verify',
+         lease_token=NULL, lease_until=NULL, last_error=NULL, updated_at=clock_timestamp()
+         WHERE id=$1`,
+      [claim.task.id],
+    )
+    await ticketEvent(c, claim.task.id, 'ManagedProjectVerificationRequeued', {
+      reason: 'verification_environment_changed_or_unrecorded',
+      candidate,
+    })
+    return { taskId: claim.task.id, status: 'READY' as const, stage: 'verify' as const }
+  })
+}
+
 export interface ManagedStageExecutionOutcome {
   readonly reports?: VerifyExecRun['reports']
+  readonly projectEnvironmentFingerprint?: string | null
   readonly tickResult?: ManagedTicketTickResult
   readonly outcome?: Awaited<ReturnType<ManagedTicketStageRunner>>
   readonly projectResults: readonly ProjectCheckResult[] | null
@@ -611,26 +634,11 @@ export async function runManagedStageExecution(input: {
     stageInput,
   } = input
   // 人工暂停/取消不能只封住迟到结果；还必须及时撤回仍在写工作区的执行器。
-  let checkingControl = false
-  const controlTimer = setInterval(() => {
-    if (checkingControl || abort.signal.aborted) return
-    checkingControl = true
-    void asRole('keel_control', (c) =>
-      c.query(
-        `SELECT 1 FROM managed_ticket_task
-         WHERE id=$1 AND status='RUNNING' AND lease_token=$2
-           AND control_generation=$3 AND lease_until > now()`,
-        [claim.task.id, claim.token, claim.task.control_generation],
-      ),
-    )
-      .then((res) => {
-        if (res.rowCount !== 1) abort.abort()
-      })
-      .catch(() => abort.abort())
-      .finally(() => {
-        checkingControl = false
-      })
-  }, 500)
+  const stopControl = watchManagedTicketOwnership(
+    claim,
+    abort,
+    stage === 'verify' || stage === 'review',
+  )
   let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
   const preRunFingerprint = await worktreeStateFingerprint(claim.task.worktree_path)
   try {
@@ -691,7 +699,7 @@ export async function runManagedStageExecution(input: {
     )
     return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
   } finally {
-    clearInterval(controlTimer)
+    stopControl()
     setProgressClosed(true)
   }
   return ok({ outcome, projectResults: null, preRunFingerprint })

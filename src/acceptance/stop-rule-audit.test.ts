@@ -818,13 +818,11 @@ it('#589 监督切片、现行根上限、进展窗口和旧回调栅栏分别�
     })
   }
   const raw = sources.get(binding) ?? ''
-  const pivot = 'AND control_generation=$3 AND lease_until > clock_timestamp()'
+  // 变异必须命中最终写入栅栏，不是监测工作者的非加锁查询。
+  const pivot = 'AND control_generation=$3 AND lease_until > clock_timestamp()\n       FOR UPDATE'
   expect(raw).toContain(pivot)
   const changed = auditStopRuleConsumers(
-    new Map(sources).set(
-      binding,
-      raw.replace(pivot, 'AND control_generation=$3 AND lease_until >= clock_timestamp()'),
-    ),
+    new Map(sources).set(binding, raw.replace(pivot, pivot.replace(' > ', ' >= '))),
   )
   expect(changed.invalid_producers).toContain('TICKET-WRITE-CURRENT-LEASE-AND-GENERATION')
   expect(changed.invalid_producers).not.toContain('SUPERVISOR-MEANINGFUL-PROGRESS-WINDOW')

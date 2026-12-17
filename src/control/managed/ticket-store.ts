@@ -6,7 +6,7 @@ import type {
   ManagedTicketStatus,
   ManagedTicketTask,
 } from '../../contracts/managed.js'
-import { asRole } from '../../fact/db.js'
+import { asRole, isDatabaseInfraError } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import {
@@ -601,10 +601,10 @@ export async function claimManagedTicketTask(
       assertManagedTicketStatusTransition(task.status, 'RUNNING', 'ClaimStage', {
         allowSameNonTerminal: task.status === 'RUNNING',
       })
-      await c.query(
+      const claimed = await c.query<{ lease_until: string }>(
         `UPDATE managed_ticket_task SET status='RUNNING',lease_token=$2,
            lease_until=clock_timestamp() + $4 * interval '1 second',
-           attempts=attempts+1,last_error=NULL,updated_at=$3 WHERE id=$1`,
+           attempts=attempts+1,last_error=NULL,updated_at=$3 WHERE id=$1 RETURNING lease_until`,
         [task.id, token, now, leaseSeconds],
       )
       await ticketEvent(c, task.id, 'ManagedTicketAttemptStarted', {
@@ -616,7 +616,13 @@ export async function claimManagedTicketTask(
           : { budgetReservationId: reservation.reservationId }),
       })
       return {
-        task: { ...task, status: 'RUNNING', lease_token: token, attempts: attempt },
+        task: {
+          ...task,
+          status: 'RUNNING',
+          lease_token: token,
+          lease_until: claimed.rows[0]?.lease_until ?? null,
+          attempts: attempt,
+        },
         token,
         attempt,
         budgetReservationId: reservation.reservationId,
@@ -624,6 +630,80 @@ export async function claimManagedTicketTask(
     }
     return null
   })
+}
+
+const CONTROL_PROBE_INTERVAL_MS = 500
+const CONTROL_RETRY_LIMIT_MS = 1500
+
+/** 只对已认领的只读门禁容忍一次可识别的连接暂障；任何写入仍受 withManagedTicketClaim 保护。 */
+export function watchManagedTicketOwnership(
+  claim: ManagedTicketClaim,
+  abort: AbortController,
+  readOnlyGate: boolean,
+  probe: () => Promise<number | null> = async () => {
+    const res = await asRole('keel_control', (c) =>
+      c.query<{ remaining_ms: string }>(
+        `SELECT extract(epoch FROM (lease_until - clock_timestamp())) * 1000 AS remaining_ms
+         FROM managed_ticket_task WHERE id=$1 AND status='RUNNING' AND lease_token=$2
+           AND control_generation=$3 AND lease_until > clock_timestamp()`,
+        [claim.task.id, claim.token, claim.task.control_generation],
+      ),
+    )
+    return res.rows[0] === undefined ? null : Number(res.rows[0].remaining_ms)
+  },
+): () => void {
+  let waiting = false
+  let closed = false
+  let retryUntil: number | null = null
+  let knownLeaseUntil = performance.now() + (Date.parse(claim.task.lease_until ?? '') - Date.now())
+  const uncertain = () =>
+    abort.abort(makeError('CONFLICT', '控制面暂时无法核对任务归属，已安全撤回；不是命令超时'))
+  const timer = setInterval(() => {
+    if (closed || abort.signal.aborted) return
+    const started = performance.now()
+    if (
+      (retryUntil !== null && started >= retryUntil) ||
+      (waiting && Number.isFinite(knownLeaseUntil) && started >= knownLeaseUntil)
+    ) {
+      uncertain()
+      return
+    }
+    if (waiting) return
+    waiting = true
+    void Promise.resolve()
+      .then(probe)
+      .then((remaining) => {
+        if (closed || abort.signal.aborted) return
+        if (remaining === null || !Number.isFinite(remaining) || remaining <= 0) {
+          abort.abort(makeError('RUN_CANCELLED', '任务认领已失效或被撤回'))
+          return
+        }
+        knownLeaseUntil = started + remaining
+        retryUntil = null
+      })
+      .catch((error: unknown) => {
+        if (closed || abort.signal.aborted) return
+        const now = performance.now()
+        if (
+          readOnlyGate &&
+          retryUntil === null &&
+          isDatabaseInfraError(error) &&
+          knownLeaseUntil > now + CONTROL_PROBE_INTERVAL_MS
+        ) {
+          retryUntil = Math.min(knownLeaseUntil, now + CONTROL_RETRY_LIMIT_MS)
+          return
+        }
+        uncertain()
+      })
+      .finally(() => {
+        waiting = false
+      })
+  }, CONTROL_PROBE_INTERVAL_MS)
+  timer.unref()
+  return () => {
+    closed = true
+    clearInterval(timer)
+  }
 }
 
 export async function withManagedTicketClaim<T>(

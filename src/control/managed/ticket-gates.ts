@@ -514,7 +514,8 @@ export async function tryReuseStage(
   policyDigest?: string,
   options?: { readonly keepClaimRunning?: boolean },
 ): Promise<Result<boolean>> {
-  if (node === null || (stage !== 'verify' && stage !== 'review')) return ok(false)
+  // 本地验证只能走其专属复用路径，不能从通用审查证据入口略过当前执行环境。
+  if (node === null || stage !== 'review') return ok(false)
   const diff = await diffDigest(claim.task.worktree_path, claim.task.baseline_commit, inputCommit)
   if (!diff.ok) return diff
   const target = workflowEvidenceTarget({
@@ -563,13 +564,9 @@ export async function tryReuseStage(
     result.value.status !== 'completed' ||
     result.value.requested_action !== undefined ||
     result.value.decision !== undefined ||
-    (stage === 'review' &&
-      (result.value.review?.reviewed_commit !== inputCommit ||
-        result.value.review.diff_digest !== diff.value ||
-        openFindingEntries(result.value).length > 0)) ||
-    (stage === 'verify' &&
-      (result.value.checks?.some((check) => !check.passed || check.exit_code !== 0) ||
-        result.value.obligation_verifications?.some((item) => item.status === 'unsatisfied')))
+    result.value.review?.reviewed_commit !== inputCommit ||
+    result.value.review.diff_digest !== diff.value ||
+    openFindingEntries(result.value).length > 0
   ) {
     return ok(false)
   }

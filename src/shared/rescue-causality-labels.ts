@@ -84,13 +84,43 @@ export function ownerRecoveryChoiceCopy(
   category: string | undefined,
   text: string,
   effect?: ChoiceEffect,
+  mode?: 'reference-only',
 ): { readonly label: string; readonly consequence: string } | null {
   if (category !== 'supervisor_recovery' && !category?.startsWith('owner_')) return null
   const ref =
     /^([a-z][a-z0-9_]{0,63})\s*(?:\(\s*option-\d+\s*\)|（\s*option-\d+\s*）)\s*[:：]\s*([\s\S]*)$/u.exec(
       text.trim(),
     )
-  if (!ref?.[1]) return null
+  if (!ref?.[1]) {
+    if (mode === 'reference-only') return null
+    // 常规文案仍保留，不能靠模型是否碰巧使用内部编号来决定是否解释控制效果。
+    const original = text.trim() || '当前选项'
+    const direction = Object.hasOwn(OWNER_DIRECTIONS, original)
+      ? OWNER_DIRECTIONS[original]
+      : undefined
+    if (effect === undefined)
+      return direction === undefined
+        ? null
+        : {
+            label: direction[0],
+            consequence: `${direction[1]} 这只是处理建议；请在控制台核对答复的实际效果。`,
+          }
+    const label = direction?.[0] ?? original
+    if (effect === 'stop_and_wait')
+      return {
+        label: '停止当前任务',
+        consequence: `提交后停止这张任务。原选项：${original}`,
+      }
+    if (effect === 'approve_once')
+      return {
+        label: `同意本次请求：${label}`,
+        consequence: '只确认这一次，不代表操作已经开始，也不增加其他权限。',
+      }
+    return {
+      label,
+      consequence: '这是你选择的处理方向，不代表操作已经开始，也不增加权限。',
+    }
+  }
   const action = ref[1]
   const original = ref[2]?.trim()
   const direction = Object.hasOwn(OWNER_DIRECTIONS, action) ? OWNER_DIRECTIONS[action] : undefined
@@ -123,7 +153,11 @@ export function ownerRecommendedChoiceLabel(
   if (!validated) return null
   const option = options.find((o) => o.id === validated.option_id)
   return option
-    ? (ownerRecoveryChoiceCopy(category, validated.option_text, option.control_effect)?.label ??
-        validated.option_text)
+    ? (ownerRecoveryChoiceCopy(
+        category,
+        validated.option_text,
+        option.control_effect,
+        'reference-only',
+      )?.label ?? validated.option_text)
     : null
 }

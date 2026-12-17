@@ -177,7 +177,12 @@ describe('runProjectChecks', () => {
           if (turn === 'revoke' && event.phase === 'started') aborted.abort()
         },
       })
-      expect(outcome).toMatchObject({ ok: false, error: { kind: 'RUN_TIMEOUT' } })
+      expect(outcome).toMatchObject({
+        ok: false,
+        error: {
+          kind: turn === 'revoke' ? 'RUN_CANCELLED' : 'RUN_TIMEOUT',
+        },
+      })
       expect(progress).toEqual([
         { phase: 'started', step: 0, timeoutAt: expect.any(Number) },
         { phase: 'finished', step: 0, exitCode: null },
