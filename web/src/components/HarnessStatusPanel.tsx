@@ -185,18 +185,23 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
           </Space>
           <Space orientation="vertical" size={6} style={{ width: '100%' }}>
             {doctor.autonomy_readiness.repos.map((repo) => {
+              const unverified = repo.findings.some((f) => f.severity === 'unverified')
               const color =
                 repo.status === 'blocker'
                   ? 'error'
                   : repo.status === 'degraded'
                     ? 'warning'
-                    : 'success'
+                    : unverified
+                      ? 'default'
+                      : 'success'
               const label =
                 repo.status === 'blocker'
                   ? '存在阻断'
                   : repo.status === 'degraded'
                     ? '可降级'
-                    : '就绪'
+                    : unverified
+                      ? '配置通过 · 运行未核验'
+                      : '配置就绪'
               return (
                 <div
                   key={repo.repo_id}
@@ -216,7 +221,8 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
                       key={`${repo.repo_id}-${finding.code}`}
                       style={{ color: 'var(--keel-ink-2)', marginLeft: 8, marginTop: 2 }}
                     >
-                      [{finding.severity}] {finding.fact} —— 影响：{finding.impact}；建议：
+                      [{finding.severity === 'unverified' ? '未核验' : finding.severity}]{' '}
+                      {finding.fact} —— 影响：{finding.impact}；建议：
                       {finding.remediation}
                     </div>
                   ))}

@@ -839,7 +839,7 @@ export interface ReadinessFindingView {
   readonly remote_url: string | null
   readonly host: string | null
   readonly code: string
-  readonly severity: 'blocker' | 'degraded' | 'optional_unavailable' | 'ready'
+  readonly severity: 'blocker' | 'degraded' | 'optional_unavailable' | 'unverified' | 'ready'
   readonly fact: string
   readonly impact: string
   readonly remediation: string
