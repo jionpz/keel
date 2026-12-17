@@ -138,13 +138,14 @@ export function parseQuotaResetDelaySeconds(
     const rawNum = Number(match[1])
     if (!Number.isFinite(rawNum) || rawNum <= 0) continue
     const unit = (match[2] ?? 's').toLowerCase()
-    const delayMs = unit.startsWith('ms')
-      ? rawNum
-      : unit.startsWith('h')
-        ? rawNum * 3600_000
-        : unit === 'm' || unit.startsWith('min')
-          ? rawNum * 60_000
-          : rawNum * 1000
+    const delayMs =
+      unit === 'ms' || unit.startsWith('millisecond')
+        ? rawNum
+        : unit.startsWith('h')
+          ? rawNum * 3600_000
+          : unit === 'm' || unit.startsWith('min')
+            ? rawNum * 60_000
+            : rawNum * 1000
     if (delayMs > 0 && delayMs <= MAX_RESET_WAIT_MS) {
       const secs = Math.max(1, Math.ceil(delayMs / 1000))
       explicitRelativeSeconds =

@@ -1259,7 +1259,7 @@ export function RightInspector({
                   onChange={(val) => setExcludedOptionId(val ?? '')}
                   options={excludeCandidateOptions.map((opt) => ({
                     value: opt.id,
-                    label: `[${opt.id}] ${opt.text ?? opt.label ?? opt.id}`,
+                    label: `[${opt.id}] ${opt.label ?? opt.text ?? opt.id}`,
                   }))}
                 />
               )}
@@ -1282,7 +1282,7 @@ export function RightInspector({
                           ? '，存在多个剩余选项时不会擅自推定唯一答案'
                           : ''
                       }）`
-                    : `同范围以后自动采用 [${selectedOption || '未选'}]${selectedOptionObj ? `（${selectedOptionObj.text ?? selectedOptionObj.label ?? selectedOptionObj.id}）` : ''}`}
+                    : `同范围以后自动采用 [${selectedOption || '未选'}]${selectedOptionObj ? `（${selectedOptionObj.label ?? selectedOptionObj.text ?? selectedOptionObj.id}）` : ''}`}
                 </div>
                 <div>
                   键：{gate.decisionKey ?? '—'} · 类型：{gate.decisionKind ?? '—'} · 动作：

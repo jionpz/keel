@@ -1090,8 +1090,11 @@ function printHuman(report: DoctorReport): void {
   }
   if (report.autonomy_readiness !== undefined) {
     for (const repo of report.autonomy_readiness.repos) {
+      const unverified = repo.findings.some((f) => f.severity === 'unverified')
+        ? ' · 有运行项未核验'
+        : ''
       console.log(
-        `- repo ${repo.remote_url} (${repo.host ?? 'unknown'}): status=${repo.status} preset=${repo.autonomy_preset}`,
+        `- repo ${repo.remote_url} (${repo.host ?? 'unknown'}): status=${repo.status} preset=${repo.autonomy_preset}${unverified}`,
       )
       for (const f of repo.findings) {
         console.log(`  [${f.severity}] ${f.code}: ${f.fact} | fix: ${f.remediation}`)

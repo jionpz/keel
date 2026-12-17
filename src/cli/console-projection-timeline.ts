@@ -4,7 +4,12 @@
 
 import { resolveValidatedRecommendedOption } from '../control/managed/decision-applicability.js'
 import { isInternalSupervisoryMenuOptions } from '../control/managed/supervisor-handoff.js'
-import { supervisorActionLabel, supervisorTriggerLabel } from '../shared/rescue-causality-labels.js'
+import {
+  ownerRecommendedChoiceLabel,
+  ownerRecoveryChoiceCopy,
+  supervisorActionLabel,
+  supervisorTriggerLabel,
+} from '../shared/rescue-causality-labels.js'
 import type {
   ConsoleMeta,
   DecisionRequestRecord,
@@ -1963,7 +1968,11 @@ export function buildTicketChatMessages(
         proposalInputDigest: textOf(prop.payload?.input_digest) ?? textOf(prop.input_digest),
         fallbackSummary: summary,
       })
-      const recLabel = validatedChatRec?.option_text ?? null
+      const recLabel = ownerRecommendedChoiceLabel(
+        dec.action_category,
+        dec.options,
+        validatedChatRec,
+      )
       messages.push({
         id: `chat-prop-${prop.id}`,
         senderKind: 'tianwen',
@@ -1981,7 +1990,11 @@ export function buildTicketChatMessages(
       const opt = res.answer_option_id
         ? dec.options.find((o) => o.id === res.answer_option_id)
         : undefined
-      const optText = opt ? (opt.label ?? opt.text ?? res.answer_option_id) : res.answer_option_id
+      const original = opt?.label ?? opt?.text
+      const optText = original
+        ? (ownerRecoveryChoiceCopy(dec.action_category, original, opt?.control_effect)?.label ??
+          original)
+        : res.answer_option_id
       const replyText =
         res.answer ??
         (optText

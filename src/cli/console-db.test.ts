@@ -1,21 +1,28 @@
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManagedTicketTask } from '../contracts/managed.js'
+import { buildHighAutonomyDelegationPolicy } from '../control/managed/autonomy-policy.js'
 import {
   answerManagedTicketDecision,
   openDecisionRequestForTicket,
+  recordDelegationPolicy,
 } from '../control/managed/decision-store.js'
 import { downgradeTaskOnRedlineInTx } from '../control/managed/merge-controller.js'
 import {
   queryOwnerAttentionProjection,
   type StructuredOwnerDecisionCard,
 } from '../control/managed/owner-decision-card.js'
+import type { CollectAutonomyReadinessOptions } from '../control/managed/readiness-preflight.js'
 import { pauseManagedTicket } from '../control/managed/ticket-control.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import { evaluateRedline } from '../shared/redline-policy.js'
 import { listenTestServer } from '../test-support/http-server.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import { createConsoleHandler } from './console.js'
 import { managedMain } from './managed.js'
 import { statusMain } from './status.js'
@@ -39,10 +46,15 @@ afterAll(closePool)
 
 async function withConsole(
   use: (api: (path: string, body?: unknown) => Promise<Response>) => Promise<void>,
+  opts?: { readonly readiness: CollectAutonomyReadinessOptions },
 ) {
   const handler = createConsoleHandler({
     query: (sql, params) =>
-      asRole('keel_control', async (client) => (await client.query(sql, [...params])).rows),
+      asRole('keel_control', async (client) => {
+        if (opts) await client.query('SET TRANSACTION READ ONLY')
+        return (await client.query(sql, [...params])).rows
+      }),
+    ...(opts ? { readinessOptions: opts.readiness } : {}),
     auth: { password: 'console-database-test-password' },
     token,
   })
@@ -76,6 +88,63 @@ async function withConsole(
 }
 
 describe('控制台真实 PostgreSQL 与 HTTP', () => {
+  it('#629 只读预检用数据库的真实有效版本区分默认分支覆盖和未核验的远端权限', async () => {
+    const path = await mkdtemp(join(tmpdir(), 'keel-readiness-http-'))
+    try {
+      const routeFile = join(path, 'route.json')
+      const remote = 'https://github.com/example/managed-fixture'
+      const now = '2026-12-08T12:00:00Z'
+      await writeFile(
+        routeFile,
+        JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })),
+      )
+      await asOwner((c) =>
+        c.query(
+          "UPDATE repo SET provider='github',remote_url=$1,local_path=$2,route_package_path=$3,autonomy_preset='high_autonomy' WHERE id=$4",
+          [remote, path, routeFile, repoId],
+        ),
+      )
+      const policy = buildHighAutonomyDelegationPolicy({
+        projectId: repoId,
+        remoteUrl: remote,
+        defaultBranch: 'legacy',
+        owner: 'owner-fixture',
+        now,
+      })
+      expect(await recordDelegationPolicy(policy)).toMatchObject({ ok: true })
+      const opts = { readiness: { env: {}, now: () => now, resolveToken: async () => undefined } }
+      await withConsole(async (api) => {
+        const res = await api(`/api/readiness?repo=${repoId}`)
+        expect(res.status).toBe(200)
+        const body = (await res.json()) as {
+          repos: Array<{ findings: Array<{ code: string; severity: string; fact: string }> }>
+        }
+        expect(body.repos[0]?.findings).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ code: 'delegation_scope_push_and_pr', severity: 'degraded' }),
+            expect.objectContaining({
+              code: 'delegation_scope_merge_pr',
+              severity: 'degraded',
+              fact: expect.stringContaining('目标 main'),
+            }),
+            expect.objectContaining({
+              code: 'delegation_scope_supervisor_recovery',
+              fact: expect.stringContaining('具体故障与任务未验证'),
+            }),
+            expect.objectContaining({ code: 'github_credential_missing', severity: 'blocker' }),
+          ]),
+        )
+        expect(
+          body.repos[0]?.findings.some(
+            (f) => f.code === 'delegation_policy_missing' || f.code === 'delegation_policy_expired',
+          ),
+        ).toBe(false)
+      }, opts)
+    } finally {
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
   it('工作流列表与详情读取当前图的 ticket、决策、执行次数和当前轮次进展', async () => {
     const workflowId = randomUUID()
     const ticketId = randomUUID()

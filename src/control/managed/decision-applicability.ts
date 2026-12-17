@@ -2,7 +2,11 @@
  * 纯项目决定适用性与冲突求值模块：无运行时或协议循环依赖，供决策接纳器、策略归因与检索共用。
  */
 
-import type { DecisionRequest, ProjectDecision } from '../../generated/managed.js'
+import type {
+  DecisionRequest,
+  DelegationPolicyVersion,
+  ProjectDecision,
+} from '../../generated/managed.js'
 import { evaluateRedline } from '../../shared/redline-policy.js'
 
 export type DecisionOptionControlEffect = 'business_choice' | 'approve_once' | 'stop_and_wait'
@@ -87,6 +91,25 @@ export function isDecisionRecordActiveAt(
   if (validUntil === undefined) return true
   const until = parseTimestampMs(validUntil)
   return until !== null && now < until
+}
+
+export function isDelegationPolicyActiveAt(
+  policy: DelegationPolicyVersion,
+  projectId: string,
+  now: number,
+): boolean {
+  return (
+    Number.isFinite(now) &&
+    policy.project_id === projectId &&
+    policy.approved_by_owner.trim() !== '' &&
+    isDecisionRecordActiveAt(
+      policy.valid_from,
+      policy.valid_until,
+      policy.revoked_at,
+      policy.superseded_by,
+      now,
+    )
+  )
 }
 
 export function decisionFieldMatches(values: readonly string[], value: string): boolean {

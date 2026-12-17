@@ -1,6 +1,11 @@
 import type { ManagedActionKind } from '../../contracts/managed.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { actionAuthorizationDigest } from './action-protocol.js'
+import {
+  decisionFieldMatches as fieldMatches,
+  isDelegationPolicyActiveAt,
+  decisionResourcesMatch as resourcesMatch,
+} from './decision-applicability.js'
 
 export interface ActionAuthorizationRequest {
   readonly project_id: string
@@ -46,46 +51,19 @@ function timestamp(value: string): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-function activeAt(policy: DelegationPolicyVersion, now: number): boolean {
-  if (
-    policy.approved_by_owner.trim() === '' ||
-    policy.revoked_at !== undefined ||
-    policy.superseded_by !== undefined
-  )
-    return false
-  const from = timestamp(policy.valid_from)
-  if (from === null || from > now) return false
-  if (policy.valid_until === undefined) return true
-  const until = timestamp(policy.valid_until)
-  return until !== null && now < until
-}
-
-function fieldMatches(values: readonly string[], value: string): boolean {
-  return values.includes('*') || values.includes(value)
-}
-
-function validSelector(selector: string): boolean {
-  if (selector === '*') return true
-  if (!selector.includes('*')) return selector.length > 0
-  return selector.length > 1 && selector.endsWith('*') && !selector.slice(0, -1).includes('*')
-}
-
-function selectorMatches(selector: string, resource: string): boolean {
-  if (!validSelector(selector)) return false
-  if (selector === '*') return true
-  return selector.endsWith('*') ? resource.startsWith(selector.slice(0, -1)) : resource === selector
-}
-
-function resourcesMatch(selectors: readonly string[], resources: readonly string[]): boolean {
-  return (
-    resources.length > 0 &&
-    resources.every((resource) => selectors.some((selector) => selectorMatches(selector, resource)))
-  )
+type ActionPolicyScope = Pick<
+  ActionAuthorizationRequest,
+  'project_id' | 'action' | 'environment' | 'reversibility' | 'affected_resources' | 'now'
+>
+type MatchingRule = {
+  readonly policy: DelegationPolicyVersion
+  readonly rule: DelegationPolicyVersion['rules'][number]
 }
 
 function ruleMatches(
   rule: DelegationPolicyVersion['rules'][number],
-  request: ActionAuthorizationRequest,
+  request: ActionPolicyScope,
+  affectedResourceCount: number,
 ): boolean {
   const limits = rule.impact_limits
   return (
@@ -97,7 +75,7 @@ function ruleMatches(
     limits.environments.includes(request.environment) &&
     limits.reversibilities.includes(request.reversibility) &&
     (limits.max_affected_resources === undefined ||
-      request.affected_resources.length <= limits.max_affected_resources)
+      affectedResourceCount <= limits.max_affected_resources)
   )
 }
 
@@ -159,7 +137,7 @@ function hasWildcardSelector(values: readonly string[]): boolean {
 
 function highImpactRuleIsExact(
   rule: DelegationPolicyVersion['rules'][number],
-  request: ActionAuthorizationRequest,
+  request: ActionPolicyScope,
 ): boolean {
   if (request.reversibility === 'reversible') return true
   return (
@@ -185,6 +163,49 @@ function budgetFor(
   }
 }
 
+function matchingActionRules(
+  request: ActionPolicyScope,
+  policies: readonly DelegationPolicyVersion[],
+  now: number,
+  unobservedResources = 0,
+): readonly MatchingRule[] {
+  return policies
+    .filter((policy) => isDelegationPolicyActiveAt(policy, request.project_id, now))
+    .flatMap((policy) =>
+      policy.rules
+        .filter((rule) =>
+          ruleMatches(rule, request, request.affected_resources.length + unobservedResources),
+        )
+        .map((rule) => ({ policy, rule })),
+    )
+}
+
+function strictestActionMode(matching: readonly MatchingRule[]) {
+  return matching.reduce<'delegated' | 'owner_required' | 'deny'>(
+    (current, { rule }) =>
+      POLICY_STRICTNESS[rule.mode] > POLICY_STRICTNESS[current] ? rule.mode : current,
+    'delegated',
+  )
+}
+
+// 仅用于预检。只知道部分资源时不能比较最严规则或承诺授权，具体调用仍走 authorizeAction。
+export function inspectActionPolicyScope(
+  request: ActionPolicyScope,
+  policies: readonly DelegationPolicyVersion[],
+  /** 已知数量但尚无实际名称的资源（如推送工作分支）。 */
+  unobservedResources: number,
+): 'not_covered' | 'nonexact' | 'owner_required' | 'deny' | 'candidate' | 'covered' {
+  const now = timestamp(request.now)
+  if (now === null) return 'not_covered'
+  const matching = matchingActionRules(request, policies, now, unobservedResources)
+  if (matching.length === 0) return 'not_covered'
+  if (unobservedResources > 0)
+    return matching.some(({ rule }) => rule.mode === 'delegated') ? 'candidate' : 'not_covered'
+  if (matching.some(({ rule }) => !highImpactRuleIsExact(rule, request))) return 'nonexact'
+  const mode = strictestActionMode(matching)
+  return mode === 'delegated' ? 'covered' : mode
+}
+
 export function authorizeAction(
   request: ActionAuthorizationRequest,
   policies: readonly DelegationPolicyVersion[],
@@ -192,11 +213,7 @@ export function authorizeAction(
   const now = timestamp(request.now)
   if (now === null) return { ok: false, reason: '授权时间无效', restrictive: true }
 
-  const matching = policies
-    .filter((policy) => policy.project_id === request.project_id && activeAt(policy, now))
-    .flatMap((policy) =>
-      policy.rules.filter((rule) => ruleMatches(rule, request)).map((rule) => ({ policy, rule })),
-    )
+  const matching = matchingActionRules(request, policies, now)
   if (matching.length === 0)
     return { ok: false, reason: '没有覆盖该动作的有效委托规则', restrictive: false }
 
@@ -211,11 +228,7 @@ export function authorizeAction(
   const budgetError = budgetViolation(matching, request)
   if (budgetError !== null) return { ok: false, reason: budgetError, restrictive: true }
 
-  const strictest = matching.reduce<'delegated' | 'owner_required' | 'deny'>(
-    (current, { rule }) =>
-      POLICY_STRICTNESS[rule.mode] > POLICY_STRICTNESS[current] ? rule.mode : current,
-    'delegated',
-  )
+  const strictest = strictestActionMode(matching)
   if (strictest !== 'delegated')
     return {
       ok: false,

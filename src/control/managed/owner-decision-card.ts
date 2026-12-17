@@ -1,6 +1,10 @@
 import { asRole } from '../../fact/db.js'
 import type { DecisionRequest } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import {
+  ownerRecommendedChoiceLabel,
+  ownerRecoveryChoiceCopy,
+} from '../../shared/rescue-causality-labels.js'
 import type { QueueQueryFn } from '../intake-visibility.js'
 import {
   type OwnerRecommendationSource,
@@ -166,7 +170,7 @@ function projectEscalation(item: RawOwnerEscalationInput) {
         ...(item.whyAiCannotProceed === undefined ? {} : { rationale: item.whyAiCannotProceed }),
       })
     : null
-  const projectedOptions =
+  const projectedOptions: OwnerRequest['options'] =
     sanitizedLegacy !== null
       ? sanitizedLegacy.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
       : request.options
@@ -233,7 +237,11 @@ function projectEscalation(item: RawOwnerEscalationInput) {
           : null,
       head_sha: bound && typeof downgrade.head_sha === 'string' ? downgrade.head_sha : null,
       recommended_option_id: memberRecommendation?.option_id ?? null,
-      recommended_option_text: memberRecommendation?.option_text ?? null,
+      recommended_option_text: ownerRecommendedChoiceLabel(
+        request.action_category,
+        projectedOptions,
+        memberRecommendation,
+      ),
       recommendation_source: memberSource,
       recommendation_rationale: memberRecommendation?.rationale ?? null,
       why_ai_cannot_proceed: memberWhy,
@@ -414,7 +422,14 @@ export function deduplicateOwnerDecisionCards(
         reversibility: primary.request.impact.reversibility,
         affected_resources: allResources,
       },
-      options: primary.request.options.map((o) => ({ id: o.id, text: o.text })),
+      options: primary.request.options.map((o) => {
+        const copy = ownerRecoveryChoiceCopy(
+          primary.request.action_category,
+          o.text,
+          o.control_effect,
+        )
+        return { id: o.id, text: copy ? `${copy.label}。${copy.consequence}` : o.text }
+      }),
       recommendation,
       why_ai_cannot_proceed: combinedWhy,
       affected_tasks: memberRecords,

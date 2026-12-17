@@ -25,6 +25,10 @@ import {
   isInternalSupervisoryMenuOptions,
 } from '../control/managed/supervisor-handoff.js'
 import {
+  ownerRecommendedChoiceLabel,
+  ownerRecoveryChoiceCopy,
+} from '../shared/rescue-causality-labels.js'
+import {
   buildTicketChatMessages,
   buildWorkflowChatMessages,
   collapseTimelineProgress,
@@ -172,6 +176,7 @@ function buildGateImpactView(impact: Record<string, unknown> | undefined): Decis
 function enrichDecisionOptionsForGate(
   options: readonly DecisionOption[],
   mustStop: boolean,
+  category: string,
 ): readonly DecisionOption[] {
   return options.map((opt) => {
     const labelOrText = opt.text ?? opt.label ?? opt.id
@@ -181,6 +186,7 @@ function enrichDecisionOptionsForGate(
     })
     return {
       ...opt,
+      ...ownerRecoveryChoiceCopy(category, opt.label ?? labelOrText, effect),
       controlEffect: effect,
       promotable: effect === 'business_choice' && !mustStop,
     }
@@ -2214,6 +2220,11 @@ export function projectTicketViewModel(
         proposalInputDigest: textOf(pPayload.input_digest) ?? textOf(prop.input_digest),
         fallbackSummary: presentation.summary,
       })
+      const advisedLabel = ownerRecommendedChoiceLabel(
+        dec.action_category,
+        dec.options,
+        validatedDialogueRec,
+      )
       dialogueMessages.push({
         id: `prop-${prop.id}`,
         sender: 'tianwen',
@@ -2221,9 +2232,7 @@ export function projectTicketViewModel(
         timeIso: isoText(prop.created_at) ?? '',
         text:
           presentation.summary ??
-          (validatedDialogueRec !== null
-            ? `建议选择：${validatedDialogueRec.option_text}`
-            : '已提交天问分析提案'),
+          (advisedLabel !== null ? `建议选择：${advisedLabel}` : '已提交天问分析提案'),
       })
     }
     const res = resByReqRev.get(`${dec.id}:${dec.revision}`)
@@ -2375,7 +2384,11 @@ export function projectTicketViewModel(
         outreach: computeGateOutreach(data, sanitizedDecision.id, extIssueRef),
         question: sanitizedDecision.question,
         suggestedOptionId: validatedRec?.option_id ?? null,
-        options: enrichDecisionOptionsForGate(scopePresentation.options, mustStopGate),
+        options: enrichDecisionOptionsForGate(
+          scopePresentation.options,
+          mustStopGate,
+          sanitizedDecision.action_category,
+        ),
         tianwenNote,
         tianwenDetail,
         scopeGuidance: scopePresentation.guidance,
@@ -2432,7 +2445,11 @@ export function projectTicketViewModel(
       unpromotableReason: overrideEligibility.reason,
       question: activeDecision.question,
       suggestedOptionId: overrideRec?.option_id ?? null,
-      options: enrichDecisionOptionsForGate(overrideOptions, overrideMustStop),
+      options: enrichDecisionOptionsForGate(
+        overrideOptions,
+        overrideMustStop,
+        activeDecision.action_category,
+      ),
       cliCommands: [
         `pnpm keel managed ticket-override ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id> --reason "<原因>"`,
       ],
