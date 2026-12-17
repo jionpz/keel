@@ -6253,6 +6253,17 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(done.ok && done.value.current_stage).toBe('verify')
   })
 
+  it('同义毫秒单位使用相同的 Retry-After 和首次退避下限', () => {
+    const now = Date.parse('2026-12-06T03:20:00.000Z')
+    for (const unit of ['ms', 'millisecond', 'milliseconds']) {
+      const detail = `HTTP 503 retry after 2200 ${unit}`
+      expect(parseQuotaResetDelaySeconds(detail, now)).toBe(3)
+      expect(computeInfraBackoffSeconds(1, detail, now)).toBe(30)
+      expect(computeInfraBackoffSeconds(1, detail, now, { highAutonomy: true })).toBe(30)
+    }
+    expect(computeInfraBackoffSeconds(1, 'HTTP 503 retry after 36 minutes', now)).toBe(2160)
+  })
+
   it('HARNESS_UNAVAILABLE 详情包含重置时间时退避 wait 跨越解锁时刻且 REWORK_LIMIT 恢复退还 1 轮返工额度', async () => {
     isolateStageRecovery()
     const nowMs = Date.parse('2026-12-06T03:20:00.000Z') // 11:20:00 UTC+8

@@ -131,6 +131,42 @@ async function lsRemote(
   return ok({ state: 'present', headSha: sha })
 }
 
+/** 仅在 Git 确认祖先关系或完整历史中的非祖先时返回结论；读不到证据时不允许推送。 */
+export async function readLocalGitAncestry(
+  worktreePath: string,
+  ancestor: string,
+  descendant: string,
+): Promise<Result<boolean>> {
+  const git = (...args: string[]) =>
+    run(
+      'git',
+      ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', worktreePath, ...args],
+      {
+        encoding: 'utf8',
+        env: { ...baseEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' },
+        timeout: 15_000,
+      },
+    )
+  try {
+    await git('merge-base', '--is-ancestor', ancestor, descendant)
+    return ok(true)
+  } catch (error) {
+    const failure = error as { readonly code?: number | string; readonly killed?: boolean }
+    if (failure.code === 1) {
+      const history = await git('rev-parse', '--is-shallow-repository').catch(() => null)
+      if (history?.stdout.trim() === 'false') return ok(false)
+    }
+    return err(
+      makeError(
+        'HARNESS_UNAVAILABLE',
+        failure.killed === true || failure.code === 'ETIMEDOUT'
+          ? 'Git 祖先检查超时，暂未确认快进关系'
+          : 'Git 祖先证据不可用，暂未确认快进关系',
+      ),
+    )
+  }
+}
+
 export class GitCliPushGateway implements GitPushGateway {
   private readonly fixedToken: string | null | undefined
 
@@ -177,13 +213,9 @@ export class GitCliPushGateway implements GitPushGateway {
           ),
         )
       }
-      try {
-        await run(
-          'git',
-          ['-C', input.worktreePath, 'merge-base', '--is-ancestor', remoteHead, input.headSha],
-          { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
-        )
-      } catch {
+      const ancestry = await readLocalGitAncestry(input.worktreePath, remoteHead, input.headSha)
+      if (!ancestry.ok) return ancestry
+      if (!ancestry.value) {
         return err(
           makeError(
             'CONFLICT',
