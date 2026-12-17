@@ -71,6 +71,7 @@ import {
   ticketStageIndex,
   type ValidatedTicketPackage,
   validateTicketPackage,
+  validateTicketStageResult,
 } from './ticket-protocol.js'
 import {
   isScopeExpansionDecisionMeta,
@@ -541,14 +542,36 @@ export async function tryReuseStage(
     return ok(false)
   }
   const sourceIdentity = extractExecutionIdentity(evidence.evidence)
-  if (sourceIdentity !== null) {
-    if (sourceIdentity.stage !== stage) return ok(false)
-    if (packageDigest !== undefined && sourceIdentity.package_digest !== packageDigest) {
-      return ok(false)
-    }
-    if (policyDigest !== undefined && sourceIdentity.policy_digest !== policyDigest) {
-      return ok(false)
-    }
+  if (
+    sourceIdentity === null ||
+    sourceIdentity.stage !== stage ||
+    sourceIdentity.workflow_id !== node.workflow_id ||
+    sourceIdentity.ticket_id !== node.ticket_id ||
+    sourceIdentity.task_id !== claim.task.id ||
+    sourceIdentity.input_commit !== inputCommit ||
+    sourceIdentity.baseline_commit !== claim.task.baseline_commit ||
+    sourceIdentity.package_digest !== claim.task.package_digest ||
+    sourceIdentity.control_generation > Number(claim.task.control_generation) ||
+    (policyDigest !== undefined && sourceIdentity.policy_digest !== policyDigest)
+  ) {
+    return ok(false)
+  }
+  const result = validateTicketStageResult(evidence.result)
+  if (
+    !result.ok ||
+    result.value.stage !== stage ||
+    result.value.status !== 'completed' ||
+    result.value.requested_action !== undefined ||
+    result.value.decision !== undefined ||
+    (stage === 'review' &&
+      (result.value.review?.reviewed_commit !== inputCommit ||
+        result.value.review.diff_digest !== diff.value ||
+        openFindingEntries(result.value).length > 0)) ||
+    (stage === 'verify' &&
+      (result.value.checks?.some((check) => !check.passed || check.exit_code !== 0) ||
+        result.value.obligation_verifications?.some((item) => item.status === 'unsatisfied')))
+  ) {
+    return ok(false)
   }
   const reuseConflict = integrationConflictForTask(claim.task.handoff)
   if (reuseConflict !== null) {
@@ -574,7 +597,14 @@ export async function tryReuseStage(
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   if (nextStage === null) return err(makeError('PROTOCOL_ERROR', '复用阶段没有后继阶段'))
   try {
-    const reused = await withManagedTicketClaim(claim, async (c) => {
+    return await withManagedTicketClaim(claim, async (c) => {
+      // 先在锁外核对 Git 和摘要，再确认同一条证据还有效。锁序与工单门禁保持一致。
+      const stillValid = await c.query(
+        `SELECT id FROM managed_workflow_evidence WHERE id=$1 AND status='VALID'
+         AND result_digest=$2 AND evidence_digest=$3 FOR SHARE`,
+        [evidence.id, evidence.result_digest, evidence.evidence_digest],
+      )
+      if (stillValid.rowCount !== 1) return false
       await c.query(
         `INSERT INTO managed_ticket_stage(
           id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
@@ -629,8 +659,8 @@ export async function tryReuseStage(
         evidenceId: evidence.id,
         sourceNodeId: evidence.node_id,
       })
+      return true
     })
-    return reused.ok ? ok(true) : reused
   } catch (error) {
     return err(errorFrom(error, 'CONFLICT', '证据复用失败'))
   }

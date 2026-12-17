@@ -47,12 +47,24 @@ async function main(): Promise<void> {
   }
   const tools = JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')) as {
     source_commit: string
+    content_digest: string
   }
-  if (!/^[0-9a-f]{40}$/.test(jstack.commit) || tools.source_commit !== jstack.commit) {
-    throw new Error('项目 JStack 锁与 config/jstack-tools.json 必须来自同一提交')
+  const verify = JSON.parse(readFileSync('config/jstack-managed-verify.json', 'utf8')) as {
+    source_commit: string
+    policy: unknown
+  }
+  if (
+    !/^[0-9a-f]{40}$/.test(jstack.commit) ||
+    tools.source_commit !== jstack.commit ||
+    verify.source_commit !== jstack.commit ||
+    !/^[0-9a-f]{64}$/.test(tools.content_digest)
+  ) {
+    throw new Error('JStack 锁、工具策略和托管验证策略必须来自同一提交')
   }
   const managedTypes: string[] = [
     `export const JSTACK_SOURCE = ${JSON.stringify({ version: jstack.version, commit: jstack.commit })} as const`,
+    `export const JSTACK_TOOL_POLICY_DIGEST = ${JSON.stringify(tools.content_digest)} as const`,
+    `export const JSTACK_MANAGED_VERIFY_POLICY = ${JSON.stringify(verify.policy)} as const`,
   ]
   const managedSchemas: string[] = []
   for (const file of managedFiles) {

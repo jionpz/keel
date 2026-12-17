@@ -11,8 +11,9 @@ import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
 import type { LocalProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
+import { runProjectChecks } from '../../execution/project-verification.js'
 import { ticketWorkerFromAdapter } from '../../execution/ticket-stage-runner.js'
-import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { asOwner, asOwnerTx, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import {
@@ -22,7 +23,10 @@ import {
 } from '../../shared/managed-limits.js'
 import { parseProjectVerificationBinding } from '../../shared/project-verification.js'
 import { isolateStageRecovery } from '../../test-support/ticket-recovery.js'
-import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
+import {
+  fixtureTicketPackage,
+  waitForTicketLockWaiter,
+} from '../../test-support/ticket-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
@@ -34,6 +38,7 @@ import {
   recordProjectDecision,
   revokeProjectDecision,
 } from './decision-store.js'
+import { extractExecutionIdentity } from './execution-identity.js'
 import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra-backoff.js'
 import { promoteHumanAnswerToProjectRule } from './project-decision-query.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
@@ -41,6 +46,7 @@ import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './
 import {
   pauseForDecision,
   resumeAfterDecision,
+  tryReuseStage,
   type VerifyRecoveryEvidence,
 } from './ticket-gates.js'
 import { stageGateDigest, ticketPackageDigest, validateTicketPackage } from './ticket-protocol.js'
@@ -51,6 +57,7 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
+import { workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   claimManagedTicketTask,
   listManagedTicketStages,
@@ -58,6 +65,7 @@ import {
 } from './ticket-store.js'
 import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
 import { type ActiveWriterProcessInfo, diffDigest } from './ticket-workspace.js'
+import { invalidateNodeEvidence } from './workflow-store.js'
 
 // 这些用例会真实启动 PostgreSQL、Git 子进程并执行多阶段编排；5 秒默认预算在隔离环境中会截断正常执行。
 // 仅把本文件预算提高到 30 秒，不改变产品逻辑或整仓默认值。
@@ -1833,12 +1841,7 @@ describe('managed ticket runtime', () => {
     const secondCandidate = await head(root)
     expect(secondCandidate).not.toBe(firstCandidate)
     await tickManagedTicket(checking, taskId)
-    expect(projectCheckHeads).toEqual([
-      firstCandidate,
-      firstCandidate,
-      secondCandidate,
-      secondCandidate,
-    ])
+    expect(projectCheckHeads).toEqual([firstCandidate, secondCandidate])
     expect(dispatch).not.toHaveBeenCalled()
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
@@ -4829,14 +4832,15 @@ describe('managed ticket runtime', () => {
     expect(dirty.ok).toBe(false)
   })
 
-  it('项目检查与确定性交付不派发额外模型', async () => {
+  it.each(['S', 'L', 'XL'] as const)('项目检查 %s 只运行一次', async (routeSize) => {
+    const checks = [{ id: 'local', kind: 'local' as const, argv: ['git', 'status'] }]
+    if (routeSize === 'XL')
+      checks.push({ id: 'explicit-repeat', kind: 'local', argv: ['git', 'status'] })
     const { root, taskId } = await seed({
-      contract: {
-        version: '1',
-        checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
-      },
+      contract: { version: '1', checks },
       ticketPackage: fixtureTicketPackage({
         completionTarget: 'branch_ready',
+        routeSize,
       }),
     })
     const seenToolPlans: Array<{ stage: string }> = []
@@ -4884,16 +4888,7 @@ describe('managed ticket runtime', () => {
     })
     const verifyProject: NonNullable<ManagedTicketWorker['verifyProject']> = async (input) => {
       verifyProjectCalls += 1
-      return ok(
-        input.checks.map(({ id, argv }) => ({
-          id,
-          argv,
-          exit_code: 0,
-          passed: true,
-          output_digest: sha256Text('ok'),
-          output_excerpt: 'ok',
-        })),
-      )
+      return runProjectChecks(input)
     }
 
     for (let i = 0; i < 4; i++) {
@@ -4904,8 +4899,87 @@ describe('managed ticket runtime', () => {
     if (!task.ok) throw new Error(task.error.detail)
     expect(task.value.status).toBe('DONE')
     expect(verifyProjectCalls).toBe(1)
+    const verified = (await listManagedTicketStages(taskId)).find((row) => row.stage === 'verify')
+    expect(verified?.evidence).toMatchObject({
+      reports: [expect.objectContaining({ context_id: expect.any(String) })],
+      project_verification: {
+        local: checks.map(({ id }) => expect.objectContaining({ id, exit_code: 0 })),
+      },
+    })
     expect(seenToolPlans.map((plan) => plan.stage)).toEqual(['execute', 'review'])
   })
+
+  it.each(['valid', 'identity missing', 'invalidated during claim'] as const)(
+    '复用评审在同一工单内核对可信身份与写入前的有效性（%s）',
+    async (condition) => {
+      const pkg = fixtureTicketPackage()
+      const { root, repoId, taskId } = await seed({ ticketPackage: pkg })
+      await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#636')
+      expect(await tickManagedTicket(happyWorker(root), taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'WAITING_GATEWAY' },
+      })
+
+      const review = (await listManagedTicketStages(taskId)).find(
+        (record) => record.stage === 'review',
+      )
+      const identity = extractExecutionIdentity(review?.evidence)
+      if (!review || !identity) throw new Error('缺少当前候选的可信评审身份')
+      const node = await asOwner((c) => workflowNodeForTicketInTx(c, taskId))
+      if (!node) throw new Error('缺少测试工作流节点')
+      const reviewDefinition = pkg.stages.find((definition) => definition.stage === 'review')
+      if (!reviewDefinition) throw new Error('缺少评审阶段定义')
+      const candidate = await head(root)
+      await asOwner(async (c) => {
+        await c.query(
+          "UPDATE managed_ticket_task SET status='READY', current_stage='review' WHERE id=$1",
+          [taskId],
+        )
+        if (condition === 'identity missing') {
+          const { execution_identity: _, ...evidence } = review.evidence as Record<string, unknown>
+          await c.query(
+            `UPDATE managed_workflow_evidence SET evidence=$2::jsonb, evidence_digest=$3
+             WHERE node_id=$1 AND stage='review'`,
+            [node.id, JSON.stringify(evidence), sha256CanonicalJson(evidence)],
+          )
+        }
+      })
+      const claim = await claimManagedTicketTask(new Date().toISOString(), taskId)
+      if (!claim) throw new Error('缺少评审认领')
+      const stageId = randomUUID()
+      const reuse = () =>
+        tryReuseStage(
+          claim,
+          node,
+          stageId,
+          'review',
+          reviewDefinition,
+          candidate,
+          sha256CanonicalJson({ attempt: claim.attempt, candidate }),
+          claim.task.package_digest,
+          identity.policy_digest,
+        )
+      let attempted: ReturnType<typeof reuse> | undefined
+      if (condition === 'invalidated during claim') {
+        await asOwnerTx(async (locker) => {
+          await locker.query('SELECT id FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [taskId])
+          attempted = reuse()
+          await waitForTicketLockWaiter(locker)
+          await invalidateNodeEvidence(locker, node.workflow_id, node.id, 'fixture', ['review'])
+        })
+      }
+      expect(await (attempted ?? reuse())).toEqual(ok(condition === 'valid'))
+      const sameRun = (await listManagedTicketStages(taskId)).find(
+        (record) => record.id === stageId,
+      )
+      if (condition === 'valid') {
+        expect(sameRun?.status).toBe('REUSED')
+        expect(sameRun?.evidence_digest).toBe(review?.evidence_digest)
+      } else {
+        expect(sameRun).toBeUndefined()
+      }
+    },
+  )
 
   it('本地检查不能从宿主继承未授予的 shell', async () => {
     const pkg = fixtureTicketPackage()
@@ -4922,16 +4996,15 @@ describe('managed ticket runtime', () => {
       content_digest: sha256CanonicalJson(modified),
     } as typeof pkg.tool_policy
     pkg.content_digest = ticketPackageDigest(pkg)
-    const { root, taskId } = await seed({
-      ticketPackage: pkg,
+    const { root, repoId, base } = await seed({
       contract: { version: '1', checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }] },
     })
-    expect(await tickManagedTicket(happyWorker(root), taskId)).toMatchObject({
-      ok: true,
-      value: { status: 'PAUSED', stage: 'verify' },
+    const path = join(base, 'modified-policy.json')
+    await writeFile(path, JSON.stringify(pkg))
+    expect(await createManagedTicketTask(repoId, path, root)).toMatchObject({
+      ok: false,
+      error: { kind: 'SCHEMA_VIOLATION', detail: '工具策略与锁定的 JStack 导出不一致' },
     })
-    const task = await getManagedTicket(taskId)
-    expect(task.ok && task.value.last_error).toContain('PERMISSION_DENIED')
   })
 })
 
