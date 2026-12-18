@@ -3,7 +3,7 @@
  *
  * 职责边界：
  *   - 优先以零模型调用处理明确可由事实与受控原语收敛的异常：
- *     `uncertain_action`、`stale_outbox_wait`、`orphaned_gateway_wait`、`heartbeat_only_stall`、
+ *     `stale_outbox_wait`、`orphaned_gateway_wait`、`heartbeat_only_stall`、
  *     `expired_lease_stall`、`ready_budget_exhausted`、`missing_check_target`、`desynced_check_ready`、
  *     `stale_check_target`、`stalled_pr_ready`、`expired_decision_wait` / `expired_supervisor_decision`、
  *     `orphaned_waiting_human`、`pr_checks_failed`、可恢复 worktree 与 `non_business_exit` 冷却收口；
@@ -15,8 +15,6 @@ import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { canonicalJson } from '../../shared/canonical-json.js'
-import { reconcileUncertainActions } from './action-gateway.js'
-import { expireExecutingActions } from './action-store.js'
 import {
   deriveRepoExplicitMaxAttempts,
   deriveRepoOwnerBudgetCaps,
@@ -193,50 +191,6 @@ export async function tryDeterministicRecovery(
   const thresholds: LivenessThresholds = {
     ...DEFAULT_LIVENESS_THRESHOLDS,
     ...(deps.livenessThresholds ?? {}),
-  }
-
-  if (candidate.anomaly === 'uncertain_action') {
-    const expiredCount = candidate.task.has_expired_executing_outbox
-      ? await expireExecutingActions(now)
-      : 0
-    if (deps.actionDeps !== undefined) {
-      const outboxRow = await asRole('keel_control', async (c) => {
-        const res = await c.query<{ id: string }>(
-          `SELECT o.id FROM managed_action_outbox o
-           JOIN managed_action_intent i ON i.id = o.action_intent_id
-           WHERE i.task_id=$1 AND o.status='UNCERTAIN'
-           ORDER BY o.updated_at ASC LIMIT 1`,
-          [candidate.task.id],
-        )
-        return res.rows[0]?.id ?? null
-      })
-      if (outboxRow !== null) {
-        const reconciled = await reconcileUncertainActions(deps.actionDeps)
-        const entry = reconciled.ok
-          ? reconciled.value.find(
-              (item) => item.outboxId === outboxRow && item.taskId === candidate.task.id,
-            )
-          : undefined
-        if (entry !== undefined) {
-          return {
-            kind: 'deterministic_recovery',
-            taskId: entry.taskId,
-            action: `reconcile_uncertain:${entry.status}`,
-            status: entry.status,
-            detail: `已回查外部动作 ${entry.outboxId}，结果：${entry.status}`,
-          }
-        }
-      }
-    }
-    if (expiredCount > 0) {
-      return {
-        kind: 'deterministic_recovery',
-        taskId: candidate.task.id,
-        action: 'expire_executing_outbox_to_uncertain',
-        status: 'PAUSED',
-        detail: `已将 ${expiredCount} 条租约过期 EXECUTING outbox 转为 UNCERTAIN 等待对账`,
-      }
-    }
   }
 
   if (candidate.anomaly === 'stale_outbox_wait') {

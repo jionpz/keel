@@ -1133,7 +1133,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
     expect(reviewGateRow?.heterogeneous).toBe(true)
 
     // 同步测试：当头部本身违反 merge_commit_title_template（无法提取模板字段且无 fallback）时，merge_pr 应规范降级 WAITING_HUMAN 并可 approve 放行
-    // 先使用宽松仓库策略推进至 MERGING，再配置严格 merge_commit_title_template 验证 merge_pr 阶段降级与 approve 放行
+    // 宽松仓库挂出实际 core PR，再登记只允许 release 的合并规则，验证新规则仍阻止自动合并。
     const repoDowngrade = await setupHandoffRepo(dir, {
       suffix: 'cp-downgrade',
       commitPolicy: {},
@@ -1207,10 +1207,15 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       if (!t.ok) throw new Error(t.error.detail)
       if (t.value?.status === 'WAITING_GATEWAY') break
     }
-    await runActionGatewayOnce({
+    const createFixturePr = vi.fn((input: PullRequestInput) =>
+      repoDowngrade.hub.createPullRequest(input),
+    )
+    const pendingPr = await runActionGatewayOnce({
       push: new GitCliPushGateway(null),
-      pullRequests: { createPullRequest: (input) => repoDowngrade.hub.createPullRequest(input) },
+      pullRequests: { createPullRequest: createFixturePr },
     })
+    expect(pendingPr.ok && pendingPr.value?.status).toBe('SUCCEEDED')
+    expect(createFixturePr.mock.calls[0]?.[0].title).toMatch(/^feat\(core\): /u)
     await observeThenEvaluateDelivery(
       { checks: repoDowngrade.hub },
       { pullRequestStates: repoDowngrade.hub },
@@ -1221,8 +1226,8 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
         [
           repoDowngrade.repoId,
           ['feat'],
-          ['core'],
-          '^(feat|fix)\\(core\\): .+',
+          ['release'],
+          '^feat\\(release\\): .+',
           '{pr_title} (#{pr_number})',
         ],
       ),
@@ -1234,6 +1239,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       pullRequestMerge: repoDowngrade.hub,
     })
     expect(blockedMerge.ok && blockedMerge.value?.status).toBe('BLOCKED')
+    expect(repoDowngrade.hub.mergeCalls).toHaveLength(0)
 
     const badTaskId = (
       await asOwner((c) =>

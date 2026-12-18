@@ -2,7 +2,7 @@
  * PR 标题与正文的共享生成逻辑。
  *
  * 只消费已经落库的 managed ticket 阶段事实，不在开 PR 时重新向模型要事实：
- * - 没有仓库提交模板时，优先沿用来源标题，按仓库约束检查实际提交首行；
+ * - 无仓库标题规则时，保留合规票名或取实际语义提交的 Conventional 首行；
  * - 有模板时按同一模板渲染 header，并做 header 正则校验；
  * - 正文按章节呈现问题、改动、验证和交付证据，缺哪类事实就整节省略；
  * - `Keel Task`、`Closes`、`keel:v1` 等兼容标记一并由本模块收口。
@@ -14,6 +14,7 @@ import { parseRemoteUrl } from '../fact/github-remote.js'
 import {
   type CommitMessageFields,
   commitSubjectValidator,
+  isDefaultConventionalCommitSubject,
   parseCommitHeader,
   type RepoCommitPolicy,
 } from '../shared/commit-policy.js'
@@ -218,12 +219,16 @@ export function pullRequestTitle(input: {
 }): string {
   const fallback = singleLineTitle(input.issueTitle)
   const policy = input.policy
-  if (policy === undefined) return fallback
   const message = input.commitMessage
   const header = typeof message === 'string' ? (message.split('\n', 1)[0] ?? '').trimEnd() : ''
-  if (policy.commit_message_template === undefined) {
-    const validateSubject = commitSubjectValidator(policy)
-    if (validateSubject === undefined) return fallback
+  if (policy?.commit_message_template === undefined) {
+    const validateSubject = policy === undefined ? undefined : commitSubjectValidator(policy)
+    if (validateSubject === undefined) {
+      if (policy?.commit_message_check === 'hook') return fallback
+      return (
+        [fallback, singleLineTitle(header)].find(isDefaultConventionalCommitSubject) ?? fallback
+      )
+    }
     for (const candidate of [fallback, header]) {
       const title = singleLineTitle(candidate, 100).trimEnd()
       if (title !== '' && validateSubject(title) === null) return title

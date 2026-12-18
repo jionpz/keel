@@ -128,6 +128,76 @@ describe('adaptive-rescue-policy 纯策略单测 (#377)', () => {
     expect(osc.reason).toBe('oscillating_root_cause')
   })
 
+  it('高自治保留事实但不预选方案，也不接受越权或原样死循环', () => {
+    const faultFingerprint = 'no-progress-context'
+    const strategy = computeStrategyFingerprint({ faultFingerprint, action: 'rework' })
+    const input = {
+      faultClass: 'model_or_harness_fault',
+      faultFingerprint,
+      history: ['earlier', 'later'].map((request_id) => ({
+        request_id,
+        fault_fingerprint: faultFingerprint,
+        strategy_fingerprint: strategy,
+        progress_fingerprint: 'same-evidence',
+        action: 'rework' as const,
+        effective: false,
+      })),
+      ledger: baseLedger({ supervisory_rescue_count: 2 }),
+      ownerHardCaps: baseCaps(),
+      verifiedExperience: [
+        {
+          action: 'switch_diagnostic_profile',
+          fault_key: faultFingerprint,
+          verified_success_count: 5,
+          failure_count: 1,
+          verified_success_rate: 5 / 6,
+          avg_cost_usd_delta: 0.1,
+        },
+      ],
+      priority: 'urgent',
+      allowedProfilesCount: 1,
+      canSplitWorkflow: true,
+      autonomyPreset: 'high_autonomy',
+    } satisfies Parameters<typeof evaluateAdaptiveRescueBudget>[0]
+    const initial = evaluateAdaptiveRescueBudget(input)
+    expect(initial.kind).toBe('allow')
+    const names = initial.ranked_candidates.map(({ action }) => action)
+    expect(names).toEqual([...names].sort())
+    expect(initial.ranked_candidates.every((candidate) => candidate.score === undefined)).toBe(true)
+    expect(initial.ranked_candidates).toContainEqual(
+      expect.objectContaining({
+        action: 'switch_diagnostic_profile',
+        historical_success_count: 5,
+        historical_failure_count: 1,
+      }),
+    )
+    expect(initial.selection_rationale).not.toContain('优先候选')
+    expect(
+      evaluateAdaptiveRescueBudget({ ...input, proposedAction: 'targeted_investigate' }).kind,
+    ).toBe('allow')
+    expect(
+      evaluateAdaptiveRescueBudget({
+        ...input,
+        proposedAction: 'rework',
+        proposedStrategyFingerprint: strategy,
+      }).exit_condition,
+    ).toBe('same_strategy_no_progress_limit')
+    expect(
+      evaluateAdaptiveRescueBudget({
+        ...input,
+        proposedAction: 'targeted_investigate',
+        ownerHardCaps: baseCaps({ policyAvailable: false }),
+      }).exit_condition,
+    ).toBe('policy_missing_or_revoked')
+    expect(
+      evaluateAdaptiveRescueBudget({
+        ...input,
+        proposedAction: 'targeted_investigate',
+        ledger: baseLedger({ cost_usd: 10 }),
+      }).exit_condition,
+    ).toBe('owner_cost_cap_exceeded')
+  })
+
   it('严守所有者成本/时间/并发与总动作上限，禁止模型自行抬高硬上限，优先未试过且高成功率路径', () => {
     const faultFp = computeStableFaultFingerprint({
       anomaly: 'model_or_harness_fault',

@@ -939,6 +939,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
 
     let stopLoops = false
     let loopError: unknown = null
+    const recoveryErrors = new Map<string, number>()
     const isAllDone = async (): Promise<boolean> => {
       for (const wfId of workflowIds.values()) {
         const proj = await getManagedWorkflowProjection(wfId)
@@ -1012,7 +1013,13 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
               pullRequestStates: gh,
               now: () => new Date().toISOString(),
             })
-            if (!rec.ok || rec.value === null) break
+            if (!rec.ok) {
+              const detail = `${rec.error.kind}: ${rec.error.detail}`
+              if (recoveryErrors.has(detail) || recoveryErrors.size < 12)
+                recoveryErrors.set(detail, (recoveryErrors.get(detail) ?? 0) + 1)
+              break
+            }
+            if (rec.value === null) break
             worked = true
           }
           if (!worked) await new Promise((r) => setTimeout(r, 15))
@@ -1083,6 +1090,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
           workflows: wfs.rows,
           mergeQueue: mq.rows,
           outbox: outbox.rows,
+          recoveryErrors: Object.fromEntries(recoveryErrors),
         }
       })
       throw new Error(`10w delivery did not finish within 180s: ${JSON.stringify(diag, null, 2)}`)

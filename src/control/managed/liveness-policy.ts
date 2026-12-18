@@ -503,7 +503,7 @@ export function evaluateTicketLiveness(
     return {
       status: facts.status,
       liveness_state: 'anomalous',
-      owner: 'tianwen_supervisor',
+      owner: 'action_gateway',
       waiting_reason: facts.hasUncertainOutbox
         ? '存在 UNCERTAIN 外部动作等待远端对账'
         : '存在 EXECUTING 租约已过期的外部动作待转 UNCERTAIN 对账',

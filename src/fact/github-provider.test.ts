@@ -1412,6 +1412,31 @@ describe('observeRequiredChecks', () => {
     })
   })
 
+  it('仅把同 PR 同 SHA 的在途 Actions 当等待线索，不填充不存在的必检', async () => {
+    ciRoutes({ checks: [{ ...actionsCheck(12, null), name: 'prepare' }] })
+    let workflow = actionsRun(1, null)
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, workflow_runs: [workflow] },
+    }))
+    const gh = provider()
+    expect(await gh.observeRequiredChecks(input)).toMatchObject({
+      ok: true,
+      value: { checks: [], activePullRequestWorkflow: true },
+    })
+    for (const other of [
+      { ...workflow, pull_requests: [{ number: 8, head: { sha: CI_SHA } }] },
+      { ...workflow, head_sha: OTHER_SHA },
+      { ...workflow, event: 'push' },
+      actionsRun(2, 'success'),
+    ]) {
+      workflow = other
+      const result = await gh.observeRequiredChecks(input)
+      expect(result.ok && result.value.checks).toEqual([])
+      expect(result.ok && result.value.activePullRequestWorkflow).toBeUndefined()
+    }
+  })
+
   it('required check 来自其他 SHA 时报告冲突', async () => {
     ciRoutes({
       checks: [{ ...checkRun(14, 'test', 'success'), head_sha: OTHER_SHA }],

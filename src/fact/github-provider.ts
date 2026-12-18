@@ -536,6 +536,7 @@ interface CommitCheckSnapshot {
   readonly statuses: readonly RawCommitStatus[]
   readonly workflows: ReadonlyMap<number, RawActionsRun>
   readonly actionsPending: boolean
+  readonly activePullRequestWorkflow: boolean
 }
 
 export type CheckEvidenceIssue = 'ambiguous' | 'stale' | 'unavailable'
@@ -3032,6 +3033,17 @@ export class GitHubProvider
         return err(makeError('CONFLICT', '同名 check-run 和 commit status 的结论不一致'))
       }
     }
+    const activePullRequestWorkflow =
+      prNumber !== undefined &&
+      scopedWorkflows.some(
+        (workflow) =>
+          workflow.head_sha === sha &&
+          positiveId(workflow.id) &&
+          positiveId(workflow.run_attempt) &&
+          workflow.conclusion === null &&
+          workflow.status !== 'completed' &&
+          CHECK_STATUSES.includes(workflow.status),
+      )
     const currentChecks = [...latestChecks.values()]
     const observedSuites = new Set(currentChecks.map((check) => check.check_suite?.id))
     const actionsPending =
@@ -3063,6 +3075,7 @@ export class GitHubProvider
       ),
       workflows: verifiedWorkflows.value,
       actionsPending,
+      activePullRequestWorkflow,
     })
   }
 
@@ -3242,6 +3255,7 @@ export class GitHubProvider
 
     const facts: RequiredCheckFact[] = []
     const required = new Set(input.requiredChecks)
+    let activePullRequestWorkflow = false
     if (required.size > 0) {
       const snapshot = await this.commitCheckSnapshot(
         parsed.value,
@@ -3251,6 +3265,7 @@ export class GitHubProvider
         required,
       )
       if (!snapshot.ok) return snapshot
+      activePullRequestWorkflow = snapshot.value.activePullRequestWorkflow
       const { tokenKey } = targetIdentity(parsed.value)
       const secrets = [
         ...gitAuthSecrets(this.tokenCache.get(tokenKey) ?? this.explicitToken?.value),
@@ -3330,6 +3345,7 @@ export class GitHubProvider
         ? {}
         : { mergeCommitSha: before.value.mergeCommitSha }),
       observedAt: input.observedAt,
+      ...(activePullRequestWorkflow ? { activePullRequestWorkflow: true } : {}),
       checks: facts,
     })
   }

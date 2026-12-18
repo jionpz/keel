@@ -1271,24 +1271,6 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
   {
     classification: 'result',
     owner_ticket: 592,
-    rule_id: 'BASE-OUTBOX-02',
-    rationale:
-      'expireExecutingActions 的全批次计数映射成所选候选 PAUSED 的返回值，不是该 task 的落库证明。相邻分支在未命中时也能回传别的 outbox 结果。',
-    wake: {
-      kind: 'not_applicable',
-      detail: '只有同 task、同 outbox 的真实读对账结算才是唤醒。需用 20+1 验证结果身份错位。',
-    },
-    source_refs: [
-      'src/control/managed/supervisor-deterministic.ts:79-117',
-      'src/control/managed/action-store.ts:760-796',
-      'src/control/managed/supervisor-deterministic.ts:114',
-    ],
-    confidence: 'static_traced',
-    branch_ids: ['branch-v1:79c417707314a13cee285b2001a1cf406bb02d2be3f625a0c44533dbb4acfa30'],
-  },
-  {
-    classification: 'result',
-    owner_ticket: 592,
     rule_id: 'BASE-ORPHANED-GATEWAY',
     rationale:
       '缺少在途或足够结算事实后的同一次 PAUSED 断言和写入，不是两条停止规则。成功回执补齐 PR_OPENED 不等于新检查可以运行。',

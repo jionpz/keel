@@ -274,7 +274,7 @@ export interface VerifiedRecoveryExperienceStat {
 
 export interface RankedStrategyCandidate {
   readonly action: AdaptiveRescueAction
-  readonly score: number
+  readonly score?: number
   readonly reason: string
   readonly already_exhausted: boolean
   readonly historical_success_count: number
@@ -719,6 +719,7 @@ export function rankRecoveryStrategies(input: {
   readonly hasAdoptableCommit?: boolean
   readonly worktreeNeedsReset?: boolean
   readonly budgetUnobservable?: boolean
+  readonly modelChoosesStrategy?: boolean
   readonly oscillatingActions?: ReadonlySet<AdaptiveRescueAction>
   readonly config?: AdaptiveRescuePolicyConfig
 }): readonly RankedStrategyCandidate[] {
@@ -735,24 +736,11 @@ export function rankRecoveryStrategies(input: {
   }
 
   const ranked: RankedStrategyCandidate[] = []
-  let orderIndex = 0
-  for (const action of candidateActions) {
-    if (action === 'switch_diagnostic_profile' && input.allowedProfilesCount <= 0) {
-      orderIndex += 1
-      continue
-    }
-    if (action === 'revise_plan_split' && !input.canSplitWorkflow) {
-      orderIndex += 1
-      continue
-    }
-    if (action === 'adopt_commit' && input.hasAdoptableCommit === false) {
-      orderIndex += 1
-      continue
-    }
-    if (action === 'reset_worktree' && input.worktreeNeedsReset === false) {
-      orderIndex += 1
-      continue
-    }
+  for (const [orderIndex, action] of [...candidateActions].entries()) {
+    if (action === 'switch_diagnostic_profile' && input.allowedProfilesCount <= 0) continue
+    if (action === 'revise_plan_split' && !input.canSplitWorkflow) continue
+    if (action === 'adopt_commit' && input.hasAdoptableCommit === false) continue
+    if (action === 'reset_worktree' && input.worktreeNeedsReset === false) continue
 
     const sameActionEntries = input.history.filter(
       (h) => h.fault_fingerprint === input.faultFingerprint && h.action === action,
@@ -761,60 +749,57 @@ export function rankRecoveryStrategies(input: {
     const strategyCap = sameStrategyNoProgressCap(input.faultClass, action, config)
     const oscillatingDisabled = input.oscillatingActions?.has(action) === true
     const alreadyExhausted = noProgressCount >= strategyCap || oscillatingDisabled
-
-    let score = Math.max(10, 100 - orderIndex * 10)
     const stat = statByAction.get(action)
+    const reasons: string[] = []
+    let score: number | undefined
+    if (input.modelChoosesStrategy !== true) {
+      score = Math.max(10, 100 - orderIndex * 10)
+      if (stat !== undefined) {
+        score += Math.round(stat.verified_success_rate * 35)
+        score += Math.min(stat.verified_success_count, 5) * 4
+        score -= stat.failure_count * 12
+      }
+      score -= noProgressCount * 45
+      if (
+        input.budgetUnobservable === true ||
+        (input.remainingCostRatio !== null && input.remainingCostRatio < 0.35)
+      ) {
+        if (LOW_COST_ACTIONS.has(action)) score += 20
+        if (EXPENSIVE_ACTIONS.has(action)) score -= 22
+      }
+      if (
+        (input.priority === 'urgent' || input.priority === 'high') &&
+        (action === 'switch_diagnostic_profile' ||
+          action === 'targeted_investigate' ||
+          action === 'revise_plan_split')
+      ) {
+        score += 8
+      }
+      reasons.push(`优先级序=${orderIndex + 1}`)
+    }
     if (stat !== undefined) {
-      score += Math.round(stat.verified_success_rate * 35)
-      score += Math.min(stat.verified_success_count, 5) * 4
-      score -= stat.failure_count * 12
-    }
-    score -= noProgressCount * 45
-
-    if (
-      input.budgetUnobservable === true ||
-      (input.remainingCostRatio !== null && input.remainingCostRatio < 0.35)
-    ) {
-      if (LOW_COST_ACTIONS.has(action)) score += 20
-      if (EXPENSIVE_ACTIONS.has(action)) score -= 22
-    }
-    if (
-      (input.priority === 'urgent' || input.priority === 'high') &&
-      (action === 'switch_diagnostic_profile' ||
-        action === 'targeted_investigate' ||
-        action === 'revise_plan_split')
-    ) {
-      score += 8
-    }
-
-    const reasonParts: string[] = [`优先级序=${orderIndex + 1}`]
-    if (stat !== undefined) {
-      reasonParts.push(
+      reasons.push(
         `历史验证=${stat.verified_success_count}/${stat.verified_success_count + stat.failure_count}`,
       )
     }
-    if (noProgressCount > 0) {
-      reasonParts.push(`当前指纹已无进展失败=${noProgressCount}`)
-    }
-    if (oscillatingDisabled) {
-      reasonParts.push('触发 A→B→A 震荡回环已停用')
-    }
+    if (noProgressCount > 0) reasons.push(`当前指纹已无进展失败=${noProgressCount}`)
+    if (oscillatingDisabled) reasons.push('触发 A→B→A 震荡回环已停用')
     ranked.push({
       action,
-      score,
-      reason: reasonParts.join('，'),
+      ...(score === undefined ? {} : { score }),
+      reason: reasons.join('，'),
       already_exhausted: alreadyExhausted,
       historical_success_count: stat?.verified_success_count ?? 0,
       historical_failure_count: stat?.failure_count ?? 0,
     })
-    orderIndex += 1
   }
 
+  if (input.modelChoosesStrategy === true) {
+    return ranked.sort((a, b) => a.action.localeCompare(b.action, 'en'))
+  }
   return ranked.sort((a, b) => {
-    if (a.already_exhausted !== b.already_exhausted) {
-      return a.already_exhausted ? 1 : -1
-    }
-    return b.score - a.score
+    if (a.already_exhausted !== b.already_exhausted) return a.already_exhausted ? 1 : -1
+    return (b.score ?? 0) - (a.score ?? 0)
   })
 }
 
@@ -929,6 +914,7 @@ export function evaluateAdaptiveRescueBudget(input: {
       ? {}
       : { worktreeNeedsReset: input.worktreeNeedsReset }),
     budgetUnobservable,
+    modelChoosesStrategy: isHighAutonomy,
     oscillatingActions: new Set(oscillation.oscillatingActions),
     config,
   })
@@ -1243,10 +1229,10 @@ export function evaluateAdaptiveRescueBudget(input: {
     kind: 'allow',
     reason: allExhaustedHighAutonomy
       ? '全部已授权适用策略均已尝试且无新事实，建议提议 terminate_failed 诚实终结任务（高自治三条底线外仅保留经验软信号）'
-      : topCandidate === undefined
-        ? '在所有者预算内允许继续监督恢复'
-        : isHighAutonomy
-          ? `优先推荐未耗尽策略 ${topCandidate.action}（${topCandidate.reason}）${softSignals.length > 0 ? `；软信号 ${softSignals.length} 条` : ''}`
+      : isHighAutonomy
+        ? '在当前授权和预算内，依据已知事实选择尚可尝试且能新增证据的策略'
+        : topCandidate === undefined
+          ? '在所有者预算内允许继续监督恢复'
           : `优先推荐 ${topCandidate.action}（${topCandidate.reason}），剩余救援额度 ${remainingRescues}/${effectiveCap}`,
     effective_cap: effectiveCap,
     remaining_rescues: remainingRescues,
@@ -1256,9 +1242,11 @@ export function evaluateAdaptiveRescueBudget(input: {
     total_independent_actions: totalIndependentActions,
     selection_rationale: allExhaustedHighAutonomy
       ? 'all_applicable_strategies_exhausted：所有适用非终结策略均无进展，交由天问核实是否诚实终结 (terminate_failed)'
-      : topCandidate === undefined
-        ? '预算可用'
-        : `故障类=${input.faultClass}，优先候选=${topCandidate.action}（${topCandidate.reason}）`,
+      : isHighAutonomy
+        ? `当前故障初步归类：${input.faultClass}。候选按名称排列，不代表优先级。以证据判断何时等、继续或改变方案。`
+        : topCandidate === undefined
+          ? '预算可用'
+          : `故障类=${input.faultClass}，优先候选=${topCandidate.action}（${topCandidate.reason}）`,
     exit_condition: isHighAutonomy
       ? '仅受三条硬底线约束：所有者显式总预算/截止期、策略撤销或越权/must_stop 红线、所有者取消；已证明无效策略禁止重复'
       : `停机条件：累计救援达到 ${effectiveCap}、同策略失败 ${config.maxSameStrategyNoProgress} 次、连续无进展 ${config.maxConsecutiveNoProgressDistinct} 次或触达成本/时间上限`,

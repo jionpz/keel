@@ -175,6 +175,8 @@ legacy `observeCi()` 与 managed `observeRequiredChecks()` 共用按仓库和完
   403 和服务端错误返回 `HARNESS_UNAVAILABLE`。普通 401/403 返回 `AUTH_FAILED`。
   控制层只对 `CONFLICT` 和 `HARNESS_UNAVAILABLE` 做有界退避，不生成 CI 失败证据。
 - managed 记录缺失检查并等待，只有每项必需检查显式 `success` 才能进入 `PR_READY`。
+  已在同一读取内观察到同 PR、同 head SHA 的 Actions 排队或执行时，它只作为原期限内的等待提示，
+  不当作必需检查、不给权限、不延期；已知落后于 base 的机械同步路径不变。 没有可用于现有读取的 Actions 检查记录时，不为这项提示增加查询。
   legacy 把无人上报和通过分开。`waitForCi()` 到期返回观测超时，只有调用方显式允许
   无 CI 时，连续静默达到设定时长才可放行。
 

@@ -295,6 +295,11 @@ const DEFAULT_CONVENTIONAL_TYPES = new Set([
   'revert',
 ])
 
+export function isDefaultConventionalCommitSubject(subject: string): boolean {
+  const type = CONVENTIONAL_HEADER_RE.exec(subject)?.groups?.type
+  return type !== undefined && DEFAULT_CONVENTIONAL_TYPES.has(type)
+}
+
 function sanitizeSingleLineText(raw: string, maxChars: number): string {
   const single = raw
     .replace(/[\r\n\0]+/g, ' ')

@@ -51,6 +51,8 @@ export interface RequiredCheckSnapshot {
   readonly mergeCommitSha?: string | null
   readonly integrationTreeSha?: string | null
   readonly observedAt: string
+  /** 只提示等待；与 required checks 结论、授权、证据摘要无关。 */
+  readonly activePullRequestWorkflow?: true
   readonly checks: readonly RequiredCheckFact[]
 }
 
