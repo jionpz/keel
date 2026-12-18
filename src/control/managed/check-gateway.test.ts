@@ -98,6 +98,7 @@ class FakeChecks implements RequiredCheckGateway {
   calls = 0
   error?: KeelError
   expectedHeadSha?: string
+  lastObservationInput?: RequiredCheckObservationInput
   patch: Partial<RequiredCheckSnapshot> = {}
   facts: readonly RequiredCheckFact[] = [
     {
@@ -113,6 +114,7 @@ class FakeChecks implements RequiredCheckGateway {
     input: RequiredCheckObservationInput,
   ): Promise<Result<RequiredCheckSnapshot>> {
     this.calls++
+    this.lastObservationInput = input
     if (input.expectedHeadSha !== undefined) this.expectedHeadSha = input.expectedHeadSha
     if (this.error !== undefined) return err(this.error)
     return ok({
@@ -693,7 +695,11 @@ describe('managed check recovery', () => {
         ),
       ).toMatchObject({
         ok: true,
-        value: { pullRequest: { disposition: 'MERGED' }, missingCheckEvidence: true },
+        value: {
+          pullRequest: { disposition: 'MERGED' },
+          missingCheckEvidence: true,
+          summary: expect.stringContaining('已合并，但 Keel 缺少该提交的完整 CI 证据'),
+        },
       })
       expect(
         await reconcileManagedPullRequest(
@@ -862,7 +868,9 @@ describe('managed check recovery', () => {
         }),
       )
     expect((await observeAt('2026-11-11T00:00:10.000Z')).status).toBe('CHECKING')
+    expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBeUndefined()
     const active = await observeAt('2026-11-11T00:05:10.000Z')
+    expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBe(true)
     expect(active.status).toBe('CHECKING')
     expect(active.error).toContain('在运行或排队')
     const [evidence] = await listCheckEvidence({ targetId: seeded.targetId })

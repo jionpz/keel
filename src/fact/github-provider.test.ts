@@ -1437,6 +1437,38 @@ describe('observeRequiredChecks', () => {
     }
   })
 
+  it('必检从未上报时，末次观察能看见尚未创建 check-run 的工作流', async () => {
+    ciRoutes({ checks: [], statuses: [] })
+    const queued = { ...actionsRun(1, null), status: 'queued' }
+    const readActions = vi.fn(() => ({
+      status: 200,
+      json: { total_count: 1, workflow_runs: [queued] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), readActions)
+    const gh = provider()
+    expect(await gh.observeRequiredChecks(input)).toMatchObject({
+      ok: true,
+      value: { checks: [] },
+    })
+    expect(readActions).not.toHaveBeenCalled()
+    expect(
+      await gh.observeRequiredChecks({ ...input, observeUnstartedWorkflow: true }),
+    ).toMatchObject({ ok: true, value: { checks: [], activePullRequestWorkflow: true } })
+    expect(readActions).toHaveBeenCalledTimes(1)
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 403,
+      json: { message: 'Actions unavailable' },
+    }))
+    const noActivityEvidence = await gh.observeRequiredChecks({
+      ...input,
+      observeUnstartedWorkflow: true,
+    })
+    expect(noActivityEvidence.ok && noActivityEvidence.value.checks).toEqual([])
+    expect(
+      noActivityEvidence.ok && noActivityEvidence.value.activePullRequestWorkflow,
+    ).toBeUndefined()
+  })
+
   it('required check 来自其他 SHA 时报告冲突', async () => {
     ciRoutes({
       checks: [{ ...checkRun(14, 'test', 'success'), head_sha: OTHER_SHA }],

@@ -5574,6 +5574,56 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(task.ok && task.value.current_stage).toBe('verify')
   })
 
+  it.each([false, true])(
+    '重入已确认的人手提交，只重验；新需求进入开发（新需求=%s）',
+    async (newSpec) => {
+      isolateStageRecovery()
+      const { taskId, repoId, root } = await seed({
+        files: { 'src/app.ts': 'export const v = 1\n' },
+      })
+      await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#279', ['src'])
+      const committed = await commitFile(root, 'src/feature.ts', 'export const ready = true\n')
+      const now = new Date().toISOString()
+      await pauseManagedTicket(taskId, '工作成果已手工提交', now)
+      expect(await resumeManagedTicket(taskId, now, { mode: 'adopt-commit' })).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'verify', adoptedCommit: committed },
+      })
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET current_stage='execute', handoff=COALESCE(handoff, '{}'::jsonb) || $2::jsonb WHERE id=$1`,
+          [taskId, JSON.stringify(newSpec ? { spec_supplement_latest: { received_at: now } } : {})],
+        ),
+      )
+      const noNewCommit = workerWith(async () =>
+        success('execute', { commit: committed, worktree_head: committed }),
+      )
+      expect(await tickManagedTicket(noNewCommit, taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED', stage: 'execute' },
+      })
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { last_error: expect.stringContaining('未产生新提交') },
+      })
+      const resumed = await resumeManagedTicket(taskId, new Date().toISOString())
+      expect(resumed).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: newSpec ? 'execute' : 'verify' },
+      })
+      expect(await head(root)).toEqual(committed)
+      const stages = await listManagedTicketStages(taskId)
+      expect(
+        stages.filter(({ stage, status }) => stage === 'execute' && status === 'SUCCEEDED'),
+      ).toHaveLength(1)
+      if (!newSpec)
+        expect(await tickManagedTicket(happyWorker(root), taskId)).toMatchObject({
+          ok: true,
+          value: { status: 'READY', stage: 'verify' },
+        })
+    },
+  )
+
   it('ticket-resume 默认拒绝漂移并给出指引，--adopt-commit 校验成品直接推进 verify，--reset-worktree 备份重置', async () => {
     isolateStageRecovery()
     const { taskId, repoId, root } = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })

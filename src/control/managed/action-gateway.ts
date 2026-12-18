@@ -1364,7 +1364,11 @@ async function executeMergeClaim(
           now,
         )
       }
-      const definite = definiteFailure(enq.error.kind)
+      const fact = enq.error.operationalFact
+      const deniedBeforeSend =
+        fact?.category === 'dispatch_denied_before_send' && fact.remoteEffectUnknown === false
+      const definite =
+        fact?.remoteEffectUnknown !== true && (deniedBeforeSend || definiteFailure(enq.error.kind))
       const status = definite ? 'FAILED' : 'UNCERTAIN'
       const settled = await settleActionFailure(
         executingClaim,

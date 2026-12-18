@@ -8,7 +8,11 @@ import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
-import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
+import {
+  adoptManagedTicketCommitInTx,
+  assessTicketResumeWorktree,
+  reverifyAcceptedExecuteInTx,
+} from './ticket-resume.js'
 import { expandManagedTicketScopeInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
@@ -227,9 +231,14 @@ export async function resumeManagedTicket(
       expandedScopePaths = expanded.value.nextScopePaths
     }
 
-    if (mode === 'reverify' && row.current_stage !== 'verify') {
+    const keepAcceptedExecute =
+      (mode === 'default' || mode === 'reverify') &&
+      options.expandScope === undefined &&
+      row.current_stage === 'execute' &&
+      (await reverifyAcceptedExecuteInTx(c, row, now))
+    if (mode === 'reverify' && row.current_stage !== 'verify' && !keepAcceptedExecute) {
       return failWithRollback(
-        err(makeError('CONFLICT', '--reverify 仅适用于处于 verify 阶段的暂停任务')),
+        err(makeError('CONFLICT', '没有可直接重验的已接纳提交；新的或尚未确认的改动仍需完成开发')),
       )
     }
 
@@ -266,8 +275,9 @@ export async function resumeManagedTicket(
       })
     }
 
-    const assessment = await assessTicketResumeWorktree(c, row)
-    if (mode === 'reset-worktree') {
+    const assessment = keepAcceptedExecute ? null : await assessTicketResumeWorktree(c, row)
+    const resumeStage = keepAcceptedExecute ? 'verify' : row.current_stage
+    if (mode === 'reset-worktree' && assessment !== null) {
       if (assessment.kind === 'missing_worktree') {
         return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
       }
@@ -314,7 +324,7 @@ export async function resumeManagedTicket(
       })
     }
 
-    if (assessment.kind === 'adoptable_commit') {
+    if (assessment?.kind === 'adoptable_commit') {
       return failWithRollback(
         err(
           makeError(
@@ -326,7 +336,7 @@ export async function resumeManagedTicket(
         ),
       )
     }
-    if (assessment.kind === 'drifted') {
+    if (assessment?.kind === 'drifted') {
       return failWithRollback(
         err(
           makeError(
@@ -339,16 +349,18 @@ export async function resumeManagedTicket(
       )
     }
 
-    if (assessment.kind === 'missing_worktree' && mode === 'reverify') {
+    if (assessment?.kind === 'missing_worktree' && mode === 'reverify') {
       return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
     }
 
     const grantReworkHeadroom =
-      mode === 'reverify' || (row.last_error ?? '').startsWith('REWORK_LIMIT')
+      (mode === 'reverify' && !keepAcceptedExecute) ||
+      (row.last_error ?? '').startsWith('REWORK_LIMIT')
     await c.query(
       grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
+               current_stage=CASE WHEN $5::boolean THEN 'verify' ELSE current_stage END,
                max_attempts=COALESCE($4, max_attempts),
                ${RESUME_HANDOFF_CLEANUP_SQL},
                control_generation=$2,lease_token=NULL,lease_until=NULL,
@@ -356,22 +368,24 @@ export async function resumeManagedTicket(
            WHERE id=$3`
         : `UPDATE managed_ticket_task
            SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
+               current_stage=CASE WHEN $5::boolean THEN 'verify' ELSE current_stage END,
                max_attempts=COALESCE($4, max_attempts),
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,
-      [now, generation, taskId, extendedSliceMaxAttempts],
+      [now, generation, taskId, extendedSliceMaxAttempts, keepAcceptedExecute],
     )
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {
       controlGeneration: generation,
       mode,
+      ...(keepAcceptedExecute ? { nextStage: resumeStage } : {}),
       ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
     })
     await syncWorkflowOnTaskResumeInTx(c, taskId, now)
     return ok({
       taskId,
       status: 'READY',
-      stage: row.current_stage,
+      stage: resumeStage,
       ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       controlGeneration: generation,
       blockedOutboxIds: [],

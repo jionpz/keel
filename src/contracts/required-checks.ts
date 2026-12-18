@@ -30,6 +30,7 @@ export interface RequiredCheckObservationInput {
   readonly remoteUrl: string
   readonly prNumber: number
   readonly expectedHeadSha?: string
+  readonly observeUnstartedWorkflow?: true
   readonly requiredChecks: readonly string[]
   readonly observedAt: string
 }

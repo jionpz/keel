@@ -474,7 +474,10 @@ function resolveCapabilities(input: {
             ? '，也没有可用的 fallback'
             : `，fallback ${fallback} ${shellAllowed ? '也不在 inventory 中' : '需要显式允许'}`) +
           '：' +
-          `${input.inventory.join(', ') || '(空)'}。不会静默丢弃或按品牌猜测。`,
+          `${input.inventory.join(', ') || '(空)'}。不会静默丢弃或按品牌猜测。` +
+          (input.harness === 'pi' && capability === 'delegate' && input.mapping.delegate?.extension
+            ? ' 这个阶段需要子代理工具。可选择已提供该工具的执行器，或让管理员在现有 Pi 中启用受信扩展后重试；Keel 不会自动安装或跳过。'
+            : ''),
       ),
     )
   }

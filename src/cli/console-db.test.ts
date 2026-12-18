@@ -711,6 +711,7 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
                 recommendation: opts.proposal.recommendation ?? 'answer',
                 answer_option_id: opts.proposal.optionId,
                 rationale: opts.proposal.rationale,
+                operator_summary: opts.proposal.rationale,
                 claimed_evidence_grade: 'E1',
                 basis_refs: [],
                 observed_fact_refs: [],
@@ -867,6 +868,10 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         }
         expect(deferDetail.view_model.inspector.gate?.suggestedOptionId).toBeNull()
         expect(staleDetail.view_model.inspector.gate?.suggestedOptionId).toBeNull()
+        expect(JSON.stringify(staleDetail.view_model)).not.toContain('旧摘要提案')
+        expect(
+          web.owner_decision_cards.find((card) => card.decision_key === 'export.stale')?.fact,
+        ).toBe('按新版上下文选择方案？')
         expect(divADetail.view_model.inspector.gate?.suggestedOptionId).toBe('option-1')
 
         // 答复其中一个分歧成员后，CLI JSON、文本与 /api/workflows 其余成员即时更新为 consensus

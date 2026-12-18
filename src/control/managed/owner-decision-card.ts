@@ -457,7 +457,7 @@ export async function queryOwnerDecisionCards(
             COALESCE(prop.payload->>'answer_option_id', prop.payload->>'recommended_option_id') AS answer_option_id,
             prop.payload->>'recommendation' AS proposal_recommendation,
             prop.payload->>'rationale' AS proposal_rationale,
-            COALESCE(NULLIF(prop.payload->>'input_digest', ''), prop.input_digest) AS proposal_input_digest
+            prop.input_digest AS proposal_input_digest
      FROM managed_decision_request r
      JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
        AND t.pending_decision_id = r.id AND t.pending_decision_revision = r.revision
@@ -465,6 +465,7 @@ export async function queryOwnerDecisionCards(
      LEFT JOIN LATERAL (
        SELECT payload, input_digest FROM managed_tianwen_proposal tp
        WHERE tp.request_id = r.id AND tp.request_revision = r.revision
+         AND tp.input_digest = r.input_digest AND tp.payload->>'input_digest' = r.input_digest
        ORDER BY tp.created_at DESC LIMIT 1
      ) prop ON true
      WHERE r.status = 'WAITING_HUMAN' AND t.status = 'WAITING_HUMAN'

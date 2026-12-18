@@ -168,7 +168,9 @@ async function runStructured<T>(
     )
     if (result === null) {
       const telemetry = adapter.peekRunTelemetry?.(started.value) ?? null
-      const baseDetail = signal?.aborted ? `${label} 控制层已撤回执行` : `${label} wall clock`
+      const baseDetail = signal?.aborted
+        ? `${label} 控制层已撤回执行`
+        : `${label} 达到 Keel 设定的单次运行上限（${spec.limits.wall_clock_s} 秒）；如需调整，检查当前阶段的 timeout_s`
       const probe = telemetry?.turn_observation?.repeated_probe ?? null
       const detail =
         !signal?.aborted && probe !== null
@@ -205,7 +207,9 @@ async function runStructured<T>(
           ? signal?.reason instanceof ModelSilenceInterruption
             ? signal.reason.message
             : `${label} 连续无进展只读探测已提前终止`
-          : `${label} harness ${result.value.status}`,
+          : result.value.status === 'TIMEOUT'
+            ? `${label} 执行器报告超时（Keel 此阶段配置的单次上限 ${spec.limits.wall_clock_s} 秒）`
+            : `${label} harness ${result.value.status}`,
       )
       if (limit === 'max_turns')
         error = makeError(

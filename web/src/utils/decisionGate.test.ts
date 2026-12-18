@@ -8,6 +8,7 @@ const {
   decisionSubmissionCount,
   decisionSubmissionKey,
   reconcileDecisionSubmissions,
+  resolveDefaultGateOption,
   submitDecisionGateOnce,
 } = await import('./decisionGate.js')
 
@@ -21,6 +22,13 @@ function gate(overrides: Record<string, unknown> = {}) {
     ...overrides,
   } as never
 }
+
+it('待处理建议若对应停止选项或没有对应项，不替用户默认选择', () => {
+  const options = [{ id: 'go' }, { id: 'stop', controlEffect: 'stop_and_wait' }]
+  expect(resolveDefaultGateOption(gate({ options, suggestedOptionId: 'stop' }))).toBe('')
+  expect(resolveDefaultGateOption(gate({ options, suggestedOptionId: 'old' }))).toBe('')
+  expect(resolveDefaultGateOption(gate({ options, suggestedOptionId: 'go' }))).toBe('go')
+})
 
 describe('submitDecisionGateOnce 共享提交登记', () => {
   beforeEach(() => postAction.mockReset())

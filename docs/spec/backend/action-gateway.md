@@ -16,6 +16,12 @@
 执行器和 Harness 不持有 GitHub 写凭据，也不执行 `git push`、PR API 或 legacy
 发布 CLI。只有 `keel managed action-gateway` 进程读取 outbox，签发许可并执行外部动作。
 check gateway 只做 GitHub 读操作，不接收模型或阶段结果里的“completed”自报。
+尚未出现任何必检记录、即将判定未上报时，允许只读查询同 PR 同提交的在途工作流。
+即使尚无 check-run，也可以在原截止时间内继续等；此活动不能替代必检或证明它们通过。
+
+真实冲突造成的技术等待仅在 GitHub 确认同一开放 PR、同一提交的冲突已解除，且工作树和授权仍匹配时，
+通过原检查入口重新读取一次。保守模式可在控制台点「冲突修复后复查」。不会代答人工审批，不复用旧的绿灯，不增加返工预算。
+控制台的「核对远端 PR」只报告当前远端事实，本身不改变 Keel 的工单状态。
 
 ## 2. 绑定与状态
 
@@ -26,6 +32,9 @@ check gateway 只做 GitHub 读操作，不接收模型或阶段结果里的“c
 - `remote_url`、`base_branch`、`head_branch`（只允许 `ai/*`）；
 - 完整 `head_sha` 与 `baseline..HEAD` 的 `diff_digest`；
 - PR 标题/正文与幂等键。
+
+同一提交重复登记完全相同的推送意图时复用原记录和 outbox，不再次发送。
+目标、内容或决定绑定变化不能覆盖原记录；已开始或状态未知的动作仍先核实结果。
 
 `managed_action_outbox` 状态：
 
@@ -153,6 +162,8 @@ push 或 PR 结果不确定时：
 
 ### 6.1 受控 `merge_pr` 网关、分支同步与回查
 
+远端规则要求原生队列，不等于 Keel 已验证该主机的 GraphQL 入队端点。若适配器明确在发送前拒绝且没有远端副作用，结束本次动作并释放本地合并槽，不占着槽等待未知回执，也不退回直合绕过远端规则。若请求可能已发出或无可靠发送事实，仍由 Outbox 只读对账。
+
 `action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时仓库红线与加审配置（包括远端 PR `previous_filename`；若中途开启加审、收紧路径、提高遍数或红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
 
 1. 先经 `PullRequestStateGateway.getPullRequest` 只读核验远端 PR：若已合并则只按第 4 点的回执证据结算；若已关闭未合并则结算 `FAILED`；PR 仍开放时，先要求当前目标分支与意图精确匹配。明确不匹配结束该尝试，不做分支同步或发送；读取器或目标分支证据缺失则保留 `UNCERTAIN`，不推断为权限拒绝。目标匹配只是发送前观察，不是远端固定 base 的原子前置条件。若 PR 仍开放且 `headSha` 漂移，则不永久暂停，而是触发 `reconcileTicketHeadDrift` 做来源、范围、受保护路径与授权复核：
@@ -178,7 +189,7 @@ required 列表是策略事实。缺失必需检查会在超时后失败，共�
 
 > 注：外部机器 Bearer Token HTTP 通道 `/api/v1/automation/*`（`keel managed token-create`）与外部评审凭证表已依据 [ADR-0022](../../adr/0022-retire-ceremony-subsystems.md) 并在迁移 `043` 中正式退役。
 
-- Issue 增量规范补充（R4 / #249）：通过 `keel register-repo --trusted-spec-authors <login,login|none>` 配置显式可信列表（留空默认信任 GitHub `OWNER`/`MEMBER`/`COLLABORATOR`）；不可信评论或带 `<!-- keel:` 机器标记的自回写不进入 `managed_spec_supplement`，也不触发返工。
+- Issue 增量规范补充（R4 / #249）：通过 `keel register-repo --trusted-spec-authors <login,login|none>` 配置显式可信列表（留空默认信任 GitHub `OWNER`/`MEMBER`/`COLLABORATOR`）；不可信评论或带 `<!-- keel:` 机器标记的自回写不进入 `managed_spec_supplement`，也不触发返工。GitHub 已确认关单或 Issue 状态暂不可读时，不把评论当成新规范。
 - 受控人工裁决与控制台/CLI 通道继续通过 `managed_decision_request` / `managed_decision_resolution` 与受保护控制面板提供。
 
 ## 7. 凭据

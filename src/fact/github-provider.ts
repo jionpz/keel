@@ -1489,7 +1489,17 @@ export class GitHubProvider
     if (!root.ok) return root
     if (origin !== `https://${host}` || root.value !== canonicalCloudRoot) {
       return err(
-        makeError('WORKSPACE_ERROR', `目标主机 ${host} 未验证原生 GitHub GraphQL 合并队列端点`),
+        withOperationalFact(
+          makeError(
+            'CAPABILITY_UNSUPPORTED',
+            `目标主机 ${host} 未验证原生 GitHub GraphQL 合并队列端点，未发送入队请求`,
+          ),
+          {
+            provider: 'github',
+            category: 'dispatch_denied_before_send',
+            remoteEffectUnknown: false,
+          },
+        ),
       )
     }
 
@@ -2863,6 +2873,7 @@ export class GitHubProvider
     prNumber?: number,
     required?: ReadonlySet<string>,
     issues?: CheckEvidenceIssues,
+    observeUnstartedWorkflow = false,
   ): Promise<Result<CommitCheckSnapshot>> {
     const commit = `/repos/${slug}/commits/${sha}`
     const staleKind = issues === undefined ? 'CONFLICT' : 'STALE_EVIDENCE'
@@ -2888,14 +2899,22 @@ export class GitHubProvider
     let actionsUnavailable = false
     let workflows: readonly RawActionsRun[] = []
     let scopedWorkflows: readonly RawActionsRun[] = []
-    if (
+    const needsActionsEvidence =
       (prNumber !== undefined && required === undefined) ||
       candidates.some(
         (check) =>
           check?.app?.slug === 'github-actions' &&
           (issues === undefined || required?.has(check.name)),
       )
-    ) {
+    const needsQueuedWorkflowHint =
+      observeUnstartedWorkflow &&
+      prNumber !== undefined &&
+      required !== undefined &&
+      !candidates.some((check) => check != null && required.has(check.name)) &&
+      !(statuses.value as RawCommitStatus[]).some(
+        (status) => status != null && required.has(status.context),
+      )
+    if (needsActionsEvidence || needsQueuedWorkflowHint) {
       const observed = await this.ciPages(
         target,
         `/repos/${slug}/actions/runs?head_sha=${sha}`,
@@ -2906,7 +2925,7 @@ export class GitHubProvider
         scopedWorkflows = workflows.filter((workflow) =>
           workflowBelongsToPullRequest(workflow, prNumber, sha),
         )
-      } else {
+      } else if (needsActionsEvidence) {
         if (issues === undefined) return observed
         actionsUnavailable = true
       }
@@ -3263,6 +3282,8 @@ export class GitHubProvider
         before.value.headSha,
         input.prNumber,
         required,
+        undefined,
+        input.observeUnstartedWorkflow === true,
       )
       if (!snapshot.ok) return snapshot
       activePullRequestWorkflow = snapshot.value.activePullRequestWorkflow

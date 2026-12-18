@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, makeError, ok, type Result, withOperationalFact } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestGateway,
@@ -1593,6 +1593,92 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       `[419-BENCHMARK] completed_repoA=${totalA}/${totalA} cross_repo=${finalB?.status} cross_repo_round=${crossRepoMergedTick} total_pure_base_syncs=${totalPureBaseSyncs} conflicts=${totalConflictSyncs} max_ticket_attempts=${maxAttempts} semantic_rework=${semanticReworkCount} human_waits=${humanWaitCount} elapsed_ms=${elapsedMs}`,
     )
   })
+
+  it.each(['未发送', '回执未知'] as const)(
+    '原生合并队列据真实发送证据结算（%s）',
+    async (boundary) => {
+      const dir = await mkdtemp(join(tmpdir(), 'keel-native-dispatch-boundary-'))
+      tempDirs.push(dir)
+      const repo = await setupRepoFixture(dir, { suffix: 'mq-dispatch-boundary' })
+      const fetchFn = vi.fn<typeof fetch>(async () => {
+        throw new Error('fixture prohibits HTTP sends')
+      })
+      const provider = new GitHubProvider({ token: 'queue-test-token', fetchFn })
+      const stateGateway: PullRequestStateGateway = {
+        getPullRequest: repo.hub.getPullRequest.bind(repo.hub),
+        listPullRequestFiles: repo.hub.listPullRequestFiles.bind(repo.hub),
+        probeMergeIntegrationCapability: async () =>
+          ok({
+            mode: 'native_merge_queue',
+            atomicBaseBinding: true,
+            nativeMergeQueueEnabled: true,
+            strictRequiredStatusChecks: true,
+            residualRisk: null,
+            reason: 'REST 规则显示该分支要求原生队列',
+          }),
+        readPullRequestMergeQueue: async (input) =>
+          provider.readPullRequestMergeQueue({
+            ...input,
+            remoteUrl: 'https://github.example.test/acme/widget.git',
+          }),
+      }
+      const { taskId } = await createAndDriveToPrReady(dir, repo, {
+        file: 'src/mq-boundary.ts',
+        content: 'export const boundary = true\n',
+        title: '区分已发送和未发送',
+        checkPullRequestStates: stateGateway,
+      })
+      const checkedAt = '2026-11-11T00:01:10.000Z'
+      const current = await getActiveMergeQueueSlot(repo.repoId, 'main', checkedAt)
+      expect(current?.holder_task_id).toBe(taskId)
+      const result = await runActionGatewayOnce({
+        push: new GitCliPushGateway(null),
+        pullRequests: repo.hub,
+        pullRequestStates: stateGateway,
+        pullRequestMerge: {
+          mergePullRequest: repo.hub.mergePullRequest.bind(repo.hub),
+          deleteBranch: repo.hub.deleteBranch.bind(repo.hub),
+          enqueuePullRequestMergeQueue: async (input) =>
+            boundary === '未发送'
+              ? provider.enqueuePullRequestMergeQueue({
+                  ...input,
+                  remoteUrl: 'https://github.example.test/acme/widget.git',
+                })
+              : err(
+                  withOperationalFact(makeError('HARNESS_UNAVAILABLE', '无法确定入队响应'), {
+                    provider: 'github',
+                    category: 'transport_ambiguous',
+                    remoteEffectUnknown: true,
+                  }),
+                ),
+        },
+        now: () => checkedAt,
+      })
+      expect(fetchFn).not.toHaveBeenCalled()
+      expect(repo.hub.mergeCalls).toEqual([])
+      if (!result.ok || result.value === null) throw new Error('fixture could not process merge')
+      const task = await getManagedTicketTask(taskId)
+      const outbox = await getActionOutbox(result.value.outboxId)
+      const slot = await getActiveMergeQueueSlot(repo.repoId, 'main', checkedAt)
+      if (boundary === '未发送') {
+        expect(result.value.status).toBe('FAILED')
+        expect(task?.status).toBe('PAUSED')
+        expect(slot).toBeNull()
+        expect(outbox).toMatchObject({
+          result: {
+            operational_fact: {
+              category: 'dispatch_denied_before_send',
+              remoteEffectUnknown: false,
+            },
+          },
+        })
+      } else {
+        expect(result.value.status).toBe('UNCERTAIN')
+        expect(task?.status).toBe('MERGING')
+        expect(slot?.holder_task_id).toBe(taskId)
+      }
+    },
+  )
 
   it('#590 原生合并队列自适应入队释放本地槽位允许兄弟入队，且能力元数据与 GraphQL 入队分离', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-590-native-dispatch-'))

@@ -29,6 +29,7 @@ import {
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
+  reobserveClearedPrConflict,
   requestCheckReobservation,
 } from '../control/managed/check-recovery.js'
 import {
@@ -573,6 +574,7 @@ interface ResolvedCheckTargetContext {
   readonly id: string
   readonly headSha: string
   readonly status: string
+  readonly failureKind: string | null
   readonly reobserveDeadlineAt: string | null
   readonly remoteUrl: string
 }
@@ -606,10 +608,11 @@ async function resolveTicketCheckTargetContext(
               id: string
               head_sha: string
               status: string
+              failure_kind: string | null
               reobserve_deadline_at: string | null
               remote_url: string
             }>(
-              `SELECT id, head_sha, status, reobserve_deadline_at::text, remote_url
+              `SELECT id, head_sha, status, failure_kind, reobserve_deadline_at::text, remote_url
                FROM managed_check_target
                WHERE id=$1 AND task_id=$2`,
               [match[1], ticketTaskId],
@@ -621,6 +624,7 @@ async function resolveTicketCheckTargetContext(
               id: row.id,
               headSha: row.head_sha,
               status: row.status,
+              failureKind: row.failure_kind,
               reobserveDeadlineAt: row.reobserve_deadline_at,
               remoteUrl: row.remote_url,
             }
@@ -634,13 +638,14 @@ async function resolveTicketCheckTargetContext(
       id: string
       head_sha: string
       status: string
+      failure_kind: string | null
       reobserve_deadline_at: string | null
       remote_url: string
     }>(
-      `SELECT id, head_sha, status, reobserve_deadline_at::text, remote_url
+      `SELECT id, head_sha, status, failure_kind, reobserve_deadline_at::text, remote_url
        FROM managed_check_target
        WHERE task_id=$1
-       ORDER BY updated_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 1`,
       [ticketTaskId],
     ),
@@ -651,6 +656,7 @@ async function resolveTicketCheckTargetContext(
     id: row.id,
     headSha: row.head_sha,
     status: row.status,
+    failureKind: row.failure_kind,
     reobserveDeadlineAt: row.reobserve_deadline_at,
     remoteUrl: row.remote_url,
   }
@@ -879,6 +885,24 @@ const defaultActions: ConsoleActions = {
             '未检测到 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login），无法重新读取检查状态',
         },
       }
+    }
+    if (targetCtx.failureKind === 'PR_CONFLICT') {
+      const reobserving = await reobserveClearedPrConflict(
+        ticketTaskId,
+        gateways.pullRequestStates,
+        () => new Date().toISOString(),
+        { targetId: targetCtx.id, headSha: targetCtx.headSha },
+      )
+      return reobserving
+        ? { status: 200, body: { ok: true, status: 'CHECKING', targetId: targetCtx.id } }
+        : {
+            status: 409,
+            body: {
+              ok: false,
+              kind: 'CONFLICT',
+              error: '尚不能重读必检：需确认同一个 PR 和提交的冲突已解除，且工单与原授权仍有效。',
+            },
+          }
     }
     const now = new Date().toISOString()
     const requested = await requestCheckReobservation(targetCtx.id, now)
@@ -2643,6 +2667,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
        FROM managed_tianwen_proposal p
        JOIN managed_decision_request d ON d.id = p.request_id AND d.revision = p.request_revision
        WHERE d.managed_ticket_task_id = $1
+         AND p.input_digest = d.input_digest AND p.payload->>'input_digest' = d.input_digest
        ORDER BY p.created_at ASC`,
       [id],
     ),
