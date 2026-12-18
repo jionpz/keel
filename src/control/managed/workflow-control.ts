@@ -1,16 +1,61 @@
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
+import { observeBoundPullRequest } from './check-reconcile.js'
+import { listCheckEvidence, type ManagedCheckTargetRecord } from './check-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   finishManagedWorkflowCancellationInTx,
+  getManagedWorkflow,
+  listWorkflowNodes,
   listWorkflowNodesInTx,
   type ManagedWorkflowCancellation,
+  workflowEvent,
 } from './workflow-store.js'
 
 export type { ManagedWorkflowCancellation } from './workflow-store.js'
+
+interface ConfirmedMerge {
+  readonly target: ManagedCheckTargetRecord
+  readonly mergeSha: string
+}
+/** 只为操作者点名的暂停单读绑定 PR；不补造本地验收，不发送远端写入。 */
+async function confirmMergeForCancellation(
+  workflowId: string,
+  graph: number,
+  targetId: string,
+  gateway: PullRequestStateGateway,
+): Promise<Result<ConfirmedMerge | null>> {
+  const w = await getManagedWorkflow(workflowId)
+  if (w?.status === 'CANCELLED' && w.current_graph_version === graph) return ok(null)
+  if (
+    !w ||
+    w.status !== 'PAUSED' ||
+    w.current_graph_version !== graph ||
+    !w.last_error?.includes('PR_MERGED_EVIDENCE_MISSING')
+  )
+    return err(makeError('CONFLICT', '只允许核对因远端合并、缺本地验收而暂停的当前图'))
+  const [view] = await listCheckEvidence({ targetId })
+  const nodes = await listWorkflowNodes(workflowId, graph)
+  if (
+    !view ||
+    w.repo_id !== view.target.repo_id ||
+    !nodes.some((n) => n.status !== 'ARCHIVED' && n.ticket_task_id === view.target.task_id)
+  )
+    return err(makeError('CONFLICT', '检查目标不属于此流程的未归档节点'))
+  const remote = await observeBoundPullRequest(view.target, gateway)
+  if (!remote.ok) return remote
+  if (
+    remote.value.disposition !== 'MERGED' ||
+    !remote.value.mergeSha ||
+    !/^[0-9a-f]{40}$/.test(remote.value.mergeSha)
+  )
+    return err(makeError('STALE_EVIDENCE', '未取得精确 PR/head 对应的远端合并提交，未取消跟踪'))
+  return ok({ target: view.target, mergeSha: remote.value.mergeSha })
+}
 
 /**
  * 只在静止边界交接；NOWAIT 锁失败时回滚，避免与决策、gateway 和 archive 的锁序互等。
@@ -22,7 +67,13 @@ export async function cancelManagedWorkflow(
   graphVersion: number,
   reason: string,
   now: string,
-  options: { readonly automated?: boolean } = {},
+  options: {
+    readonly automated?: boolean
+    readonly reconcileMerged?: {
+      readonly targetId: string
+      readonly gateway: PullRequestStateGateway
+    }
+  } = {},
 ): Promise<Result<ManagedWorkflowCancellation>> {
   if (!Number.isInteger(graphVersion) || graphVersion < 0 || !reason.trim()) {
     return err(makeError('SCHEMA_VIOLATION', '取消流程需要非负图版本与非空理由'))
@@ -31,6 +82,16 @@ export async function cancelManagedWorkflow(
     return err(makeError('SCHEMA_VIOLATION', '控制时间不是合法时间'))
   }
   try {
+    const proof = options.reconcileMerged
+      ? await confirmMergeForCancellation(
+          workflowId,
+          graphVersion,
+          options.reconcileMerged.targetId,
+          options.reconcileMerged.gateway,
+        )
+      : undefined
+    if (proof && !proof.ok) return proof
+    const confirmed = proof?.value
     return await asRole('keel_control', async (c) => {
       const workflow = (
         await c.query<ManagedWorkflow>(
@@ -89,12 +150,55 @@ export async function cancelManagedWorkflow(
          WHERE i.task_id=ANY($1::uuid[]) ORDER BY o.id FOR UPDATE OF o NOWAIT`,
         [taskIds],
       )
+      const affected = [...actions.rows, ...latestActions.rows]
+      const succeededIds = [
+        ...new Set(affected.filter((a) => a.status === 'SUCCEEDED').map((a) => a.id)),
+      ]
       if (
-        [...actions.rows, ...latestActions.rows].some((action) =>
-          ['EXECUTING', 'UNCERTAIN', 'SUCCEEDED'].includes(action.status),
-        )
+        affected.some((a) => a.status === 'EXECUTING' || a.status === 'UNCERTAIN') ||
+        (!confirmed && succeededIds.length > 0)
       ) {
         return err(makeError('CONFLICT', '未归档节点已有外部动作开始或完成，须先核对远端'))
+      }
+      if (confirmed) {
+        const t = confirmed.target
+        if (
+          workflow.status !== 'PAUSED' ||
+          !workflow.last_error?.includes('PR_MERGED_EVIDENCE_MISSING') ||
+          !taskIds.includes(t.task_id) ||
+          options.automated ||
+          affected.some((a) => ['PENDING', 'LEASED'].includes(a.status))
+        )
+          return err(makeError('CONFLICT', '当前图的状态或未完成外部动作不允许结案'))
+        // 重新核对事务外读取的绑定，以及每次已发送动作；其他 PR、旧 head 或丢失回执均拒绝。
+        const matched = await c.query(
+          `SELECT o.id FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id
+           JOIN managed_check_target ct ON ct.task_id=i.task_id AND ct.repo_id=i.repo_id
+           JOIN repo r ON r.id=ct.repo_id AND r.remote_url=ct.remote_url AND r.default_branch=ct.base_branch
+           WHERE ct.id=$1 AND ct.task_id=$2 AND ct.remote_url=$3 AND ct.pr_url=$4 AND ct.pr_number=$5
+             AND ct.head_sha=$6 AND ct.head_branch=$7 AND ct.base_branch=$8
+             AND i.head_sha=ct.head_sha AND i.head_branch=ct.head_branch AND i.base_branch=ct.base_branch AND i.remote_url=ct.remote_url
+             AND o.status='SUCCEEDED' AND o.remote_kind='pull_request' AND o.remote_id=ct.pr_number::text AND o.remote_url=ct.pr_url
+             AND o.id=ANY($9::uuid[]) AND (i.id=ct.action_intent_id AND i.action='push_and_pr'
+               OR (i.action='merge_pr' AND i.pr_number=ct.pr_number AND o.result#>>'{merge,merge_sha}'=$10))
+           FOR SHARE OF ct NOWAIT`,
+          [
+            t.id,
+            t.task_id,
+            t.remote_url,
+            t.pr_url,
+            t.pr_number,
+            t.head_sha,
+            t.head_branch,
+            t.base_branch,
+            succeededIds,
+            confirmed.mergeSha,
+          ],
+        )
+        if (!succeededIds.length || matched.rowCount !== succeededIds.length)
+          return err(
+            makeError('STALE_EVIDENCE', '未能将所有已完成的外部动作绑定到同一已核对合并；保留现场'),
+          )
       }
       await c.query(
         `SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=ANY($1::uuid[])
@@ -167,6 +271,15 @@ export async function cancelManagedWorkflow(
          WHERE id=ANY($1::uuid[]) AND status='ACTIVE' RETURNING id`,
         [claims.rows.map((claim) => claim.id), now],
       )
+      if (confirmed)
+        await workflowEvent(c, workflowId, 'ManagedWorkflowExternalMergeObservedForCancellation', {
+          checkTargetId: confirmed.target.id,
+          prNumber: confirmed.target.pr_number,
+          headSha: confirmed.target.head_sha,
+          mergeSha: confirmed.mergeSha,
+          outcome: 'cancelled_without_local_acceptance',
+          observedAt: now,
+        })
       return ok(
         await finishManagedWorkflowCancellationInTx(
           c,

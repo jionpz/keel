@@ -355,6 +355,21 @@ export async function readServiceStatus(
       draining: serviceCp?.draining === true,
     }
 
+    // 队列原表是历史账本；已结案的失败/阻塞动作不等于当前需要恢复。
+    // UNCERTAIN/EXECUTING 的远端效果未定，即使旧单关闭也必须保留告警。
+    const activeOutboxProblems = (
+      await c.query<{ failed: number; blocked: number }>(
+        `SELECT count(*) FILTER (WHERE o.status='FAILED')::int AS failed,
+              count(*) FILTER (WHERE o.status='BLOCKED')::int AS blocked
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id=o.action_intent_id
+       JOIN managed_ticket_task t ON t.id=i.task_id
+       WHERE o.status IN ('FAILED','BLOCKED') AND t.status NOT IN ('CANCELLED','DONE','MERGED')
+         AND NOT EXISTS (SELECT 1 FROM managed_workflow_node n
+             JOIN managed_workflow w ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
+             WHERE n.ticket_task_id=t.id AND w.status IN ('CANCELLED','DONE'))`,
+      )
+    ).rows[0]!
     const pending = {
       decisions: sumStatuses(queues.decisions, ['OPEN', 'PROCESSING', 'WAITING_HUMAN']),
       tickets: sumStatuses(queues.tickets, [
@@ -367,13 +382,9 @@ export async function readServiceStatus(
       workflows: Object.entries(queues.workflows)
         .filter(([status]) => !['DONE', 'FAILED', 'CANCELLED'].includes(status))
         .reduce((total, [, count]) => total + count, 0),
-      outbox: sumStatuses(queues.outbox, [
-        'PENDING',
-        'LEASED',
-        'EXECUTING',
-        'UNCERTAIN',
-        'BLOCKED',
-      ]),
+      outbox:
+        sumStatuses(queues.outbox, ['PENDING', 'LEASED', 'EXECUTING', 'UNCERTAIN']) +
+        activeOutboxProblems.blocked,
     }
 
     // 已被 workflow-cancel 显式关闭的失败工单属于历史记录，不应继续把服务标为 degraded
@@ -394,7 +405,7 @@ export async function readServiceStatus(
     const deadLetter = {
       tickets: activeFailedTickets,
       workflows: queues.workflows.FAILED ?? 0,
-      outbox: queues.outbox.FAILED ?? 0,
+      outbox: activeOutboxProblems.failed,
     }
 
     const recovery: ServiceRecoverySnapshot = {
@@ -403,7 +414,7 @@ export async function readServiceStatus(
       leased_actions: queues.outbox.LEASED ?? 0,
       executing_actions: queues.outbox.EXECUTING ?? 0,
       uncertain_actions: queues.outbox.UNCERTAIN ?? 0,
-      blocked_actions: queues.outbox.BLOCKED ?? 0,
+      blocked_actions: activeOutboxProblems.blocked,
     }
 
     const unhealthy =

@@ -1501,7 +1501,7 @@ export function extractTaskGitHubObservationFromHandoff(
             ? checkGateRaw.failed_checks.slice(0, 8).flatMap((entry) => {
                 const rec = objectRecord(entry)
                 if (rec === null) return []
-                const checkName = sanitizeObservationText(rec.checkName, secrets, 160)
+                const checkName = sanitizeObservationText(rec.name ?? rec.checkName, secrets, 160)
                 if (checkName === null) return []
                 const failedSteps = Array.isArray(rec.failedSteps)
                   ? rec.failedSteps.slice(0, 8).flatMap((step) => {

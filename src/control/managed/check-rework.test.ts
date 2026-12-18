@@ -26,6 +26,7 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
+import { extractTaskGitHubObservationFromHandoff } from './budget-evidence.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { reobserveClearedPrConflict } from './check-recovery.js'
 import { recoverFailedPrChecks } from './check-rework.js'
@@ -379,6 +380,12 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     const failedTask = await getManagedTicket(seeded.taskId)
     expect(failedTask.ok && failedTask.value.status).toBe('PR_CHECKS_FAILED')
     if (failedTask.ok) {
+      expect(
+        extractTaskGitHubObservationFromHandoff(failedTask.value.handoff, [])?.check_gate
+          ?.failed_checks,
+      ).toMatchObject([
+        { check_name: 'ci/test', conclusion: 'failure', failed_steps: ['ci/test: Run unit tests'] },
+      ])
       expect(JSON.stringify(failedTask.value.handoff)).not.toContain(
         'ghp_secretToken1234567890abcdef',
       )
@@ -402,7 +409,9 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     expect(sha2).not.toBe(sha1)
     expect(executeContexts.length).toBe(2)
     const secondExecute = executeContexts[1]
-    expect(secondExecute?.sections.some((section) => section.id === 'ci_rework')).toBe(true)
+    expect(
+      secondExecute?.sections.find((section) => section.id === 'ci_rework')?.content,
+    ).toContain('不要创建空提交')
     const facts = JSON.parse(
       secondExecute?.sections.find((section) => section.id === 'facts')?.content ?? '{}',
     ) as {

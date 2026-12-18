@@ -293,7 +293,7 @@ export async function validateExecuteStageResult(input: {
         'STAGE_GATE_FAILED',
         stageUsage,
         true,
-        'CI 返工提交没有改动',
+        'CI 返工提交没有改动；空提交不算修复。保留现场，在原 PR/head 核对或重跑 CI，不要再次创建空提交。',
       )
       return failed.ok
         ? ok({

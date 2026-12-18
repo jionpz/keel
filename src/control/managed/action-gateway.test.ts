@@ -3444,6 +3444,14 @@ describe('managed action gateway', () => {
           },
         })
         expect((await getActionOutbox(mergeOutbox.outboxId))?.status).toBe('PENDING')
+        // The saved action keeps its original no-delete behavior, even if today's repo default is broader.
+        const recorded = await asOwner((c) =>
+          c.query(
+            "SELECT handoff#>>'{merge_intent,delete_branch}' AS remove FROM managed_ticket_task WHERE id=$1",
+            [seed.taskId],
+          ),
+        )
+        expect(recorded.rows[0]?.remove).toBe('false')
       }
     } finally {
       await rm(dirname(seed.root), { recursive: true, force: true })

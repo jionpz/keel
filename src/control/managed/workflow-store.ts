@@ -1290,10 +1290,28 @@ export async function claimIssue(
     readonly repo_id: string
     readonly issue_ref: string
     readonly owner_kind: 'managed_workflow' | 'managed_node'
+    readonly skipExistingIssue?: true
     readonly owner_id: string
   },
 ): Promise<Result<true>> {
   await lockIssueOwnership(c, input.repo_id, input.issue_ref)
+  if (input.skipExistingIssue) {
+    const existing = await c.query(
+      'SELECT 1 FROM managed_workflow WHERE repo_id=$1 AND external_issue=$2 AND id<>$3 LIMIT 1',
+      [input.repo_id, input.issue_ref, input.owner_id],
+    )
+    if (existing.rowCount)
+      return err(makeError('CONFLICT', '已有该原单的历史工作流，不自动重新登记'))
+  }
+  // 重新登记同一父流程标的时才就地修复旧版终态父 claim；节点不得借此认领旧父单。
+  if (input.owner_kind === 'managed_workflow')
+    await c.query(
+      `UPDATE managed_issue_claim claim SET status='RELEASED',released_at=now()
+    FROM managed_workflow w WHERE claim.repo_id=$1 AND claim.issue_ref=$2
+      AND claim.status='ACTIVE' AND claim.owner_kind='managed_workflow'
+      AND claim.owner_id=w.id AND claim.repo_id=w.repo_id AND w.external_issue=claim.issue_ref AND w.status IN ('DONE','CANCELLED')`,
+      [input.repo_id, input.issue_ref],
+    )
   try {
     await c.query(
       `INSERT INTO managed_issue_claim(id,repo_id,issue_ref,owner_kind,owner_id)
@@ -1385,8 +1403,8 @@ export async function finishManagedWorkflowCancellationInTx(
   return result
 }
 
-/** 当父 workflow 真正收敛到 CANCELLED 时，释放父流程及未归档节点持有的 ACTIVE issue claim。 */
-export async function releaseWorkflowCancellationClaimsInTx(
+/** 交还父流程及指定未归档节点的 ACTIVE issue claim；已归档子项不动。 */
+export async function releaseWorkflowAndUnarchivedClaimsInTx(
   c: PoolClient,
   workflowId: string,
   nodes: readonly ManagedWorkflowNode[],

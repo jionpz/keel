@@ -745,6 +745,20 @@ describe('决策台账 store', () => {
         why_owner_needed: '需确认切换 OAuth',
       },
     })
+    const unavailableReset = buildCleanOwnerEscalationSpec({
+      currentActionCategory: 'supervisor_recovery',
+      currentQuestion: '检查回执不完整。请选 reset_worktree。',
+      ownerEscalation: {
+        kind: 'authorization_or_budget',
+        question: '检查回执不完整。请选 reset_worktree。',
+        options: ['核对检查', '停止并等待人工处理'],
+        why_owner_needed: '需要选择',
+      },
+    })
+    expect(unavailableReset.question).toContain('检查回执不完整')
+    expect(unavailableReset.question).not.toContain('请选 reset_worktree')
+    expect(unavailableReset.question).toContain('不会执行重置')
+    expect(unavailableReset.options).toEqual(['核对检查', '停止并等待人工处理'])
     expect(ownerAuthSpec.optionSpecs).toEqual([
       { text: '取消旧配置并切换到 OAuth', control_effect: 'approve_once' },
       { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },

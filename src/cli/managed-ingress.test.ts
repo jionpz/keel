@@ -576,6 +576,17 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
           c.query('SELECT status FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
         )
         expect(rows.rows).toEqual([{ status }])
+        if (status === 'DONE') {
+          await asOwner((c) =>
+            c.query(
+              "UPDATE managed_issue_claim SET status='RELEASED',released_at=now() WHERE repo_id=$1 AND status='ACTIVE'",
+              [f.repoId],
+            ),
+          )
+          expect(await runManagedIssue(input, { getIssue: async () => ok(openIssue()) })).toEqual(
+            ok({ created: false }),
+          )
+        }
       },
     )
 

@@ -396,6 +396,51 @@ describe('managed required check gateway', () => {
     expect(failed.ok && failed.value.status).toBe('PR_CHECKS_FAILED')
   })
 
+  it.each(['cancelled', 'timed_out'])(
+    '精确同头仅 %s 保留原检查预算，后续真实结论才决定；真实汇总红灯优先',
+    async (conclusion) => {
+      const seeded = await seedAction({ requiredChecks: ['required'] })
+      const fact = {
+        name: 'required',
+        source: 'check_run' as const,
+        conclusion,
+        externalId: 'run-1',
+        detailsUrl: null,
+      }
+      seeded.checks.facts = [fact]
+      const interrupted = requireCheckResult(
+        await runCheckGatewayOnce({ checks: seeded.checks, now: () => LATER }),
+      )
+      expect(interrupted.status).toBe('CHECKING')
+      expect(interrupted.error).toContain('在原提交上')
+      const ticket = await getManagedTicket(seeded.taskId)
+      expect(ticket.ok && ticket.value.status).toBe('CHECKING')
+      expect(
+        (await listCheckEvidence({ targetId: seeded.targetId }))[0]?.observations.some(
+          (o) => o.conclusion === conclusion,
+        ),
+      ).toBe(true)
+      expect(
+        evaluateRequiredChecks(
+          ['required', 'aggregate'],
+          [
+            { checkName: 'required', conclusion },
+            { checkName: 'aggregate', conclusion: 'failure' },
+          ],
+        ).status,
+      ).toBe('FAILED')
+      seeded.checks.facts = [{ ...fact, conclusion: 'success', externalId: 'run-2' }]
+      expect(
+        requireCheckResult(
+          await runCheckGatewayOnce({
+            checks: seeded.checks,
+            now: () => '2026-11-11T00:03:00.000Z',
+          }),
+        ).status,
+      ).toBe('READY')
+    },
+  )
+
   it('pending 或 failure 结论都不能放行', async () => {
     const pending = await seedAction()
     pending.checks.facts = [

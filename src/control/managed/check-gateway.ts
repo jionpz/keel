@@ -77,6 +77,7 @@ export function evaluateRequiredChecks(
 ): RequiredCheckEvaluation {
   if (requiredChecks.length === 0) return { status: 'READY', detail: null, allMissing: false }
   const failures: string[] = []
+  const interrupted: string[] = []
   const pending: string[] = []
   const missing: string[] = []
   for (const name of requiredChecks) {
@@ -89,10 +90,12 @@ export function evaluateRequiredChecks(
     if (
       nonSuccess.some(
         (observation) =>
-          observation.conclusion !== 'pending' && observation.conclusion !== 'missing',
+          !['pending', 'missing', 'cancelled', 'timed_out'].includes(observation.conclusion),
       )
     ) {
       failures.push(`${name}=${nonSuccess.map((observation) => observation.conclusion).join(',')}`)
+    } else if (nonSuccess.some((o) => ['cancelled', 'timed_out'].includes(o.conclusion))) {
+      interrupted.push(name)
     } else if (nonSuccess.some((observation) => observation.conclusion === 'pending')) {
       pending.push(name)
     } else if (nonSuccess.some((observation) => observation.conclusion === 'missing')) {
@@ -103,6 +106,12 @@ export function evaluateRequiredChecks(
     return {
       status: 'FAILED',
       detail: `required check 未成功：${failures.join('; ')}`,
+      allMissing: false,
+    }
+  if (interrupted.length > 0)
+    return {
+      status: 'PENDING',
+      detail: `必需检查被取消或超时：${interrupted.join(', ')}。在原提交上限时重新观察，不计通过，不要求空提交。`,
       allMissing: false,
     }
   if (missing.length > 0)
@@ -291,7 +300,7 @@ function failedCheckSummaries(
   const summaries: RequiredCheckFailureSummary[] = []
   for (const fact of snapshot.checks) {
     if (!required.has(fact.name)) continue
-    if (['success', 'skipped', 'neutral', 'pending'].includes(fact.conclusion)) continue
+    if (['success', 'pending', 'missing'].includes(fact.conclusion)) continue
     const title =
       fact.failureTitle === undefined
         ? ''

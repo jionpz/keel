@@ -45,7 +45,11 @@ import {
   reconcileUncertainActions,
   runActionGatewayOnce,
 } from './action-gateway.js'
-import { getActionOutbox } from './action-store.js'
+import {
+  type EnqueueMergeActionInput,
+  enqueueMergeActionIntent,
+  getActionOutbox,
+} from './action-store.js'
 import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
@@ -781,6 +785,28 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     if (!task.ok) return
     expect(task.value.status).toBe('PAUSED')
     expect(task.value.last_error).toContain('ACTION_FAILED')
+    // 已经实际签过许可并尝试远端写入；换 CI 证据不构成第二次发送权。
+    const original = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<EnqueueMergeActionInput>(
+            "SELECT * FROM managed_action_intent WHERE task_id=$1 AND action='merge_pr'",
+            [ctx.taskId],
+          )
+        ).rows[0],
+    )
+    if (!original) throw new Error('fixture has no original merge intent')
+    await expect(
+      asRole('keel_control', (c) =>
+        enqueueMergeActionIntent(c, {
+          ...original,
+          check_evidence_digest: 'f'.repeat(64),
+          created_at: new Date().toISOString(),
+        }),
+      ),
+    ).rejects.toMatchObject({ kind: 'STALE_EVIDENCE' })
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
   })
 
   it('mergeableState=behind 时在隔离 worktree 同步基线并退回 verify 重跑', async () => {

@@ -32,7 +32,7 @@ import {
   invalidateNodeEvidence,
   listWorkflowNodesInTx,
   releaseSingleNodeIssueClaimsInTx,
-  releaseWorkflowCancellationClaimsInTx,
+  releaseWorkflowAndUnarchivedClaimsInTx,
   syncManagedWorkflowStatusInTx,
   workflowEvent,
 } from './workflow-store.js'
@@ -330,7 +330,7 @@ async function convergeParentWorkflowOnRejectInTx(
     error: summary.lastError,
   })
   if (summary.status === 'CANCELLED') {
-    await releaseWorkflowCancellationClaimsInTx(c, wf.id, nodes, input.now)
+    await releaseWorkflowAndUnarchivedClaimsInTx(c, wf.id, nodes, input.now)
     await enqueueManagedWorkflowWriteback(c, {
       workflowId: wf.id,
       event: 'cancelled',
