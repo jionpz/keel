@@ -45,7 +45,7 @@ pnpm run check
 数据库连接规则：运行与迁移**只读取显式 `KEEL_DATABASE_URL`**，绝不回退到通用 `DATABASE_URL` 或 `postgres://localhost/keel_dev`；首次初始化空库需显式传入 `--allow-empty-init`（或 `KEEL_DB_INIT_ALLOW_EMPTY=1`），并在写入前通过只读 Keel 数据库身份预检。
 以前依赖隐式 `DATABASE_URL` 或默认本地库的用户：请在 `/etc/keel/keel.env` 或进程环境中显式配置 `KEEL_DATABASE_URL`（勿把通用业务 `DATABASE_URL` 复制为 `KEEL_DATABASE_URL`）。
 
-OpenCode 2 的宿主标识为 `opencode`，不是 Pi 的 `opencode-go` 供应商。每次启动独立服务，不读取工作树里的 OpenCode 配置或插件；阶段工具只能缩减，不能突破宿主权限。没有自动批准、原生续跑或美元成本承诺；账号与真实模型可用性须另行验证。
+OpenCode 2 的宿主标识为 `opencode`，不是 Pi 的 `opencode-go` 供应商。每次启动独立服务，不读取工作树里的 OpenCode 配置或插件；阶段工具只能缩减，不能突破宿主权限。仅支持阶段白名单（`deny_unlisted`）；要求逐次人工批准（`manual`）时不启动。没有原生续跑或美元成本承诺；账号与真实模型可用性须另行验证。
 
 ## 常用运维命令
 

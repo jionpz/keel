@@ -65,6 +65,7 @@ pnpm exec tsx scripts/release-manifest.ts generate-stage "$stage" \
   test -s dist/cli/index.js
   test -s dist/console-web/index.html
   test -s config/jstack-tools.json
+  test -s config/opencode-stage/index.js
   test -s RELEASE_MANIFEST.json
   test -x node_modules/.bin/node-pg-migrate
   node dist/cli/index.js --help >/dev/null

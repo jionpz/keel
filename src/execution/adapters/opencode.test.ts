@@ -89,6 +89,13 @@ else {
       limits: { wall_clock_s: 10, budget_usd: null, max_turns: 2 },
       model: 'fixture/sample',
     }
+    // manual 须逐次由人批准；在版本探测前拒绝，不因宿主默认允许工具而放行。
+    const manual = await adapter.startRun({
+      ...spec,
+      permissions: { mode: 'manual', allowed_tools: ['read'] },
+    })
+    expect(manual).toMatchObject({ ok: false, error: { kind: 'CAPABILITY_UNSUPPORTED' } })
+    await expect(readFile(capture)).rejects.toThrow()
     await writeFile(bin, code('1.17.0'), { mode: 0o700 })
     expect((await adapter.startRun(spec)).ok).toBe(false)
     await expect(readFile(capture)).rejects.toThrow()

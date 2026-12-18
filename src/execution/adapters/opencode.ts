@@ -197,13 +197,13 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
         (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)) ||
       spec.thinking ||
       (spec.model !== undefined && !spec.model.trim()) ||
-      !['deny_unlisted', 'manual'].includes(spec.permissions.mode) ||
+      spec.permissions.mode !== 'deny_unlisted' ||
       allowed.some((t) => !tools.includes(t))
     ) {
       return err(
         makeError(
           'CAPABILITY_UNSUPPORTED',
-          'OpenCode 仅支持列出的阶段工具、post_validate 和全新受限会话；不代答审批或忽略显式配置',
+          'OpenCode headless 仅支持 deny_unlisted 列出的阶段工具、post_validate 和新会话；无法逐次人工审批',
         ),
       )
     }
