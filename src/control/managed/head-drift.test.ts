@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   PullRequestGateway,
@@ -42,7 +43,6 @@ import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { reconcileReplanAndAdaptiveWaits } from './adaptive-rescue-store.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { checkAuthorizationAvailable, listCheckEvidence } from './check-store.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
@@ -584,7 +584,10 @@ async function runGatewayStep(controller: MemoryPullRequestController, now: stri
 }
 
 async function runCheckPass(controller: MemoryPullRequestController, now: string) {
-  const first = await runCheckGatewayOnce({ checks: controller, now: () => now })
+  const first = await observeThenEvaluateDelivery(
+    { checks: controller, now: () => now },
+    { pullRequestStates: controller },
+  )
   if (!first.ok) throw new Error(first.error.detail)
   return first.value
 }
@@ -2330,11 +2333,14 @@ describe('head-drift deterministic re-verification (#361)', () => {
         checkTimeoutMs: 60_000,
       })
       expect(gw.ok && gw.value?.status).toBe('SUCCEEDED')
-      const poll1 = await runCheckGatewayOnce({
-        checks: env.controller,
-        pullRequestStates: env.controller,
-        now: () => observeAt,
-      })
+      const poll1 = await observeThenEvaluateDelivery(
+        {
+          checks: env.controller,
+
+          now: () => observeAt,
+        },
+        { pullRequestStates: env.controller },
+      )
       expect(poll1.ok && poll1.value?.status).toBe('CHECKING')
       const row = await asOwner((c) =>
         c.query<{ deadline_at: Date }>(
@@ -2345,11 +2351,14 @@ describe('head-drift deterministic re-verification (#361)', () => {
       const deadlineAt = row.rows[0]?.deadline_at
       if (deadlineAt === undefined) throw new Error('missing check deadline')
       const due = new Date(deadlineAt.valueOf() + 5 * 60_000 + 1000).toISOString()
-      const timedOut = await runCheckGatewayOnce({
-        checks: env.controller,
-        pullRequestStates: env.controller,
-        now: () => due,
-      })
+      const timedOut = await observeThenEvaluateDelivery(
+        {
+          checks: env.controller,
+
+          now: () => due,
+        },
+        { pullRequestStates: env.controller },
+      )
       expect(timedOut.ok && timedOut.value?.status).toBe('FAILED')
       const reobs = await recoverFailedPrChecks({
         taskId,
@@ -2368,11 +2377,14 @@ describe('head-drift deterministic re-verification (#361)', () => {
         throw new Error('missing reobserve deadline')
       }
       const expiredAgain = new Date(reobserveAt.valueOf() + 1000).toISOString()
-      const timedOutAgain = await runCheckGatewayOnce({
-        checks: env.controller,
-        pullRequestStates: env.controller,
-        now: () => expiredAgain,
-      })
+      const timedOutAgain = await observeThenEvaluateDelivery(
+        {
+          checks: env.controller,
+
+          now: () => expiredAgain,
+        },
+        { pullRequestStates: env.controller },
+      )
       expect(timedOutAgain.ok && timedOutAgain.value?.status).toBe('FAILED')
       return { env, taskId, expiredAgain }
     }

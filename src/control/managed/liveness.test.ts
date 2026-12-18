@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -42,7 +43,6 @@ import {
 } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import {
   listDelegationPolicies,
   openDecisionRequestForTicket,
@@ -2831,7 +2831,10 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       const pushGw = new GitCliPushGateway(null)
       const gw1 = await runActionGatewayOnce({ push: pushGw, pullRequests: gateway })
       if (!gw1.ok) throw gw1.error
-      const ck1 = await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway })
+      const ck1 = await observeThenEvaluateDelivery(
+        { checks: gateway },
+        { pullRequestStates: gateway },
+      )
       if (!ck1.ok) throw ck1.error
       const mq1 = await evaluateAndQueueMergeForReadyTicket({
         taskId,

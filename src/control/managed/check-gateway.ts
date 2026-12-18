@@ -1,7 +1,6 @@
 import { isTransientCiObservation } from '../../contracts/ci-gateway.js'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedCheckGatewayResult, ManagedTicketTask } from '../../contracts/managed.js'
-import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type {
   RequiredCheckFailureSummary,
   RequiredCheckGateway,
@@ -12,7 +11,6 @@ import { computeIntegrationProof } from '../../fact/git-merge-proof.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
-import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { getManagedActionTask, getRepoBinding } from './action-store.js'
 import {
   checkAuthorizationAvailable,
@@ -25,13 +23,10 @@ import {
   type ManagedCheckObservationDraft,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
-import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedCheckGatewayDeps {
   readonly checks: RequiredCheckGateway
-  readonly pullRequestStates?: PullRequestStateGateway
-  readonly reviewRework?: ReviewReworkConfig
   readonly now?: () => string
   readonly pollIntervalMs?: number
   readonly untriggeredTimeoutMs?: number
@@ -683,19 +678,5 @@ export async function runCheckGatewayOnce(
     integrationTreeSha: resolvedIntegrationTreeSha,
   })
   if (!ready.ok) return ready
-  if (claim.task.completion_target === 'merged') {
-    const candidateStateGw = deps.checks as unknown as Partial<PullRequestStateGateway>
-    const pullRequestStates =
-      deps.pullRequestStates ??
-      (typeof candidateStateGw.getPullRequest === 'function'
-        ? (candidateStateGw as PullRequestStateGateway)
-        : undefined)
-    await evaluateAndQueueMergeForReadyTicket({
-      taskId: claim.target.task_id,
-      now: () => clock(deps),
-      ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
-      ...(deps.reviewRework === undefined ? {} : { reviewRework: deps.reviewRework }),
-    })
-  }
   return ok(result(claim, 'READY', { evidenceDigest: digest }))
 }

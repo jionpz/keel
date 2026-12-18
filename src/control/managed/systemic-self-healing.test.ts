@@ -1,3 +1,4 @@
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 /**
  * 跨项目系统级自愈闭环 E2E 与负例测试（#376）。
  *
@@ -67,7 +68,6 @@ import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-
 import { runService } from '../service/runtime.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import type {
@@ -1693,7 +1693,10 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
       await tickManagedTicket(bizAWorker, bizSiblingId)
     }
     await runActionGatewayOnce({ push: pushGw, pullRequests: stub, now: currentIso })
-    await runCheckGatewayOnce({ checks: stub, pullRequestStates: stub, now: currentIso })
+    await observeThenEvaluateDelivery(
+      { checks: stub, now: currentIso },
+      { pullRequestStates: stub },
+    )
     await evaluateAndQueueMergeForReadyTicket({
       taskId: bizSiblingId,
       pullRequestStates: stub,
@@ -1851,7 +1854,10 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
       await tickManagedTicket(keelWorker, fixTicketId)
     }
     await runActionGatewayOnce({ push: pushGw, pullRequests: stub, now: currentIso })
-    await runCheckGatewayOnce({ checks: stub, pullRequestStates: stub, now: currentIso })
+    await observeThenEvaluateDelivery(
+      { checks: stub, now: currentIso },
+      { pullRequestStates: stub },
+    )
     await evaluateAndQueueMergeForReadyTicket({
       taskId: fixTicketId,
       pullRequestStates: stub,
@@ -1932,8 +1938,14 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
     }
     await runActionGatewayOnce({ push: pushGw, pullRequests: stub, now: currentIso })
     await runActionGatewayOnce({ push: pushGw, pullRequests: stub, now: currentIso })
-    await runCheckGatewayOnce({ checks: stub, pullRequestStates: stub, now: currentIso })
-    await runCheckGatewayOnce({ checks: stub, pullRequestStates: stub, now: currentIso })
+    await observeThenEvaluateDelivery(
+      { checks: stub, now: currentIso },
+      { pullRequestStates: stub },
+    )
+    await observeThenEvaluateDelivery(
+      { checks: stub, now: currentIso },
+      { pullRequestStates: stub },
+    )
     await evaluateAndQueueMergeForReadyTicket({
       taskId: bizBrokenId,
       pullRequestStates: stub,

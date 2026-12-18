@@ -85,7 +85,7 @@ describe('managed Issue 回写投递', () => {
     ).rejects.toMatchObject({ code: '42501' })
   })
 
-  it('规范补充按分钟读取，间隔内入队的回写仍在下一轮投递', async () => {
+  it('Outbox 不读 Issue 规格，仍负责下一轮投递及去重', async () => {
     const { api, create } = gateway()
     const getIssue = vi.fn(async () =>
       ok({ number: 7, title: '需求', body: '正文', state: 'open' as const }),
@@ -113,16 +113,15 @@ describe('managed Issue 回写投递', () => {
         heartbeat: async () => undefined,
       })
     await tickAt(0)
-    expect(getIssue).toHaveBeenCalledTimes(1)
+    expect(getIssue).not.toHaveBeenCalled()
     await asRole('keel_control', (c) =>
       enqueueManagedWorkflowWriteback(c, { workflowId, event: 'accepted', now }),
     )
     await tickAt(2_000)
     expect(create).toHaveBeenCalledTimes(1)
-    await tickAt(59_999)
-    expect(getIssue).toHaveBeenCalledTimes(1)
     await tickAt(60_000)
-    expect(getIssue).toHaveBeenCalledTimes(2)
+    expect(getIssue).not.toHaveBeenCalled()
+    expect(create).toHaveBeenCalledTimes(1)
   })
 
   it('人工处理建议改写成中文，不把文字中引用的内部编号当作执行承诺，相同通知只入队一次', async () => {

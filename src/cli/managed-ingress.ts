@@ -7,22 +7,18 @@ import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import {
   clearIssueIntakeStatus,
+  type IntakeVisibilityStatus,
   pruneClosedOrUnlabeledIntakeStatuses,
-  syncIssueIntakeVisibility,
+  recordIssueIntakeStatus,
 } from '../control/intake-visibility.js'
-import { drainIssueWriteback } from '../control/issue-writeback.js'
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
   recordIntakeSpecSupplements,
   selectTrustedIntakeSupplements,
-  syncManagedSpecSupplements,
 } from '../control/managed/spec-supplement-sync.js'
-import {
-  cancelManagedWorkflow,
-  releaseDoneWorkflowIssueClaims,
-} from '../control/managed/workflow-control.js'
+import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import {
   isRepoAuthorizationRevoked,
@@ -36,32 +32,26 @@ import {
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
 } from '../control/trusted-comments.js'
-import type { ModelRoutingSettings } from '../execution/model-routing.js'
 import { asRole } from '../fact/db.js'
-import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
+import type { TokenResolver } from '../fact/github-auth.js'
 import { GitHubProvider, type IssueInfo, type IssueList } from '../fact/github-provider.js'
-import { parseRemoteUrl } from '../fact/github-remote.js'
 import { resolveKeelHome } from '../fact/project-root.js'
-import type { ResidentLock } from '../fact/resident-lock.js'
 import {
   createSafeDetail,
+  type IntakeVisibilityIssueContext,
+  type InterruptedIssueContinuation,
   type ManagedIngressConfig,
-  type ManagedRedriveCandidate,
   type PollerDeps,
   type PollerIntakeVisibilityHooks,
   type PollerListIssuesOptions,
-  type PollerSignalSource,
   type PollerSourceReconcileInput,
   type PollerSourceReconcileResult,
   type PollIssueInput,
   type PollIssueOutcome,
   type RepoRow,
-  type StopToken,
 } from '../ingress/poller.js'
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
 import { sha256Text } from '../shared/canonical-json.js'
-import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
-import type { HarnessId } from './harness-options.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -321,19 +311,11 @@ export async function cancelManagedIssueWorkflow(
   return ok({ advanced: true, transitionId: 'ManagedWorkflowCancelled', reason: null })
 }
 
-/**
- * 标记因重驱动而被安全取消的工作流；当重驱动建单因网络/崩溃中断时，下轮 poller
- * 可据此从被中断的 CANCELLED 状态续传完成建单，而不影响普通人工取消。
- */
+/** 历史台账已有的接续标记。不会以新发现的 PR 关闭创建重驱动。 */
 export const MANAGED_REDRIVE_CANCEL_MARKER = '未合并关闭，重驱动新 workflow'
 
-/**
- * 判断同一 issue 的最新 workflow 是否满足「绑定 PR 未合并即被关闭」的重驱动条件。
- *
- * 针对 `PAUSED`、`DONE` 或重驱动中断遗留的 `CANCELLED`，要求图中所有已绑定 PR 均实测为 `CLOSED_UNMERGED`（且至少 1 个）；
- * 任一 PR 仍 `OPEN`、`MERGED` 或观测失败，均不重驱动。
- */
-export async function findManagedRedriveCandidate(
+/** 只补齐确定已开始的接续：必须同时有自动取消事件、同一来源和未合并关闭的 PR。 */
+export async function findInterruptedIssueContinuation(
   repoId: string,
   externalRef: string,
   deps: {
@@ -343,58 +325,36 @@ export async function findManagedRedriveCandidate(
       graphVersion: number,
     ) => Promise<readonly ManagedCheckTargetRecord[]>
   },
-): Promise<ManagedRedriveCandidate | undefined> {
+): Promise<InterruptedIssueContinuation | undefined> {
   const wf = await asRole('keel_control', async (c) => {
     const r = await c.query<{
       id: string
       status: ManagedWorkflowStatus
       current_graph_version: number
       last_error: string | null
+      cancellation: { readonly automated?: boolean; readonly reason?: string } | null
     }>(
-      `SELECT id, status, current_graph_version, last_error
-       FROM managed_workflow
-       WHERE repo_id=$1 AND external_issue=$2
-       ORDER BY created_at DESC, id DESC
+      `SELECT w.id, w.status, w.current_graph_version, w.last_error,
+              (SELECT event.payload FROM managed_workflow_event event
+               WHERE event.workflow_id=w.id AND event.type='ManagedWorkflowCancelled'
+               ORDER BY event.seq DESC LIMIT 1) AS cancellation
+       FROM managed_workflow w
+       WHERE w.repo_id=$1 AND w.external_issue=$2
+       ORDER BY w.created_at DESC, w.id DESC
        LIMIT 1`,
       [repoId, externalRef],
     )
     return r.rows[0]
   })
-  const isInterruptedRedrive =
-    wf?.status === 'CANCELLED' && (wf.last_error ?? '').includes(MANAGED_REDRIVE_CANCEL_MARKER)
-  const previousStatus: ManagedRedriveCandidate['previousStatus'] | undefined =
-    wf === undefined
-      ? undefined
-      : wf.status === 'PAUSED' || wf.status === 'DONE'
-        ? wf.status
-        : isInterruptedRedrive
-          ? 'CANCELLED'
-          : undefined
-  if (wf === undefined || previousStatus === undefined) {
+  const reason = wf?.cancellation?.reason
+  if (
+    wf?.status !== 'CANCELLED' ||
+    wf.cancellation?.automated !== true ||
+    typeof reason !== 'string' ||
+    !reason.endsWith(MANAGED_REDRIVE_CANCEL_MARKER) ||
+    wf.last_error !== `CANCELLED: ${reason}`
+  ) {
     return undefined
-  }
-  if (!isInterruptedRedrive && (previousStatus === 'PAUSED' || previousStatus === 'DONE')) {
-    const hasRejectedOrCancelledTask = await asRole('keel_control', async (c) => {
-      const r = await c.query<{ hit: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1
-           FROM managed_workflow_node n
-           LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
-           WHERE n.workflow_id = $1
-             AND n.graph_version = $2
-             AND (
-               n.status = 'CANCELLED'
-               OR t.status = 'CANCELLED'
-               OR COALESCE(t.handoff ? 'pr_decision_rejection', false)
-             )
-         ) AS hit`,
-        [wf.id, wf.current_graph_version],
-      )
-      return r.rows[0]?.hit === true
-    })
-    if (hasRejectedOrCancelledTask) {
-      return undefined
-    }
   }
 
   const listTargets =
@@ -432,7 +392,6 @@ export async function findManagedRedriveCandidate(
 
   return {
     previousWorkflowId: wf.id,
-    previousStatus,
     prNumber: first.pr_number,
     prUrl: first.pr_url,
   }
@@ -441,7 +400,7 @@ export async function findManagedRedriveCandidate(
 /**
  * 从 GitHub 读取 issue 详情并在受控镜像基线上创建 `remote_mirror` managed workflow。
  *
- * 若携带重驱动上下文，会先安全释放前序 workflow 的占用（`PAUSED` 取消 / `DONE` 释放 claim）；
+ * 若前序 workflow 已持久化取消且明确正在接续，补齐下一工作流，不重新取消旧工作；
  * 并发冲突或被 legacy 引擎占用（`CONFLICT`）视为已认领，`created: false` 返回而不触发 `issue_error`。
  */
 export async function runManagedIssue(
@@ -565,46 +524,11 @@ export async function runManagedIssue(
     }
   }
 
-  let redriveNote: string | undefined
-  if (m.redrive !== undefined) {
-    const redrive = m.redrive
-    const releaseReason = `PR #${redrive.prNumber} ${MANAGED_REDRIVE_CANCEL_MARKER}`
-    if (redrive.previousStatus === 'PAUSED') {
-      const gvRow = await asRole('keel_control', (c) =>
-        c.query<{ current_graph_version: number }>(
-          'SELECT current_graph_version FROM managed_workflow WHERE id=$1',
-          [redrive.previousWorkflowId],
-        ),
-      )
-      const gv = gvRow.rows[0]?.current_graph_version
-      if (gv === undefined) {
-        return err(makeError('NOT_FOUND', '找不到待重驱动的前序 managed workflow'))
-      }
-      const cancelled = await cancelManagedWorkflow(
-        redrive.previousWorkflowId,
-        gv,
-        releaseReason,
-        now,
-        { allowSucceededActions: true, automated: true },
-      )
-      if (!cancelled.ok) {
-        if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
-        return cancelled
-      }
-    } else if (redrive.previousStatus === 'DONE') {
-      const released = await releaseDoneWorkflowIssueClaims(
-        redrive.previousWorkflowId,
-        releaseReason,
-        now,
-      )
-      if (!released.ok) {
-        if (released.error.kind === 'CONFLICT') return ok({ created: false })
-        return released
-      }
-    }
-    redriveNote = `前序 workflow ${redrive.previousWorkflowId} 的 PR #${redrive.prNumber}（${redrive.prUrl}）已关闭且未合并，本次为重驱动。`
-  }
-
+  const continuation = m.continuation
+  const redriveNote =
+    continuation === undefined
+      ? undefined
+      : `恢复前序 workflow ${continuation.previousWorkflowId} 已登记的接续；原 PR #${continuation.prNumber}（${continuation.prUrl}）已关闭且未合并。`
   const supplementBlock =
     intakeSupplements.length === 0
       ? undefined
@@ -704,7 +628,7 @@ export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
   })
 }
 
-export interface PollerMainDeps {
+export interface IntakeReadDeps {
   readonly listRepos?: () => Promise<readonly RepoRow[]>
   readonly listIssues?: (
     repo: RepoRow,
@@ -715,18 +639,14 @@ export interface PollerMainDeps {
     repoId: string,
     externalRef: string,
   ) => Promise<string | undefined>
-  readonly managedRedriveCandidate?: (
+  readonly interruptedContinuation?: (
     repoId: string,
     externalRef: string,
-  ) => Promise<ManagedRedriveCandidate | undefined>
+  ) => Promise<InterruptedIssueContinuation | undefined>
   readonly runManagedIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
   readonly now?: () => string
   readonly log?: (line: Record<string, unknown>) => void
-  readonly signals?: PollerSignalSource
-  readonly sleep?: (ms: number, stop: StopToken) => Promise<void>
-  readonly closeDb?: () => Promise<void>
   readonly tokenResolver?: TokenResolver
-  readonly acquireLock?: () => Promise<ResidentLock | null>
   readonly listIngestedTasks?: () => Promise<readonly IngestedTask[]>
   readonly issueState?: (remoteUrl: string, issueNumber: number) => Promise<Result<IssueState>>
   readonly cancelTask?: (
@@ -736,71 +656,17 @@ export interface PollerMainDeps {
   ) => Promise<Result<CancelOutcome>>
   readonly provider?: GitHubProvider
   readonly intakeVisibility?: PollerIntakeVisibilityHooks
-  readonly maintain?: () => Promise<void>
   readonly reconcileSources?: (
     input: PollerSourceReconcileInput,
   ) => Promise<PollerSourceReconcileResult>
   readonly maxBackfillPerRound?: number
 }
 
-async function missingTokenHosts(
-  listRepos: () => Promise<readonly RepoRow[]>,
-  tokenResolver: TokenResolver | undefined,
-): Promise<readonly string[]> {
-  const resolve = tokenResolver ?? resolveGitHubToken
-
-  const hosts = new Set<string>()
-  for (const repo of await listRepos()) {
-    const parsed = parseRemoteUrl(repo.remote_url)
-    if (parsed.ok) hosts.add(parsed.value.host)
-  }
-
-  const missing: string[] = []
-  for (const host of hosts) {
-    let token: string | undefined
-    try {
-      token = await resolve(host)
-    } catch {
-      token = undefined
-    }
-    if ((token ?? '').trim() === '') missing.push(host)
-  }
-  return missing
-}
-
-export interface BuildPollerRuntimeOptions {
-  readonly maintenanceOwner?: 'poller' | 'outbox'
-  readonly shouldStop?: () => boolean
-  readonly harness: HarnessId
-  readonly model?: string
-  readonly modelRouting?: ModelRoutingSettings
-  readonly reviewRework?: ReviewReworkConfig
-  readonly deps?: PollerMainDeps
+export function createIntakeDeps(options: {
+  readonly deps?: IntakeReadDeps
   readonly now?: () => string
   readonly log?: (line: Record<string, unknown>) => void
-}
-
-export interface BuiltPollerRuntime {
-  readonly deps: PollerDeps
-  readonly missingHosts: readonly string[]
-}
-
-/** 独立 poller 在进入循环前一次性检查所有目标 host。 */
-export async function buildPollerRuntime(
-  options: BuildPollerRuntimeOptions,
-): Promise<BuiltPollerRuntime> {
-  const deps = createPollerDeps(options)
-  return {
-    deps,
-    missingHosts: await missingTokenHosts(deps.listRepos, options.deps?.tokenResolver),
-  }
-}
-
-export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps {
-  if (options.reviewRework === undefined) {
-    const parsed = parseReviewReworkConfig(process.env)
-    if (!parsed.ok) throw new Error(parsed.error.detail)
-  }
+}): PollerDeps {
   const deps = options.deps ?? {}
   const listRepos = deps.listRepos ?? loadGithubRepos
   const provider =
@@ -810,18 +676,7 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
     )
   const now = options.now ?? deps.now ?? (() => new Date().toISOString())
   const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
-  const maintenance = options.shouldStop === undefined ? {} : { shouldStop: options.shouldStop }
-  const writeback = { ...maintenance, readNow: now }
-  const maintain =
-    deps.maintain ??
-    (options.maintenanceOwner === 'outbox'
-      ? undefined
-      : async () => {
-          await drainIssueWriteback(provider, now(), writeback)
-          await syncManagedSpecSupplements(provider, now(), maintenance)
-        })
   return {
-    ...(maintain === undefined ? {} : { maintain }),
     listRepos,
     listIssues:
       deps.listIssues ??
@@ -829,25 +684,18 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
     managed: {
       preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
       workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,
-      redriveCandidate:
-        deps.managedRedriveCandidate ??
-        ((repoId, ref) => findManagedRedriveCandidate(repoId, ref, { gateway: provider })),
+      interruptedContinuation:
+        deps.interruptedContinuation ??
+        ((repoId, ref) => findInterruptedIssueContinuation(repoId, ref, { gateway: provider })),
     },
-    runIssue: async (input) => {
-      const res = await (
-        deps.runManagedIssue ??
-        ((item) =>
-          runManagedIssue(item, {
-            getIssue: (u, n) => provider.getIssue(u, n),
-            listIssueComments: (u, n) => provider.listIssueComments(u, n),
-            now,
-          }))
-      )(input)
-      if (deps.runManagedIssue === undefined && res.ok && res.value.created) {
-        await drainIssueWriteback(provider, now(), writeback)
-      }
-      return res
-    },
+    runIssue:
+      deps.runManagedIssue ??
+      ((item) =>
+        runManagedIssue(item, {
+          getIssue: (url, number) => provider.getIssue(url, number),
+          listIssueComments: (url, number) => provider.listIssueComments(url, number),
+          now,
+        })),
     now,
     log,
     reconcile: {
@@ -859,21 +707,12 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
           if (!issue.ok) return issue
           return ok({ state: issue.value.state, closedAt: issue.value.closedAt })
         }),
-      cancelTask:
-        deps.cancelTask ??
-        (async (task, issue, roundNow) => {
-          const res = await cancelManagedIssueWorkflow(task, issue, roundNow)
-          if (res.ok && res.value.advanced) {
-            await drainIssueWriteback(provider, roundNow, writeback)
-          }
-          return res
-        }),
+      cancelTask: deps.cancelTask ?? cancelManagedIssueWorkflow,
       redactDetail: createSafeDetail(),
       now,
       log,
     },
-    intakeVisibility:
-      deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now, log),
+    intakeVisibility: deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now),
     ...(deps.reconcileSources !== undefined
       ? { reconcileSources: deps.reconcileSources }
       : deps.listIssues === undefined &&
@@ -933,137 +772,60 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
 function createDefaultIntakeVisibilityHooks(
   provider: GitHubProvider,
   now: () => string,
-  log: (line: Record<string, unknown>) => void,
 ): PollerIntakeVisibilityHooks {
+  const observe = async (
+    ctx: IntakeVisibilityIssueContext,
+    status: IntakeVisibilityStatus,
+    reason: string,
+    details: {
+      readonly openBlockers?: number
+      readonly blockerNumbers?: readonly number[]
+      readonly activeCount?: number
+      readonly concurrencyLimit?: number
+    } = {},
+  ) => {
+    const observedAt = now()
+    await recordIssueIntakeStatus({ ...ctx, status, reason, ...details, now: observedAt })
+    await recordSourceLedgerFromVisibility({
+      ...ctx,
+      status,
+      reason,
+      hasTargetLabel: status !== 'filtered_out',
+      ...(details.openBlockers === undefined ? {} : { openBlockers: details.openBlockers }),
+      now: observedAt,
+    }).catch(() => undefined)
+  }
+
   return {
     onBlockedDependency: async (ctx, openBlockers) => {
       if (!UUID_RE.test(ctx.repoId)) return
-      let blockerNumbers: readonly number[] = []
-      if (ctx.issueWriteback !== 'off') {
-        const listed = await provider.listOpenBlockingIssueNumbers(ctx.remoteUrl, ctx.issueNumber)
-        if (listed.ok) blockerNumbers = listed.value
-      }
-      const outcome = await syncIssueIntakeVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'blocked_dependency',
-        reason: `存在 ${openBlockers} 个未关闭的前置依赖`,
-        blockerNumbers,
-        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
-        gateway: provider,
-        now: now(),
-      })
-      if (outcome.action === 'comment_error') {
-        log({
-          ts: now(),
-          event: 'intake_visibility_comment_error',
-          ref: ctx.externalRef,
-          status: 'blocked_dependency',
-          detail: outcome.errorDetail,
-        })
-      }
-      await recordSourceLedgerFromVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'blocked_dependency',
-        reason: `存在 ${openBlockers} 个未关闭的前置依赖`,
-        hasTargetLabel: true,
+      const observed = await provider.listOpenBlockingIssueNumbers(ctx.remoteUrl, ctx.issueNumber)
+      await observe(ctx, 'blocked_dependency', `存在 ${openBlockers} 个未关闭的前置依赖`, {
         openBlockers,
-        now: now(),
-      }).catch(() => undefined)
+        blockerNumbers: observed.ok ? observed.value : [],
+      })
     },
     onQueuedCapacity: async (ctx, activeCount, concurrencyLimit) => {
       if (!UUID_RE.test(ctx.repoId)) return
-      const outcome = await syncIssueIntakeVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'queued_capacity',
-        reason: '并发槽位已满，等待空闲名额',
+      await observe(ctx, 'queued_capacity', '并发槽位已满，等待空闲名额', {
         activeCount,
         concurrencyLimit,
-        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
-        gateway: provider,
-        now: now(),
       })
-      if (outcome.action === 'comment_error') {
-        log({
-          ts: now(),
-          event: 'intake_visibility_comment_error',
-          ref: ctx.externalRef,
-          status: 'queued_capacity',
-          detail: outcome.errorDetail,
-        })
-      }
-      await recordSourceLedgerFromVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'queued_capacity',
-        reason: '并发槽位已满，等待空闲名额',
-        hasTargetLabel: true,
-        now: now(),
-      }).catch(() => undefined)
     },
     onFilteredOut: async (ctx, reason) => {
       if (!UUID_RE.test(ctx.repoId)) return
-      const outcome = await syncIssueIntakeVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'filtered_out',
-        reason,
-        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
-        gateway: provider,
-        now: now(),
-      })
-      if (outcome.action === 'comment_error') {
-        log({
-          ts: now(),
-          event: 'intake_visibility_comment_error',
-          ref: ctx.externalRef,
-          status: 'filtered_out',
-          detail: outcome.errorDetail,
-        })
-      }
-      await recordSourceLedgerFromVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
-        status: 'filtered_out',
-        reason,
-        hasTargetLabel: false,
-        now: now(),
-      }).catch(() => undefined)
+      await observe(ctx, 'filtered_out', reason)
     },
     onAcceptedOrExisting: async (ctx) => {
       if (!UUID_RE.test(ctx.repoId)) return
-      await clearIssueIntakeStatus(ctx.repoId, ctx.remoteUrl, ctx.issueNumber, {
-        resolution: 'accepted',
-        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
-        gateway: provider,
-      })
+      await clearIssueIntakeStatus(ctx.repoId, ctx.issueNumber)
     },
     onWaitingBaselineLock: async (ctx) => {
       if (!UUID_RE.test(ctx.repoId)) return
-      await syncIssueIntakeVisibility({
-        repoId: ctx.repoId,
-        remoteUrl: ctx.remoteUrl,
-        issueNumber: ctx.issueNumber,
-        issueTitle: ctx.issueTitle,
+      await recordIssueIntakeStatus({
+        ...ctx,
         status: 'queued_capacity',
         reason: '等待同仓基线准备完成，下一轮自动重试',
-        activeCount: null,
-        concurrencyLimit: null,
-        issueWriteback: 'off',
         now: now(),
       })
     },

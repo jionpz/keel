@@ -3,98 +3,26 @@ import { createServer } from 'node:http'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createConsoleHandler } from '../cli/console.js'
 import { SESSION_COOKIE } from '../cli/console-auth.js'
-import { buildPollerRuntime } from '../cli/managed-ingress.js'
+import { createIntakeDeps } from '../cli/managed-ingress.js'
 import { statusMain } from '../cli/status.js'
-import { err, makeError, ok, type Result } from '../contracts/errors.js'
-import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
+import { ok, type Result } from '../contracts/errors.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import { GitHubProvider, type IssueList } from '../fact/github-provider.js'
-import { createStopToken, type RepoRow, runPollerForever, scanOnce } from '../ingress/poller.js'
+import { createStopToken, observeIssueIntake, type RepoRow, scanOnce } from '../ingress/poller.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
   clearIssueIntakeStatus,
-  intakeStatusMarker,
   pruneClosedOrUnlabeledIntakeStatuses,
   queryRepoQueueStatus,
   queryRepoQueueStatusWithQuery,
-  syncIssueIntakeVisibility,
+  recordIssueIntakeStatus,
 } from './intake-visibility.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 
 const NOW = '2026-12-03T10:00:00.000Z'
-
-class FakeIssueGateway implements IssueGateway {
-  readonly comments = new Map<number, IssueComment[]>()
-  nextCommentId = 100
-  createdCalls = 0
-  updatedCalls = 0
-  listedCalls = 0
-  blockingNumbers = new Map<number, readonly number[]>()
-
-  async issueActor(): Promise<Result<string>> {
-    return ok('keel-bot')
-  }
-
-  async listIssueComments(_remoteUrl: string, number: number): Promise<Result<IssueCommentPage>> {
-    this.listedCalls += 1
-    return ok({ comments: [...(this.comments.get(number) ?? [])], truncated: false })
-  }
-
-  async createIssueComment(
-    _remoteUrl: string,
-    number: number,
-    body: string,
-  ): Promise<Result<IssueComment>> {
-    this.createdCalls += 1
-    const comment: IssueComment = {
-      id: this.nextCommentId++,
-      body,
-      author: 'keel-bot',
-      createdAt: NOW,
-    }
-    const existing = this.comments.get(number) ?? []
-    this.comments.set(number, [...existing, comment])
-    return ok(comment)
-  }
-
-  async updateIssueComment(
-    _remoteUrl: string,
-    commentId: number,
-    body: string,
-  ): Promise<Result<IssueComment>> {
-    this.updatedCalls += 1
-    for (const [issueNumber, list] of this.comments.entries()) {
-      const idx = list.findIndex((c) => c.id === commentId)
-      if (idx !== -1) {
-        const updated: IssueComment = {
-          id: commentId,
-          body,
-          author: list[idx]?.author ?? 'keel-bot',
-          createdAt: list[idx]?.createdAt ?? NOW,
-        }
-        const copy = [...list]
-        copy[idx] = updated
-        this.comments.set(issueNumber, copy)
-        return ok(updated)
-      }
-    }
-    return err(makeError('NOT_FOUND', `找不到评论 ${commentId}`))
-  }
-
-  async listOpenBlockingIssueNumbers(
-    _remoteUrl: string,
-    number: number,
-  ): Promise<Result<readonly number[]>> {
-    return ok(this.blockingNumbers.get(number) ?? [])
-  }
-
-  async closeIssue(): Promise<Result<void>> {
-    return ok(undefined)
-  }
-}
 
 async function seedRepo(
   opts: {
@@ -123,7 +51,7 @@ async function seedRepo(
   return { repoId, remoteUrl }
 }
 
-describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
+describe('Issue 接单本地投影', () => {
   beforeEach(async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
   })
@@ -132,136 +60,73 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
     await closePool()
   })
 
-  it('状态不变时连续同步零写请求；状态变化后原地 PATCH 同一条评论；接单后更新并清理行', async () => {
-    const { repoId, remoteUrl } = await seedRepo()
-    const gateway = new FakeIssueGateway()
-
-    const first = await syncIssueIntakeVisibility({
+  it('重复观察更新同一个接单投影，保留前置依赖并在接单后清理', async () => {
+    const { repoId } = await seedRepo({ issueWriteback: 'comment' })
+    const blocked = {
       repoId,
-      remoteUrl,
       issueNumber: 42,
-      issueTitle: '实现 R5 队列可见性',
+      issueTitle: '接单队列',
       status: 'blocked_dependency',
-      reason: '存在 2 个未关闭的前置依赖',
+      reason: '等待两个前置依赖',
       blockerNumbers: [18, 12, 18],
-      issueWriteback: 'comment',
-      gateway,
       now: NOW,
-    })
-    expect(first.action).toBe('created')
-    expect(first.commentId).toBe(100)
-    expect(gateway.createdCalls).toBe(1)
-    expect(gateway.comments.get(42)?.[0]?.body).toContain('#12、#18')
-    expect(gateway.comments.get(42)?.[0]?.body).toContain(intakeStatusMarker(repoId, 42))
-
-    // 第二轮同样参数（即使时间戳推进）：零 create/update/list 调用
-    const unchanged = await syncIssueIntakeVisibility({
-      repoId,
-      remoteUrl,
-      issueNumber: 42,
-      issueTitle: '实现 R5 队列可见性',
-      status: 'blocked_dependency',
-      reason: '存在 2 个未关闭的前置依赖',
-      blockerNumbers: [12, 18],
-      issueWriteback: 'comment',
-      gateway,
-      now: '2026-12-03T10:05:00.000Z',
-    })
-    expect(unchanged.action).toBe('unchanged')
-    expect(gateway.createdCalls).toBe(1)
-    expect(gateway.updatedCalls).toBe(0)
-    expect(gateway.listedCalls).toBe(1)
-
-    // 前置依赖解除但并发槽位已满 -> 原地 PATCH 为 queued_capacity
-    const queued = await syncIssueIntakeVisibility({
-      repoId,
-      remoteUrl,
-      issueNumber: 42,
-      issueTitle: '实现 R5 队列可见性',
+    } as const
+    await recordIssueIntakeStatus(blocked)
+    await recordIssueIntakeStatus({ ...blocked, now: '2026-12-03T10:05:00.000Z' })
+    const before = await queryRepoQueueStatus(repoId)
+    expect(before?.blocked_dependency).toMatchObject([
+      {
+        issue_number: 42,
+        blocker_numbers: [12, 18],
+        first_seen_at: NOW,
+        updated_at: '2026-12-03T10:05:00.000Z',
+      },
+    ])
+    await recordIssueIntakeStatus({
+      ...blocked,
       status: 'queued_capacity',
-      reason: '并发槽位已满，等待空闲名额',
+      blockerNumbers: [],
       activeCount: 3,
       concurrencyLimit: 3,
-      issueWriteback: 'comment',
-      gateway,
-      now: '2026-12-03T10:06:00.000Z',
+      reason: '并发槽位已满',
     })
-    expect(queued.action).toBe('updated')
-    expect(queued.commentId).toBe(100)
-    expect(gateway.createdCalls).toBe(1)
-    expect(gateway.updatedCalls).toBe(1)
-    expect(gateway.comments.get(42)).toHaveLength(1)
-    expect(gateway.comments.get(42)?.[0]?.body).toContain('`3 / 3`')
-
-    // 正式接单清理：删除表记录并将该条评论更新为已接单
-    const cleared = await clearIssueIntakeStatus(repoId, remoteUrl, 42, {
-      resolution: 'accepted',
-      issueWriteback: 'comment',
-      gateway,
-    })
-    expect(cleared).toBe(true)
-    expect(gateway.createdCalls).toBe(1)
-    expect(gateway.updatedCalls).toBe(2)
-    expect(gateway.comments.get(42)?.[0]?.body).toContain('已接单开始处理')
-
-    const rows = await asOwner((c) =>
-      c.query('SELECT 1 FROM repo_issue_intake_status WHERE repo_id=$1', [repoId]),
+    expect((await queryRepoQueueStatus(repoId))?.queued_capacity).toMatchObject([
+      {
+        issue_number: 42,
+        active_count: 3,
+        concurrency_limit: 3,
+      },
+    ])
+    expect(await clearIssueIntakeStatus(repoId, 42)).toBe(true)
+    expect((await queryRepoQueueStatus(repoId))?.queued_capacity).toEqual([])
+    const outbox = await asOwner((c) =>
+      c.query('SELECT 1 FROM issue_delivery WHERE repo_id=$1', [repoId]),
     )
-    expect(rows.rowCount).toBe(0)
+    expect(outbox.rowCount).toBe(0)
   })
 
-  it('无 DB 缓存 comment_id 时可认领已有同标记评论，issue_writeback=off 仅写库不调 GitHub', async () => {
-    const repoA = await seedRepo({ issueWriteback: 'comment' })
-    const gwA = new FakeIssueGateway()
-    const marker = intakeStatusMarker(repoA.repoId, 7)
-    gwA.comments.set(7, [
-      { id: 777, body: `旧状态\n\n${marker}`, author: 'keel-bot', createdAt: NOW },
-    ])
-
-    const resA = await syncIssueIntakeVisibility({
-      repoId: repoA.repoId,
-      remoteUrl: repoA.remoteUrl,
-      issueNumber: 7,
-      issueTitle: '领养旧评论',
-      status: 'filtered_out',
-      reason: '缺少 label "keel"',
-      issueWriteback: 'comment',
-      gateway: gwA,
-      now: NOW,
-    })
-    expect(resA.action).toBe('updated')
-    expect(resA.commentId).toBe(777)
-    expect(gwA.createdCalls).toBe(0)
-    expect(gwA.updatedCalls).toBe(1)
-    expect(gwA.comments.get(7)).toHaveLength(1)
-
-    const repoB = await seedRepo({ issueWriteback: 'off' })
-    const gwB = new FakeIssueGateway()
-    const resB = await syncIssueIntakeVisibility({
-      repoId: repoB.repoId,
-      remoteUrl: repoB.remoteUrl,
+  it('不改已有记录中的历史评论引用，关闭后只收口本地等待投影', async () => {
+    const { repoId } = await seedRepo()
+    const input = {
+      repoId,
       issueNumber: 9,
-      issueTitle: '关闭写回时仅写库',
+      issueTitle: '排队投影',
       status: 'queued_capacity',
       reason: '并发槽位已满',
-      activeCount: 2,
-      concurrencyLimit: 2,
-      issueWriteback: 'off',
-      gateway: gwB,
       now: NOW,
-    })
-    expect(resB.action).toBe('db_only')
-    expect(gwB.createdCalls).toBe(0)
-    expect(gwB.updatedCalls).toBe(0)
-    expect(gwB.listedCalls).toBe(0)
-
-    const queueB = await queryRepoQueueStatus(repoB.repoId)
-    expect(queueB?.counts.queued_capacity).toBe(1)
-    expect(queueB?.queued_capacity[0]?.issue_number).toBe(9)
-
-    // 清理闭单/摘标签记录（保留 filtered_out，删 queued_capacity）
-    const pruned = await pruneClosedOrUnlabeledIntakeStatuses(repoB.repoId, [])
-    expect(pruned).toBe(1)
+    } as const
+    await recordIssueIntakeStatus(input)
+    await asOwner((c) =>
+      c.query(
+        'UPDATE repo_issue_intake_status SET comment_id=777 WHERE repo_id=$1 AND issue_number=9',
+        [repoId],
+      ),
+    )
+    await recordIssueIntakeStatus({ ...input, reason: '等待仓库基线' })
+    expect((await queryRepoQueueStatus(repoId))?.queued_capacity).toMatchObject([
+      { comment_id: 777 },
+    ])
+    expect(await pruneClosedOrUnlabeledIntakeStatuses(repoId, [])).toBe(1)
   })
 
   it('keel_execution 对 repo_issue_intake_status 零权限', async () => {
@@ -360,8 +225,7 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
       const stop = createStopToken()
       let round = 0
       const activeReleases: Array<() => void> = []
-      const runtime = await buildPollerRuntime({
-        harness: 'omp',
+      const runtime = createIntakeDeps({
         now: () => NOW,
         log: () => undefined,
         deps: {
@@ -412,10 +276,10 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
 
       // 跑 2 轮 concurrency=1：第 1 轮 #10 占满槽位，#11 queued_capacity，#12 blocked_dependency；
       // 第 2 轮状态一致 -> 不应新增评论
-      await runPollerForever(runtime.deps, {
+      await observeIssueIntake(runtime, {
         concurrency: 1,
         intervalMs: 1,
-        stopToken: stop,
+        stop,
         sleep: async () => {
           round += 1
           if (round === 2) {
@@ -425,7 +289,7 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
         },
       })
 
-      expect(postedBodies).toHaveLength(2)
+      expect(postedBodies).toHaveLength(0)
       expect(patchedBodies).toHaveLength(0)
 
       const snapshot = await queryRepoQueueStatus(repoId)
@@ -439,7 +303,7 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
 
       // 验证 scanOnce 本轮清掉不再存在的前置依赖
       blockerState = 'closed'
-      const scan2 = await scanOnce(runtime.deps)
+      const scan2 = await scanOnce(runtime)
       expect(scan2.stats.blocked).toBe(0)
     } finally {
       await close()
@@ -469,27 +333,23 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
       )
     })
 
-    await syncIssueIntakeVisibility({
+    await recordIssueIntakeStatus({
       repoId,
-      remoteUrl,
       issueNumber: 21,
       issueTitle: '排队任务',
       status: 'queued_capacity',
       reason: '并发槽位已满',
       activeCount: 3,
       concurrencyLimit: 3,
-      issueWriteback: 'off',
       now: NOW,
     })
-    await syncIssueIntakeVisibility({
+    await recordIssueIntakeStatus({
       repoId,
-      remoteUrl,
       issueNumber: 22,
       issueTitle: '被阻塞任务',
       status: 'blocked_dependency',
       reason: '存在 1 个未关闭的前置依赖',
       blockerNumbers: [20],
-      issueWriteback: 'off',
       now: NOW,
     })
 

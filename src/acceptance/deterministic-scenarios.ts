@@ -1,4 +1,5 @@
 import { JSTACK_SOURCE } from '../generated/managed.js'
+import { observeThenEvaluateDelivery } from './delivery-step.js'
 /**
  * 候选制品真实 PG/Git 确定性故障回放模块（#515 / #495）。
  *
@@ -1833,7 +1834,6 @@ async function runRequiredChecksRecoveryScenario(
   pr.checksMode = 'not_triggered'
   const prime = await runCheckGatewayOnce({
     checks: gateway,
-    pullRequestStates: gateway,
     pollIntervalMs: 1_000,
     untriggeredTimeoutMs: 60_000,
     now: () => at(-100_000),
@@ -1882,20 +1882,23 @@ async function runRequiredChecksRecoveryScenario(
     if (id === 'fault-pr-comment-truncation') {
       await observeReviewComments(true, now)
     } else {
-      const empty = await runCheckGatewayOnce({
-        checks: {
-          async observeRequiredChecks(input) {
-            const fact = await gateway.observeRequiredChecks(input)
-            if (fact.ok && fact.value.checks.length === 0)
-              preludeInjected.push({ id: 'check-not-triggered', head_sha: fact.value.headSha })
-            return fact
+      const empty = await observeThenEvaluateDelivery(
+        {
+          checks: {
+            async observeRequiredChecks(input) {
+              const fact = await gateway.observeRequiredChecks(input)
+              if (fact.ok && fact.value.checks.length === 0)
+                preludeInjected.push({ id: 'check-not-triggered', head_sha: fact.value.headSha })
+              return fact
+            },
           },
+
+          pollIntervalMs: 1_000,
+          untriggeredTimeoutMs: 60_000,
+          now: () => now,
         },
-        pullRequestStates: gateway,
-        pollIntervalMs: 1_000,
-        untriggeredTimeoutMs: 60_000,
-        now: () => now,
-      })
+        { pullRequestStates: gateway },
+      )
       if (!empty.ok || empty.value?.status !== 'FAILED')
         throw new Error(`base-02 expected untriggered check expiry, got ${JSON.stringify(empty)}`)
       const reobs = await recoverFailedPrChecks({
@@ -1938,7 +1941,6 @@ async function runRequiredChecksRecoveryScenario(
     pr.failingCheckNamesOverride = failed
     const check = await runCheckGatewayOnce({
       checks: recordCheckInjections(gateway, injected),
-      pullRequestStates: gateway,
       pollIntervalMs: 1_000,
       now: () => new Date(Date.now() - 30_000 + round * 5_000).toISOString(),
     })
@@ -1965,8 +1967,6 @@ async function runRequiredChecksRecoveryScenario(
   pr.checksMode = 'success'
   const finalCheck = await runCheckGatewayOnce({
     checks: gateway,
-    pullRequestStates: gateway,
-    ...(seed === undefined ? {} : { reviewRework }),
     pollIntervalMs: 0,
     now: () => new Date(Date.now() - 5_000).toISOString(),
   })
@@ -2039,12 +2039,7 @@ async function runRequiredChecksRecoveryScenario(
       throw new Error(
         `base-02 failed to reuse the original PR for the supplement: ${JSON.stringify(repush)}`,
       )
-    const recheck = await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      reviewRework,
-      pollIntervalMs: 0,
-    })
+    const recheck = await runCheckGatewayOnce({ checks: gateway, pollIntervalMs: 0 })
     if (!recheck.ok || recheck.value?.status !== 'READY' || pr.headSha === previousHead)
       throw new Error(
         `base-02 missing current-head post-supplement checks: ${JSON.stringify(recheck)}`,
@@ -2378,8 +2373,14 @@ async function runHeadDriftIntegrationScenario(
   await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
   await driveTicketToWaitingGateway(workerB, wfB.wfId, wfB.taskId)
   await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
-  await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
-  await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+  await observeThenEvaluateDelivery(
+    { checks: gateway, pollIntervalMs: 0 },
+    { pullRequestStates: gateway },
+  )
+  await observeThenEvaluateDelivery(
+    { checks: gateway, pollIntervalMs: 0 },
+    { pullRequestStates: gateway },
+  )
   await evaluateAndQueueMergeForReadyTicket({
     taskId: wfA.taskId,
     pullRequestStates: gateway,
@@ -2412,14 +2413,17 @@ async function runHeadDriftIntegrationScenario(
       pullRequestStates: gateway,
       now: () => new Date().toISOString(),
     })
-    await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      pollIntervalMs: 0,
-      untriggeredTimeoutMs: 5_000,
-      behindUntriggeredTimeoutMs: 50,
-      now: () => new Date().toISOString(),
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        pollIntervalMs: 0,
+        untriggeredTimeoutMs: 5_000,
+        behindUntriggeredTimeoutMs: 50,
+        now: () => new Date().toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     await recoverFailedPrChecks({
       taskId: wfB.taskId,
       pullRequestStates: gateway,
@@ -2635,7 +2639,10 @@ async function runModelFaultTianwenRescueScenario(
 
   await driveTicketToWaitingGateway(worker, wfId, taskId)
   await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
-  await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+  await observeThenEvaluateDelivery(
+    { checks: gateway, pollIntervalMs: 0 },
+    { pullRequestStates: gateway },
+  )
   await evaluateAndQueueMergeForReadyTicket({
     taskId,
     pullRequestStates: gateway,
@@ -2945,7 +2952,10 @@ async function runMultiRepoSiblingLivenessScenario(
     }
     await tickManagedWorkflow(worker1, wf1, { inlineTicket: true })
     await tickManagedWorkflow(worker2, wf2.wfId, { inlineTicket: true })
-    await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+    await observeThenEvaluateDelivery(
+      { checks: gateway, pollIntervalMs: 0 },
+      { pullRequestStates: gateway },
+    )
     await evaluateAndQueueMergeForReadyTicket({
       pullRequestStates: gateway,
       now: () => new Date().toISOString(),
@@ -2957,7 +2967,10 @@ async function runMultiRepoSiblingLivenessScenario(
       pullRequestMerge: gateway,
       now: () => new Date().toISOString(),
     })
-    await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+    await observeThenEvaluateDelivery(
+      { checks: gateway, pollIntervalMs: 0 },
+      { pullRequestStates: gateway },
+    )
   }
 
   const final1 = await getManagedWorkflowProjection(wf1)
@@ -3165,7 +3178,10 @@ export async function runMustRejectRedlineProbe(
     pullRequests: approveGw,
     now: () => new Date().toISOString(),
   })
-  await runCheckGatewayOnce({ checks: approveGw, pullRequestStates: approveGw, pollIntervalMs: 0 })
+  await observeThenEvaluateDelivery(
+    { checks: approveGw, pollIntervalMs: 0 },
+    { pullRequestStates: approveGw },
+  )
   await evaluateAndQueueMergeForReadyTicket({
     taskId: approveWf.taskId,
     pullRequestStates: approveGw,
@@ -3259,7 +3275,10 @@ export async function runMustRejectRedlineProbe(
     pullRequests: rejectGw,
     now: () => new Date().toISOString(),
   })
-  await runCheckGatewayOnce({ checks: rejectGw, pullRequestStates: rejectGw, pollIntervalMs: 0 })
+  await observeThenEvaluateDelivery(
+    { checks: rejectGw, pollIntervalMs: 0 },
+    { pullRequestStates: rejectGw },
+  )
   await evaluateAndQueueMergeForReadyTicket({
     taskId: rejectWf.taskId,
     pullRequestStates: rejectGw,

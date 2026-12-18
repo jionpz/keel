@@ -17,8 +17,8 @@
 | [Model Routing](./model-routing.md) | 项目不预设模型、部署方 profile 按 harness/stage/role 配置、managed 阶段墙钟上限 `timeout_s`、allowlist 启动期预检先于 ingest |
 | [Git Workspace](./git-workspace.md) | managed 私有裸仓库基线、锁与工作树边界 |
 | [GitHub Provider](./github-provider.md) | host 解析单一事实源、`KEEL_GITHUB_API_ROOT` 优先级、空白配置 fail-closed、GHES 测试点、token 三来源与启动期 fail fast |
-| [Ingress Poller](./ingress-poller.md) | 每仓库 `issue_label`、分页与 `truncated`、轮内去重、`StopToken` 订阅制、日志脱敏 |
-| [Issue Writeback](./issue-writeback.md) | 仓库回写开关、持久投递、v1 评论标记、失败重试与排队可见性 |
+| [GitHub 原单接入](./ingress-poller.md) | 每仓库 `issue_label`、分页与 `truncated`、来源占用、接续、局部退避与投影 |
+| [Issue Writeback](./issue-writeback.md) | 仓库回写开关、持久投递、v1 评论标记、失回执对账与投递 |
 | [CLI Lifecycle](./cli-lifecycle.md) | 分发层统一关池（`finally`）、常驻循环 SIGTERM 必跳出、监听不叠加、关池失败不改退出码、常驻角色单实例 advisory lock |
 | [Decision Acceptance](./decision-acceptance.md) | 项目决定/委托版本、E3/E1 确定性接纳、request revision CAS、唯一决议与角色权限 |
 | [Tianwen Supervisor](./tianwen-supervisor.md) | 天问主动自治监督：停滞识别、确定性优先恢复、受控救援预算与跨任务系统修复单对账 |

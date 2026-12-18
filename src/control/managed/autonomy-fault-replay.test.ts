@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -631,12 +632,15 @@ async function finishPrToDone(input: {
   })
   if (!actionRes.ok) throw new Error(actionRes.error.detail)
 
-  const checkRes = await runCheckGatewayOnce({
-    checks: input.gateway,
-    pullRequestStates: input.gateway,
-    pollIntervalMs: 1_000,
-    now: () => new Date(Date.now() - 10_000).toISOString(),
-  })
+  const checkRes = await observeThenEvaluateDelivery(
+    {
+      checks: input.gateway,
+
+      pollIntervalMs: 1_000,
+      now: () => new Date(Date.now() - 10_000).toISOString(),
+    },
+    { pullRequestStates: input.gateway },
+  )
   if (!checkRes.ok) throw new Error(checkRes.error.detail)
 
   const afterCheck = await getManagedTicket(input.taskId)
@@ -765,18 +769,24 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
       'fix: colleague fast-forward commit',
     )
     await git(clone2, 'push', 'origin', s2.branch)
-    await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      pollIntervalMs: 1_000,
-      now: () => new Date(Date.now() - 50_000).toISOString(),
-    })
-    const driftObs = await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      pollIntervalMs: 1_000,
-      now: () => new Date(Date.now() - 40_000).toISOString(),
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        pollIntervalMs: 1_000,
+        now: () => new Date(Date.now() - 50_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
+    const driftObs = await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        pollIntervalMs: 1_000,
+        now: () => new Date(Date.now() - 40_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     expect(driftObs.ok && driftObs.value?.status).toBe('FAILED')
     const driftRecover = await recoverFailedPrChecks({
       taskId: s2.taskId,
@@ -829,11 +839,14 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
       value: { taskId: s3.taskId, status: 'CHECKING', stage: 'land' },
     })
     gateway.setChecksMode(s3.branch, 'success')
-    await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      now: () => new Date(Date.now() - 15_000).toISOString(),
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        now: () => new Date(Date.now() - 15_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     await runActionGatewayOnce({
       push,
       pullRequests: gateway,
@@ -925,11 +938,14 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
       now: () => new Date(Date.now() - 90_000).toISOString(),
     })
     gateway.setChecksMode(s6.branch, 'failure')
-    const redFail = await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      now: () => new Date(Date.now() - 80_000).toISOString(),
-    })
+    const redFail = await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        now: () => new Date(Date.now() - 80_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     expect(redFail.ok && redFail.value?.status).toBe('FAILED')
     const rework6 = await recoverFailedPrChecks({
       taskId: s6.taskId,
@@ -1008,11 +1024,14 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
     expect(reconRes.ok).toBe(true)
     expect(gateway.uniquePrCount()).toBe(prTotalBefore)
     expect(gateway.createCalls).toHaveLength(createCallsBefore)
-    await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      now: () => new Date(Date.now() - 10_000).toISOString(),
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        now: () => new Date(Date.now() - 10_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     await runActionGatewayOnce({
       push,
       pullRequests: gateway,
@@ -1087,11 +1106,14 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
         previousFilename: null,
       },
     ])
-    await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      now: () => new Date(Date.now() - 10_000).toISOString(),
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        now: () => new Date(Date.now() - 10_000).toISOString(),
+      },
+      { pullRequestStates: gateway },
+    )
     const afterS10 = await getManagedTicket(s10.taskId)
     expect(afterS10.ok && afterS10.value.status).toBe('WAITING_HUMAN')
     expect(afterS10.ok && afterS10.value.last_error).toContain('REDLINE_DOWNGRADE')

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -34,7 +35,6 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { getManagedTicketTask } from './ticket-store.js'
@@ -546,7 +546,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
         pullRequestStates: repo.hub,
         pullRequestMerge: repo.hub,
       })
-      await runCheckGatewayOnce({ checks: repo.hub, pullRequestStates: repo.hub })
+      await observeThenEvaluateDelivery({ checks: repo.hub }, { pullRequestStates: repo.hub })
       const wf = await getManagedWorkflowProjection(workflowId)
       if (wf.ok && wf.value.workflow.status === 'PAUSED') {
         throw new Error(`test1 paused: ${wf.value.workflow.last_error}`)
@@ -801,7 +801,10 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       const t = await tickManagedWorkflow(workerClean, wfClean.value)
       if (!t.ok) throw new Error(t.error.detail)
       await runActionGatewayOnce({ push: new GitCliPushGateway(null), pullRequests: repoClean.hub })
-      await runCheckGatewayOnce({ checks: repoClean.hub, pullRequestStates: repoClean.hub })
+      await observeThenEvaluateDelivery(
+        { checks: repoClean.hub },
+        { pullRequestStates: repoClean.hub },
+      )
       const cur = await getManagedWorkflowProjection(wfClean.value)
       if (cur.ok && cur.value.workflow.status === 'PAUSED') {
         throw new Error(`test2 clean paused: ${cur.value.workflow.last_error}`)
@@ -838,7 +841,10 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
         push: new GitCliPushGateway(null),
         pullRequests: repoConflict.hub,
       })
-      await runCheckGatewayOnce({ checks: repoConflict.hub, pullRequestStates: repoConflict.hub })
+      await observeThenEvaluateDelivery(
+        { checks: repoConflict.hub },
+        { pullRequestStates: repoConflict.hub },
+      )
       const cur = await getManagedWorkflowProjection(wfConflict.value)
       if (cur.ok && cur.value.workflow.status === 'PAUSED') break
     }
@@ -1046,7 +1052,10 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       pullRequests: { createPullRequest: (input) => repo.hub.createPullRequest(input) },
     })
     expect(gwPush0.ok && gwPush0.value?.status).toBe('SUCCEEDED')
-    const chk0 = await runCheckGatewayOnce({ checks: repo.hub, pullRequestStates: repo.hub })
+    const chk0 = await observeThenEvaluateDelivery(
+      { checks: repo.hub },
+      { pullRequestStates: repo.hub },
+    )
     expect(chk0.ok && chk0.value?.status).toBe('READY')
 
     // 在 merge_pr 执行前向 main 推送包含 upstream_1.ts 与 upstream_2.ts 的外部提交 -> 强制触发 merge_sync
@@ -1079,7 +1088,7 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       push: new GitCliPushGateway(null),
       pullRequests: { createPullRequest: (input) => repo.hub.createPullRequest(input) },
     })
-    await runCheckGatewayOnce({ checks: repo.hub, pullRequestStates: repo.hub })
+    await observeThenEvaluateDelivery({ checks: repo.hub }, { pullRequestStates: repo.hub })
     const finalMerge = await runActionGatewayOnce({
       push: new GitCliPushGateway(null),
       pullRequests: repo.hub,
@@ -1202,7 +1211,10 @@ describe('#422 开发交接、菱形依赖汇聚、merge_sync 提交头保留与
       push: new GitCliPushGateway(null),
       pullRequests: { createPullRequest: (input) => repoDowngrade.hub.createPullRequest(input) },
     })
-    await runCheckGatewayOnce({ checks: repoDowngrade.hub, pullRequestStates: repoDowngrade.hub })
+    await observeThenEvaluateDelivery(
+      { checks: repoDowngrade.hub },
+      { pullRequestStates: repoDowngrade.hub },
+    )
     await asOwner((c) =>
       c.query(
         'UPDATE repo SET commit_types=$2::text[], commit_scopes=$3::text[], commit_message_check=$4, merge_commit_title_template=$5 WHERE id=$1',

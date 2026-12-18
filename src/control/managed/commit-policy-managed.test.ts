@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -39,7 +40,6 @@ import {
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { getRepoBinding } from './action-store.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
 import { buildReviewDiffSegments } from './ticket-context.js'
@@ -734,7 +734,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       pullRequestStates: gateway,
       now: nextIso,
     }
-    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+    const checkDeps = { checks: gateway, now: nextIso }
 
     for (let i = 0; i < 10; i++) {
       const t = await tickManagedWorkflow(worker, workflowId)
@@ -749,7 +749,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     expect(observedCommitAuthor).toEqual({ name: 'Keel Release Bot', email: 'release@keel.test' })
 
     await runActionGatewayOnce(actionDeps)
-    await runCheckGatewayOnce(checkDeps)
+    await observeThenEvaluateDelivery(checkDeps, { pullRequestStates: gateway })
 
     const taskRow = await asRole('keel_control', (c) =>
       c.query<{ id: string }>(
@@ -993,7 +993,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       pullRequestStates: gateway,
       now: nextIso,
     }
-    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+    const checkDeps = { checks: gateway, now: nextIso }
 
     for (let i = 0; i < 6; i++) {
       const t = await tickManagedWorkflow(worker, created.value)
@@ -1001,7 +1001,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       if (t.value?.status === 'WAITING_GATEWAY') break
     }
     await runActionGatewayOnce(actionDeps)
-    await runCheckGatewayOnce(checkDeps)
+    await observeThenEvaluateDelivery(checkDeps, { pullRequestStates: gateway })
 
     const taskId =
       (
@@ -1271,7 +1271,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       pullRequestStates: gateway,
       now: nextIso,
     }
-    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+    const checkDeps = { checks: gateway, now: nextIso }
 
     for (let i = 0; i < 6; i++) {
       const t = await tickManagedWorkflow(worker, created.value)
@@ -1279,7 +1279,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       if (t.value?.status === 'WAITING_GATEWAY') break
     }
     await runActionGatewayOnce(actionDeps)
-    await runCheckGatewayOnce(checkDeps)
+    await observeThenEvaluateDelivery(checkDeps, { pullRequestStates: gateway })
 
     const taskId =
       (
@@ -1636,12 +1636,12 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
       pullRequestStates: gateway,
       now: nextIso,
     }
-    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+    const checkDeps = { checks: gateway, now: nextIso }
 
     expect((await runActionGatewayOnce(actionDeps)).ok).toBe(true)
     expect(gateway.createCalls[0]?.title).toBe('feat(control): deliver 31 files cleanly')
     gateway.headSha = normalizedHeadSha
-    await runCheckGatewayOnce(checkDeps)
+    await observeThenEvaluateDelivery(checkDeps, { pullRequestStates: gateway })
     const merged = await runActionGatewayOnce(actionDeps)
     expect(merged.ok && merged.value?.status).toBe('SUCCEEDED')
     expect(gateway.mergeCalls[0]?.commitTitle).toBe(

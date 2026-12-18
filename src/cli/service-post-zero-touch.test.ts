@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../acceptance/delivery-step.js'
 import { makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -31,10 +32,9 @@ import type {
 import {
   clearIssueIntakeStatus,
   queryRepoQueueStatus,
-  syncIssueIntakeVisibility,
+  recordIssueIntakeStatus,
 } from '../control/intake-visibility.js'
 import { runActionGatewayOnce } from '../control/managed/action-gateway.js'
-import { runCheckGatewayOnce } from '../control/managed/check-gateway.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
 import { resolveManagedPrDecision } from '../control/managed/pr-decision-control.js'
 import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
@@ -334,30 +334,22 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
           return ok(undefined)
         },
       }
-      const queued = await syncIssueIntakeVisibility({
+      await recordIssueIntakeStatus({
         repoId,
-        remoteUrl,
         issueNumber: 99,
         issueTitle: '联合验收需求',
         status: 'queued_capacity',
         reason: '并发槽位已满',
         activeCount: 3,
         concurrencyLimit: 3,
-        issueWriteback: 'comment_and_close',
-        gateway: fakeIssueGw,
         now: NOW,
       })
-      expect(queued.action).toBe('created')
       expect(await queryRepoQueueStatus(repoId)).toMatchObject({
         counts: { queued_capacity: 1 },
       })
 
-      await clearIssueIntakeStatus(repoId, remoteUrl, 99, {
-        resolution: 'accepted',
-        issueWriteback: 'comment_and_close',
-        gateway: fakeIssueGw,
-      })
-      expect(intakeComments.get(99)?.[0]?.body).toContain('已接单开始处理')
+      expect(await clearIssueIntakeStatus(repoId, 99)).toBe(true)
+      expect(intakeComments.has(99)).toBe(false)
 
       // 建立托管 worktree 与 workflow/ticket，包含 R4 增量规范补充（含非授权评论过滤）
       await run('git', [
@@ -584,11 +576,14 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
       const pushed1 = await runActionGatewayOnce(actionDeps)
       expect(pushed1.ok).toBe(true)
 
-      const checked1 = await runCheckGatewayOnce({
-        checks: checkGw,
-        pullRequestStates: mergeGw,
-        now: () => gatewayClock,
-      })
+      const checked1 = await observeThenEvaluateDelivery(
+        {
+          checks: checkGw,
+
+          now: () => gatewayClock,
+        },
+        { pullRequestStates: mergeGw },
+      )
       expect(checked1.ok).toBe(true)
 
       // R1：checks 通过后由门禁自动评估 elevated_review，缺外部加审时降级为 WAITING_HUMAN
@@ -629,11 +624,14 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
       expect((await runActionGatewayOnce(actionDeps)).ok).toBe(true)
       expect(
         (
-          await runCheckGatewayOnce({
-            checks: checkGw,
-            pullRequestStates: mergeGw,
-            now: () => gatewayClock,
-          })
+          await observeThenEvaluateDelivery(
+            {
+              checks: checkGw,
+
+              now: () => gatewayClock,
+            },
+            { pullRequestStates: mergeGw },
+          )
         ).ok,
       ).toBe(true)
       const status2 = (

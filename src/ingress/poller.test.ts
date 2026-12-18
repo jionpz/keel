@@ -11,14 +11,13 @@ import {
   DEFAULT_DRIVE_CONCURRENCY,
   type DriveRequest,
   interruptibleSleep,
+  observeIssueIntake,
   orderDrivesForRound,
   type PollerDeps,
-  type PollerSignalSource,
   type PollIssueInput,
   type PollIssueOutcome,
   pollOnce,
   type RepoRow,
-  runPollerForever,
   scanOnce,
 } from './poller.js'
 import type { IngestedTask, IssueState } from './reconcile.js'
@@ -252,16 +251,15 @@ describe('pollOnce · managed 仓库扫描与驱动判定', () => {
     expect(logText(h.logs)).toContain('legacy-v01 引擎已移除')
   })
 
-  it('PAUSED 且满足 redriveCandidate 时携带 redrive 上下文重驱动', async () => {
+  it('仅登记过的中断接续可重新进入接单调度', async () => {
     const h = harness({
       listRepos: async () => [REPO_A],
       listIssues: async () => issueList([listed(10)]),
       managed: {
         preflight: async () => ok({ routePackagePath: '/tmp/route.json', scopePaths: ['*'] }),
-        workflowStatus: async () => 'PAUSED',
-        redriveCandidate: async () => ({
+        workflowStatus: async () => 'CANCELLED',
+        interruptedContinuation: async () => ({
           previousWorkflowId: 'wf-old',
-          previousStatus: 'PAUSED',
           prNumber: 77,
           prUrl: 'https://github.com/acme/alpha/pull/77',
         }),
@@ -270,7 +268,7 @@ describe('pollOnce · managed 仓库扫描与驱动判定', () => {
 
     const res = await pollOnce(h.deps)
     expect(res.stats.driven).toBe(1)
-    expect(h.runCalls[0]?.managed.redrive).toMatchObject({
+    expect(h.runCalls[0]?.managed.continuation).toMatchObject({
       previousWorkflowId: 'wf-old',
       prNumber: 77,
     })
@@ -456,7 +454,7 @@ describe('对账 · 已关闭 issue 的 workflow', () => {
   })
 })
 
-describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
+describe('createDriveScheduler / observeIssueIntake / interruptibleSleep', () => {
   it('同名仓库与 Issue 号位于不同 host 时可同时占用两个执行位', async () => {
     const h = harness()
     const sched = createDriveScheduler(h.deps, { concurrency: 2 })
@@ -555,21 +553,17 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     ])
   })
 
-  it('runPollerForever 收到 SIGTERM 后 drain 在途任务并退出', async () => {
-    const handlers = new Map<'SIGTERM' | 'SIGINT', () => void>()
-    const signals: PollerSignalSource = {
-      on: (s, fn) => handlers.set(s, fn),
-      off: (s) => handlers.delete(s),
-    }
+  it('停止接单后 drain 在途任务并退出', async () => {
+    const stop = createStopToken()
     const h = harness({
       listRepos: async () => [REPO_A],
       listIssues: async () => issueList([listed(1)]),
     })
-    await runPollerForever(h.deps, {
+    await observeIssueIntake(h.deps, {
       concurrency: DEFAULT_DRIVE_CONCURRENCY,
-      signals,
+      stop,
       sleep: async () => {
-        handlers.get('SIGTERM')?.()
+        stop.request()
       },
     })
     expect(h.runCalls).toHaveLength(1)

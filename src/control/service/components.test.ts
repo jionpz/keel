@@ -6,11 +6,7 @@ import { createStopToken } from '../../ingress/poller.js'
 import type { drainIssueWriteback } from '../issue-writeback.js'
 import type { ManagedActionGatewayDeps } from '../managed/action-gateway.js'
 import type { ManagedWorkflowWorker } from '../managed/workflow-runtime.js'
-import {
-  createManagedComponent,
-  createManagedPoolComponent,
-  createOutboxComponent,
-} from './components.js'
+import { createManagedPoolComponent, createOutboxComponent } from './components.js'
 import type { ServiceHealthRecord } from './health.js'
 import { runService, type ServiceSignalSource } from './runtime.js'
 
@@ -69,35 +65,50 @@ beforeEach(() => {
 })
 
 describe('managed 调度', () => {
-  it('决策冲突不阻断 ticket/workflow，且直到故障队列恢复都保持降级', async () => {
+  it('交付等待远端、决策失败时，仍同时推进工作流和 ticket', async () => {
+    const stop = createStopToken()
+    let started!: () => void
+    let completed!: () => void
+    const deliveryStarted = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const deliveryComplete = new Promise<void>((resolve) => {
+      completed = resolve
+    })
     ticks.decision.mockResolvedValue(err(makeError('CONFLICT', 'wrong decision identity')))
-    ticks.ticket.mockResolvedValue(ok({ taskId: 't', stage: 'execute', status: 'READY' }))
-    ticks.workflow.mockResolvedValue(ok({ workflowId: 'w', status: 'READY', action: 'sync' }))
-    const component = createManagedComponent({ worker })
-    const first = await component.tick?.(context)
-    expect(first).toMatchObject({
-      worked: true,
-      reasonCode: 'CONFLICT',
-      checkpoint: { phase: 'ticket' },
+    ticks.evaluateMerge.mockImplementationOnce(async () => {
+      started()
+      await deliveryComplete
+      return ok([])
     })
-    const second = await component.tick?.(context)
-    expect(second).toMatchObject({
-      worked: true,
-      reasonCode: 'CONFLICT',
-      checkpoint: { phase: 'workflow' },
+    const provider = { getPullRequest: vi.fn() }
+    const health = vi.fn()
+    const component = createManagedPoolComponent({
+      worker,
+      ticketWorkers: 1,
+      intervalMs: 10,
+      delivery: { pullRequestStates: provider, now: context.now },
     })
-    ticks.decision.mockResolvedValue(ok(null))
-    expect(await component.tick?.(context)).toMatchObject({ reasonCode: null })
-  })
-
-  it('持续有决策工作也会轮到 ticket 和 workflow', async () => {
-    ticks.decision.mockResolvedValue(ok({ taskId: 'd', requestId: 'r', status: 'READY' }))
-    ticks.ticket.mockResolvedValue(ok({ taskId: 't', stage: 'execute', status: 'READY' }))
-    ticks.workflow.mockResolvedValue(ok({ workflowId: 'w', status: 'READY', action: 'sync' }))
-    const component = createManagedComponent({ worker })
-    const phases = []
-    for (let i = 0; i < 4; i++) phases.push((await component.tick?.(context))?.checkpoint?.phase)
-    expect(phases).toEqual(['decision', 'ticket', 'workflow', 'decision'])
+    const running = component.run?.({ ...context, stop, reportHealth: health })
+    try {
+      await deliveryStarted
+      await vi.waitFor(() => {
+        expect(ticks.ticket).toHaveBeenCalled()
+        expect(ticks.workflow).toHaveBeenCalled()
+        expect(health).toHaveBeenCalledWith(
+          expect.objectContaining({ status: 'DEGRADED', reasonCode: 'CONFLICT' }),
+        )
+      })
+      expect(ticks.evaluateMerge).toHaveBeenCalledTimes(1)
+      ticks.decision.mockResolvedValue(ok(null))
+      await vi.waitFor(() => {
+        expect(health.mock.lastCall?.[0]).toMatchObject({ status: 'RUNNING', reasonCode: null })
+      })
+    } finally {
+      stop.request()
+      completed()
+      await running
+    }
   })
 })
 
@@ -358,7 +369,7 @@ describe('managed 解耦执行池', () => {
     expect(lastRunningBeforeStop?.detail).toBeNull()
   })
 
-  it('#544 outbox 任一子阶段失败不中止后续 merge/action/writeback，报告 DEGRADED 并随恢复清零', async () => {
+  it('#544 outbox 对账失败不中止后续 action/writeback，报告 DEGRADED 并随恢复清零', async () => {
     const issues = {
       listIssueComments: vi.fn(async () => ok({ comments: [], truncated: false })),
       getIssue: vi.fn(async () => err(makeError('NOT_FOUND', 'fixture'))),
@@ -367,7 +378,6 @@ describe('managed 解耦执行池', () => {
       closeIssue: vi.fn(),
     } as unknown as IssueGateway
     ticks.reconcileActions.mockResolvedValueOnce(err(makeError('CONFLICT', 'reconcile failed')))
-    ticks.evaluateMerge.mockResolvedValueOnce(ok([{ taskId: 't-ok', outcome: 'MERGING' }]))
     ticks.drainWriteback.mockResolvedValueOnce(1)
 
     const outbox = createOutboxComponent({ deps: {} as ManagedActionGatewayDeps, issues })
@@ -378,11 +388,12 @@ describe('managed 解耦执行池', () => {
       checkpoint: {
         phase: 'outbox',
         failed_phases: ['reconcile_uncertain'],
-        merge_evaluated: 1,
         writebacks_delivered: 1,
       },
     })
 
+    expect(ticks.evaluateMerge).not.toHaveBeenCalled()
+    expect(ticks.runActionOnce).toHaveBeenCalledTimes(1)
     ticks.reconcileActions.mockResolvedValueOnce(ok([]))
     const recoveredRes = await outbox.tick?.(context)
     expect(recoveredRes?.reasonCode).toBeUndefined()

@@ -16,6 +16,7 @@ import {
   recordProjectDecision,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from '../control/managed/merge-controller.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import type { ServiceSignalSource } from '../control/service/runtime.js'
@@ -1279,6 +1280,19 @@ describe('serveMain 零干预交付端到端集成测试', () => {
     const checkTick = await runCheckGatewayOnce({ checks: provider, pollIntervalMs: 25 })
     expect(checkTick.ok).toBe(true)
 
+    const beforeContinuation = await asRole('keel_control', (c) =>
+      c.query("SELECT 1 FROM managed_action_intent WHERE repo_id=$1 AND action='merge_pr'", [
+        repoId,
+      ]),
+    )
+    expect(beforeContinuation.rowCount).toBe(0)
+    expect((await evaluateAndQueueMergeForReadyTicket({ pullRequestStates: provider })).ok).toBe(
+      true,
+    )
+    expect((await evaluateAndQueueMergeForReadyTicket({ pullRequestStates: provider })).ok).toBe(
+      true,
+    )
+
     const pendingMerge = await asRole('keel_control', (c) =>
       c.query<{ id: string; status: string }>(
         `SELECT o.id, o.status
@@ -1288,6 +1302,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
         [repoId],
       ),
     )
+    expect(pendingMerge.rows).toHaveLength(1)
     expect(pendingMerge.rows[0]?.status).toBe('PENDING')
 
     const revoked = await revokeDelegationPolicy(

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -45,7 +46,6 @@ import {
   runActionGatewayOnce,
 } from './action-gateway.js'
 import { getActionOutbox } from './action-store.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
@@ -566,10 +566,10 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
       )
     : ''
 
-  const checked = await runCheckGatewayOnce({
-    checks: gateway,
-    now: () => LATER,
-  })
+  const checked = await observeThenEvaluateDelivery(
+    { checks: gateway, now: () => LATER },
+    { pullRequestStates: gateway },
+  )
   if (!checked.ok || checked.value?.status !== 'READY') {
     throw new Error(
       `check gateway failed: ${checked.ok ? checked.value?.error : checked.error.detail}`,
@@ -607,7 +607,7 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     expect('summary' in (executeEntry ?? {})).toBe(false)
     expect('error' in (executeEntry ?? {})).toBe(false)
 
-    // 2. 验证 check-gateway 完成后已自动评估红线并入队 merge_pr（task=MERGING）
+    // 2. 精确检查结算后，合并判定通过红线检查并入队 merge_pr（task=MERGING）。
     const mergingTask = await getManagedTicket(ctx.taskId)
     expect(mergingTask.ok).toBe(true)
     if (!mergingTask.ok) return
@@ -1707,7 +1707,12 @@ describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => 
         ).rows[0],
     )
     ctx.gateway.headSha = await git(deltaTaskRow!.worktree_path, 'rev-parse', 'HEAD')
-    expect(await runCheckGatewayOnce({ checks: ctx.gateway, now: () => LATER })).toMatchObject({
+    expect(
+      await observeThenEvaluateDelivery(
+        { checks: ctx.gateway, now: () => LATER },
+        { pullRequestStates: ctx.gateway },
+      ),
+    ).toMatchObject({
       ok: true,
       value: { status: 'READY' },
     })

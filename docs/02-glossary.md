@@ -59,7 +59,7 @@
 
 ### `PR_READY`（PR 检查通过）
 
-**定义**：check gateway 对某个 PR 的**准确 head SHA** 读取全部 required checks，并以每个 check 的显式 `success` 结论与持久证据将 managed ticket 置为 `PR_READY`。`PR_READY` 不表示 PR 已合并。
+**定义**：check gateway 对某个 PR 的**准确 head SHA** 读取全部 required checks，并以每个 check 的显式 `success` 结论与持久证据将 managed ticket 置为 `PR_READY`。`PR_READY` 不表示 PR 已合并。 目标为 `merged` 时，它与当前检查证据构成持久的续办输入，重启后由 Manager 继续判定，而不是由 CI 或外写者触发另一条流程。
 
 ---
 

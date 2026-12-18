@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { managedMain } from '../../cli/managed.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
@@ -720,11 +721,14 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     const pushRes = await runActionGatewayOnce(actionDeps)
     expect(pushRes).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
 
-    const checkRes = await runCheckGatewayOnce({
-      checks: gateway,
-      pullRequestStates: gateway,
-      now: () => LATER,
-    })
+    const checkRes = await observeThenEvaluateDelivery(
+      {
+        checks: gateway,
+
+        now: () => LATER,
+      },
+      { pullRequestStates: gateway },
+    )
     expect(checkRes).toMatchObject({ ok: true, value: { status: 'READY' } })
 
     const mergeRes = await runActionGatewayOnce(actionDeps)
@@ -1134,11 +1138,14 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
       pullRequests: deployGateway,
       now: () => LATER,
     })
-    await runCheckGatewayOnce({
-      checks: deployGateway,
-      pullRequestStates: deployGateway,
-      now: () => LATER,
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: deployGateway,
+
+        now: () => LATER,
+      },
+      { pullRequestStates: deployGateway },
+    )
     expect(deployGateway.mergeCalls).toHaveLength(0)
     const deployTaskId = (
       await asOwner((c) =>
@@ -1801,11 +1808,14 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
       value: { status: 'SUCCEEDED' },
     })
     expect(
-      await runCheckGatewayOnce({
-        checks: gateway,
-        pullRequestStates: gateway,
-        now: () => liveNow,
-      }),
+      await observeThenEvaluateDelivery(
+        {
+          checks: gateway,
+
+          now: () => liveNow,
+        },
+        { pullRequestStates: gateway },
+      ),
     ).toMatchObject({ ok: true, value: { status: 'READY' } })
     expect(await runActionGatewayOnce(actionDeps)).toMatchObject({
       ok: true,
