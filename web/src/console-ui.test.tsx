@@ -333,6 +333,8 @@ function mockConsoleApi(handlers: {
           days: [
             {
               date: '2026-12-01',
+              time_zone: 'UTC',
+              work_completed: 1,
               runs: 2,
               runs_ok: 2,
               runs_failed: 0,
@@ -1600,6 +1602,46 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(postSpy).not.toHaveBeenCalled()
   }, 15000)
 
+  it('任务完成趋势只按交付数画柱；多次执行但零交付时仍显示零', () => {
+    const day = (date: string, runs: number, completed: number) => ({
+      date,
+      runs,
+      runs_ok: runs,
+      runs_failed: 0,
+      work_completed: completed,
+      time_zone: 'Asia/Shanghai',
+      tasks_done: 8,
+      tasks_failed: 0,
+      issues_solved: 0,
+      cost_usd: '0',
+    })
+    render(
+      <OverviewView
+        items={[]}
+        projects={[]}
+        meta={null}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+        statsError={false}
+        stats={{
+          days: [day('2026-12-17', 0, 2), day('2026-12-18', 17, 0)],
+          totals: { tasks: 9, tasks_done: 8, runs: 17, cost_usd: '0' },
+          generated_at: NOW_ISO,
+        }}
+      />,
+    )
+    expect(screen.getByText('近 14 天任务完成趋势')).toBeTruthy()
+    expect(screen.getByText('共完成 2 单')).toBeTruthy()
+    const height = (label: string) =>
+      screen.getByRole('img', { name: label }).querySelector<HTMLElement>('.keel-trend-bar')?.style
+        .height
+    expect(height('2026-12-17：完成 2 单')).toBe('100%')
+    expect(height('2026-12-18：完成 0 单')).toBe('0%')
+    fireEvent.click(screen.getByText('今天'))
+    expect(screen.getByText('今日没有完成的任务')).toBeTruthy()
+    expect(screen.getByText('共完成 0 单')).toBeTruthy()
+  })
+
   it('OverviewView / HarnessStatusPanel / WorkflowView / TopBar / CommandPalette 与全局 ⌘K 交互一致', async () => {
     setTokenMeta('tok-views')
     const wf = makeWorkflowRecord({
@@ -2659,6 +2701,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       [
         {
           date: today,
+          time_zone: 'UTC',
+          work_completed: 1,
           runs: 2,
           runs_ok: 2,
           runs_failed: 0,

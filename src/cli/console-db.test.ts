@@ -46,15 +46,17 @@ afterAll(closePool)
 
 async function withConsole(
   use: (api: (path: string, body?: unknown) => Promise<Response>) => Promise<void>,
-  opts?: { readonly readiness: CollectAutonomyReadinessOptions },
+  opts?: { readonly readiness?: CollectAutonomyReadinessOptions; readonly timeZone?: string },
 ) {
   const handler = createConsoleHandler({
     query: (sql, params) =>
       asRole('keel_control', async (client) => {
         if (opts) await client.query('SET TRANSACTION READ ONLY')
+        if (opts?.timeZone)
+          await client.query("SELECT set_config('TimeZone', $1, true)", [opts.timeZone])
         return (await client.query(sql, [...params])).rows
       }),
-    ...(opts ? { readinessOptions: opts.readiness } : {}),
+    ...(opts?.readiness ? { readinessOptions: opts.readiness } : {}),
     auth: { password: 'console-database-test-password' },
     token,
   })
@@ -88,6 +90,104 @@ async function withConsole(
 }
 
 describe('控制台真实 PostgreSQL 与 HTTP', () => {
+  it('按交付日统计根单和独立票，子票、重试和非目标证据不得抬高完成数', async () => {
+    const root = randomUUID()
+    const child = randomUUID()
+    const digest = 'b'.repeat(64)
+    await asOwner(async (c) => {
+      await c.query("SET LOCAL TIME ZONE 'Asia/Shanghai'")
+      await c.query(
+        "INSERT INTO managed_package(digest,body) VALUES ($1,'{}') ON CONFLICT DO NOTHING",
+        [digest],
+      )
+      const workflow = async (id: string, issue: string | null) => {
+        await c.query(
+          `INSERT INTO managed_workflow
+          (id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,request,scope_paths,completion_target,status,current_graph_version,external_issue)
+          VALUES ($1,$2,$3,$3,'abcdef1','/tmp/test','测试','["src"]','pr_ready','DONE',1,$4)`,
+          [id, repoId, digest, issue],
+        )
+      }
+      const wfEvent = async (id: string, type: string, payload: object, offset: number) => {
+        await c.query(
+          `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+          VALUES($1,$2,$3,date_trunc('day',now()) + $4 * interval '1 second')`,
+          [id, type, payload, offset],
+        )
+      }
+      const ticket = async (target: string, status: string) => {
+        const id = randomUUID()
+        await c.query(
+          `INSERT INTO managed_ticket_task
+          (id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status,completion_target)
+          VALUES ($1::uuid,$2,$3,$1::text,'测试','abcdef1','/tmp/test','land',$4,$5)`,
+          [id, repoId, digest, status, target],
+        )
+        return id
+      }
+      const event = async (id: string, type: string, payload: object, offset: number) => {
+        await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+          VALUES($1,$2,$3,date_trunc('day',now()) + $4 * interval '1 second')`,
+          [id, type, payload, offset],
+        )
+      }
+      await workflow(root, '#42')
+      await wfEvent(root, 'ManagedWorkflowStatusChanged', { to: 'DONE' }, -86401)
+      const redrive = randomUUID()
+      await workflow(redrive, '#42')
+      await wfEvent(redrive, 'ManagedWorkflowStatusChanged', { to: 'DONE' }, -300)
+      await workflow(child, null)
+      await wfEvent(child, 'ManagedWorkflowBound', { parentWorkflowId: root }, -90000)
+      await wfEvent(child, 'ManagedWorkflowStatusChanged', { to: 'DONE' }, -86402)
+      await c.query(
+        "INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan) VALUES ($1,1,$2,'{}')",
+        [root, digest],
+      )
+      for (const key of ['one', 'two']) {
+        const internal = await ticket('branch_ready', 'DONE')
+        await event(internal, 'ManagedTicketCompleted', { stage: 'land' }, -86402)
+        await c.query(
+          `INSERT INTO managed_workflow_node
+          (id,workflow_id,graph_version,node_key,ticket_id,ticket_title,ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id)
+          VALUES($1,$2,1,$3,$3,'子任务','S','[]','["src"]','["通过"]','ARCHIVED',$4)`,
+          [randomUUID(), root, key, internal],
+        )
+      }
+      const old = await ticket('branch_ready', 'DONE')
+      await event(old, 'ManagedTicketCompleted', { stage: 'land' }, -14 * 86400)
+      await event(old, 'ManagedTicketCompleted', { stage: 'land' }, -500)
+      const independent = await ticket('branch_ready', 'DONE')
+      await event(independent, 'ManagedTicketCompleted', { stage: 'land' }, -86399)
+      const pr = await ticket('pr_ready', 'PR_READY')
+      await event(pr, 'ManagedTicketCompleted', { stage: 'land' }, -3 * 86400)
+      await event(pr, 'ManagedChecksPassed', {}, -86402)
+      await event(pr, 'ManagedChecksPassed', {}, -100)
+      const merge = await ticket('merged', 'MERGED')
+      await event(merge, 'ManagedChecksPassed', {}, -86420)
+      await event(merge, 'ManagedMergeReconciledSuccess', { outboxId: 'good' }, -86398)
+      const cancelled = await ticket('merged', 'CANCELLED')
+      await event(cancelled, 'ManagedActionSucceededWhileControlled', { outboxId: 'held' }, -120)
+      await event(cancelled, 'ManagedMergeSucceeded', { outboxId: 'held' }, -120)
+      const pending = await ticket('merged', 'PR_READY')
+      await event(pending, 'ManagedChecksPassed', {}, -40)
+      await event(pending, 'ManagedTicketStageCompleted', { stage: 'review' }, -40)
+      await ticket('branch_ready', 'DONE') // 无证据，即使 updated_at 在窗口也不能补造完成日。
+    })
+    await withConsole(
+      async (api) => {
+        const response = await api('/api/stats')
+        expect(response.status).toBe(200)
+        const { days } = (await response.json()) as {
+          days: { work_completed: number; time_zone: string }[]
+        }
+        expect(days.map((d) => d.work_completed)).toEqual([...Array(11).fill(0), 2, 2, 0])
+        expect(days.every((d) => d.time_zone === 'Asia/Shanghai')).toBe(true)
+      },
+      { timeZone: 'Asia/Shanghai' },
+    )
+  })
+
   it('#629 只读预检用数据库的真实有效版本区分默认分支覆盖和未核验的远端权限', async () => {
     const path = await mkdtemp(join(tmpdir(), 'keel-readiness-http-'))
     try {

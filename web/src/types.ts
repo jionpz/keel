@@ -780,6 +780,8 @@ export interface StatsRuntimeUpgradeSummary {
 export interface StatsResponse {
   readonly days: readonly {
     readonly date: string
+    readonly time_zone: string
+    readonly work_completed: number
     readonly runs: number
     readonly runs_ok: number
     readonly runs_failed: number
