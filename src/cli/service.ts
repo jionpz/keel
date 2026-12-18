@@ -156,7 +156,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
 选项:
   --harness omp|claude|pi|codex   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
-  --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
+  --no-ingress              不接新 GitHub Issue、不对账原单关闭；继续处理已接单工作
   --workers <n>             并发 ticket worker 协程数（也可设 KEEL_TICKET_WORKERS），缺省 1，范围 0-64（0=仅运行编排协调）
   --ingress-concurrency <n> ingress 在途驱动上限，缺省 3，范围 1-64
   --ingress-interval <ms>   Issue 接入与规范补充扫描间隔，缺省 60000
@@ -168,8 +168,8 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
 
 说明:
   ingress 扫描 managed 仓库，基于 remote_mirror 基线创建 workflow 并由本服务持续推进至
-  PR_READY 或受控自动合并（merged），含关闭对账与 PR 未合并重驱动；
-  --no-ingress 时仅推进已持久化工作。
+  PR_READY 或按授权受控合并（merged）。未合并的 PR 关闭不会自动开启新工作流；
+  需要重试时，参阅 keel managed --help 中的 workflow-retry 和 issue-redrive。
   outbox 同步投递 issue_delivery 中的 GitHub 评论回写。
   KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
