@@ -45,7 +45,7 @@ export function sliceStatsForPeriod(
       runs: acc.runs + Number(day.runs || 0),
       ok: acc.ok + Number(day.runs_ok || 0),
       failed: acc.failed + Number(day.runs_failed || 0),
-      done: acc.done + Number(day.tasks_done || 0),
+      done: acc.done + day.work_completed,
       cost: acc.cost + (Number(day.cost_usd || 0) || 0),
       hasUnknown: acc.hasUnknown || day.cost_unknown === true || day.has_unobservable_cost === true,
     }),
@@ -74,5 +74,5 @@ export function periodCardTitle(
 }
 
 export function periodTrendTitle(period: OverviewPeriod): string {
-  return `${overviewPeriodLabel(period)}执行趋势`
+  return `${overviewPeriodLabel(period)}任务完成趋势`
 }
