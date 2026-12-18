@@ -46,7 +46,7 @@ import { PROFILE_NAME_PATTERN } from '../shared/redline-policy.js'
 import { CLAUDE_EFFORT_LEVELS } from './adapters/claude-code.js'
 
 /** 模型路由支持的四类 harness；配置键与 adapter 的 harness_id 一致。 */
-export const MODEL_HARNESSES = ['omp', 'claude', 'pi', 'codex'] as const
+export const MODEL_HARNESSES = ['omp', 'claude', 'pi', 'codex', 'opencode'] as const
 export type ModelHarness = (typeof MODEL_HARNESSES)[number]
 
 /**

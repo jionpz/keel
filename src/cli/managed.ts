@@ -290,7 +290,7 @@ ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--fe
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
 ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
-ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
+ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex|opencode] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
 policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO] [--max-cost-usd N] [--max-tokens N]

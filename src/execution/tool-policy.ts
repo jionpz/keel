@@ -95,6 +95,18 @@ const OMP_TOOL_MAPPING: Readonly<Record<string, HarnessToolMapping>> = {
 export const BUILTIN_HARNESS_TOOL_MAPPINGS: Readonly<
   Record<string, Readonly<Record<string, HarnessToolMapping>>>
 > = {
+  opencode: {
+    read: { native: ['read'] },
+    grep: { native: ['grep'] },
+    find: { native: ['glob'] },
+    ls: { native: ['read'] },
+    edit: { native: ['edit'] },
+    write: { native: ['write'] },
+    bash: { native: ['shell'] },
+    delegate: { native: ['subagent'] },
+    web_fetch: { native: ['webfetch'] },
+    web_search: { native: ['websearch'] },
+  },
   omp: OMP_TOOL_MAPPING,
   pi: {
     read: { native: ['read'] },

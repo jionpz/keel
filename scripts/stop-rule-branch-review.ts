@@ -278,6 +278,23 @@ export const STOP_RULE_REVIEW: readonly StaticStopRuleGroup[] = [
     classification: 'result',
     owner_ticket: 594,
     rule_id: 'BASE-HARNESS-RESULT',
+    rationale:
+      'OpenCode 超出调用方指定的回合上限时中止执行并返回含已观测用量的耗尽回执；不自行作出重试或终止交付决定。',
+    wake: {
+      kind: 'not_applicable',
+      detail: '控制面按既有预算、授权与恢复策略消费回执。',
+    },
+    source_refs: [
+      'src/execution/adapters/opencode.ts:273-300',
+      'src/execution/adapters/opencode.ts:294',
+    ],
+    confidence: 'static_traced',
+    branch_ids: ['branch-v1:5534eda6b6e42665380046cd3d8f839bc51b2ee0c0344d6b57f2a518dae76c18'],
+  },
+  {
+    classification: 'result',
+    owner_ticket: 594,
+    rule_id: 'BASE-HARNESS-RESULT',
     rationale: 'Codex 在退出码零但解析器标明 isError 时返回失败回执；不等于控制面终止。',
     wake: {
       kind: 'not_applicable',
