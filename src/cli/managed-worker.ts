@@ -5,6 +5,7 @@ import { ok } from '../contracts/errors.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import { requireClaudeReady } from '../execution/adapters/claude-code.js'
 import { requireCodexBinary } from '../execution/adapters/codex.js'
+import { requireOpenCode2 } from '../execution/adapters/opencode.js'
 import { requirePiBinary } from '../execution/adapters/pi.js'
 import {
   createIsolatedTicketWorker,
@@ -30,7 +31,10 @@ export interface ManagedWorkerSelection {
 }
 
 function requireTicketHarness(harness: HarnessId): void {
-  if (harness === 'claude') {
+  if (harness === 'opencode') {
+    const ready = requireOpenCode2()
+    if (!ready.ok) throw new Error(ready.error.detail)
+  } else if (harness === 'claude') {
     const ready = requireClaudeReady()
     if (!ready.ok) throw new Error(ready.error.detail)
   } else if (harness === 'pi') {

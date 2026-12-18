@@ -154,7 +154,7 @@ export const SERVICE_HELP = `用法: keel serve [选项]
 SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出。
 
 选项:
-  --harness omp|claude|pi|codex   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
+  --harness omp|claude|pi|codex|opencode   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不接新 GitHub Issue、不对账原单关闭；继续处理已接单工作
   --workers <n>             并发 ticket worker 协程数（也可设 KEEL_TICKET_WORKERS），缺省 1，范围 0-64（0=仅运行编排协调）

@@ -19,6 +19,7 @@ import { loadRuntimeUpgradePolicyFromFile } from '../control/managed/runtime-upg
 import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
+import { OPENCODE_CAPABILITIES, supportedOpenCodeVersion } from '../execution/adapters/opencode.js'
 import { PI_CAPABILITIES } from '../execution/adapters/pi.js'
 import { HARNESS_GATE_SUPPORT_MATRIX, tierOf } from '../execution/adapters/tier.js'
 import {
@@ -222,6 +223,14 @@ const SPECS: readonly HarnessSpec[] = [
       'headless 没有逐次审批通道；manual 模式明确拒绝。',
     ],
   },
+  {
+    id: 'opencode',
+    bin: 'opencode',
+    capabilities: OPENCODE_CAPABILITIES,
+    verification: 'deterministic-only',
+    evidence: '官方 CLI 在隔离回环服务上实际加载阶段工具过滤器；未验证真实供应商账号或计费。',
+    limits: ['仅支持稳定 2.5+ 的 2.x。无原生恢复、成本或逐次人工审批。'],
+  },
 ]
 
 const HARNESS_LABEL: Readonly<Record<HarnessId, string>> = {
@@ -229,6 +238,7 @@ const HARNESS_LABEL: Readonly<Record<HarnessId, string>> = {
   pi: 'Pi',
   claude: 'Claude Code',
   codex: 'Codex',
+  opencode: 'OpenCode 2',
 }
 
 function defaultRun(bin: string, args: readonly string[]): CommandOutcome {
@@ -481,6 +491,20 @@ function inspectHarnessConfig(
   const hints: string[] = []
   const sharedSkills = countDirEntries(join(home, '.agents', 'skills'))
 
+  if (id === 'opencode') {
+    const dir = join(home, '.config', 'opencode')
+    const file =
+      ['opencode.json', 'opencode.jsonc'].map((n) => join(dir, n)).find(existsSync) ?? null
+    return {
+      config_present: file !== null,
+      config_path: file,
+      skills_count: sharedSkills + countDirEntries(join(dir, 'skills')),
+      mcp_count: 0,
+      hooks_configured: false,
+      extensions_count: countDirEntries(join(dir, 'plugins')),
+      hints: ['只探测默认目录和 CLI 版本；不读取供应商凭据。托管时不加载项目级插件/配置。'],
+    }
+  }
   if (id === 'omp') {
     const candidates = [
       join(home, '.omp', 'agent', 'config.yml'),
@@ -600,16 +624,21 @@ function probeHarness(
   const run = deps.run ?? defaultRun
   const versionResult = run(spec.bin, ['--version'])
   const version = versionResult.ok ? cleanVersion(versionResult.output) : null
-  const available = versionResult.ok && version !== null
+  const available =
+    versionResult.ok &&
+    version !== null &&
+    (spec.id !== 'opencode' || supportedOpenCodeVersion(version))
   const credentials = !available
     ? { status: 'unknown' as const, method: '二进制不可用，未探测凭据' }
-    : spec.id === 'claude'
-      ? claudeCredentials(deps, run)
-      : spec.id === 'codex'
-        ? codexCredentials(deps, run)
-        : spec.id === 'pi'
-          ? piCredentials(run, model, deps, home)
-          : ompCredentials(run, model)
+    : spec.id === 'opencode'
+      ? { status: 'unknown' as const, method: '不读取 OpenCode 凭据或调用供应商验证' }
+      : spec.id === 'claude'
+        ? claudeCredentials(deps, run)
+        : spec.id === 'codex'
+          ? codexCredentials(deps, run)
+          : spec.id === 'pi'
+            ? piCredentials(run, model, deps, home)
+            : ompCredentials(run, model)
   return {
     id: spec.id,
     binary: spec.bin,
@@ -870,7 +899,7 @@ export async function collectDoctorReport(
   }
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)
-  if (selected.id === 'codex' || selected.id === 'pi') {
+  if (selected.id === 'opencode' || selected.id === 'codex' || selected.id === 'pi') {
     const budgetRepos =
       deps.budgetPolicyRepos !== undefined
         ? await deps.budgetPolicyRepos()

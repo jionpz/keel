@@ -19,7 +19,7 @@ import type { CapabilityId, HarnessTier } from '../../shared/ids.js'
 import { TIER_REQUIREMENTS } from '../../shared/ids.js'
 
 export interface HarnessGateCapabilitySpec {
-  readonly harnessId: 'omp' | 'claude' | 'pi' | 'codex'
+  readonly harnessId: 'omp' | 'claude' | 'pi' | 'codex' | 'opencode'
   readonly tier: HarnessTier
   readonly supportsUntrustedWorkspace: boolean
   readonly supportsStreamProgress: boolean
@@ -81,6 +81,17 @@ export const HARNESS_GATE_SUPPORT_MATRIX: Readonly<Record<string, HarnessGateCap
     abortPreservesSessionRef: true,
     verifiedMode: 'fixture_replay',
     notes: 'Pi 无 CAP-RESUME；仍强制 Keel canonical execution identity 与阶段/提交门禁。',
+  },
+  opencode: {
+    harnessId: 'opencode',
+    tier: 'L0',
+    supportsUntrustedWorkspace: true,
+    supportsStreamProgress: true,
+    supportsNativeResume: false,
+    nativeSessionOptionalForKeelGates: true,
+    abortPreservesSessionRef: false,
+    verifiedMode: 'live_probe_and_replay',
+    notes: '独立 OpenCode 2 进程仅接受本阶段工具，不恢复未验证的原生会话。',
   },
   codex: {
     harnessId: 'codex',

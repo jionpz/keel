@@ -1054,7 +1054,7 @@ describe('keel console 读写 API', () => {
     expect(empty).toEqual({})
   })
 
-  it('GET /api/doctor 受鉴权保护，返回四类 Harness 状态并支持 15s 缓存与 ?refresh=1 强制刷新', async () => {
+  it('GET /api/doctor 受鉴权保护，返回五类 Harness 状态并支持 15s 缓存与 ?refresh=1 强制刷新', async () => {
     const emptyHome = mkdtempSync(join(tmpdir(), 'keel-console-doctor-home-'))
     try {
       let nowMs = 1_000
@@ -1100,7 +1100,13 @@ describe('keel console 读写 API', () => {
         const body1 = (await res1.json()) as DoctorReport
         expect(body1.format).toBe('keel-doctor/v1')
         expect(body1.managed_write.backend).toBe('host')
-        expect(body1.harnesses.map((h) => h.id)).toEqual(['omp', 'pi', 'claude', 'codex'])
+        expect(body1.harnesses.map((h) => h.id)).toEqual([
+          'omp',
+          'pi',
+          'claude',
+          'codex',
+          'opencode',
+        ])
         expect(JSON.stringify(body1)).not.toContain('sk-should-not-leak')
         expect(JSON.stringify(body1)).not.toContain('ghp_secret_should_not_leak')
         const callsAfterFirst = runCalls

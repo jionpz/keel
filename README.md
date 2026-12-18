@@ -10,7 +10,7 @@ Keel 是编排层之上的单机研发运行层（[总览](./docs/01-overview.md
 |---|---|---|
 | Control | 推进工作流图、阶段门禁与决策接纳 | 不直接调用 LLM；状态转移可确定性重放 |
 | Fact | PostgreSQL 唯一事实来源与私有 Git 镜像 | 只由 Control Plane 写入 |
-| Execution | 宿主直连 `omp` / `pi` / `claude` / `codex`（[ADR-0021](./docs/adr/0021-host-harness-execution-and-codex.md)） | 不直接写 Fact Plane；只返回结构化结果 |
+| Execution | 宿主直连 `omp` / `pi` / `claude` / `codex` / `opencode`（[ADR-0021](./docs/adr/0021-host-harness-execution-and-codex.md)） | 不直接写 Fact Plane；只返回结构化结果 |
 
 ## 四条机械化约束（`pnpm run check`）
 
@@ -45,6 +45,8 @@ pnpm run check
 数据库连接规则：运行与迁移**只读取显式 `KEEL_DATABASE_URL`**，绝不回退到通用 `DATABASE_URL` 或 `postgres://localhost/keel_dev`；首次初始化空库需显式传入 `--allow-empty-init`（或 `KEEL_DB_INIT_ALLOW_EMPTY=1`），并在写入前通过只读 Keel 数据库身份预检。
 以前依赖隐式 `DATABASE_URL` 或默认本地库的用户：请在 `/etc/keel/keel.env` 或进程环境中显式配置 `KEEL_DATABASE_URL`（勿把通用业务 `DATABASE_URL` 复制为 `KEEL_DATABASE_URL`）。
 
+OpenCode 2 的宿主标识为 `opencode`，不是 Pi 的 `opencode-go` 供应商。每次启动独立服务，不读取工作树里的 OpenCode 配置或插件；阶段工具只能缩减，不能突破宿主权限。没有自动批准、原生续跑或美元成本承诺；账号与真实模型可用性须另行验证。
+
 ## 常用运维命令
 
 ```bash
@@ -53,6 +55,8 @@ keel register-repo https://github.com/you/project --local-path ~/code/project --
 
 # 2. 启动常驻守护服务（GitHub Issue 接入 + managed 调度 + outbox + checks）
 keel serve --harness pi --model your-model-id
+# 或：使用 OpenCode 2（已验证 2.5.0、2.6.4）
+keel serve --harness opencode --model provider/model
 
 # 3. 启动 Web 控制台（默认 http://127.0.0.1:4321，口令见终端输出）
 pnpm run console

@@ -9,6 +9,7 @@ import type { HarnessAdapter } from '../contracts/harness-adapter.js'
 import { ClaudeCodeAdapter } from '../execution/adapters/claude-code.js'
 import { CodexAdapter } from '../execution/adapters/codex.js'
 import { OmpAdapter } from '../execution/adapters/omp.js'
+import { OpenCodeAdapter } from '../execution/adapters/opencode.js'
 import { PiAdapter } from '../execution/adapters/pi.js'
 import { MODEL_HARNESSES, type ModelHarness } from '../execution/model-routing.js'
 
@@ -88,6 +89,8 @@ export function createHarnessAdapter(
       return new ClaudeCodeAdapter(model === undefined ? {} : { model })
     case 'pi':
       return new PiAdapter(model === undefined ? {} : { model })
+    case 'opencode':
+      return new OpenCodeAdapter(model === undefined ? {} : { model })
     case 'codex':
       return new CodexAdapter(model === undefined ? {} : { model })
     case 'omp':

@@ -19,6 +19,7 @@ import { ClaudeCodeAdapter } from './adapters/claude-code.js'
 import { CodexAdapter } from './adapters/codex.js'
 import { collectGitDiff, gitHeadSha } from './adapters/git-diff.js'
 import { OmpAdapter } from './adapters/omp.js'
+import { OpenCodeAdapter } from './adapters/opencode.js'
 import { PiAdapter } from './adapters/pi.js'
 import { assessHarnessGateCompatibility } from './adapters/tier.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
@@ -718,6 +719,11 @@ export function adapterFor(
           CLAUDE_CODE_MAX_RETRIES: '1',
           ...env,
         },
+      })
+    case 'opencode':
+      return new OpenCodeAdapter({
+        ...(route.model === undefined ? {} : { model: route.model }),
+        env,
       })
     case 'codex':
       return new CodexAdapter({

@@ -190,8 +190,8 @@ describe('跨 Harness 门禁支持矩阵与事件流会话解析 (#390)', () => 
     vi.restoreAllMocks()
   })
 
-  it('omp / pi / claude / codex 支持矩阵允许原生 Session ID 缺失且拒绝未认证门禁适配器', () => {
-    for (const key of ['omp', 'pi', 'claude', 'claude-code', 'codex'] as const) {
+  it('受支持的 harness 矩阵允许原生 Session ID 缺失且拒绝未认证门禁适配器', () => {
+    for (const key of ['omp', 'pi', 'claude', 'claude-code', 'codex', 'opencode'] as const) {
       expect(HARNESS_GATE_SUPPORT_MATRIX[key]).toBeDefined()
       expect(HARNESS_GATE_SUPPORT_MATRIX[key]?.nativeSessionOptionalForKeelGates).toBe(true)
     }
