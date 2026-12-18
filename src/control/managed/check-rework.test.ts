@@ -19,8 +19,8 @@ import type {
   RequiredCheckSnapshot,
 } from '../../contracts/required-checks.js'
 import type { Context } from '../../contracts/types.js'
-import { asOwner, asRole, closePool } from '../../fact/db.js'
-import { GitCliPushGateway } from '../../fact/git-push.js'
+import { asOwner, asOwnerTx, asRole, closePool } from '../../fact/db.js'
+import { GitCliPushGateway, syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
@@ -1044,6 +1044,221 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       value: { taskId: seeded.taskId, status: 'CHECKING', stage: 'land' },
     })
   })
+
+  async function prepareBehindSync() {
+    const seeded = await setupRepoAndTask()
+    const push = new GitCliPushGateway(null)
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+    const original = await driveTicketToGateway(seeded.taskId, worker)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+
+    await git(seeded.root, 'push', seeded.remote, 'main:main')
+    const upstream = join(seeded.base, 'upstream')
+    await run('git', ['clone', '--branch', 'main', seeded.remote, upstream])
+    await git(upstream, 'config', 'user.name', 'Fixture Maintainer')
+    await git(upstream, 'config', 'user.email', 'fixture@example.test')
+    await writeFile(join(upstream, 'upstream-only.ts'), 'export const upstream = true\n')
+    await git(upstream, 'add', 'upstream-only.ts')
+    await git(upstream, 'commit', '-m', 'fix: advance synthetic main')
+    const baseSha = await git(upstream, 'rev-parse', 'HEAD')
+    await git(upstream, 'push', 'origin', 'HEAD:main')
+
+    checks.patchBySha.set(original, { baseSha, prMergeable: true, prMergeableState: 'behind' })
+    const first = await runCheckGatewayOnce({
+      checks,
+      behindUntriggeredTimeoutMs: 1_000,
+      now: () => '2026-11-11T00:00:10.000Z',
+    })
+    expect(first.ok && first.value?.status).toBe('CHECKING')
+    const second = await runCheckGatewayOnce({
+      checks,
+      behindUntriggeredTimeoutMs: 1_000,
+      now: () => '2026-11-11T00:00:40.000Z',
+    })
+    expect(second.ok && second.value?.error).toContain('CHECK_NOT_TRIGGERED')
+    const task = await getManagedTicket(seeded.taskId)
+    if (!task.ok) throw new Error(task.error.detail)
+    return { ...seeded, baseSha, original, checks, worktreePath: task.value.worktree_path }
+  }
+
+  async function syncBeforeCompetingTicketLock(taskId: string) {
+    let signalBusy: () => void = () => undefined
+    let rejectBusy: (error: unknown) => void = () => undefined
+    const busyTicket = new Promise<void>((resolve, reject) => {
+      signalBusy = resolve
+      rejectBusy = reject
+    })
+    let release: () => void = () => undefined
+    const releaseTicket = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let held: Promise<void> | undefined
+    try {
+      const interrupted = await recoverFailedPrChecks({
+        taskId,
+        now: () => LATER,
+        syncBranch: async (input) => {
+          const synced = await syncTicketBranchWithBase(input)
+          expect(synced.ok && synced.value.status).toBe('synced')
+          held = asOwnerTx(async (c) => {
+            await c.query('SELECT id FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [taskId])
+            signalBusy()
+            await releaseTicket
+          })
+          void held.catch(rejectBusy)
+          await busyTicket
+          return synced
+        },
+      })
+      expect(interrupted.ok ? interrupted : interrupted.error.detail).toMatch(
+        'could not obtain lock',
+      )
+    } finally {
+      release()
+      await held
+    }
+  }
+
+  it('behind 同步已完成但结算行锁暂忙时，只接回同一纯合并到 verify，不重做提交或推送', async () => {
+    const seeded = await prepareBehindSync()
+    await syncBeforeCompetingTicketLock(seeded.taskId)
+    const newHeadSha = await git(seeded.worktreePath, 'rev-parse', 'HEAD')
+    expect(newHeadSha).not.toBe(seeded.original)
+    const before = await getManagedTicket(seeded.taskId)
+    expect(before.ok && before.value.status).toBe('PR_CHECKS_FAILED')
+
+    let syncCalls = 0
+    expect(
+      await recoverFailedPrChecks({
+        taskId: seeded.taskId,
+        now: () => LATER,
+        syncBranch: async (input) => {
+          syncCalls += 1
+          return syncTicketBranchWithBase(input)
+        },
+      }),
+    ).toEqual(ok({ taskId: seeded.taskId, status: 'READY', stage: 'land' }))
+    expect(syncCalls).toBe(0)
+    expect(await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })).toEqual(
+      ok(null),
+    )
+    const after = await getManagedTicket(seeded.taskId)
+    expect(after.ok && after.value).toMatchObject({
+      status: 'READY',
+      current_stage: 'verify',
+      rework_count: 0,
+      handoff: {
+        head_sha: newHeadSha,
+        merge_sync: {
+          base_sha: seeded.baseSha,
+          previous_head_sha: seeded.original,
+          synced_head_sha: newHeadSha,
+        },
+      },
+    })
+    const event = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT type,payload->>'reason' AS reason FROM managed_ticket_event
+         WHERE task_id=$1 AND type IN ('ManagedCheckBranchSyncPlanned',
+                                      'ManagedBranchSyncReverifyRequested','ManagedCiReworkRequested')
+         ORDER BY seq`,
+        [seeded.taskId],
+      ),
+    )
+    expect(event.rows).toEqual([
+      { type: 'ManagedCheckBranchSyncPlanned', reason: null },
+      { type: 'ManagedBranchSyncReverifyRequested', reason: 'behind_checks_synced' },
+    ])
+    expect(await git(seeded.worktreePath, 'rev-parse', 'HEAD')).toBe(newHeadSha)
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(seeded.original)
+  })
+
+  it('behind 原工单提交未移动且新代次仍获授权时，先重绑检查再同步重验', async () => {
+    const seeded = await prepareBehindSync()
+    const readPermit = async () =>
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ permit_id: string; task_control_generation: number }>(
+            `SELECT ct.permit_id, p.task_control_generation FROM managed_check_target ct
+             JOIN managed_execution_permit p ON p.id=ct.permit_id WHERE ct.task_id=$1`,
+            [seeded.taskId],
+          ),
+        )
+      ).rows[0]
+    const previous = await readPermit()
+    if (previous === undefined) throw new Error('fixture check permit missing')
+    await asOwner((c) =>
+      c.query(
+        'UPDATE managed_ticket_task SET control_generation=control_generation+1 WHERE id=$1',
+        [seeded.taskId],
+      ),
+    )
+    const rebound = await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })
+    expect(rebound).toEqual(ok({ taskId: seeded.taskId, status: 'CHECKING', stage: 'land' }))
+    const permit = await readPermit()
+    expect(permit?.permit_id).not.toBe(previous.permit_id)
+    expect(Number(permit?.task_control_generation)).toBe(
+      Number(previous.task_control_generation) + 1,
+    )
+    expect(await git(seeded.worktreePath, 'rev-parse', 'HEAD')).toBe(seeded.original)
+
+    const now = () => '2026-11-11T00:01:40.000Z'
+    const behind = await runCheckGatewayOnce({
+      checks: seeded.checks,
+      behindUntriggeredTimeoutMs: 1_000,
+      now,
+    })
+    expect(behind.ok && behind.value?.error).toContain('CHECK_NOT_TRIGGERED')
+    expect(await recoverFailedPrChecks({ taskId: seeded.taskId, now })).toEqual(
+      ok({ taskId: seeded.taskId, status: 'READY', stage: 'land' }),
+    )
+    const task = await getManagedTicket(seeded.taskId)
+    expect(task.ok && task.value).toMatchObject({ current_stage: 'verify', rework_count: 0 })
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(seeded.original)
+  })
+
+  it.each(['并发改动了合并树', '撤回原授权', '控制代次已变化', '缺少计划'] as const)(
+    'behind 同步拒绝接回%s',
+    async (condition) => {
+      const seeded = await prepareBehindSync()
+      if (condition === '缺少计划') {
+        const independentSync = await syncTicketBranchWithBase({
+          worktreePath: seeded.worktreePath,
+          remoteUrl: seeded.remoteUrl,
+          headBranch: 'ai/ci-rework',
+          baseBranch: 'main',
+        })
+        expect(independentSync.ok && independentSync.value.status).toBe('synced')
+      } else {
+        await syncBeforeCompetingTicketLock(seeded.taskId)
+        if (condition === '并发改动了合并树') {
+          await writeFile(join(seeded.worktreePath, 'other.ts'), 'export const unrelated = true\n')
+          await git(seeded.worktreePath, 'add', 'other.ts')
+          await git(seeded.worktreePath, 'commit', '--amend', '--no-edit')
+        } else if (condition === '控制代次已变化') {
+          await asOwner((c) =>
+            c.query(
+              'UPDATE managed_ticket_task SET control_generation=control_generation+1 WHERE id=$1',
+              [seeded.taskId],
+            ),
+          )
+        } else {
+          const [policy] = await listDelegationPolicies(seeded.repoId)
+          if (policy === undefined) throw new Error('fixture policy missing')
+          await revokeDelegationPolicy(policy.id, 'owner-test', 'fixture revoke', LATER)
+        }
+      }
+      const before = await git(seeded.worktreePath, 'rev-parse', 'HEAD')
+      const retry = await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })
+      expect(retry.ok).toBe(false)
+      const task = await getManagedTicket(seeded.taskId)
+      expect(task.ok && task.value.status).toBe('PR_CHECKS_FAILED')
+      expect(await git(seeded.worktreePath, 'rev-parse', 'HEAD')).toBe(before)
+      expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(seeded.original)
+    },
+  )
 
   it('high_autonomy 下远端 CI 有新进展可跨过 2 次上限交付 PR_READY；同指纹重复故障与撤权立即停机 (#507)', async () => {
     // 1. 正例：3 个失败 check 逐轮修复递减（3 -> 2 -> 1 -> 0），第 4 次推送后绿灯 PR_READY

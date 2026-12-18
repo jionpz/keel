@@ -5,6 +5,7 @@ import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { proveMechanicalMerge } from '../../fact/git-merge-proof.js'
 import { type MergeBranchSyncResult, syncTicketBranchWithBase } from '../../fact/git-push.js'
 import {
   collectConfiguredGitHubSecrets,
@@ -14,13 +15,7 @@ import {
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
-import {
-  canReissueCheckPermitForCurrentGenerationInTx,
-  getActionIntent,
-  getExecutionPermit,
-  getRepoBinding,
-  rebindCheckTargetPermitIfNeededInTx,
-} from './action-store.js'
+import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import { validateCheckWorktree } from './check-gateway.js'
 import { observeBoundPullRequest } from './check-reconcile.js'
 import {
@@ -48,6 +43,7 @@ import {
 } from './rework-progress.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
+import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -273,6 +269,134 @@ async function claimRecoverableTarget(
   }
 }
 
+type CheckSyncClaim = {
+  readonly task: ManagedTicketTask
+  readonly target: ManagedCheckTargetRecord
+  readonly token: string
+  readonly now: () => string
+}
+
+function checkSyncBinding(task: ManagedTicketTask, target: ManagedCheckTargetRecord): string {
+  return sha256CanonicalJson({
+    target: target.id,
+    permit: target.permit_id,
+    action: target.action_intent_id,
+    repo: target.repo_id,
+    remote: target.remote_url,
+    branch: target.head_branch,
+    baseBranch: target.base_branch,
+    pr: target.pr_number,
+    head: target.head_sha,
+    diff: target.diff_digest,
+    generation: task.control_generation,
+    baseline: task.baseline_commit,
+    worktree: task.worktree_path,
+  })
+}
+
+async function checkSyncPlan(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  target: ManagedCheckTargetRecord,
+): Promise<string | null> {
+  const plan = (
+    await c.query<{ base_sha: string }>(
+      `SELECT payload->>'baseSha' AS base_sha FROM managed_ticket_event
+       WHERE task_id=$1 AND type='ManagedCheckBranchSyncPlanned'
+         AND payload->>'binding'=$2 ORDER BY seq DESC LIMIT 1`,
+      [task.id, checkSyncBinding(task, target)],
+    )
+  ).rows[0]
+  return plan?.base_sha ?? null
+}
+
+async function syncCheckWorktree(
+  claim: CheckSyncClaim,
+  syncBranch: typeof syncTicketBranchWithBase,
+): Promise<Result<MergeBranchSyncResult>> {
+  const { task, target } = claim
+  const original = await validateCheckWorktree(task, target)
+  if (!original.ok) {
+    const worktree = await inspectTicketWorktree(task.worktree_path)
+    if (
+      !worktree.ok ||
+      !worktree.value.clean ||
+      worktree.value.branch !== target.head_branch ||
+      worktree.value.head === target.head_sha
+    )
+      return original
+    const baseSha = await asRole('keel_control', (c) => checkSyncPlan(c, task, target))
+    if (baseSha === null) return original
+    const oldDiff = await diffDigest(task.worktree_path, task.baseline_commit, target.head_sha)
+    if (!oldDiff.ok) return oldDiff
+    if (oldDiff.value !== target.diff_digest) return original
+    const proof = await proveMechanicalMerge({
+      worktreePath: task.worktree_path,
+      commitSha: worktree.value.head,
+      firstParent: target.head_sha,
+      secondParent: baseSha,
+    })
+    if (proof.status !== 'VERIFIED_PURE') return original
+    return ok({ status: 'synced', baseSha, headSha: worktree.value.head })
+  }
+
+  const synced = await syncBranch({
+    worktreePath: task.worktree_path,
+    remoteUrl: target.remote_url,
+    baseBranch: target.base_branch,
+    headBranch: target.head_branch,
+    // Git 可以已完成而数据库未结算；在工作树换头前固定基线与原授权身份。
+    beforeMerge: ({ headSha, baseSha }) =>
+      asRole('keel_control', async (c) => {
+        if (headSha !== target.head_sha)
+          return err(makeError('STALE_EVIDENCE', '同步开始前工单提交已变化'))
+        const locked = (
+          await c.query<{ id: string }>(
+            `SELECT ct.id FROM managed_check_target ct
+             JOIN managed_ticket_task t ON t.id=ct.task_id
+             WHERE ct.id=$1 AND ct.lease_token=$2 AND ct.lease_until > clock_timestamp()
+               AND ct.status='FAILED' AND ct.permit_id=$3 AND ct.head_sha=$4
+               AND t.id=$5 AND t.status='PR_CHECKS_FAILED' AND t.control_generation=$6
+               AND t.worktree_path=$7 AND t.baseline_commit=$8
+               AND t.lease_token IS NULL AND t.pending_decision_id IS NULL
+             FOR UPDATE OF ct,t NOWAIT`,
+            [
+              target.id,
+              claim.token,
+              target.permit_id,
+              headSha,
+              task.id,
+              task.control_generation,
+              task.worktree_path,
+              task.baseline_commit,
+            ],
+          )
+        ).rows[0]
+        if (locked === undefined)
+          return err(makeError('STALE_EVIDENCE', '同步开始前检查租约或工单绑定已变化'))
+        if (!(await checkAuthorizationAvailable(c, target, task.control_generation, claim.now())))
+          return err(makeError('PERMISSION_DENIED', '同步开始前检查授权已失效'))
+        if ((await checkSyncPlan(c, task, target)) !== baseSha)
+          await ticketEvent(c, task.id, 'ManagedCheckBranchSyncPlanned', {
+            targetId: target.id,
+            binding: checkSyncBinding(task, target),
+            baseSha,
+          })
+        return ok(null)
+      }),
+  })
+  if (!synced.ok || synced.value.status !== 'synced') return synced
+  const proof = await proveMechanicalMerge({
+    worktreePath: task.worktree_path,
+    commitSha: synced.value.headSha,
+    firstParent: target.head_sha,
+    secondParent: synced.value.baseSha,
+  })
+  return proof.status === 'VERIFIED_PURE'
+    ? synced
+    : err(makeError('STALE_EVIDENCE', '无法确认工作树为本次绑定基线的纯机械同步'))
+}
+
 /**
  * 在真实 CI（CHECK_RED）或 PR 合并冲突（PR_CONFLICT）失败且仍有 CI 返工额度时，
  * - PR_CONFLICT 先尝试在隔离 worktree 无冲突合并目标基线（成功则直接回到 verify，冲突则携带冲突文件回到 execute 解决）；
@@ -354,8 +478,6 @@ export async function recoverFailedPrChecks(
           }
           remoteMergeableState = remote.value.mergeableState
         }
-        const worktree = await validateCheckWorktree(candidate.task, previewTarget)
-        if (!worktree.ok) return worktree
       } else if (options.pullRequestStates !== undefined) {
         const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates)
         if (remote.ok && remote.value.disposition === 'OPEN') {
@@ -373,53 +495,19 @@ export async function recoverFailedPrChecks(
         handoffMergeableState?.toLowerCase() === 'behind' ||
         Boolean(previewTarget.last_error?.toLowerCase().includes('mergeable_state=behind'))
 
-      if (
+      const shouldSyncBehind =
         isBehindPr &&
         candidate.task.status === 'PR_CHECKS_FAILED' &&
         (preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts)
-      ) {
-        if (previewTarget.reobserve_deadline_at !== null) {
-          const worktree = await validateCheckWorktree(candidate.task, previewTarget)
-          if (!worktree.ok) return worktree
-        }
-        const checkedAtAuth = nowFn()
-        const authorized = await asRole('keel_control', async (c) => {
-          if (
-            await checkAuthorizationAvailable(
-              c,
-              previewTarget,
-              candidate.task.control_generation,
-              checkedAtAuth,
-            )
-          ) {
-            return true
-          }
-          const oldPermit = await getExecutionPermit(previewTarget.permit_id, c)
-          const intent = await getActionIntent(previewTarget.action_intent_id, c)
-          if (
-            oldPermit === null ||
-            intent === null ||
-            Number(candidate.task.control_generation) <= oldPermit.task_control_generation ||
-            intent.head_sha !== previewTarget.head_sha ||
-            intent.diff_digest !== previewTarget.diff_digest
-          ) {
-            return false
-          }
-          const reissuable = await canReissueCheckPermitForCurrentGenerationInTx(c, {
-            task: candidate.task,
-            intent,
-            now: checkedAtAuth,
-          })
-          return reissuable
-        })
+      if (shouldSyncBehind) {
+        const authorized = await asRole('keel_control', (c) =>
+          checkAuthorizationAvailable(c, previewTarget, candidate.task.control_generation, nowFn()),
+        )
         if (authorized) {
-          const syncFn = options.syncBranch ?? syncTicketBranchWithBase
-          const synced = await syncFn({
-            worktreePath: candidate.task.worktree_path,
-            remoteUrl: previewTarget.remote_url,
-            baseBranch: previewTarget.base_branch,
-            headBranch: previewTarget.head_branch,
-          })
+          const synced = await syncCheckWorktree(
+            { task: candidate.task, target: previewTarget, token: recoveryLeaseToken, now: nowFn },
+            options.syncBranch ?? syncTicketBranchWithBase,
+          )
           if (!synced.ok) return synced
           if (
             synced.value.status === 'synced' ||
@@ -429,6 +517,13 @@ export async function recoverFailedPrChecks(
             behindSyncedOutcome = synced.value
           }
         }
+      }
+      if (
+        behindSyncedOutcome === null &&
+        (previewTarget.reobserve_deadline_at === null || shouldSyncBehind)
+      ) {
+        const worktree = await validateCheckWorktree(candidate.task, previewTarget)
+        if (!worktree.ok) return worktree
       }
 
       if (behindSyncedOutcome === null) {
@@ -888,7 +983,7 @@ export async function recoverFailedPrChecks(
       behindSyncedOutcome === null &&
       previewTarget.failure_kind === 'PR_CONFLICT' &&
       (preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts)
-    if (willRework || canProbePureConflictSync) {
+    if (willRework && previewTarget.failure_kind !== 'PR_CONFLICT') {
       const worktree = await validateCheckWorktree(candidate.task, previewTarget)
       if (!worktree.ok) return worktree
     }
@@ -900,13 +995,10 @@ export async function recoverFailedPrChecks(
       )
       if (!authorized)
         return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
-      const syncFn = options.syncBranch ?? syncTicketBranchWithBase
-      const synced = await syncFn({
-        worktreePath: candidate.task.worktree_path,
-        remoteUrl: previewTarget.remote_url,
-        baseBranch: previewTarget.base_branch,
-        headBranch: previewTarget.head_branch,
-      })
+      const synced = await syncCheckWorktree(
+        { task: candidate.task, target: previewTarget, token: recoveryLeaseToken, now: nowFn },
+        options.syncBranch ?? syncTicketBranchWithBase,
+      )
       if (!synced.ok) return synced
       if (synced.value.status === 'synced' || willRework) {
         syncedOutcome = synced.value
@@ -927,10 +1019,12 @@ export async function recoverFailedPrChecks(
         target.lease_token !== recoveryLeaseToken
       )
         return ok(null)
-      await c.query(
-        'UPDATE managed_check_target SET lease_token=NULL, lease_until=NULL WHERE id=$1 AND lease_token=$2',
+      const released = await c.query(
+        `UPDATE managed_check_target SET lease_token=NULL, lease_until=NULL
+         WHERE id=$1 AND lease_token=$2 AND lease_until > clock_timestamp()`,
         [target.id, recoveryLeaseToken],
       )
+      if (released.rowCount !== 1) return ok(null)
       const task = (
         await c.query<ManagedTicketTask>(
           'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
@@ -945,6 +1039,21 @@ export async function recoverFailedPrChecks(
         task.control_generation !== candidate.task.control_generation
       )
         return ok(null)
+      if (syncedOutcome?.status === 'synced') {
+        if (
+          checkSyncBinding(task, target) !== checkSyncBinding(candidate.task, previewTarget) ||
+          (await checkSyncPlan(c, task, target)) !== syncedOutcome.baseSha
+        )
+          return err(makeError('STALE_EVIDENCE', '同步结果与本轮检查计划已不匹配'))
+        const synced = await inspectTicketWorktree(task.worktree_path)
+        if (!synced.ok) return synced
+        if (
+          synced.value.head !== syncedOutcome.headSha ||
+          synced.value.branch !== target.head_branch ||
+          !synced.value.clean
+        )
+          return err(makeError('STALE_EVIDENCE', '同步后工单提交、分支或工作树已变化'))
+      }
       const alreadyHandled = await c.query(
         `SELECT 1 FROM managed_ticket_event
          WHERE task_id=$1

@@ -253,6 +253,11 @@ export interface MergeBranchSyncInput {
   readonly baseBranch: string
   readonly headBranch: string
   readonly token?: string | null
+  /** 仅在有本地合并副作用时，先让调用方固定这次真正读到的输入。 */
+  readonly beforeMerge?: (input: {
+    readonly headSha: string
+    readonly baseSha: string
+  }) => Promise<Result<null>>
 }
 
 export type MergeBranchSyncResult =
@@ -370,8 +375,12 @@ export async function syncTicketBranchWithBase(
     // baseSha 还不是 HEAD 的祖先，继续尝试非破坏式合并
   }
 
+  if (input.beforeMerge !== undefined) {
+    const recorded = await input.beforeMerge({ headSha: currentHead, baseSha })
+    if (!recorded.ok) return recorded
+  }
   try {
-    await run('git', [...safeArgs, 'merge', '--no-edit', '--no-ff', 'FETCH_HEAD'], {
+    await run('git', [...safeArgs, 'merge', '--no-edit', '--no-ff', baseSha], {
       encoding: 'utf8',
       env,
       maxBuffer: 8 * 1024 * 1024,

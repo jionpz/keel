@@ -1111,12 +1111,15 @@ const ciRecoveryProducers = [
       tsTerm(
         ciRecovery,
         ciRecoverySymbol,
-        'preflightHighAutonomy || candidate.ciReworkCount < limit',
-        'd8e4ce548094a6e5106bd05316c5c54ef88262b29f097757f007daa4690c3e6e',
-        'willRework',
+        'preflightHighAutonomy || candidate.task.attempts < candidate.task.max_attempts',
+        '8cb245ba469aeb818407a6a99cf6f7042d5f9d6a15942c4c67bc63c1e10d09e7',
+        'canProbePureConflictSync',
       ),
     ],
-    fixtures: [fixture('src/control/managed/check-rework.test.ts', '零 CI 轮次', 'paired_inputs')],
+    fixtures: [
+      fixture('src/control/managed/check-rework.test.ts', '零 CI 轮次', 'paired_inputs'),
+      fixture('src/control/managed/check-rework.test.ts', 'behind 同步', 'paired_inputs'),
+    ],
   },
   {
     producer_id: 'CI-REWORK-NO-NEW-PROGRESS',

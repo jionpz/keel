@@ -149,6 +149,8 @@ push 或 PR 结果不确定时：
      - 仓库 `elevated_review = 'on'` 且改动命中 `elevated_paths` 时，进一步核验 `evidence.elevated_review_gate` 与实时 `elevated_review_profile`、`elevated_review_passes`；缺失、陈旧或加审不可用时打开 `action_category = 'merge_pr.elevated_review'` 的 `DecisionRequest`（`WAITING_HUMAN`），在 `handoff.elevated_review_downgrade` 记录详情，安全停在 `PR_READY + WAITING_HUMAN`；
      - 未命中红线且全部门禁（含加审）齐全时，在同一控制事务中写入 `action = 'merge_pr'` 的意图（`environment = 'production'`、`reversibility = 'partially_reversible'`、精确 `review_evidence_digest` / `check_evidence_digest`、`merge_method`、`delete_branch`）并将任务推进到 `MERGING`。
 
+检查恢复遇到落后基线或合并冲突时，先在现有工单事件中固定本轮检查、许可、控制代次与实际取得的基线 SHA，再尝试本地同步。若已完成 Git 合并但数据库结算暂时失败，下一次只接回父提交和结果树均通过纯机械证明的同一合并，且必须仍持有当前授权与检查租约。没有同轮计划、工作树另有改动或授权已失效时不自动接回。接回只回到 `verify`，不会消耗一次代码返工，不会沿用旧提交的检查结果或推送。
+
 ### 6.1 受控 `merge_pr` 网关、分支同步与回查
 
 `action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时仓库红线与加审配置（包括远端 PR `previous_filename`；若中途开启加审、收紧路径、提高遍数或红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
