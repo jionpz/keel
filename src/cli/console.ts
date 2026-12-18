@@ -326,14 +326,7 @@ const STATS_DAYS_SQL = `
       AND (
         (t.completion_target='branch_ready' AND e.type='ManagedTicketCompleted'
           AND e.payload->>'stage'='land')
-        OR (t.completion_target='pr_ready' AND (
-          e.type='ManagedChecksPassed' OR
-          (e.type='ManagedTicketStageCompleted' AND e.payload->'reusedReadyChecks'='true'::jsonb)
-          OR (e.type='ManagedSupervisorDeterministicRecovery' AND
-            (e.payload->>'anomaly'='desynced_check_ready' OR e.payload->>'action' IN
-              ('sync_orphaned_gateway_pr_ready','resume_stalled_pr_ready','recover_ci_no_path_pr_ready',
-               'recheck_gateway_technical_block','rearm_same_head_merge')))
-        ))
+        OR (t.completion_target='pr_ready' AND e.type='ManagedChecksPassed')
         OR (t.completion_target='merged' AND (
           (e.type IN ('ManagedMergeSucceeded','ManagedMergeReconciledSuccess') AND NOT EXISTS (
             SELECT 1 FROM managed_ticket_event held WHERE held.task_id=e.task_id

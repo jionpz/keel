@@ -18,7 +18,7 @@ import {
 } from '../control/managed/owner-decision-card.js'
 import type { CollectAutonomyReadinessOptions } from '../control/managed/readiness-preflight.js'
 import { pauseManagedTicket } from '../control/managed/ticket-control.js'
-import { asOwner, asRole, closePool } from '../fact/db.js'
+import { asOwner, asOwnerTx, asRole, closePool } from '../fact/db.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import { evaluateRedline } from '../shared/redline-policy.js'
 import { listenTestServer } from '../test-support/http-server.js'
@@ -94,7 +94,7 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
     const root = randomUUID()
     const child = randomUUID()
     const digest = 'b'.repeat(64)
-    await asOwner(async (c) => {
+    await asOwnerTx(async (c) => {
       await c.query("SET LOCAL TIME ZONE 'Asia/Shanghai'")
       await c.query(
         "INSERT INTO managed_package(digest,body) VALUES ($1,'{}') ON CONFLICT DO NOTHING",
@@ -169,6 +169,16 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       const cancelled = await ticket('merged', 'CANCELLED')
       await event(cancelled, 'ManagedActionSucceededWhileControlled', { outboxId: 'held' }, -120)
       await event(cancelled, 'ManagedMergeSucceeded', { outboxId: 'held' }, -120)
+      const retry = await ticket('pr_ready', 'WAITING_GATEWAY')
+      await event(
+        retry,
+        'ManagedSupervisorDeterministicRecovery',
+        {
+          action: 'recheck_gateway_technical_block',
+          outboxId: 'retry-only',
+        },
+        -60,
+      )
       const pending = await ticket('merged', 'PR_READY')
       await event(pending, 'ManagedChecksPassed', {}, -40)
       await event(pending, 'ManagedTicketStageCompleted', { stage: 'review' }, -40)
