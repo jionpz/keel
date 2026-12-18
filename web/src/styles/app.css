@@ -2727,7 +2727,7 @@ button {
 
 .keel-trend-guides {
   position: absolute;
-  inset: 0 0 22px;
+  inset: 17px 0 22px;
   pointer-events: none;
   display: flex;
   flex-direction: column;
@@ -2744,7 +2744,7 @@ button {
   display: grid;
   gap: 6px;
   align-items: end;
-  height: 92px;
+  padding-top: 17px;
 }
 
 .keel-trend-col {
@@ -2752,7 +2752,6 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 5px;
-  height: 100%;
   justify-content: flex-end;
 }
 
@@ -2765,31 +2764,24 @@ button {
   justify-content: center;
 }
 
-.keel-trend-bar.empty {
+.keel-trend-bar {
+  position: relative;
   width: 100%;
-  background: var(--keel-border);
-  border-radius: 2px;
-}
-
-.keel-trend-stack {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
   border-radius: 3px 3px 0 0;
-  overflow: hidden;
-}
-
-.keel-trend-seg {
-  width: 100%;
-  display: block;
-}
-
-.keel-trend-seg.ok {
   background: var(--keel-emerald);
 }
 
-.keel-trend-seg.failed {
-  background: var(--keel-red);
+.keel-trend-caption,
+.keel-trend-count {
+  color: var(--keel-ink-3);
+  font-size: 11px;
+}
+
+.keel-trend-count {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
 }
 
 .keel-trend-date {

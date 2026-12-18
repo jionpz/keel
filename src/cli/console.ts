@@ -298,7 +298,8 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
  * 概览统计：近 14 天按天聚合 + 全量累计（managed 口径，只读聚合）。
  *
  *  - 执行轮次 = managed_ticket_stage.started_at 落在当天的阶段执行（SUCCEEDED / REUSED 计成功，FAILED / MUST_STOP 计失败）；
- *  - 完成任务 = managed_ticket_task.updated_at 落在当天且到达交付终态（DONE / MERGED，或 completion_target = 'pr_ready' 下的 PR_READY）；
+ *  - 独立交付单 = 根工作流（同仓同原单合计一单）或独立 ticket 首次有目标达成证据；
+ *  - 旧 ticket 状态统计 = managed_ticket_task.updated_at 落在当天且到达交付终态（DONE / MERGED，或 completion_target = 'pr_ready' 下的 PR_READY）；
  *  - 问题闭环 = managed_workflow 当天完成且挂有 external_issue 的去重数量；
  *  - 成本 = managed_ticket_stage.usage->>'cost_usd' 合法数值之和（unavailable 记 0，不臆造）。
  * 日期边界用数据库会话时区的 00:00，不做二次换算。
@@ -307,8 +308,44 @@ const STATS_DAYS_SQL = `
   WITH days AS (
     SELECT generate_series(date_trunc('day', now()) - interval '13 days',
                            date_trunc('day', now()), interval '1 day') AS day
+  ), completed_work AS (
+    SELECT min(e.occurred_at) AS completed_at
+    FROM managed_workflow w
+    JOIN managed_workflow_event e ON e.workflow_id=w.id
+      AND e.type='ManagedWorkflowStatusChanged' AND e.payload->>'to'='DONE'
+    WHERE NOT EXISTS (
+      SELECT 1 FROM managed_workflow_event b WHERE b.workflow_id=w.id
+        AND b.type='ManagedWorkflowBound' AND b.payload->>'parentWorkflowId' IS NOT NULL
+    )
+    GROUP BY w.repo_id, w.external_issue, CASE WHEN w.external_issue IS NULL THEN w.id END
+    UNION ALL
+    SELECT min(e.occurred_at) AS completed_at
+    FROM managed_ticket_task t
+    JOIN managed_ticket_event e ON e.task_id=t.id
+    WHERE NOT EXISTS (SELECT 1 FROM managed_workflow_node n WHERE n.ticket_task_id=t.id)
+      AND (
+        (t.completion_target='branch_ready' AND e.type='ManagedTicketCompleted'
+          AND e.payload->>'stage'='land')
+        OR (t.completion_target='pr_ready' AND e.type='ManagedChecksPassed')
+        OR (t.completion_target='merged' AND (
+          (e.type IN ('ManagedMergeSucceeded','ManagedMergeReconciledSuccess') AND NOT EXISTS (
+            SELECT 1 FROM managed_ticket_event held WHERE held.task_id=e.task_id
+              AND held.type='ManagedActionSucceededWhileControlled'
+              AND held.payload->>'outboxId'=e.payload->>'outboxId'
+          ))
+          OR (e.type='ManagedSupervisorDeterministicRecovery'
+            AND e.payload->>'action' IN ('settle_same_head_merged','sync_merged'))
+        ))
+      )
+    GROUP BY t.id
+  ), completed_days AS (
+    SELECT date_trunc('day', completed_at) AS day, count(*) AS done FROM completed_work
+    WHERE completed_at >= (SELECT min(day) FROM days) AND completed_at <= now()
+    GROUP BY 1
   )
   SELECT to_char(d.day, 'YYYY-MM-DD') AS date,
+         current_setting('TimeZone') AS time_zone,
+         COALESCE(c.done, 0)::int AS work_completed,
          COALESCE(r.runs, 0)::int AS runs,
          COALESCE(r.ok, 0)::int AS runs_ok,
          COALESCE(r.failed, 0)::int AS runs_failed,
@@ -319,6 +356,7 @@ const STATS_DAYS_SQL = `
          COALESCE(t.failed, 0)::int AS tasks_failed,
          COALESCE(f.solved, 0)::int AS issues_solved
   FROM days d
+  LEFT JOIN completed_days c ON c.day=d.day
   LEFT JOIN LATERAL (
     SELECT count(*) AS runs,
            count(*) FILTER (WHERE status IN ('SUCCEEDED', 'REUSED')) AS ok,

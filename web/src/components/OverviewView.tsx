@@ -6,7 +6,7 @@ import {
   QuestionCircleOutlined,
   WarningOutlined,
 } from '@ant-design/icons'
-import { Alert, Badge, Card, Col, Empty, Row, Segmented, Space, Table, Tag, Tooltip } from 'antd'
+import { Alert, Card, Col, Empty, Row, Segmented, Space, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
 import type {
   ConsoleMeta,
@@ -408,8 +408,8 @@ export function OverviewView({
   const systemicIncidents = stats?.systemic_incidents ?? []
   const runtimeUpgrades = stats?.runtime_upgrades ?? []
   const periodStats = useMemo(() => sliceStatsForPeriod(stats?.days ?? [], period), [stats, period])
-  const maxRuns = useMemo(
-    () => Math.max(1, ...periodStats.days.map((d) => Number(d.runs || 0))),
+  const maxCompleted = useMemo(
+    () => Math.max(1, ...periodStats.days.map((d) => d.work_completed)),
     [periodStats.days],
   )
 
@@ -725,13 +725,12 @@ export function OverviewView({
           <Card
             size="small"
             title={periodTrendTitle(period)}
-            extra={
-              <Space size={10} style={{ fontSize: 11.5 }}>
-                <Badge status="success" text="成功" />
-                <Badge status="error" text="失败" />
-              </Space>
-            }
+            extra={<span>共完成 {periodStats.done} 单</span>}
           >
+            <p className="keel-trend-caption">
+              每个原始任务只计一单，拆分的子任务不单算。按首次交付日统计（
+              {periodStats.days[0]?.time_zone}）。
+            </p>
             <div className="keel-trend-wrap">
               <div className="keel-trend-guides" aria-hidden="true">
                 <div className="keel-trend-guide-line" />
@@ -745,44 +744,19 @@ export function OverviewView({
                 }}
               >
                 {periodStats.days.map((d, idx) => {
-                  const runs = Number(d.runs || 0)
-                  const okCount = Number(d.runs_ok || 0)
-                  const failCount = Number(d.runs_failed || 0)
-                  const totalHeightPct =
-                    runs > 0 ? Math.max(8, Math.min(100, Math.round((runs / maxRuns) * 100))) : 2
-                  const failSharePct =
-                    runs > 0 && failCount > 0
-                      ? Math.round((failCount / Math.max(1, okCount + failCount)) * 100)
-                      : 0
+                  const done = d.work_completed
+                  const label = `${d.date}：完成 ${done} 单`
                   const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
                   return (
-                    <Tooltip
-                      key={d.date}
-                      title={`${d.date}：${runs} 轮（成功 ${okCount} / 失败 ${failCount} · 完成任务 ${d.tasks_done}）`}
-                    >
-                      <div className="keel-trend-col">
+                    <Tooltip key={d.date} title={label}>
+                      <div className="keel-trend-col" role="img" aria-label={label}>
                         <div className="keel-trend-track">
-                          {runs === 0 ? (
-                            <div className="keel-trend-bar empty" style={{ height: '2%' }} />
-                          ) : (
-                            <div
-                              className="keel-trend-stack"
-                              style={{ height: `${totalHeightPct}%` }}
-                            >
-                              {failSharePct > 0 && (
-                                <span
-                                  className="keel-trend-seg failed"
-                                  style={{ height: `${failSharePct}%` }}
-                                />
-                              )}
-                              {100 - failSharePct > 0 && (
-                                <span
-                                  className="keel-trend-seg ok"
-                                  style={{ height: `${100 - failSharePct}%` }}
-                                />
-                              )}
-                            </div>
-                          )}
+                          <div
+                            className="keel-trend-bar"
+                            style={{ height: `${(done / maxCompleted) * 100}%` }}
+                          >
+                            <span className="tabular keel-trend-count">{done}</span>
+                          </div>
                         </div>
                         <span
                           className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
@@ -794,10 +768,10 @@ export function OverviewView({
                   )
                 })}
               </div>
-              {periodStats.runs === 0 && (
+              {periodStats.done === 0 && (
                 <div className="keel-trend-empty-overlay">
                   <span className="keel-trend-empty-pill">
-                    {overviewPeriodLabel(period)}暂无执行记录
+                    {overviewPeriodLabel(period)}没有完成的任务
                   </span>
                 </div>
               )}
