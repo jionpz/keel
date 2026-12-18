@@ -680,6 +680,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
       await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
       const seeded = await seedRepoAndWorkflow({
         completionTarget: target,
+        request: '# 修复发布\n\n- [ ] 准确交付目标',
       })
       const recorded = await recordDelegationPolicy(
         fixtureDeliveryPolicy(seeded.repoId, `file://${seeded.bareRemote}`),
@@ -716,6 +717,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
               input.workspace_path,
               `src/${target}.ts`,
               `export const target = "${target}"\n`,
+              'fix(queue): 等待精确检查',
             )
             return okUsage({
               usage: ZERO_USAGE,
@@ -784,12 +786,14 @@ describe('protocol 2.0 default autonomous cycle', () => {
       const pushed = await runActionGatewayOnce({
         push: new GitCliPushGateway(),
         pullRequests: {
-          createPullRequest: async () =>
-            ok({
+          createPullRequest: async ({ title }) => {
+            expect(title).toBe('fix(queue): 等待精确检查')
+            return ok({
               number: 101,
               url: 'https://example.test/pr/101',
               created: true,
-            }),
+            })
+          },
         },
       })
       if (!pushed.ok) throw new Error(pushed.error.detail)

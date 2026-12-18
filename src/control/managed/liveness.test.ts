@@ -2024,14 +2024,22 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
           pending_decision_id: null,
         },
       })
-      const {
-        candidates: [after],
-      } = await asRole('keel_control', (c) =>
+      const { candidates: after } = await asRole('keel_control', (c) =>
         selectAnomalyCandidates(c, { now: () => afterExpiry }, { taskId }),
       )
-      expect(after?.anomaly).toBe(
-        boundary === 'ticket_lease' ? 'expired_lease_stall' : 'uncertain_action',
-      )
+      if (boundary === 'ticket_lease') {
+        expect(after[0]?.anomaly).toBe('expired_lease_stall')
+      } else {
+        expect(after).toEqual([])
+        const liveness = await asRole('keel_control', (c) =>
+          readTicketLivenessInTx(c, taskId, afterExpiry),
+        )
+        expect(liveness).toMatchObject({
+          anomaly: 'uncertain_action',
+          owner: 'action_gateway',
+          next_eligible_action: 'reconcile_uncertain_outbox',
+        })
+      }
     },
   )
 
@@ -2393,7 +2401,27 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       )
     })
     const resExec = await tickTianwenSupervisor({ now: () => NOW }, { taskId: execOutboxTaskId })
-    expect(resExec.ok && resExec.value?.action).toBe('expire_executing_outbox_to_uncertain')
+    expect(resExec).toEqual(ok(null))
+    const beforeSweep = await asOwner((c) =>
+      c.query<{ status: string }>('SELECT status FROM managed_action_outbox WHERE id=$1', [
+        outbox2,
+      ]),
+    )
+    expect(beforeSweep.rows[0]?.status).toBe('EXECUTING')
+    const createPullRequest = vi.fn(async (): Promise<never> => {
+      throw new Error('stop 之后不得认领或写远端')
+    })
+    expect(
+      await runActionGatewayOnce(
+        {
+          now: () => NOW,
+          push: new GitCliPushGateway(null),
+          pullRequests: { createPullRequest },
+        },
+        () => true,
+      ),
+    ).toEqual(ok(null))
+    expect(createPullRequest).not.toHaveBeenCalled()
     const obRow2 = (
       await asOwner((c) =>
         c.query<{ status: string }>('SELECT status FROM managed_action_outbox WHERE id=$1', [

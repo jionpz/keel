@@ -2886,7 +2886,7 @@ describe('managed action gateway', () => {
     }
   })
 
-  it('#592 reconcileUncertainActionsDetailed 返回 attempted/settled/blocked/nextObservationAt 且监督器只核销本人动作', async () => {
+  it('#592 Outbox 分仓回查各自回执、监督不再读取或结算', async () => {
     const cold = await seedAction()
     let healthy: Awaited<ReturnType<typeof seedAction>> | null = null
     try {
@@ -2938,30 +2938,28 @@ describe('managed action gateway', () => {
           },
         },
       })
-      // 监督器针对 cold.taskId 运行：只核销匹配的 UNCERTAIN outbox，不会借 healthy 的回执假完成
-      const supRes = await tickTianwenSupervisor(
-        {
-          now: () => '2026-11-11T00:03:00.000Z',
-          actionDeps: {
-            push: real,
-            pullRequests: {
-              createPullRequest: () => Promise.reject(new Error('no create')),
-              findExistingPullRequest: async () =>
-                err(makeError('HARNESS_UNAVAILABLE', 'still cold')),
-            },
-          },
+      const findExistingPullRequest = vi.fn<
+        NonNullable<PullRequestGateway['findExistingPullRequest']>
+      >(async () => err(makeError('HARNESS_UNAVAILABLE', 'still cold')))
+      const now = () => '2026-11-11T00:03:00.000Z'
+      const actionDeps: ManagedActionGatewayDeps = {
+        push: real,
+        pullRequests: {
+          createPullRequest: () => Promise.reject(new Error('no create')),
+          findExistingPullRequest,
         },
-        { taskId: cold.taskId },
+        now,
+      }
+      expect(await tickTianwenSupervisor({ now, actionDeps }, { taskId: cold.taskId })).toEqual(
+        ok(null),
       )
-      expect(supRes).toMatchObject({
+      expect(findExistingPullRequest).not.toHaveBeenCalled()
+      const retried = await reconcileUncertainActionsDetailed(actionDeps)
+      expect(retried).toMatchObject({
         ok: true,
-        value: {
-          taskId: cold.taskId,
-          action: 'reconcile_uncertain:UNCERTAIN',
-          status: 'UNCERTAIN',
-          detail: expect.stringContaining(cold.outboxId),
-        },
+        value: { results: [{ taskId: cold.taskId, outboxId: cold.outboxId, status: 'UNCERTAIN' }] },
       })
+      expect(findExistingPullRequest).toHaveBeenCalledTimes(1)
     } finally {
       await rm(dirname(cold.root), { recursive: true, force: true })
       if (healthy !== null) {

@@ -843,6 +843,41 @@ describe('managed check recovery', () => {
     expect(reobserve.ok).toBe(false)
   })
 
+  it.each(['ready', 'deadline'])('同一候选的 CI 在途只等原窗口：%s', async (end) => {
+    const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    const requiredCheck = seeded.checks.facts
+    seeded.checks.facts = []
+    seeded.checks.patch = {
+      headSha: seeded.head,
+      prMergeable: true,
+      prMergeableState: 'clean',
+      activePullRequestWorkflow: true,
+    }
+    const observeAt = async (time: string) =>
+      requireCheckResult(
+        await runCheckGatewayOnce({
+          checks: seeded.checks,
+          untriggeredTimeoutMs: 5 * 60_000,
+          now: () => time,
+        }),
+      )
+    expect((await observeAt('2026-11-11T00:00:10.000Z')).status).toBe('CHECKING')
+    const active = await observeAt('2026-11-11T00:05:10.000Z')
+    expect(active.status).toBe('CHECKING')
+    expect(active.error).toContain('在运行或排队')
+    const [evidence] = await listCheckEvidence({ targetId: seeded.targetId })
+    expect(evidence?.target.status).toBe('CHECKING')
+    expect(evidence?.target.reobserve_deadline_at).toBeNull()
+    if (end === 'ready') {
+      seeded.checks.facts = requiredCheck
+      expect((await observeAt('2026-11-11T00:07:00.000Z')).status).toBe('READY')
+    } else {
+      const failed = await observeAt('2026-11-11T00:30:01.000Z')
+      expect(failed.status).toBe('FAILED')
+      expect(failed.error).toContain('CHECK_TIMEOUT:')
+    }
+  })
+
   it('全部 check 持续 missing 超过 untriggeredTimeoutMs 时提前判定 CHECK_NOT_TRIGGERED 并支持重观测 (#351)', async () => {
     const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
     seeded.checks.facts = []

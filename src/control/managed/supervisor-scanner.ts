@@ -167,7 +167,7 @@ export interface CandidateTaskRow extends ManagedTicketTask {
 
 export interface SelectedAnomalyCandidate {
   readonly task: CandidateTaskRow
-  readonly anomaly: LivenessAnomalyKind
+  readonly anomaly: Exclude<LivenessAnomalyKind, 'uncertain_action'>
   readonly liveness: TicketLivenessProjection
   readonly assessment: TicketResumeWorktreeAssessment | null
 }
@@ -593,7 +593,8 @@ export async function selectAnomalyCandidates(
     classified AS (
       SELECT *,
         CASE
-          WHEN has_uncertain_outbox OR has_expired_executing_outbox THEN 'uncertain_outbox'
+          -- 已发送/未知动作由 Outbox 处理，不把它当作可由模型恢复的暂停。
+          WHEN has_uncertain_outbox OR has_expired_executing_outbox THEN NULL
           WHEN status = 'PR_CHECKS_FAILED'
             AND NOT (
               pending_decision_id IS NOT NULL
@@ -903,7 +904,7 @@ export async function selectAnomalyCandidates(
       thresholds,
     )
 
-    if (liveness.anomaly !== null) {
+    if (liveness.anomaly !== null && liveness.anomaly !== 'uncertain_action') {
       candidates.push({
         task: row,
         anomaly: liveness.anomaly,

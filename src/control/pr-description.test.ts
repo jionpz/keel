@@ -15,7 +15,7 @@ const TEMPLATE: RepoCommitPolicy = {
 }
 
 describe('PR 标题生成', () => {
-  it('未配置提交模板时沿用 issue 标题', () => {
+  it('缺少可用语义提交标题时沿用 issue 标题', () => {
     expect(pullRequestTitle({ issueTitle: '修复 PR 描述', policy: {} })).toBe('修复 PR 描述')
     expect(
       pullRequestTitle({
@@ -23,6 +23,29 @@ describe('PR 标题生成', () => {
         policy: TEMPLATE,
       }),
     ).toBe('修复 PR 描述')
+  })
+
+  it('无标题规则时保留已合规票名，否则复用实际提交的 Conventional 首行', () => {
+    expect(
+      pullRequestTitle({
+        issueTitle: '修复卡住的发布',
+        commitMessage: 'fix(queue): 等待精确检查\n\n后续正文不进入标题',
+      }),
+    ).toBe('fix(queue): 等待精确检查')
+    expect(
+      pullRequestTitle({
+        issueTitle: 'fix(queue): 保留既有标题',
+        policy: {},
+        commitMessage: 'fix(other): 不覆盖',
+      }),
+    ).toBe('fix(queue): 保留既有标题')
+    expect(
+      pullRequestTitle({
+        issueTitle: '原工单',
+        policy: {},
+        commitMessage: '完成调度\n\nfix(queue): 不读取提交正文',
+      }),
+    ).toBe('原工单')
   })
 
   it('配置模板后按同一模板渲染 header', () => {
@@ -111,7 +134,6 @@ describe('PR 标题生成', () => {
 
   it('无法从已注册规则选出标题时沿用来源，忽略提交正文', () => {
     for (const policy of [
-      {},
       { commit_message_check: 'hook' },
       { commit_message_check: '[' },
       { commit_scopes: ['queue'] },

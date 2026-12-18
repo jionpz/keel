@@ -235,7 +235,7 @@ export function buildSanitizedDiagnosisContext(input: {
             exhausted_strategies: input.adaptiveGuidance.budget_decision.ranked_candidates
               .filter((r) => r.already_exhausted)
               .map((r) => r.action),
-            ranked_candidates: input.adaptiveGuidance.budget_decision.ranked_candidates,
+            recovery_candidates: input.adaptiveGuidance.budget_decision.ranked_candidates,
             verified_recovery_experience: input.adaptiveGuidance.verified_recovery_experience,
           },
         }),

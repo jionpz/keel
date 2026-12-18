@@ -833,7 +833,7 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
     expect(foldedMsg?.text).not.toContain('HARNESS_UNAVAILABLE')
     expect(vm.inspector.liveness).toMatchObject({
       status: 'WAITING_HUMAN',
-      owner: 'tianwen_supervisor',
+      owner: 'action_gateway',
       liveness_state: 'anomalous',
       anomaly: 'uncertain_action',
     })

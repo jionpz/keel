@@ -26,7 +26,7 @@
 
 | 异常类型 | 确定性优先路径 | 进入天问监督判断条件 |
 |---|---|---|
-| `uncertain_action` | 调用 `reconcileUncertainActions` 先回查远端 | 动作对账未解或仍阻塞 |
+| `uncertain_action` | 由 Outbox 持有对账责任；过期 `EXECUTING` 由动作网关转为 `UNCERTAIN` | 不进入监督扫描，也不用模型判断远端是否已执行 |
 | `pr_checks_failed` | 调用 `recoverFailedPrChecks`（含 `MT-059` 自动重观测 / `MT-016` CI 返工） | 确定性路径返回 `null` 或仍停滞 |
 | `worktree_anomaly` / `model_or_harness_fault` | 对首次 `RUN_TIMEOUT` / `HARNESS_UNAVAILABLE` 且 `assessTicketResumeWorktree === 'recoverable'` 直接安全恢复 `READY` | 同指纹已试过或存在 `adoptable_commit` / `drifted` / 模型故障 |
 | `orphaned_waiting_human` / `repeated_stage_failure` / `expired_lease_stall` / `stalled_paused` | — | 直接创建幂等 `supervisor.rescue` 诊断请求（`PAUSED` → `WAITING_HUMAN`，`MT-060`） |
@@ -150,6 +150,8 @@
 ---
 
 ## 8. 自适应救援预算、真实进展核验与受控重规划（#377）
+
+高自治把可尝试的动作、已证实的失败与剩余预算交给当前天问上下文，不用固定分数预选工程策略。名单按名称排列；猜测不算进展，接纳仍由当前授权与硬门禁决定。保守预设保留既有排序。
 
 > 纯策略源位于 `src/control/managed/adaptive-rescue-policy.ts`，持久化账本与重规划执行器位于 `src/control/managed/adaptive-rescue-store.ts`，监督入口为 `src/control/managed/tianwen-supervisor.ts`。
 

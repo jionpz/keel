@@ -582,11 +582,13 @@ export async function runCheckGatewayOnce(
         ? Date.parse(claim.target.created_at)
         : Date.parse(claim.target.reobserve_deadline_at) - totalWindowMs
     const isBehindBase = snapshot.value.prMergeableState?.toLowerCase() === 'behind'
+    const waitingForWorkflow = !isBehindBase && snapshot.value.activePullRequestWorkflow === true
     const untriggeredLimit = isBehindBase
       ? Math.min(untriggeredTimeout(deps), behindUntriggeredTimeout(deps))
       : untriggeredTimeout(deps)
     if (
       evaluation.allMissing === true &&
+      !waitingForWorkflow &&
       snapshot.value.prMergeableState?.toLowerCase() !== 'unknown' &&
       claim.target.attempts >= 2 &&
       untriggeredLimit < totalWindowMs &&
@@ -612,11 +614,13 @@ export async function runCheckGatewayOnce(
     const next = new Date(
       Math.min(Date.parse(checkedAt) + pollInterval(deps), deadline),
     ).toISOString()
-    const deferred = await deferCheck(claim, drafts, next, evaluation.detail, checkedAt)
+    const detail =
+      waitingForWorkflow && evaluation.allMissing === true
+        ? `当前提交的 GitHub Actions 在运行或排队，仍等待必需检查：${claim.target.required_checks.join(', ')}`
+        : evaluation.detail
+    const deferred = await deferCheck(claim, drafts, next, detail, checkedAt)
     if (!deferred.ok) return deferred
-    return ok(
-      result(claim, 'CHECKING', evaluation.detail === null ? {} : { error: evaluation.detail }),
-    )
+    return ok(result(claim, 'CHECKING', detail === null ? {} : { error: detail }))
   }
 
   let resolvedIntegrationTreeSha: string | null = snapshot.value.integrationTreeSha ?? null

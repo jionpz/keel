@@ -1182,11 +1182,18 @@ export async function persistLandCompletionInTx(
         )
       ).rows[0] ?? {}
     const parsedPolicy = commitPolicyFromRow(policyRow)
-    const policy = parsedPolicy.ok ? parsedPolicy.value : undefined
     const prTitle = pullRequestTitle({
       issueTitle: claim.task.ticket_title,
-      ...(policy === undefined ? {} : { policy }),
-      commitMessage: await resolveSemanticCommitMessage(claim.task.worktree_path, head, claim.task),
+      ...(parsedPolicy.ok
+        ? {
+            policy: parsedPolicy.value,
+            commitMessage: await resolveSemanticCommitMessage(
+              claim.task.worktree_path,
+              head,
+              claim.task,
+            ),
+          }
+        : {}),
     })
     await enqueueActionIntent(c, {
       task_id: claim.task.id,

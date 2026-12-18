@@ -12,12 +12,7 @@ import {
   reconcileUncertainActions,
 } from '../control/managed/action-gateway.js'
 import * as store from '../control/managed/action-store.js'
-import * as adaptive from '../control/managed/adaptive-rescue-store.js'
-import * as scanner from '../control/managed/supervisor-scanner.js'
-import * as systemic from '../control/managed/systemic-healing-store.js'
-import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import * as db from '../fact/db.js'
-import * as gitProof from '../fact/git-merge-proof.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 
 afterEach(() => vi.restoreAllMocks())
@@ -170,7 +165,6 @@ function windowFixture(
   return {
     sql,
     settled,
-    actionDeps,
     async tick(now: string, stopAfter = Number.POSITIVE_INFINITY) {
       const read: string[] = []
       const result = await reconcileUncertainActions(
@@ -424,96 +418,6 @@ it('同一主机轮换凭据不会继承旧对账限制，普通状态读取也�
   expect(await provider.refreshHostCredential('github.same.invalid')).toBe(true)
   expect(await find()).toMatchObject({ ok: false, error: { rateLimit: { status: 429 } } })
   expect(request).toHaveBeenCalledTimes(3)
-})
-
-it('选中回查不能冒用其他任务成功回执，未到期时不进模型；到期只报告自己的观察', async () => {
-  const f = windowFixture(20)
-  vi.spyOn(systemic, 'reconcileSystemicIncidents').mockResolvedValue(null)
-  vi.spyOn(adaptive, 'reconcileReplanAndAdaptiveWaits').mockResolvedValue(null)
-  vi.spyOn(adaptive, 'reconcileProactiveHotspotCoordination').mockResolvedValue(null)
-  vi.spyOn(gitProof, 'probeGitMergeProofCapability').mockResolvedValue({
-    ready: false,
-    gitBin: 'synthetic',
-    resolvedPath: null,
-    versionText: null,
-    version: null,
-    mergeTreeWriteTreeSupported: false,
-    isolatedOrtSupported: false,
-    preferredMethod: null,
-    minimumRequiredVersion: 'synthetic',
-    fingerprint: 'fixture-identity',
-    probedAt: FIRST,
-    detail: '受控选窗不运行 Git 能力探测',
-  })
-  const scanStats: scanner.SupervisorScanStats = {
-    pageSize: 20,
-    scannedRows: 1,
-    eligibleCandidates: 1,
-    wrappedAround: false,
-    nextCursor: null,
-  }
-  const candidate = {
-    task: {
-      id: 'task-01',
-      status: 'PAUSED',
-      repo_id: 'unreadable',
-      handoff: {},
-      last_error: 'original error',
-      current_stage: 'land',
-      anomaly_bucket: 'uncertain_action',
-      has_expired_executing_outbox: false,
-    },
-    assessment: null,
-    anomaly: 'uncertain_action',
-  } as scanner.SelectedAnomalyCandidate
-  vi.spyOn(scanner, 'selectAnomalyCandidates').mockResolvedValue({
-    candidates: [candidate],
-    scanStats,
-  })
-  const decide = vi.fn(async (): Promise<never> => {
-    throw new Error('未到期的 UNCERTAIN 对账不应触发模型')
-  })
-  try {
-    expect((await f.tick(FIRST)).read).toHaveLength(20)
-    expect(f.settled).not.toHaveBeenCalled()
-    const waiting = await tickTianwenSupervisor(
-      {
-        now: () => BEFORE_DUE,
-        actionDeps: f.actionDeps(BEFORE_DUE),
-        runtimeVersion: 'synthetic',
-        decide,
-      },
-      { taskId: 'task-01' },
-    )
-    expect(waiting).toEqual(ok(null))
-    expect(f.settled).toHaveBeenCalledOnce()
-    expect(f.settled.mock.calls[0]?.[0].outbox.id).toBe('21')
-    expect(decide).not.toHaveBeenCalled()
-    expect(
-      f.sql.prepare("SELECT status,next_attempt_at FROM managed_action_outbox WHERE id='01'").get(),
-    ).toMatchObject({ status: 'UNCERTAIN', next_attempt_at: DUE })
-    const exact = await tickTianwenSupervisor(
-      {
-        now: () => DUE,
-        actionDeps: f.actionDeps(DUE),
-        runtimeVersion: 'synthetic',
-        decide,
-      },
-      { taskId: 'task-01' },
-    )
-    expect(exact).toMatchObject({
-      ok: true,
-      value: {
-        taskId: 'task-01',
-        action: 'reconcile_uncertain:UNCERTAIN',
-        status: 'UNCERTAIN',
-        detail: '已回查外部动作 01，结果：UNCERTAIN',
-      },
-    })
-    expect(decide).not.toHaveBeenCalled()
-  } finally {
-    f.sql.close()
-  }
 })
 
 it('同主机同凭据的普通 403 不向另一个仓传播冷却', async () => {
