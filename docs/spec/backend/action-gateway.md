@@ -142,7 +142,7 @@ push 或 PR 结果不确定时：
 5. 缺失或仍在运行的 check 保持 `CHECKING` 并持久化观察。快照冲突或服务暂不可用时
    只记录诊断并退避重读。到截止时间仍未全绿则以观测超时结束。
 6. 全部成功后 target `READY`、task `PR_READY`，handoff 写入 evidence digest；若 required check 明确失败（`CHECK_RED`），`check-gateway` 写入脱敏后的 `check_gate.failed_checks` 摘要（含 title/summary/excerpt/failedSteps），供后续 CI 自动返工或人工排查。
-7. 当 `task.completion_target = 'merged'` 时，`check-gateway` 在 `finalizeCheckReady` 后即时调用 `evaluateAndQueueMergeForReadyTicket`（同时 `outbox` 组件每轮也会兜底扫描 `PR_READY` 待评估任务）：
+7. 当 Manager 判断交付目标为 merged 时，从持久 PR_READY 和当前检查证据选取待处理候选；CI 观察者只落证据，Outbox 只处理已登记的动作。监督的超时恢复使用同一受控判定。普通续办：
    - 核验最新 `READY` `managed_check_target`、干净工作树、`head_sha`/`diff_digest`，以及最新 `SUCCEEDED`/`REUSED` 独立 `review` 阶段（无开放 finding、精确匹配 `reviewed_commit` 与 `diff_digest`）；
    - 按 **`红线（redline）> 加审（elevated）> 普通（normal）`** 优先级调用 `evaluateMergeGovernance` 比对本地 `baseline..HEAD`（含 `merge_sync` 基线裁剪）与远端 PR `/files`（含 `filename` 与 `previous_filename` 改名路径）：
      - 命中红线或缺少合格 `review` 证据时，打开 `action_category = 'merge_pr.redline'` 的 `DecisionRequest`（`WAITING_HUMAN`），在 `handoff.redline_downgrade` 记录详情，将任务安全降级停在 `PR_READY + WAITING_HUMAN`，绝不入队 `merge_pr`；

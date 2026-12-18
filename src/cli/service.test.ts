@@ -417,63 +417,60 @@ describe('serveMain', () => {
     expect(released.sort()).toEqual(['keel-service'])
   })
 
-  it.each(['keel-service', 'poller'] as const)(
-    '%s 锁会话断开后停止认领并以非零码退出',
-    async (role) => {
-      const signals = new FakeSignals()
-      let stopped: (() => boolean) | undefined
-      let finishTick: (() => void) | undefined
-      const inFlight = new Promise<void>((resolve) => {
-        finishTick = resolve
-      })
-      let ticks = 0
-      const prior = process.exitCode
-      process.exitCode = undefined
-      const running = serveMain(['--harness', 'pi'], {
-        worker: dummyWorker,
-        signals,
-        components: [
-          {
-            name: 'managed',
-            intervalMs: 1,
-            async tick({ stop }) {
-              ticks++
-              stopped = () => stop.requested
-              await inFlight
-              return { worked: true }
-            },
+  it.each(['keel-service'] as const)('%s 锁会话断开后停止认领并以非零码退出', async (role) => {
+    const signals = new FakeSignals()
+    let stopped: (() => boolean) | undefined
+    let finishTick: (() => void) | undefined
+    const inFlight = new Promise<void>((resolve) => {
+      finishTick = resolve
+    })
+    let ticks = 0
+    const prior = process.exitCode
+    process.exitCode = undefined
+    const running = serveMain(['--harness', 'pi'], {
+      worker: dummyWorker,
+      signals,
+      components: [
+        {
+          name: 'managed',
+          intervalMs: 1,
+          async tick({ stop }) {
+            ticks++
+            stopped = () => stop.requested
+            await inFlight
+            return { worked: true }
           },
-        ],
-        closePool: async () => undefined,
-      })
-      try {
-        await waitUntil('在途 tick 已启动', () => ticks === 1)
-        const terminated = await asOwner((c) =>
-          c.query(
-            `SELECT pg_terminate_backend(pid) AS terminated FROM pg_locks
+        },
+      ],
+      closePool: async () => undefined,
+    })
+    try {
+      await waitUntil('在途 tick 已启动', () => ticks === 1)
+      const terminated = await asOwner((c) =>
+        c.query(
+          `SELECT pg_terminate_backend(pid) AS terminated FROM pg_locks
          WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
            AND classid=$1::oid AND objid=$2::oid AND objsubid=2 AND granted`,
-            [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS[role]],
-          ),
-        )
-        expect(terminated.rows).toEqual([{ terminated: true }])
-        await waitUntil('失锁触发停止令牌', () => stopped?.() === true, 1500)
-        finishTick?.()
-        await running
-        expect(ticks).toBe(1)
-        expect(process.exitCode).toBe(1)
-        const row = await asOwner((c) =>
-          c.query("SELECT status, reason_code FROM worker_health WHERE name='service'"),
-        )
-        expect(row.rows).toEqual([{ status: 'BLOCKED', reason_code: 'RESIDENT_LOCK_LOST' }])
-      } finally {
-        signals.emit('SIGTERM')
-        finishTick?.()
-        await running
-        process.exitCode = prior
-      }
-    },
-  )
+          [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS[role]],
+        ),
+      )
+      expect(terminated.rows).toEqual([{ terminated: true }])
+      await waitUntil('失锁触发停止令牌', () => stopped?.() === true, 1500)
+      finishTick?.()
+      await running
+      expect(ticks).toBe(1)
+      expect(process.exitCode).toBe(1)
+      const row = await asOwner((c) =>
+        c.query("SELECT status, reason_code FROM worker_health WHERE name='service'"),
+      )
+      expect(row.rows).toEqual([{ status: 'BLOCKED', reason_code: 'RESIDENT_LOCK_LOST' }])
+    } finally {
+      signals.emit('SIGTERM')
+      finishTick?.()
+      await running
+      process.exitCode = prior
+    }
+  })
 
   it('锁连接未报告断开时，主动核验也能唤醒空闲调度器', async () => {
     const signals = new FakeSignals()
@@ -547,6 +544,7 @@ describe('serveMain', () => {
       let loseServiceLock: (() => void) | undefined
       const tick = vi.fn(async () => {
         signals.emit('SIGTERM')
+        if (phase === 'shutdown') loseServiceLock?.()
         return { worked: false }
       })
       const prior = process.exitCode
@@ -560,19 +558,18 @@ describe('serveMain', () => {
           acquireLock: async (role, options) => {
             if (role === 'keel-service')
               loseServiceLock = () => options?.onLost?.('connection ended')
-            else if (phase === 'startup') loseServiceLock?.()
+            if (phase === 'startup') loseServiceLock?.()
             return {
               role,
               async release() {
                 released.push(role)
-                if (role === 'poller' && phase === 'shutdown') loseServiceLock?.()
               },
             }
           },
         })
         expect(process.exitCode).toBe(1)
         expect(tick).toHaveBeenCalledTimes(phase === 'startup' ? 0 : 1)
-        expect(released).toEqual(['poller', 'keel-service'])
+        expect(released).toEqual(['keel-service'])
         const row = await asOwner((c) =>
           c.query("SELECT status, reason_code FROM worker_health WHERE name='service'"),
         )
@@ -632,7 +629,7 @@ describe('serveMain', () => {
         signals,
         provider,
         closePool: async () => undefined,
-        pollerDeps: {
+        intakeDeps: {
           listRepos: async () => repos,
           listIssues: async (repo) => {
             scanned.add(repo.id)
@@ -970,7 +967,7 @@ describe('serveMain', () => {
           signals,
           worker: workflowWorker,
           provider: fakeGh.provider,
-          pollerDeps: {
+          intakeDeps: {
             tokenResolver: async () => 'ghs_test_token',
             log: (entry) => pollLogs.push(entry),
           },
@@ -1073,8 +1070,8 @@ describe('serveMain', () => {
       process.exitCode = previousExitCode
     }
 
-    expect(roles.sort()).toEqual(['keel-service', 'poller'])
-    expect(released.sort()).toEqual(['keel-service', 'poller'])
+    expect(roles.sort()).toEqual(['keel-service'])
+    expect(released.sort()).toEqual(['keel-service'])
 
     const wfRow = (
       await asRole('keel_control', (c) =>
@@ -1206,7 +1203,7 @@ describe('serveMain', () => {
           signals,
           worker: dummyWorker,
           provider: fakeGh.provider,
-          pollerDeps: {
+          intakeDeps: {
             tokenResolver: async () => 'ghs_test_token',
             log: () => undefined,
           },
@@ -1353,7 +1350,7 @@ describe('serveMain', () => {
     }
   })
 
-  it('--workers 与 --ingress-concurrency / --concurrency 参数解析、默认值、环境变量覆盖与边界校验', async () => {
+  it('worker 与接入并发参数各有一个入口，拒绝旧并发别名', async () => {
     expect(SERVICE_HELP).toContain('--workers <n>')
     expect(SERVICE_HELP).toContain('--ingress-concurrency <n>')
 
@@ -1395,17 +1392,9 @@ describe('serveMain', () => {
     expect(
       await runInvalid(['--no-ingress', '--harness', 'pi', '--ingress-concurrency', '65']),
     ).toContain('--ingress-concurrency 必须是 1-64 的整数')
-    expect(
-      await runInvalid([
-        '--no-ingress',
-        '--harness',
-        'pi',
-        '--ingress-concurrency',
-        '4',
-        '--concurrency',
-        '5',
-      ]),
-    ).toContain('不能指定冲突的并发数')
+    expect(await runInvalid(['--no-ingress', '--harness', 'pi', '--concurrency', '5'])).toContain(
+      '--concurrency',
+    )
 
     const runCleanStartStop = async (
       argv: readonly string[],
@@ -1467,9 +1456,6 @@ describe('serveMain', () => {
       2,
       { KEEL_TICKET_WORKERS: '2' },
     )
-    await runCleanStartStop(
-      ['--harness', 'pi', '--concurrency', '6', '--managed-interval', '25'],
-      1,
-    )
+    await runCleanStartStop(['--harness', 'pi', '--managed-interval', '25'], 1)
   })
 })

@@ -1,3 +1,4 @@
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 /**
  * 盲测未知故障验收、数学/合规不可解有界隔离、共因系统级 4 门禁恢复证明与 UNCERTAIN 合并槽对账测试（#428 DoD）。
  *
@@ -51,7 +52,6 @@ import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { reconcileAction, runActionGatewayOnce } from './action-gateway.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { getActiveMergeQueueSlot } from './merge-queue-store.js'
@@ -1798,11 +1798,14 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
 
     const pushed = await runActionGatewayOnce(actionDeps)
     expect(pushed.ok && pushed.value?.status).toBe('SUCCEEDED')
-    const checked = await runCheckGatewayOnce({
-      checks: stubGw,
-      pullRequestStates: stubGw,
-      now: () => new Date().toISOString(),
-    })
+    const checked = await observeThenEvaluateDelivery(
+      {
+        checks: stubGw,
+
+        now: () => new Date().toISOString(),
+      },
+      { pullRequestStates: stubGw },
+    )
     expect(checked.ok && checked.value?.status).toBe('READY')
     await evaluateAndQueueMergeForReadyTicket({
       taskId,

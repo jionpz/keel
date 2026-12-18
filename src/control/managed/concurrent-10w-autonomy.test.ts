@@ -1,3 +1,4 @@
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 /**
  * 10-Worker 同仓并发交付、behind 前置同步、统一可解释预算账本与配置残留诊断验收测试（#428 DoD）。
  *
@@ -56,7 +57,6 @@ import {
   evaluateAdaptiveRescueBudget,
 } from './adaptive-rescue-policy.js'
 import { readIndependentBudgetLedgerInTx } from './adaptive-rescue-store.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { listDelegationPolicies, recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
@@ -993,14 +993,17 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         while (!stopLoops) {
           let worked = false
           for (let k = 0; k < 12 && !stopLoops; k++) {
-            const chk = await runCheckGatewayOnce({
-              checks: gh,
-              pullRequestStates: gh,
-              pollIntervalMs: 20,
-              untriggeredTimeoutMs: 5 * 60_000,
-              behindUntriggeredTimeoutMs: 100,
-              now: () => new Date().toISOString(),
-            })
+            const chk = await observeThenEvaluateDelivery(
+              {
+                checks: gh,
+
+                pollIntervalMs: 20,
+                untriggeredTimeoutMs: 5 * 60_000,
+                behindUntriggeredTimeoutMs: 100,
+                now: () => new Date().toISOString(),
+              },
+              { pullRequestStates: gh },
+            )
             if (!chk.ok || chk.value === null) break
             worked = true
           }
@@ -1814,13 +1817,16 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         while (!stopLoops) {
           let worked = false
           for (let k = 0; k < 12 && !stopLoops; k++) {
-            const chk = await runCheckGatewayOnce({
-              checks: gh,
-              pullRequestStates: gh,
-              pollIntervalMs: 20,
-              untriggeredTimeoutMs: 5 * 60_000,
-              now: () => new Date().toISOString(),
-            })
+            const chk = await observeThenEvaluateDelivery(
+              {
+                checks: gh,
+
+                pollIntervalMs: 20,
+                untriggeredTimeoutMs: 5 * 60_000,
+                now: () => new Date().toISOString(),
+              },
+              { pullRequestStates: gh },
+            )
             if (!chk.ok || chk.value === null) break
             worked = true
           }

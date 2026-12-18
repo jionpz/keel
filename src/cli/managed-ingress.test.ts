@@ -14,10 +14,9 @@ import type { IssueInfo } from '../fact/github-provider.js'
 import type { RepoRow } from '../ingress/poller.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
-  buildPollerRuntime,
   cancelManagedIssueWorkflow,
+  findInterruptedIssueContinuation,
   findManagedIssueWorkflowStatus,
-  findManagedRedriveCandidate,
   loadGithubRepos,
   loadIngestedManagedWorkflows,
   MANAGED_REDRIVE_CANCEL_MARKER,
@@ -55,26 +54,6 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
   })
 
   afterAll(closePool)
-
-  it('独立 poller 在启动预检返回缺凭据 host，尚未扫描 issue', async () => {
-    const listIssues = vi.fn()
-    const runtime = await buildPollerRuntime({
-      harness: 'pi',
-      deps: {
-        listRepos: async () =>
-          ['github.com', 'github.example.test'].map((host) => ({
-            id: host,
-            remote_url: `https://${host}/acme/widget.git`,
-            default_branch: 'main',
-            issue_label: 'keel',
-          })),
-        tokenResolver: async (host) => (host === 'github.com' ? 'test-token' : undefined),
-        listIssues,
-      },
-    })
-    expect(runtime.missingHosts).toEqual(['github.example.test'])
-    expect(listIssues).not.toHaveBeenCalled()
-  })
 
   async function seedFixture(
     options: {
@@ -507,7 +486,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('CANCELLED')
     })
 
-    it('findManagedRedriveCandidate 按 workflow 状态、bound targets 与 PR 状态正确判定', async () => {
+    it('findInterruptedIssueContinuation 按 workflow 状态、bound targets 与 PR 状态正确判定', async () => {
       const f = await seedFixture()
       await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
       const [wfRow] = (
@@ -551,26 +530,21 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         c.query("UPDATE managed_workflow SET status='PAUSED' WHERE id=$1", [wfId]),
       )
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: gatewayWith('closed', false),
           listBoundTargets: async () => [fakeTarget],
         }),
-      ).toEqual({
-        previousWorkflowId: wfId,
-        previousStatus: 'PAUSED',
-        prNumber: 5,
-        prUrl: 'https://github.com/acme/demo/pull/5',
-      })
+      ).toBeUndefined()
 
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: gatewayWith('open', false),
           listBoundTargets: async () => [fakeTarget],
         }),
       ).toBeUndefined()
 
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: gatewayWith('closed', false),
           listBoundTargets: async () => [],
         }),
@@ -580,117 +554,30 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         c.query("UPDATE managed_workflow SET status='FAILED' WHERE id=$1", [wfId]),
       )
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: gatewayWith('closed', false),
           listBoundTargets: async () => [fakeTarget],
         }),
       ).toBeUndefined()
     })
 
-    it('从 PAUSED 重驱动：取消旧 workflow，新建带 PR #5 上下文的 ROUTING workflow', async () => {
-      const f = await seedFixture()
-      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
-      const [firstWf] = (
-        await asRole('keel_control', (c) =>
-          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+    it.each(['PAUSED', 'DONE'] as const)(
+      '普通 %s 历史工作流仍只保留一条，不重新开单',
+      async (status) => {
+        const f = await seedFixture()
+        const input = issueInput(f)
+        await runManagedIssue(input, { getIssue: async () => ok(openIssue()) })
+        await asOwner((c) =>
+          c.query('UPDATE managed_workflow SET status=$2 WHERE repo_id=$1', [f.repoId, status]),
         )
-      ).rows
-      const firstId = firstWf?.id ?? ''
-      await asOwner((c) =>
-        c.query("UPDATE managed_workflow SET status='PAUSED' WHERE id=$1", [firstId]),
-      )
-
-      const base = issueInput(f)
-      const res = await runManagedIssue(
-        {
-          ...base,
-          managed: {
-            ...base.managed,
-            redrive: {
-              previousWorkflowId: firstId,
-              previousStatus: 'PAUSED',
-              prNumber: 5,
-              prUrl: 'https://github.com/acme/demo/pull/5',
-            },
-          },
-        },
-        { getIssue: async () => ok(openIssue()) },
-      )
-      expect(res).toEqual(ok({ created: true }))
-
-      const rows = (
-        await asRole('keel_control', (c) =>
-          c.query<{ id: string; status: string; request: string }>(
-            'SELECT id, status, request FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at ASC',
-            [f.repoId],
-          ),
+        const repeated = await runManagedIssue(input, { getIssue: async () => ok(openIssue()) })
+        expect(repeated).toEqual(ok({ created: false }))
+        const rows = await asOwner((c) =>
+          c.query('SELECT status FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
         )
-      ).rows
-      expect(rows).toHaveLength(2)
-      expect(rows[0]).toMatchObject({ id: firstId, status: 'CANCELLED' })
-      expect(rows[1]?.status).toBe('ROUTING')
-      expect(rows[1]?.request).toContain('PR #5')
-      const cancellation = await asRole('keel_control', (c) =>
-        c.query(
-          "SELECT payload FROM managed_workflow_event WHERE workflow_id=$1 AND type='ManagedWorkflowCancelled'",
-          [firstId],
-        ),
-      )
-      expect(cancellation.rows[0]?.payload).toMatchObject({ automated: true })
-      expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('ROUTING')
-    })
-
-    it('从 DONE 重驱动：保持旧行 DONE 不变，释放旧 claim 并新建 ROUTING workflow', async () => {
-      const f = await seedFixture()
-      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
-      const [firstWf] = (
-        await asRole('keel_control', (c) =>
-          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
-        )
-      ).rows
-      const firstId = firstWf?.id ?? ''
-      await asOwner((c) =>
-        c.query("UPDATE managed_workflow SET status='DONE' WHERE id=$1", [firstId]),
-      )
-
-      const base = issueInput(f)
-      const res = await runManagedIssue(
-        {
-          ...base,
-          managed: {
-            ...base.managed,
-            redrive: {
-              previousWorkflowId: firstId,
-              previousStatus: 'DONE',
-              prNumber: 5,
-              prUrl: 'https://github.com/acme/demo/pull/5',
-            },
-          },
-        },
-        { getIssue: async () => ok(openIssue()) },
-      )
-      expect(res).toEqual(ok({ created: true }))
-
-      const rows = (
-        await asRole('keel_control', (c) =>
-          c.query<{ id: string; status: string }>(
-            'SELECT id, status FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at ASC',
-            [f.repoId],
-          ),
-        )
-      ).rows
-      expect(rows).toHaveLength(2)
-      expect(rows[0]).toMatchObject({ id: firstId, status: 'DONE' })
-      expect(rows[1]?.status).toBe('ROUTING')
-
-      const oldActiveClaims = await asRole('keel_control', (c) =>
-        c.query(
-          "SELECT id FROM managed_issue_claim WHERE owner_kind='managed_workflow' AND owner_id=$1 AND status='ACTIVE'",
-          [firstId],
-        ),
-      )
-      expect(oldActiveClaims.rowCount).toBe(0)
-    })
+        expect(rows.rows).toEqual([{ status }])
+      },
+    )
 
     it('重驱动取消后建单中断遗留的 CANCELLED 工作流可由下轮自动续传完成，普通人工 CANCELLED 仍跳过', async () => {
       const f = await seedFixture()
@@ -732,8 +619,13 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       }
 
       // 1) 普通人工 CANCELLED 不得触发重驱动
-      await cancelManagedWorkflow(firstId, 0, '人工取消不再执行', '2026-12-06T00:00:00Z')
-      const manualSkip = await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+      await cancelManagedWorkflow(
+        firstId,
+        0,
+        `人工取消、说明中出现 ${MANAGED_REDRIVE_CANCEL_MARKER}`,
+        '2026-12-06T00:00:00Z',
+      )
+      const manualSkip = await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
         gateway: closedUnmergedGateway,
         listBoundTargets: async () => [fakeTarget],
       })
@@ -767,14 +659,14 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         0,
         `PR #5 ${MANAGED_REDRIVE_CANCEL_MARKER}`,
         '2026-12-06T00:00:00Z',
+        { automated: true },
       )
-      const resumedCandidate = await findManagedRedriveCandidate(f.repoId, 'acme/demo#8', {
+      const resumedCandidate = await findInterruptedIssueContinuation(f.repoId, 'acme/demo#8', {
         gateway: closedUnmergedGateway,
         listBoundTargets: async () => [fakeTarget],
       })
       expect(resumedCandidate).toMatchObject({
         previousWorkflowId: secondId,
-        previousStatus: 'CANCELLED',
         prNumber: 5,
       })
       if (resumedCandidate === undefined) return
@@ -787,7 +679,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
             ...base.managed,
             externalRef: 'acme/demo#8',
             issueNumber: 8,
-            redrive: resumedCandidate,
+            continuation: resumedCandidate,
           },
         },
         { getIssue: async () => ok({ ...openIssue(), number: 8 }) },
@@ -857,7 +749,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         )
       })
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: closedUnmergedGateway,
           listBoundTargets: async () => [fakeTarget],
         }),
@@ -871,7 +763,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         ),
       )
       expect(
-        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        await findInterruptedIssueContinuation(f.repoId, 'acme/demo#7', {
           gateway: closedUnmergedGateway,
           listBoundTargets: async () => [fakeTarget],
         }),

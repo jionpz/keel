@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -48,7 +49,6 @@ import {
   issuePermit,
   markActionExecuting,
 } from './action-store.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import {
@@ -497,11 +497,14 @@ async function driveTicketToPrReady(opts: {
   if (opts.skipChecks === true) {
     return { taskId: taskRow.id, workflowId }
   }
-  const checks = await runCheckGatewayOnce({
-    checks: opts.gateway,
-    pullRequestStates: opts.gateway,
-    now: () => LATER,
-  })
+  const checks = await observeThenEvaluateDelivery(
+    {
+      checks: opts.gateway,
+
+      now: () => LATER,
+    },
+    { pullRequestStates: opts.gateway },
+  )
   if (!checks.ok || checks.value === null) throw new Error('check gateway did not run')
   return { taskId: taskRow.id, workflowId }
 }
@@ -750,11 +753,14 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     })
 
     // t1 check 就绪并自动入队拿下 (repoA, main) 槽位
-    const chk1 = await runCheckGatewayOnce({
-      checks: gw1,
-      pullRequestStates: gw1,
-      now: () => LATER,
-    })
+    const chk1 = await observeThenEvaluateDelivery(
+      {
+        checks: gw1,
+
+        now: () => LATER,
+      },
+      { pullRequestStates: gw1 },
+    )
     expect(chk1.ok && chk1.value?.status).toBe('READY')
     const slot1 = await getActiveMergeQueueSlot(repoA.repoId, 'main', LATER)
     expect(slot1?.holder_task_id).toBe(t1.taskId)
@@ -762,11 +768,14 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     expect(slot1?.integration_tree_sha).toMatch(/^[a-f0-9]{40}$/)
 
     // t2 check 就绪但同仓库 main 槽位正被 t1 占用，保持 PR_READY 并返回 MERGE_QUEUE_BUSY
-    const chk2 = await runCheckGatewayOnce({
-      checks: gw2,
-      pullRequestStates: gw2,
-      now: () => LATER,
-    })
+    const chk2 = await observeThenEvaluateDelivery(
+      {
+        checks: gw2,
+
+        now: () => LATER,
+      },
+      { pullRequestStates: gw2 },
+    )
     expect(chk2.ok && chk2.value?.status).toBe('READY')
     const busyEval = await evaluateAndQueueMergeForReadyTicket({
       taskId: t2.taskId,
@@ -782,11 +791,14 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
     expect(t2RowAfterSkip?.status).toBe('PR_READY')
 
     // 跨仓库/独立基线分支 (repoB, release/1.0) 不受 (repoA, main) 占用影响，可并发入队
-    const chkB = await runCheckGatewayOnce({
-      checks: gwB,
-      pullRequestStates: gwB,
-      now: () => '2026-11-11T00:01:30.000Z',
-    })
+    const chkB = await observeThenEvaluateDelivery(
+      {
+        checks: gwB,
+
+        now: () => '2026-11-11T00:01:30.000Z',
+      },
+      { pullRequestStates: gwB },
+    )
     expect(chkB.ok && chkB.value?.status).toBe('READY')
     const slotB = await getActiveMergeQueueSlot(
       repoB.repoId,
@@ -1097,11 +1109,14 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
           actionNow: stagedAt,
         })
         holderTaskId = sibling.taskId
-        const passed = await runCheckGatewayOnce({
-          checks: siblingGateway,
-          pullRequestStates: siblingGateway,
-          now: () => stagedAt,
-        })
+        const passed = await observeThenEvaluateDelivery(
+          {
+            checks: siblingGateway,
+
+            now: () => stagedAt,
+          },
+          { pullRequestStates: siblingGateway },
+        )
         expect(passed).toMatchObject({
           ok: true,
           value: { taskId: sibling.taskId, status: 'READY' },

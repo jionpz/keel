@@ -50,7 +50,7 @@ export type Result<T> =
 | `RUN_CANCELLED` 人工取消 | `CONFLICT` 并发写入冲突 |
 | `CONTEXT_BUDGET_EXCEEDED` 上下文放不下 | |
 
-`CAPABILITY_UNSUPPORTED` 与 `CONFIG_INVALID` 均属于不可重试错误：前者表示**调了 Adapter 未声明的能力**（编程/能力契约问题），后者表示 **CLI 参数、环境变量、模型路由或评审配置非法**（例如未知 harness、空模型名、越界 `timeout_s`、`--workers` / `--concurrency` / `--interval` 非法等，控制台/API 对应 HTTP 400）；两者在修正配置或代码前重试永远得到同样结果。
+`CAPABILITY_UNSUPPORTED` 与 `CONFIG_INVALID` 均属于不可重试错误：前者表示**调了 Adapter 未声明的能力**（编程/能力契约问题），后者表示 **CLI 参数、环境变量、模型路由或评审配置非法**（例如未知 harness、空模型名、越界 `timeout_s`、`--workers` / `--ingress-concurrency` 非法等，控制台/API 对应 HTTP 400）；两者在修正配置或代码前重试永远得到同样结果。
 
 对于托管 ticket 阶段失败与 workflow 暂停/失败场景，`ticket-runtime` 与 `workflow-runtime` 会将经过凭据脱敏（`sanitizeErrorDetail` / `redactSecrets`）的具体错误 `detail` 一并持久化到 `managed_ticket_stage.error_detail`、`managed_ticket_task.last_error`、`managed_workflow.last_error` 与 `ManagedWorkflowStatusChanged` / `issue_delivery` 回写中，避免只留下笼统的阶段错误枚举而无法排查根因。
 

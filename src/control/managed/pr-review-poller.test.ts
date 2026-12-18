@@ -14,6 +14,8 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { signReviewMarker } from '../review-marker.js'
 import { createOutboxComponent } from '../service/components.js'
+import { createGitHubReadComponents } from '../service/github-read.js'
+import type { ServiceComponentContext } from '../service/runtime.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import {
@@ -1205,23 +1207,58 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
         } as never,
       },
       issues,
-      reviewRework,
     })
-
-    const tick1 = await outbox.tick?.({
+    const pullRequestStates = { getPullRequest: observeFixturePr }
+    const [reader] = createGitHubReadComponents({
+      checks: {
+        checks: {
+          observeRequiredChecks: async () => err(makeError('NOT_FOUND', '暂无待检查目标')),
+        },
+      },
+      issues,
+      pullRequestStates,
+      reviewRework,
+      checkIntervalMs: 1_000,
+      issueScanIntervalMs: 60_000,
+    })
+    const readContext = {
       stop: createStopToken(),
       now: () => '2026-12-01T01:05:00.000Z',
-      instanceId: 'outbox-544',
+      instanceId: 'observer-544',
       heartbeat: async () => undefined,
-    })
-    expect(tick1?.worked).toBe(true)
-    expect(tick1?.reasonCode).toBe('CONFLICT')
-    expect(tick1?.checkpoint).toMatchObject({
-      phase: 'outbox',
+    }
+    const observeReviewRound = async (now: () => string) => {
+      const stop = createStopToken()
+      let snapshot: Parameters<NonNullable<ServiceComponentContext['reportHealth']>>[0] | undefined
+      await reader?.run?.({
+        ...readContext,
+        now,
+        stop,
+        async reportHealth(report) {
+          if (report.checkpoint?.read_phase === 'pr_review') {
+            snapshot = report
+            stop.request()
+          }
+        },
+      })
+      return snapshot
+    }
+    const observation1 = await observeReviewRound(readContext.now)
+    expect(observation1?.reasonCode).toBe('CONFLICT')
+    expect(observation1?.checkpoint).toMatchObject({
+      phase: 'github_read',
       pr_review_failed_count: 1,
-      merge_evaluated: 1,
-      writebacks_delivered: 1,
     })
+    expect(mergeCalls).toEqual([])
+    const advance1 = await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates,
+      reviewRework,
+      now: readContext.now,
+    })
+    expect(advance1.ok).toBe(true)
+    const tick1 = await outbox.tick?.(readContext)
+    expect(tick1?.worked).toBe(true)
+    expect(tick1?.checkpoint).toMatchObject({ phase: 'outbox', writebacks_delivered: 1 })
 
     // Repo A 必须保持 PR_READY 且绝对没有 merge_pr outbox；Repo B 已完成 merge_pr 并进入 MERGED
     const stateAfterTick1 = await asRole('keel_control', async (c) => {
@@ -1289,10 +1326,19 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
             baseSha: repoCheckA.baseSha,
           }),
       } as never,
-      reviewRework,
+
       now: () => '2026-12-01T01:06:00.000Z',
     })
     expect(cgBlocked.ok).toBe(true)
+    const stillBlocked = await evaluateAndQueueMergeForReadyTicket({
+      taskId: repoCheckA.taskId,
+      reviewRework,
+      now: () => '2026-12-01T01:06:00.000Z',
+    })
+    expect(stillBlocked.ok).toBe(true)
+    if (!stillBlocked.ok) throw new Error(stillBlocked.error.detail)
+    expect(stillBlocked.value.filter((item) => item.outcome !== 'SKIPPED')).toEqual([])
+    expect(mergeCalls).toEqual([22])
     const intentCheckAfter = await asRole('keel_control', (c) =>
       c.query(`SELECT 1 FROM managed_action_intent WHERE task_id=$1 AND action='merge_pr'`, [
         repoCheckA.taskId,
@@ -1305,12 +1351,16 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
 
     // 当 Repo A 恢复分页完整读取且检测到 pass 后，clean 状态放行当前 headSha；但切换新 headSha 后旧 clean 绝不放行新提交
     repoATruncated = false
-    const tick2 = await outbox.tick?.({
-      stop: createStopToken(),
-      now: () => '2026-12-01T01:07:00.000Z',
-      instanceId: 'outbox-544',
-      heartbeat: async () => undefined,
+    const recoveredContext = { ...readContext, now: () => '2026-12-01T01:07:00.000Z' }
+    const observation2 = await observeReviewRound(recoveredContext.now)
+    expect(observation2?.reasonCode).toBeNull()
+    const advance2 = await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates,
+      reviewRework,
+      now: recoveredContext.now,
     })
+    expect(advance2.ok).toBe(true)
+    const tick2 = await outbox.tick?.(recoveredContext)
     expect(tick2?.reasonCode).toBeUndefined()
     expect(mergeCalls).toEqual([22, 11])
     const cleanA = await asRole('keel_control', (c) =>

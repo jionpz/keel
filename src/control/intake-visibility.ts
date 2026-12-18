@@ -1,25 +1,12 @@
-/**
- * R5（#248）：GitHub Issue 接入排队 / 阻塞 / 过滤原因可见性与原地状态评论同步。
- *
- * 设计约束：
- *   - 单 Issue 只有一条带稳定标记 `<!-- keel:v1 kind=intake_status repo=<uuid> issue=<n> -->` 的评论；
- *   - 渲染内容不包含会每轮漂移的时间戳，通过 `rendered_digest = sha256Text(body)` 判等，
- *     状态与参数未变化时绝不发起 GitHub 写请求；
- *   - 只读队列查询 `queryRepoQueueStatusWithQuery` 共享给 CLI、Console API 与 Automation API。
- */
+/** GitHub Issue 的本地接入投影，供 CLI、控制台和 Automation API 读取。 */
 
-import type { IssueGateway } from '../contracts/issue-gateway.js'
 import { asRole } from '../fact/db.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
-import { sha256Text } from '../shared/canonical-json.js'
 
 export type IntakeVisibilityStatus = 'queued_capacity' | 'blocked_dependency' | 'filtered_out'
 
-export type IssueWritebackMode = 'off' | 'comment' | 'comment_and_close'
-
-export interface SyncIssueIntakeVisibilityInput {
+export interface IntakeStatusInput {
   readonly repoId: string
-  readonly remoteUrl: string
   readonly issueNumber: number
   readonly issueTitle: string
   readonly status: IntakeVisibilityStatus
@@ -27,22 +14,7 @@ export interface SyncIssueIntakeVisibilityInput {
   readonly blockerNumbers?: readonly number[]
   readonly activeCount?: number | null
   readonly concurrencyLimit?: number | null
-  readonly issueWriteback?: IssueWritebackMode
-  readonly gateway?: IssueGateway
   readonly now: string
-}
-
-export interface SyncIssueIntakeVisibilityOutcome {
-  readonly action: 'unchanged' | 'created' | 'updated' | 'adopted' | 'db_only' | 'comment_error'
-  readonly commentId: number | null
-  readonly digest: string
-  readonly errorDetail?: string
-}
-
-export interface ClearIssueIntakeStatusOptions {
-  readonly resolution: 'accepted' | 'removed'
-  readonly issueWriteback?: IssueWritebackMode
-  readonly gateway?: IssueGateway
 }
 
 export interface QueueStatusRepoSummary {
@@ -115,10 +87,6 @@ export type QueueQueryFn = (
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-export function intakeStatusMarker(repoId: string, issueNumber: number): string {
-  return `<!-- keel:v1 kind=intake_status repo=${repoId} issue=${issueNumber} -->`
-}
-
 function normalizeBlockerNumbers(raw: readonly number[] | undefined): readonly number[] {
   if (raw === undefined || raw.length === 0) return []
   const unique = new Set<number>()
@@ -128,275 +96,18 @@ function normalizeBlockerNumbers(raw: readonly number[] | undefined): readonly n
   return [...unique].sort((a, b) => a - b)
 }
 
-/**
- * 渲染 GitHub Issue 接入可见性评论。
- * 正文刻意不包含会每轮变化的时间字段，确保相同状态连续扫描产生完全相同的 SHA-256 摘要。
- */
-export function renderIntakeStatusComment(input: {
-  readonly repoId: string
-  readonly issueNumber: number
-  readonly status: IntakeVisibilityStatus
-  readonly reason: string
-  readonly blockerNumbers?: readonly number[]
-  readonly activeCount?: number | null
-  readonly concurrencyLimit?: number | null
-}): string {
-  const marker = intakeStatusMarker(input.repoId, input.issueNumber)
-  const blockers = normalizeBlockerNumbers(input.blockerNumbers)
-  const lines: string[] = []
-  if (input.status === 'queued_capacity') {
-    lines.push('**Keel 接单状态：等名额（Queued / 并发槽位已满）**')
-    if (
-      typeof input.activeCount === 'number' &&
-      typeof input.concurrencyLimit === 'number' &&
-      input.concurrencyLimit > 0
-    ) {
-      lines.push(
-        `- 当前并发占用：\`${input.activeCount} / ${input.concurrencyLimit}\`，将在空出名额后的下一轮自动接单。`,
-      )
-    }
-    lines.push(`- 说明：${input.reason}`)
-  } else if (input.status === 'blocked_dependency') {
-    const refs = blockers.map((n) => `#${n}`).join('、')
-    lines.push(
-      refs.length > 0
-        ? `**Keel 接单状态：等前置 ${refs}（Blocked by Dependencies）**`
-        : '**Keel 接单状态：等前置（Blocked by Dependencies）**',
-    )
-    lines.push(`- 阻塞依赖：${refs.length > 0 ? refs : '存在未关闭的前置依赖 Issue'}`)
-    lines.push(`- 说明：${input.reason}，全部关闭后将自动解除阻塞并接单。`)
-  } else {
-    lines.push(`**Keel 接单状态：不接（${input.reason}）**`)
-    lines.push('- 说明：满足仓库接单规则后，可在下一轮重新进入调度。')
-  }
-  lines.push('', marker)
-  return lines.join('\n')
-}
-
-export function renderAcceptedIntakeComment(repoId: string, issueNumber: number): string {
-  return [
-    '**Keel 接单状态：已接单开始处理**',
-    '- 该 Issue 已离开等待队列，后续进展将通过常规工作流回写评论同步。',
-    '',
-    intakeStatusMarker(repoId, issueNumber),
-  ].join('\n')
-}
-
 function normalizeNullableInt(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isInteger(value) ? value : null
 }
 
-/**
- * 同步单个未建单 Issue 的接入可见性记录与 GitHub 状态评论。
- * 同一内容摘要已同步且存在 comment_id 时，只刷新 `updated_at`，零 GitHub 写请求。
- */
-export async function syncIssueIntakeVisibility(
-  input: SyncIssueIntakeVisibilityInput,
-): Promise<SyncIssueIntakeVisibilityOutcome> {
-  const blockerNumbers = normalizeBlockerNumbers(input.blockerNumbers)
-  const activeCount = normalizeNullableInt(input.activeCount)
-  const concurrencyLimit = normalizeNullableInt(input.concurrencyLimit)
-  const body = renderIntakeStatusComment({
-    repoId: input.repoId,
-    issueNumber: input.issueNumber,
-    status: input.status,
-    reason: input.reason,
-    blockerNumbers,
-    activeCount,
-    concurrencyLimit,
-  })
-  const digest = sha256Text(body)
-  const marker = intakeStatusMarker(input.repoId, input.issueNumber)
-
-  const existing = await asRole('keel_control', async (client) => {
-    const res = await client.query<{
-      comment_id: string | null
-      rendered_digest: string | null
-    }>(
-      `SELECT comment_id::text AS comment_id, rendered_digest
-       FROM repo_issue_intake_status
-       WHERE repo_id = $1 AND issue_number = $2`,
-      [input.repoId, input.issueNumber],
-    )
-    return res.rows[0]
-  })
-
-  const existingCommentId =
-    existing?.comment_id !== null && existing?.comment_id !== undefined
-      ? Number(existing.comment_id)
-      : null
-
-  const writebackEnabled = input.issueWriteback !== 'off' && input.gateway !== undefined
-
-  if (writebackEnabled && existingCommentId !== null && existing?.rendered_digest === digest) {
-    await upsertIntakeStatusRow({
-      repoId: input.repoId,
-      issueNumber: input.issueNumber,
-      issueTitle: input.issueTitle,
-      status: input.status,
-      reason: input.reason,
-      blockerNumbers,
-      activeCount,
-      concurrencyLimit,
-      commentId: existingCommentId,
-      renderedDigest: digest,
-      now: input.now,
-    })
-    return { action: 'unchanged', commentId: existingCommentId, digest }
-  }
-
-  if (!writebackEnabled || input.gateway === undefined) {
-    await upsertIntakeStatusRow({
-      repoId: input.repoId,
-      issueNumber: input.issueNumber,
-      issueTitle: input.issueTitle,
-      status: input.status,
-      reason: input.reason,
-      blockerNumbers,
-      activeCount,
-      concurrencyLimit,
-      commentId: existingCommentId,
-      renderedDigest: existing?.rendered_digest ?? null,
-      now: input.now,
-    })
-    return { action: 'db_only', commentId: existingCommentId, digest }
-  }
-
-  let targetCommentId = existingCommentId
-  let adoptedMatchingDigest = false
-  if (targetCommentId === null) {
-    const listed = await input.gateway.listIssueComments(input.remoteUrl, input.issueNumber)
-    if (listed.ok) {
-      const matched = listed.value.comments.filter((c) => c.body.includes(marker))
-      const latest = matched.at(-1)
-      if (latest !== undefined) {
-        targetCommentId = latest.id
-        if (sha256Text(latest.body) === digest) {
-          adoptedMatchingDigest = true
-        }
-      }
-    }
-  }
-
-  if (targetCommentId !== null && adoptedMatchingDigest) {
-    await upsertIntakeStatusRow({
-      repoId: input.repoId,
-      issueNumber: input.issueNumber,
-      issueTitle: input.issueTitle,
-      status: input.status,
-      reason: input.reason,
-      blockerNumbers,
-      activeCount,
-      concurrencyLimit,
-      commentId: targetCommentId,
-      renderedDigest: digest,
-      now: input.now,
-    })
-    return { action: 'adopted', commentId: targetCommentId, digest }
-  }
-
-  if (targetCommentId !== null && input.gateway.updateIssueComment !== undefined) {
-    const updated = await input.gateway.updateIssueComment(input.remoteUrl, targetCommentId, body)
-    if (updated.ok) {
-      await upsertIntakeStatusRow({
-        repoId: input.repoId,
-        issueNumber: input.issueNumber,
-        issueTitle: input.issueTitle,
-        status: input.status,
-        reason: input.reason,
-        blockerNumbers,
-        activeCount,
-        concurrencyLimit,
-        commentId: updated.value.id,
-        renderedDigest: digest,
-        now: input.now,
-      })
-      return { action: 'updated', commentId: updated.value.id, digest }
-    }
-    // 评论若在远端被手工删掉（NOT_FOUND），清掉旧 id 并重新创建一条
-    if (updated.error.kind !== 'NOT_FOUND') {
-      await upsertIntakeStatusRow({
-        repoId: input.repoId,
-        issueNumber: input.issueNumber,
-        issueTitle: input.issueTitle,
-        status: input.status,
-        reason: input.reason,
-        blockerNumbers,
-        activeCount,
-        concurrencyLimit,
-        commentId: targetCommentId,
-        renderedDigest: existing?.rendered_digest ?? null,
-        now: input.now,
-      })
-      return {
-        action: 'comment_error',
-        commentId: targetCommentId,
-        digest,
-        errorDetail: updated.error.detail,
-      }
-    }
-    targetCommentId = null
-  }
-
-  const created = await input.gateway.createIssueComment(input.remoteUrl, input.issueNumber, body)
-  if (!created.ok) {
-    await upsertIntakeStatusRow({
-      repoId: input.repoId,
-      issueNumber: input.issueNumber,
-      issueTitle: input.issueTitle,
-      status: input.status,
-      reason: input.reason,
-      blockerNumbers,
-      activeCount,
-      concurrencyLimit,
-      commentId: targetCommentId,
-      renderedDigest: existing?.rendered_digest ?? null,
-      now: input.now,
-    })
-    return {
-      action: 'comment_error',
-      commentId: targetCommentId,
-      digest,
-      errorDetail: created.error.detail,
-    }
-  }
-
-  await upsertIntakeStatusRow({
-    repoId: input.repoId,
-    issueNumber: input.issueNumber,
-    issueTitle: input.issueTitle,
-    status: input.status,
-    reason: input.reason,
-    blockerNumbers,
-    activeCount,
-    concurrencyLimit,
-    commentId: created.value.id,
-    renderedDigest: digest,
-    now: input.now,
-  })
-  return { action: 'created', commentId: created.value.id, digest }
-}
-
-async function upsertIntakeStatusRow(params: {
-  readonly repoId: string
-  readonly issueNumber: number
-  readonly issueTitle: string
-  readonly status: IntakeVisibilityStatus
-  readonly reason: string
-  readonly blockerNumbers: readonly number[]
-  readonly activeCount: number | null
-  readonly concurrencyLimit: number | null
-  readonly commentId: number | null
-  readonly renderedDigest: string | null
-  readonly now: string
-}): Promise<void> {
+export async function recordIssueIntakeStatus(input: IntakeStatusInput): Promise<void> {
   await asRole('keel_control', async (client) => {
     await client.query(
       `INSERT INTO repo_issue_intake_status (
          repo_id, issue_number, issue_title, status, reason, blocker_numbers,
-         active_count, concurrency_limit, comment_id, rendered_digest, first_seen_at, updated_at
+         active_count, concurrency_limit, first_seen_at, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $11)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $9)
        ON CONFLICT (repo_id, issue_number) DO UPDATE SET
          issue_title = EXCLUDED.issue_title,
          status = EXCLUDED.status,
@@ -404,61 +115,33 @@ async function upsertIntakeStatusRow(params: {
          blocker_numbers = EXCLUDED.blocker_numbers,
          active_count = EXCLUDED.active_count,
          concurrency_limit = EXCLUDED.concurrency_limit,
-         comment_id = EXCLUDED.comment_id,
-         rendered_digest = EXCLUDED.rendered_digest,
          updated_at = EXCLUDED.updated_at`,
       [
-        params.repoId,
-        params.issueNumber,
-        params.issueTitle,
-        params.status,
-        params.reason,
-        JSON.stringify(params.blockerNumbers),
-        params.activeCount,
-        params.concurrencyLimit,
-        params.commentId,
-        params.renderedDigest,
-        params.now,
+        input.repoId,
+        input.issueNumber,
+        input.issueTitle,
+        input.status,
+        input.reason,
+        JSON.stringify(normalizeBlockerNumbers(input.blockerNumbers)),
+        normalizeNullableInt(input.activeCount),
+        normalizeNullableInt(input.concurrencyLimit),
+        input.now,
       ],
     )
   })
 }
 
-/**
- * Issue 被正式接单或退出等待时清理 `repo_issue_intake_status`；
- * 若此前曾发布过排队/阻塞状态评论且允许原地更新，同步更新为「已接单开始处理」。
- */
 export async function clearIssueIntakeStatus(
   repoId: string,
-  remoteUrl: string,
   issueNumber: number,
-  options: ClearIssueIntakeStatusOptions,
 ): Promise<boolean> {
-  const deleted = await asRole('keel_control', async (client) => {
-    const res = await client.query<{ comment_id: string | null }>(
-      `DELETE FROM repo_issue_intake_status
-       WHERE repo_id = $1 AND issue_number = $2
-       RETURNING comment_id::text AS comment_id`,
+  return asRole('keel_control', async (client) => {
+    const result = await client.query(
+      'DELETE FROM repo_issue_intake_status WHERE repo_id = $1 AND issue_number = $2',
       [repoId, issueNumber],
     )
-    return res.rows[0]
+    return result.rowCount === 1
   })
-  if (deleted === undefined) return false
-
-  if (
-    options.resolution === 'accepted' &&
-    options.issueWriteback !== 'off' &&
-    deleted.comment_id !== null &&
-    options.gateway?.updateIssueComment !== undefined
-  ) {
-    const cid = Number(deleted.comment_id)
-    if (Number.isInteger(cid) && cid > 0) {
-      await options.gateway
-        .updateIssueComment(remoteUrl, cid, renderAcceptedIntakeComment(repoId, issueNumber))
-        .catch(() => undefined)
-    }
-  }
-  return true
 }
 
 /** 每轮扫描完某仓库后，清掉已关闭或已摘除目标 label 的排队/阻塞记录。 */

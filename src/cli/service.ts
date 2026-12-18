@@ -12,11 +12,8 @@ import {
 } from '../control/managed/readiness-preflight.js'
 import type { SystemicFaultProbe } from '../control/managed/systemic-healing-policy.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
-import {
-  createChecksComponent,
-  createManagedPoolComponent,
-  createOutboxComponent,
-} from '../control/service/components.js'
+import { createManagedPoolComponent, createOutboxComponent } from '../control/service/components.js'
+import { createGitHubReadComponents } from '../control/service/github-read.js'
 import {
   assertServiceSchema,
   readServiceStatus,
@@ -51,12 +48,7 @@ import {
   RESIDENT_LOCK_CLASS_ID,
   RESIDENT_LOCK_OBJ_IDS,
 } from '../fact/resident-lock.js'
-import {
-  createStopToken,
-  DEFAULT_INTERVAL_MS,
-  type PollerSignalSource,
-  runPollerForever,
-} from '../ingress/poller.js'
+import { createStopToken, DEFAULT_INTERVAL_MS } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeIdentity, readRuntimeVersion } from '../shared/runtime-version.js'
@@ -65,9 +57,9 @@ import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { resolveOptionalModel } from './harness-options.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
 import {
-  createPollerDeps,
+  createIntakeDeps,
+  type IntakeReadDeps,
   MAX_INGRESS_CONCURRENCY,
-  type PollerMainDeps,
 } from './managed-ingress.js'
 import { createManagedTicketWorker } from './managed-worker.js'
 import { loadSystemicRuntimeSettings, type SystemicRuntimeSettings } from './supervisor-runtime.js'
@@ -105,33 +97,10 @@ function resolveTicketWorkers(flags: Readonly<Record<string, FlagValue>>): numbe
 }
 
 function resolveIngressConcurrency(flags: Readonly<Record<string, FlagValue>>): number {
-  const hasIngress = flags['ingress-concurrency'] !== undefined
-  const hasLegacy = flags.concurrency !== undefined
-  if (hasIngress && hasLegacy) {
-    const ingressVal = integerInRange(
-      flags['ingress-concurrency'],
-      '--ingress-concurrency',
-      1,
-      MAX_INGRESS_CONCURRENCY,
-    )
-    const legacyVal = integerInRange(flags.concurrency, '--concurrency', 1, MAX_INGRESS_CONCURRENCY)
-    if (ingressVal !== legacyVal) {
-      throw new Error('--ingress-concurrency 与 --concurrency 不能指定冲突的并发数')
-    }
-    return ingressVal
-  }
-  if (hasIngress) {
-    return integerInRange(
-      flags['ingress-concurrency'],
-      '--ingress-concurrency',
-      1,
-      MAX_INGRESS_CONCURRENCY,
-    )
-  }
-  if (hasLegacy) {
-    return integerInRange(flags.concurrency, '--concurrency', 1, MAX_INGRESS_CONCURRENCY)
-  }
-  return 3
+  const raw = flags['ingress-concurrency']
+  return raw === undefined
+    ? 3
+    : integerInRange(raw, '--ingress-concurrency', 1, MAX_INGRESS_CONCURRENCY)
 }
 
 function optionalString(
@@ -174,7 +143,7 @@ export interface ServiceMainDeps {
   readonly reviewRework?: ReviewReworkConfig
   readonly systemicSettings?: SystemicRuntimeSettings
   readonly systemicFaultProbe?: SystemicFaultProbe
-  readonly pollerDeps?: PollerMainDeps
+  readonly intakeDeps?: IntakeReadDeps
   readonly closePool?: () => Promise<void>
 }
 
@@ -189,7 +158,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
   --workers <n>             并发 ticket worker 协程数（也可设 KEEL_TICKET_WORKERS），缺省 1，范围 0-64（0=仅运行编排协调）
-  --ingress-concurrency <n> ingress 在途驱动上限，缺省 3，范围 1-64（--concurrency 为兼容别名）
+  --ingress-concurrency <n> ingress 在途驱动上限，缺省 3，范围 1-64
   --ingress-interval <ms>   Issue 接入与规范补充扫描间隔，缺省 60000
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
   --outbox-interval <ms>    outbox 空闲轮询间隔，缺省 2000
@@ -205,7 +174,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
-  同一数据库只允许一个 serve；启用 ingress 时还会与独立 poller 互斥。`
+  同一数据库只允许一个 serve。`
 
 export function buildDefaultComponents(options: {
   readonly worker: ManagedWorkflowWorker
@@ -226,20 +195,25 @@ export function buildDefaultComponents(options: {
   readonly ingress?: {
     readonly intervalMs: number
     readonly concurrency: number
-    readonly deps: ReturnType<typeof createPollerDeps>
-    readonly tokenResolver?: PollerMainDeps['tokenResolver']
+    readonly deps: ReturnType<typeof createIntakeDeps>
+    readonly tokenResolver?: IntakeReadDeps['tokenResolver']
   }
 }): readonly ServiceComponent[] {
   const provider = options.provider
   const pushGateway = options.push ?? new GitCliPushGateway()
   const allowedProfiles = Object.keys(options.modelRouting.profiles?.profiles ?? {})
   const systemic = options.systemicSettings ?? loadSystemicRuntimeSettings()
-  const components: ServiceComponent[] = [
+  return [
     {
       ...createManagedPoolComponent({
         worker: options.worker,
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
+        delivery: {
+          pullRequestStates: provider,
+          now: options.now,
+          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
+        },
         supervisorDeps: {
           actionDeps: {
             push: pushGateway,
@@ -274,82 +248,27 @@ export function buildDefaultComponents(options: {
           checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
         },
         issues: provider,
-        ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
         intervalMs: options.intervals.outbox,
-        supplementPollIntervalMs: options.intervals.issueScan,
       }),
     },
-    {
-      ...createChecksComponent({
-        deps: {
-          checks: provider,
-          pollIntervalMs: options.intervals.checks,
-          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
-        },
-        intervalMs: options.intervals.checks,
-      }),
-    },
-  ]
-
-  if (options.ingress !== undefined) {
-    const noSignals: PollerSignalSource = { on: () => undefined, off: () => undefined }
-    const ingress = options.ingress
-    components.push({
-      name: 'ingress',
-      intervalMs: ingress.intervalMs,
-      async run(context) {
-        if (context.stop.requested) return
-        const stop = createStopToken()
-        const unsubscribe = context.stop.subscribe(() => stop.request())
-        try {
-          await runPollerForever(ingress.deps, {
-            intervalMs: ingress.intervalMs,
-            concurrency: ingress.concurrency,
-            signals: noSignals,
-            stopToken: stop,
-            hostCredentials: {
-              refresh: (host) => provider.refreshHostCredential(host, ingress.tokenResolver),
-              report: async (missingHosts, deniedRepoIds, listFailures) => {
-                const reasonCode =
-                  missingHosts.length > 0 || deniedRepoIds.length > 0
-                    ? 'AUTH_FAILED'
-                    : listFailures[0]?.kind
-                await context.reportHealth?.({
-                  ...(reasonCode === undefined
-                    ? { status: 'RUNNING', scanCompleted: true, consumeCompleted: false }
-                    : {
-                        status: 'DEGRADED',
-                        scanCompleted: false,
-                        consumeCompleted: false,
-                        reasonCode,
-                        detail: [
-                          ...(missingHosts.length
-                            ? [`GitHub 凭据不可用（${missingHosts.join(', ')}）`]
-                            : []),
-                          ...(deniedRepoIds.length
-                            ? [`GitHub 拒绝访问 ${deniedRepoIds.length} 个仓库`]
-                            : []),
-                          ...(listFailures.length
-                            ? [`无法读取 ${listFailures.length} 个仓库的 Issue 列表`]
-                            : []),
-                        ].join('；'),
-                      }),
-                  checkpoint: {
-                    missing_hosts: missingHosts,
-                    denied_repo_ids: deniedRepoIds,
-                    unavailable_repo_ids: listFailures.map((failure) => failure.repoId),
-                  },
-                })
-              },
+    ...createGitHubReadComponents({
+      checks: { checks: provider, pollIntervalMs: options.intervals.checks },
+      issues: provider,
+      pullRequestStates: provider,
+      ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
+      checkIntervalMs: options.intervals.checks,
+      issueScanIntervalMs: options.intervals.issueScan,
+      ...(options.ingress === undefined
+        ? {}
+        : {
+            intake: {
+              ...options.ingress,
+              refreshCredential: (host) =>
+                provider.refreshHostCredential(host, options.ingress?.tokenResolver),
             },
-          })
-        } finally {
-          unsubscribe()
-        }
-      },
-    })
-  }
-  return components
+          }),
+    }),
+  ]
 }
 
 async function acquireLockOrThrow(
@@ -452,7 +371,6 @@ export async function serveMain(
       'no-ingress',
       'workers',
       'ingress-concurrency',
-      'concurrency',
       'ingress-interval',
       'managed-interval',
       'outbox-interval',
@@ -492,7 +410,6 @@ export async function serveMain(
     const serviceLock = await acquire('keel-service')
     locks.push(serviceLock)
     if (stop.requested) return
-    if (withIngress) locks.push(await acquire('poller'))
     if (stop.requested) return
     managedBy = process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
     const launchProfile: ServiceLaunchProfile = {
@@ -581,23 +498,17 @@ export async function serveMain(
       if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
       const provider =
         deps.provider ??
-        deps.pollerDeps?.provider ??
+        deps.intakeDeps?.provider ??
         new GitHubProvider(
-          deps.pollerDeps?.tokenResolver === undefined
+          deps.intakeDeps?.tokenResolver === undefined
             ? {}
-            : { tokenResolver: deps.pollerDeps.tokenResolver },
+            : { tokenResolver: deps.intakeDeps.tokenResolver },
         )
       const ingressDeps =
         ingressHarness === null
           ? undefined
-          : createPollerDeps({
-              maintenanceOwner: 'outbox',
-              harness: ingressHarness,
-              ...(model.value === undefined ? {} : { model: model.value }),
-              modelRouting: routing.value,
-              reviewRework: reviewRework.value,
-              deps: { ...deps.pollerDeps, provider },
-              shouldStop: () => stop.requested,
+          : createIntakeDeps({
+              deps: { ...deps.intakeDeps, provider },
               now,
             })
       components = buildDefaultComponents({
@@ -626,7 +537,7 @@ export async function serveMain(
                 intervalMs: ingressInterval,
                 concurrency,
                 deps: ingressDeps,
-                tokenResolver: deps.pollerDeps?.tokenResolver,
+                tokenResolver: deps.intakeDeps?.tokenResolver,
               },
             }),
       })

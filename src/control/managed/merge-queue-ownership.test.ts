@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -51,7 +52,6 @@ import {
   markActionExecuting,
 } from './action-store.js'
 import { HIGH_AUTONOMY_MAX_ATTEMPTS, publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import {
   acquireMergeQueueSlotInTx,
@@ -596,11 +596,14 @@ async function createAndDriveToPrReady(
     return { workflowId: created.value, taskId, worker }
   }
 
-  const chk = await runCheckGatewayOnce({
-    checks: repo.hub,
-    pullRequestStates: opts.checkPullRequestStates ?? repo.hub,
-    now: () => pushTime,
-  })
+  const chk = await observeThenEvaluateDelivery(
+    {
+      checks: repo.hub,
+
+      now: () => pushTime,
+    },
+    { pullRequestStates: opts.checkPullRequestStates ?? repo.hub },
+  )
   if (!chk.ok || chk.value === null) {
     const taskNow = await getManagedTicketTask(taskId)
     throw new Error(
@@ -648,17 +651,23 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     })
 
     // 两张单先均完成 checks（首张 A 通过 check 后即自动获取合并队列槽位进入 MERGING）
-    const chkA = await runCheckGatewayOnce({
-      checks: repo.hub,
-      pullRequestStates: repo.hub,
-      now: () => '2026-11-11T00:00:01.000Z',
-    })
+    const chkA = await observeThenEvaluateDelivery(
+      {
+        checks: repo.hub,
+
+        now: () => '2026-11-11T00:00:01.000Z',
+      },
+      { pullRequestStates: repo.hub },
+    )
     expect(chkA.ok && chkA.value?.status).toBe('READY')
-    const chkB = await runCheckGatewayOnce({
-      checks: repo.hub,
-      pullRequestStates: repo.hub,
-      now: () => '2026-11-11T00:00:10.000Z',
-    })
+    const chkB = await observeThenEvaluateDelivery(
+      {
+        checks: repo.hub,
+
+        now: () => '2026-11-11T00:00:10.000Z',
+      },
+      { pullRequestStates: repo.hub },
+    )
     expect(chkB.ok && chkB.value?.status).toBe('READY')
 
     const slotGen1 = await getActiveMergeQueueSlot(repo.repoId, 'main', NOW)
@@ -1027,16 +1036,22 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       gatewayNow: '2026-11-11T00:00:05.000Z',
       skipChecks: true,
     })
-    await runCheckGatewayOnce({
-      checks: repo.hub,
-      pullRequestStates: repo.hub,
-      now: () => '2026-11-11T00:00:01.000Z',
-    })
-    await runCheckGatewayOnce({
-      checks: repo.hub,
-      pullRequestStates: repo.hub,
-      now: () => '2026-11-11T00:00:10.000Z',
-    })
+    await observeThenEvaluateDelivery(
+      {
+        checks: repo.hub,
+
+        now: () => '2026-11-11T00:00:01.000Z',
+      },
+      { pullRequestStates: repo.hub },
+    )
+    await observeThenEvaluateDelivery(
+      {
+        checks: repo.hub,
+
+        now: () => '2026-11-11T00:00:10.000Z',
+      },
+      { pullRequestStates: repo.hub },
+    )
 
     // 注入：PUT /merge 先超时返回 NETWORK_ERROR（远端实际延迟成功，或第一次对账仍 open、第二次 PUT 返回 409 但远端已合入）
     let mode: 'late_commit_after_reconcile_open' | 'normal' = 'late_commit_after_reconcile_open'
@@ -1142,11 +1157,14 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
       now: () => '2026-11-11T00:07:40.000Z',
     })
     expect(bPush.ok && bPush.value?.status).toBe('SUCCEEDED')
-    const bChk = await runCheckGatewayOnce({
-      checks: repo.hub,
-      pullRequestStates: repo.hub,
-      now: () => '2026-11-11T00:07:45.000Z',
-    })
+    const bChk = await observeThenEvaluateDelivery(
+      {
+        checks: repo.hub,
+
+        now: () => '2026-11-11T00:07:45.000Z',
+      },
+      { pullRequestStates: repo.hub },
+    )
     expect(bChk.ok && bChk.value?.status).toBe('READY')
     const bMerge = await runActionGatewayOnce({
       push: new GitCliPushGateway(null),
@@ -1445,11 +1463,14 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
     }
 
     for (let i = 0; i < totalA + 1; i++) {
-      const chk = await runCheckGatewayOnce({
-        checks: compositeGateway,
-        pullRequestStates: compositeGateway,
-        now: () => NOW,
-      })
+      const chk = await observeThenEvaluateDelivery(
+        {
+          checks: compositeGateway,
+
+          now: () => NOW,
+        },
+        { pullRequestStates: compositeGateway },
+      )
       if (!chk.ok || chk.value === null) throw new Error('initial check gateway failed')
     }
 
@@ -1495,11 +1516,14 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
 
       // 观测 checks
       for (let cStep = 0; cStep < 6; cStep++) {
-        const chkRes = await runCheckGatewayOnce({
-          checks: compositeGateway,
-          pullRequestStates: compositeGateway,
-          now: () => nowIso,
-        })
+        const chkRes = await observeThenEvaluateDelivery(
+          {
+            checks: compositeGateway,
+
+            now: () => nowIso,
+          },
+          { pullRequestStates: compositeGateway },
+        )
         if (!chkRes.ok) throw new Error(chkRes.error.detail)
         if (chkRes.value === null) break
       }

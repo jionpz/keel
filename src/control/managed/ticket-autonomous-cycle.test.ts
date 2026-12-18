@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { makeError, ok } from '../../contracts/errors.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { NativeModelStream } from '../../execution/adapters/model-stream.js'
@@ -16,7 +17,6 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
@@ -801,36 +801,38 @@ describe('protocol 2.0 default autonomous cycle', () => {
           `ai/wf-${seeded.workflowId.slice(0, 8)}-main`,
       )
       headBranchName = headBranch
-      const checked = await runCheckGatewayOnce({
-        checks: {
-          observeRequiredChecks: async (obs) =>
-            ok({
-              repoId: obs.repoId,
-              repo: 'example/demo',
-              remoteUrl: obs.remoteUrl,
-              prNumber: obs.prNumber,
-              prUrl: `https://example.test/pr/${obs.prNumber}`,
-              prState: 'open',
-              prMerged: false,
-              prMergeable: true,
-              prMergeableState: 'clean',
-              headBranch,
-              baseBranch: 'main',
-              headSha: commitSha,
-              observedAt: obs.observedAt,
-              checks: [
-                {
-                  name: 'test',
-                  source: 'check_run',
-                  conclusion: 'success',
-                  externalId: 'chk-1',
-                  detailsUrl: null,
-                },
-              ],
-            }),
+      const checked = await observeThenEvaluateDelivery(
+        {
+          checks: {
+            observeRequiredChecks: async (obs) =>
+              ok({
+                repoId: obs.repoId,
+                repo: 'example/demo',
+                remoteUrl: obs.remoteUrl,
+                prNumber: obs.prNumber,
+                prUrl: `https://example.test/pr/${obs.prNumber}`,
+                prState: 'open',
+                prMerged: false,
+                prMergeable: true,
+                prMergeableState: 'clean',
+                headBranch,
+                baseBranch: 'main',
+                headSha: commitSha,
+                observedAt: obs.observedAt,
+                checks: [
+                  {
+                    name: 'test',
+                    source: 'check_run',
+                    conclusion: 'success',
+                    externalId: 'chk-1',
+                    detailsUrl: null,
+                  },
+                ],
+              }),
+          },
         },
-        pullRequestStates: prStates,
-      })
+        { pullRequestStates: prStates },
+      )
       if (!checked.ok) throw new Error(checked.error.detail)
       const targets = await listCheckEvidence({ taskId })
       expect(targets[0]?.target.status).toBe('READY')

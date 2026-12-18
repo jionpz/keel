@@ -49,7 +49,6 @@ export interface IntakeVisibilityIssueContext {
   readonly externalRef: string
   readonly issueNumber: number
   readonly issueTitle: string
-  readonly issueWriteback?: 'off' | 'comment' | 'comment_and_close'
 }
 
 export interface PollerIntakeVisibilityHooks {
@@ -82,9 +81,8 @@ export interface ManagedIngressConfig {
 }
 
 /** 绑定 PR 未合并关闭时可触发新 workflow 的重驱动候选 */
-export interface ManagedRedriveCandidate {
+export interface InterruptedIssueContinuation {
   readonly previousWorkflowId: string
-  readonly previousStatus: 'PAUSED' | 'DONE' | 'CANCELLED'
   readonly prNumber: number
   readonly prUrl: string
 }
@@ -100,7 +98,7 @@ export interface PollIssueInput {
     readonly routePackagePath: string
     readonly scopePaths: readonly string[]
     readonly worktreeRoot?: string
-    readonly redrive?: ManagedRedriveCandidate
+    readonly continuation?: InterruptedIssueContinuation
     readonly operatorRedrive?: true
     readonly firstEligibleAt?: string
     readonly backfill?: boolean
@@ -135,7 +133,6 @@ export interface PollerSourceReconcileResult {
 }
 
 export interface PollerDeps {
-  readonly maintain?: () => Promise<void>
   readonly listRepos: () => Promise<readonly RepoRow[]>
   readonly listIssues: (repo: RepoRow, opts?: PollerListIssuesOptions) => Promise<Result<IssueList>>
   readonly runIssue: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
@@ -143,10 +140,10 @@ export interface PollerDeps {
   readonly managed: {
     readonly preflight: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
     readonly workflowStatus: (repoId: string, externalRef: string) => Promise<string | undefined>
-    readonly redriveCandidate?: (
+    readonly interruptedContinuation?: (
       repoId: string,
       externalRef: string,
-    ) => Promise<ManagedRedriveCandidate | undefined>
+    ) => Promise<InterruptedIssueContinuation | undefined>
   }
   readonly reconcile: ReconcileDeps
   readonly reconcileSources?: (
@@ -216,7 +213,7 @@ interface RepoListFailure {
   readonly kind: KeelError['kind']
 }
 
-interface PollerHostCredentials {
+export interface PollerHostCredentials {
   refresh(host: string): Promise<boolean>
   report(
     missingHosts: readonly string[],
@@ -248,7 +245,6 @@ export async function scanOnce(
   const drives: DriveRequest[] = []
   let stopped = false
 
-  if (!shouldStop()) await deps.maintain?.()
   const repos = await deps.listRepos()
   stats.repos = repos.length
 
@@ -404,24 +400,18 @@ export async function scanOnce(
         externalRef,
         issueNumber: issue.number,
         issueTitle: issue.title,
-        ...(repo.issue_writeback === undefined ? {} : { issueWriteback: repo.issue_writeback }),
       }
 
       if (claimed.has(issueUrl)) continue
       claimed.add(issueUrl)
 
-      let managedRedrive: ManagedRedriveCandidate | undefined
+      let continuation: InterruptedIssueContinuation | undefined
       const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
       if (existingStatus !== undefined) {
-        if (
-          (existingStatus === 'PAUSED' ||
-            existingStatus === 'DONE' ||
-            existingStatus === 'CANCELLED') &&
-          deps.managed.redriveCandidate !== undefined
-        ) {
-          managedRedrive = await deps.managed.redriveCandidate(repo.id, externalRef)
+        if (existingStatus === 'CANCELLED' && deps.managed.interruptedContinuation !== undefined) {
+          continuation = await deps.managed.interruptedContinuation(repo.id, externalRef)
         }
-        if (managedRedrive === undefined) {
+        if (continuation === undefined) {
           stats.skipped += 1
           await safeVisibility(deps, safeDetail, externalRef, () =>
             deps.intakeVisibility?.onAcceptedOrExisting?.(visibilityCtx),
@@ -466,7 +456,7 @@ export async function scanOnce(
             ...(managedConfig.worktreeRoot === undefined
               ? {}
               : { worktreeRoot: managedConfig.worktreeRoot }),
-            ...(managedRedrive === undefined ? {} : { redrive: managedRedrive }),
+            ...(continuation === undefined ? {} : { continuation }),
           },
         },
       }
@@ -806,11 +796,6 @@ export function createDriveScheduler(
   }
 }
 
-export interface PollerSignalSource {
-  on(signal: 'SIGTERM' | 'SIGINT', handler: () => void): void
-  off(signal: 'SIGTERM' | 'SIGINT', handler: () => void): void
-}
-
 export interface StopToken {
   readonly requested: boolean
   readonly listenerCount: number
@@ -845,52 +830,40 @@ export function createStopToken(): StopToken {
   }
 }
 
-export interface RunPollerForeverOptions {
+export interface IssueIntakeOptions {
   readonly intervalMs?: number
-  readonly signals?: PollerSignalSource
   readonly sleep?: (ms: number, stop: StopToken) => Promise<void>
-  readonly stopToken?: StopToken
+  readonly stop: StopToken
   readonly concurrency?: number
   readonly hostCredentials?: PollerHostCredentials
 }
 
-const processSignals: PollerSignalSource = {
-  on: (signal, handler) => {
-    process.on(signal, handler)
-  },
-  off: (signal, handler) => {
-    process.off(signal, handler)
-  },
-}
-
-export async function runPollerForever(
+export async function observeIssueIntake(
   deps: PollerDeps,
-  opts: RunPollerForeverOptions = {},
+  options: IssueIntakeOptions,
 ): Promise<void> {
-  const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS
-  const signals = opts.signals ?? processSignals
-  const sleep = opts.sleep ?? interruptibleSleep
-  const stop = opts.stopToken ?? createStopToken()
-
-  const onSignal = (): void => {
-    stop.request()
-  }
+  const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS
+  const sleep = options.sleep ?? interruptibleSleep
+  const stop = options.stop
 
   const scheduler = createDriveScheduler(deps, {
-    concurrency: opts.concurrency ?? DEFAULT_DRIVE_CONCURRENCY,
+    concurrency: options.concurrency ?? DEFAULT_DRIVE_CONCURRENCY,
     shouldStop: () => stop.requested,
-    onFatal: onSignal,
+    onFatal: () => stop.request(),
   })
 
   let round = 0
   const lastScheduledRound = new Map<string, number>()
 
-  signals.on('SIGTERM', onSignal)
-  signals.on('SIGINT', onSignal)
   try {
     while (!stop.requested) {
       round += 1
-      const scan = await scanOnce(deps, { ...opts, shouldStop: () => stop.requested })
+      const scan = await scanOnce(deps, {
+        ...(options.hostCredentials === undefined
+          ? {}
+          : { hostCredentials: options.hostCredentials }),
+        shouldStop: () => stop.requested,
+      })
       const reconcile: ReconcileStats = stop.requested
         ? { checked: 0, cancelled: 0, skipped: 0, errors: 0 }
         : await reconcileClosedIssues(deps.reconcile, scan.openRefs, {
@@ -905,7 +878,7 @@ export async function runPollerForever(
         () => stop.requested,
         safeDetail,
       )
-      const concurrency = opts.concurrency ?? DEFAULT_DRIVE_CONCURRENCY
+      const concurrency = options.concurrency ?? DEFAULT_DRIVE_CONCURRENCY
       let scheduled = 0
       let deferred = 0
       let skipped = scan.stats.skipped
@@ -958,8 +931,6 @@ export async function runPollerForever(
       await sleep(intervalMs, stop)
     }
   } finally {
-    signals.off('SIGTERM', onSignal)
-    signals.off('SIGINT', onSignal)
     await scheduler.drain()
   }
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
@@ -38,7 +39,6 @@ import {
 } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
@@ -459,7 +459,6 @@ async function setupPrWorkflow(options: {
   }
   const checkDeps = {
     checks: gateway,
-    pullRequestStates: gateway,
     now: nextIso,
   }
 
@@ -474,7 +473,7 @@ async function setupPrWorkflow(options: {
     }
     const pushed = await runActionGatewayOnce(actionDeps)
     expect(pushed.ok && pushed.value?.status).toBe('SUCCEEDED')
-    const chk = await runCheckGatewayOnce(checkDeps)
+    const chk = await observeThenEvaluateDelivery(checkDeps, { pullRequestStates: gateway })
     expect(chk.ok).toBe(true)
     const row = await asRole('keel_control', (c) =>
       c.query<{ id: string }>(
@@ -1069,7 +1068,6 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
     }
     const checkDeps = {
       checks: gateway,
-      pullRequestStates: gateway,
       now: nextIso,
     }
 
@@ -1148,7 +1146,9 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
         await tickManagedWorkflow(both.worker, undefined, { inlineTicket: false })
         await tickManagedWorkflow(both.worker, both.workflowId)
         await runActionGatewayOnce(both.actionDeps)
-        await runCheckGatewayOnce(both.checkDeps)
+        await observeThenEvaluateDelivery(both.checkDeps, {
+          pullRequestStates: both.actionDeps.pullRequestStates,
+        })
       }
       const bothNodes = await asRole('keel_control', (c) =>
         c.query<{
@@ -1258,7 +1258,9 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
       for (let i = 0; i < 8; i += 1) {
         await tickManagedWorkflow(dep.worker, dep.workflowId)
         await runActionGatewayOnce(dep.actionDeps)
-        await runCheckGatewayOnce(dep.checkDeps)
+        await observeThenEvaluateDelivery(dep.checkDeps, {
+          pullRequestStates: dep.actionDeps.pullRequestStates,
+        })
       }
       const depNodes = await asRole('keel_control', (c) =>
         c.query<{
@@ -1306,7 +1308,9 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
         await tickManagedWorkflow(failSib.worker, undefined, { inlineTicket: false })
         await tickManagedWorkflow(failSib.worker, failSib.workflowId)
         await runActionGatewayOnce(failSib.actionDeps)
-        await runCheckGatewayOnce(failSib.checkDeps)
+        await observeThenEvaluateDelivery(failSib.checkDeps, {
+          pullRequestStates: failSib.actionDeps.pullRequestStates,
+        })
       }
       const failNodes = await asRole('keel_control', (c) =>
         c.query<{ node_key: string; ticket_task_id: string; head_sha: string | null }>(

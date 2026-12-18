@@ -37,23 +37,23 @@ afterEach(async () => {
 
 describe('acquireResidentLock', () => {
   it('同角色第二次获取返回 null（不阻塞、不等待）', async () => {
-    await acquire('poller')
+    await acquire('keel-upgrade')
 
-    const second = await acquireResidentLock('poller')
+    const second = await acquireResidentLock('keel-upgrade')
     expect(second).toBeNull()
   })
 
   it('poller 与 keel-service 各自命名空间，可同时持有', async () => {
-    await acquire('poller')
+    await acquire('keel-upgrade')
     await acquire('keel-service')
   })
 
   it('release 后同角色可再次获取；重复 release 幂等', async () => {
-    const first = await acquire('poller')
+    const first = await acquire('keel-upgrade')
     await first.release()
     await first.release()
 
-    const again = await acquireResidentLock('poller')
+    const again = await acquireResidentLock('keel-upgrade')
     expect(again).not.toBeNull()
     if (again !== null) acquired.push(again)
   })
@@ -65,17 +65,17 @@ describe('acquireResidentLock', () => {
     try {
       const result = await client.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock($1::int, $2::int) AS locked',
-        [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS.poller],
+        [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS['keel-upgrade']],
       )
       expect(result.rows[0]?.locked).toBe(true)
       // 持锁期间同角色确实拿不到 —— 证明下面成功获取不是「本来就没锁」
-      expect(await acquireResidentLock('poller')).toBeNull()
+      expect(await acquireResidentLock('keel-upgrade')).toBeNull()
     } finally {
       // 刻意的：不调用 pg_advisory_unlock，靠连接断开让服务器释放
       await client.end()
     }
 
-    const lock = await acquireResidentLock('poller')
+    const lock = await acquireResidentLock('keel-upgrade')
     expect(lock).not.toBeNull()
     if (lock !== null) acquired.push(lock)
   })

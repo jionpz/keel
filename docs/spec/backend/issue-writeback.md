@@ -13,7 +13,7 @@
 
 ## 节点与标记
 
-driver 在状态转移事务内将评论意图写入 `issue_delivery`，由 poller 每轮维护发送。
+运行时在状态转移事务内将评论意图写入 `issue_delivery`，只由常驻 Outbox 投递。
 仅处理关联 `source=github` 的原始 Issue Feedback，按来源引用逐个回写。
 
 - `accepted`：PM 接受，包含 Task ID。
@@ -138,6 +138,8 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 与 legacy 的 `task=<taskId> state=S-...` 明确区分；仅在根工作流 `completion_target='merged'` 权威结算 `DONE` 且仓库为 `comment_and_close` 时才带 `close_reason='completed'`，单节点 `pr_ready` 则继续由 PR `Closes #n` 在合入后关闭远端 issue。
 
 ### 投递解耦与审计事件
+
+常驻 `serve` 只有 Outbox 消费 `issue_delivery`。接单、关闭对账、检查、评审和规范补充只登记事实及必要的投递意图，不自行调用 GitHub 写接口。未接单的排队或阻塞信息是本地投影，不自动写状态评论。
 
 `drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移，并在单轮内按仓库公平轮转跳过本轮已失败条目（及同域 429 限流主机），避免单仓截断或瞬态故障阻塞其他仓库的回写投递。
 

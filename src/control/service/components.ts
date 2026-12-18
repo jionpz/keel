@@ -1,24 +1,18 @@
-/** JT-06 内置服务角色：决策、执行、摘要、outbox 与 checks。 */
+/** Keel 常驻运行：任务控制与执行、远端观察和受控外写。 */
 
 import { errorFrom, type KeelError, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import { DEFAULT_INTERVAL_MS, interruptibleSleep } from '../../ingress/poller.js'
+import { interruptibleSleep } from '../../ingress/poller.js'
 import { MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS } from '../../shared/managed-limits.js'
-import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
+import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileUncertainActions,
   runActionGatewayOnce,
 } from '../managed/action-gateway.js'
-import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
-import {
-  type ManagedPrReviewPollFailure,
-  pollManagedPrReviewReworkDetailedOnce,
-} from '../managed/pr-review-poller.js'
-import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
 import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/tianwen-supervisor.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
@@ -31,25 +25,27 @@ import {
   serviceReasonCode,
 } from './runtime.js'
 
-export interface ManagedComponentOptions {
+export interface ManagedPoolComponentOptions {
   readonly worker: ManagedWorkflowWorker
   readonly ticketTaskId?: string
   readonly workflowId?: string
   readonly supervisorDeps?: TianwenSupervisorDeps
-}
-
-export interface ManagedPoolComponentOptions extends ManagedComponentOptions {
+  readonly delivery?: {
+    readonly pullRequestStates: PullRequestStateGateway
+    readonly reviewRework?: ReviewReworkConfig
+    readonly now: () => string
+  }
   /** 并发 ticket 执行协程数（0 表示仅跑编排协调与收口，由外部 worker 接管 ticket）。 */
   readonly ticketWorkers: number
   readonly intervalMs?: number
 }
 
-type ManagedPhase = 'decision' | 'supervise' | 'ticket' | 'workflow'
+type ManagedPhase = 'decision' | 'supervise' | 'ticket' | 'workflow' | 'delivery'
 
 async function attemptManagedPhase(
   phase: ManagedPhase,
-  options: ManagedComponentOptions,
-  inlineTicket: boolean,
+  options: ManagedPoolComponentOptions,
+  shouldStop: () => boolean,
 ): Promise<Result<ServiceTickResult | null>> {
   switch (phase) {
     case 'decision': {
@@ -119,10 +115,20 @@ async function attemptManagedPhase(
         },
       }
     }
+    case 'delivery': {
+      if (options.delivery === undefined) return { ok: true, value: null }
+      const result = await evaluateAndQueueMergeForReadyTicket({ ...options.delivery, shouldStop })
+      if (!result.ok) return result
+      const processed = result.value.filter((item) => item.outcome !== 'SKIPPED').length
+      return {
+        ok: true,
+        value: processed === 0 ? null : { worked: true, checkpoint: { phase, processed } },
+      }
+    }
     case 'workflow': {
       const nowIso = options.supervisorDeps?.now?.()
       const result = await tickManagedWorkflow(options.worker, options.workflowId, {
-        inlineTicket,
+        inlineTicket: false,
         ...(nowIso === undefined ? {} : { now: nowIso }),
       })
       if (!result.ok) return result
@@ -143,57 +149,16 @@ async function attemptManagedPhase(
   }
 }
 
-/** 四类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
-export function createManagedComponent(options: ManagedComponentOptions): ServiceComponent {
-  const phases: readonly ManagedPhase[] = ['decision', 'supervise', 'ticket', 'workflow']
-  let next = 0
-  const failures = new Map<ManagedPhase, KeelError>()
-  return {
-    name: 'managed',
-    intervalMs: 1_000,
-    async tick(context): Promise<ServiceTickResult> {
-      await context.heartbeat({ phase: 'managed', next: phases[next] ?? 'decision' })
-      const start = next
-      let worked: ServiceTickResult = { worked: false, checkpoint: { phase: 'idle' } }
-      for (let offset = 0; offset < phases.length && !context.stop.requested; offset++) {
-        const index = (start + offset) % phases.length
-        const phase = phases[index]
-        if (phase === undefined) continue
-        next = (index + 1) % phases.length
-        const result = await attemptManagedPhase(phase, options, true)
-        if (!result.ok) {
-          failures.set(phase, result.error)
-          continue
-        }
-        failures.delete(phase)
-        if (result.value !== null) {
-          worked = result.value
-          break
-        }
-      }
-      const errors = [...failures.entries()]
-      return {
-        ...worked,
-        reasonCode: errors[0]?.[1].kind ?? null,
-        detail:
-          errors.length === 0
-            ? null
-            : errors.map(([phase, error]) => `${phase}: ${error.detail}`).join('; '),
-        checkpoint: { ...worked.checkpoint, failed_phases: errors.map(([phase]) => phase) },
-      }
-    },
-  }
-}
-
 /**
  * 解耦式 managed 执行池：
- * - 3 个独立并发协调协程分别运行 decision / supervise / workflow（inlineTicket=false），彻底消除长规划或天问推理导致的队头阻塞
+ * - 决策、监督、工作流与已通过检查的交付分别推进；等远端合并事实不占 ticket 槽
  * - N 个并发 ticket worker 协程各自独立调用 tickManagedTicket，互不队头阻塞
  */
 export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
   const intervalMs = options.intervalMs ?? 1_000
   const ticketWorkers = Math.max(0, options.ticketWorkers)
-  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'supervise', 'workflow']
+  const coordinatorPhases: ManagedPhase[] = ['decision', 'supervise', 'workflow']
+  if (options.delivery !== undefined) coordinatorPhases.push('delivery')
   const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
 
   const syncPoolHealth = async (
@@ -260,7 +225,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     while (!context.stop.requested) {
       let didWork = false
       try {
-        const result = await attemptManagedPhase(phase, options, false)
+        const result = await attemptManagedPhase(phase, options, () => context.stop.requested)
         if (!result.ok) {
           await recordSourceFailure(context, phase, result.error.kind, result.error.detail, {
             phase,
@@ -306,7 +271,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     while (!context.stop.requested) {
       let didWork = false
       try {
-        const result = await attemptManagedPhase('ticket', options, false)
+        const result = await attemptManagedPhase('ticket', options, () => context.stop.requested)
         if (!result.ok) {
           await recordSourceFailure(context, key, result.error.kind, result.error.detail, {
             phase: 'ticket',
@@ -370,14 +335,10 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
 export function createOutboxComponent(options: {
   readonly deps: ManagedActionGatewayDeps
   readonly issues?: IssueGateway
-  readonly reviewRework?: ReviewReworkConfig
   readonly intervalMs?: number
   readonly reconcileIntervalMs?: number
-  readonly supplementPollIntervalMs?: number
 }): ServiceComponent {
   let lastReconcileAt = 0
-  let nextSupplementPollAt = Number.NEGATIVE_INFINITY
-  const supplementPollIntervalMs = options.supplementPollIntervalMs ?? DEFAULT_INTERVAL_MS
   const reconcileIntervalMs = options.reconcileIntervalMs ?? MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS
   return {
     name: 'outbox',
@@ -418,75 +379,7 @@ export function createOutboxComponent(options: {
         }
       }
 
-      const candidateStateGw = options.deps.pullRequests as unknown as
-        | Partial<PullRequestStateGateway>
-        | undefined
-      const pullRequestStates =
-        options.deps.pullRequestStates ??
-        (typeof candidateStateGw?.getPullRequest === 'function'
-          ? (candidateStateGw as PullRequestStateGateway)
-          : undefined)
-
-      let prReviewReworks = 0
-      let prReviewFailures: readonly ManagedPrReviewPollFailure[] = []
-      if (
-        !context.stop.requested &&
-        options.issues !== undefined &&
-        options.reviewRework !== undefined &&
-        isReviewReworkEnabled(options.reviewRework)
-      ) {
-        try {
-          const prReview = await pollManagedPrReviewReworkDetailedOnce({
-            issues: options.issues,
-            shouldStop,
-            ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
-            reviewRework: options.reviewRework,
-            now: () => nowIso,
-          })
-          if (!prReview.ok) {
-            recordPhaseFailure('pr_review', prReview.error)
-          } else {
-            prReviewReworks = prReview.value.outcomes.length
-            prReviewFailures = prReview.value.failures
-            const firstFailure = prReviewFailures[0]
-            if (firstFailure !== undefined) {
-              const firstRetryAt = prReviewFailures.find((f) => f.retryAt !== null)?.retryAt ?? null
-              phaseFailures.push({
-                phase: 'pr_review',
-                reasonCode: serviceReasonCode(firstFailure.error),
-                detail: `pr_review: ${prReviewFailures.length} 项隔离失败（首项 repo=${firstFailure.repoId} PR#${firstFailure.prNumber}: ${firstFailure.error.detail}${firstRetryAt === null ? '' : `，retry_at=${firstRetryAt}`}）`,
-              })
-            }
-          }
-        } catch (error) {
-          recordPhaseFailure('pr_review', error)
-        }
-      }
-
-      if (context.stop.requested) {
-        return { worked: reconciled > 0 || prReviewReworks > 0 }
-      }
-
-      let mergeEvaluated = 0
-      try {
-        const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
-          shouldStop,
-          now: () => nowIso,
-          ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
-          ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
-        })
-        if (!queuedMerges.ok) {
-          recordPhaseFailure('merge_eval', queuedMerges.error)
-        } else {
-          mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
-        }
-      } catch (error) {
-        recordPhaseFailure('merge_eval', error)
-      }
-
-      if (context.stop.requested) {
-        return { worked: reconciled > 0 || prReviewReworks > 0 || mergeEvaluated > 0 }
-      }
+      if (context.stop.requested) return { worked: reconciled > 0 }
 
       let actionValue: {
         readonly outboxId: string
@@ -516,30 +409,7 @@ export function createOutboxComponent(options: {
         }
       }
 
-      let specSupplements = 0
-      if (options.issues !== undefined && !context.stop.requested && now >= nextSupplementPollAt) {
-        try {
-          const result = await syncManagedSpecSupplements(options.issues, nowIso, {
-            shouldStop,
-            ...(options.reviewRework?.explicitMaxRounds === true
-              ? { maxPrReworkRounds: options.reviewRework.maxRounds }
-              : {}),
-          })
-          nextSupplementPollAt = Date.parse(context.now()) + supplementPollIntervalMs
-          specSupplements = result.applied.filter((item) => item.outcome === 'applied').length
-        } catch (error) {
-          recordPhaseFailure('spec_supplements', error)
-        }
-      }
-
-      const firstRetryAt = prReviewFailures.find((f) => f.retryAt !== null)?.retryAt ?? null
-      const worked =
-        actionValue !== null ||
-        reconciled > 0 ||
-        prReviewReworks > 0 ||
-        mergeEvaluated > 0 ||
-        writebacks > 0 ||
-        specSupplements > 0
+      const worked = actionValue !== null || reconciled > 0 || writebacks > 0
       const firstPhaseFailure = phaseFailures[0]
       return {
         worked,
@@ -552,53 +422,16 @@ export function createOutboxComponent(options: {
         checkpoint: {
           phase: 'outbox',
           reconciled,
-          ...(prReviewReworks === 0 ? {} : { pr_review_reworks: prReviewReworks }),
-          ...(prReviewFailures.length === 0
-            ? {}
-            : {
-                pr_review_failed_count: prReviewFailures.length,
-                pr_review_failed_repos: Array.from(new Set(prReviewFailures.map((f) => f.repoId))),
-                ...(firstRetryAt === null ? {} : { pr_review_retry_at: firstRetryAt }),
-              }),
           ...(phaseFailures.length === 0
             ? {}
             : { failed_phases: phaseFailures.map((item) => item.phase) }),
-          ...(mergeEvaluated === 0 ? {} : { merge_evaluated: mergeEvaluated }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
-          ...(specSupplements === 0 ? {} : { spec_supplements_applied: specSupplements }),
           ...(actionValue === null
             ? {}
             : {
                 outbox_id: actionValue.outboxId,
                 task_id: actionValue.taskId,
                 status: actionValue.status,
-              }),
-        },
-      }
-    },
-  }
-}
-
-export function createChecksComponent(options: {
-  readonly deps: ManagedCheckGatewayDeps
-  readonly intervalMs?: number
-}): ServiceComponent {
-  return {
-    name: 'checks',
-    intervalMs: options.intervalMs ?? 10_000,
-    async tick(): Promise<ServiceTickResult> {
-      const result = await runCheckGatewayOnce(options.deps)
-      if (!result.ok) throw result.error
-      return {
-        worked: result.value !== null,
-        checkpoint: {
-          phase: 'checks',
-          ...(result.value === null
-            ? {}
-            : {
-                target_id: result.value.targetId,
-                task_id: result.value.taskId,
-                status: result.value.status,
               }),
         },
       }

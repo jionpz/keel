@@ -44,7 +44,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
-import { findManagedRedriveCandidate } from './managed-ingress.js'
+import { findInterruptedIssueContinuation } from './managed-ingress.js'
 import { serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -1192,7 +1192,7 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
     expect(mixedSummary.openDecisions).toBe(0)
     expect(mixedSummary.activeRejClaims).toBe(0)
     expect(closeCalls).toBe(1)
-    const redriveCand = await findManagedRedriveCandidate(rejRepoId, rejExternalIssue, {
+    const redriveCand = await findInterruptedIssueContinuation(rejRepoId, rejExternalIssue, {
       gateway: fakePrGateway,
       listBoundTargets: async () => [
         {

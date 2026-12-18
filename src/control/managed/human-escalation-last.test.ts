@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { observeThenEvaluateDelivery } from '../../acceptance/delivery-step.js'
 import { projectTicketViewModel } from '../../cli/console-projection.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { ok, type Result } from '../../contracts/errors.js'
@@ -834,10 +835,10 @@ describe('Human Escalation Last (#374)', () => {
     })
     expect(pushRes.ok && pushRes.value?.status).toBe('SUCCEEDED')
 
-    const checkRes = await runCheckGatewayOnce({
-      checks: gateway,
-      now: currentIso,
-    })
+    const checkRes = await observeThenEvaluateDelivery(
+      { checks: gateway, now: currentIso },
+      { pullRequestStates: gateway },
+    )
     expect(checkRes.ok && checkRes.value?.status).toBe('READY')
 
     const queuedTask2 = await getManagedTicket(taskId)
@@ -999,10 +1000,13 @@ describe('Human Escalation Last (#374)', () => {
       now: () => NOW,
     })
     expect(pushRes3.ok && pushRes3.value?.status).toBe('SUCCEEDED')
-    const checkRes3 = await runCheckGatewayOnce({ checks: gateway, now: () => NOW })
+    const checkRes3 = await observeThenEvaluateDelivery(
+      { checks: gateway, now: () => NOW },
+      { pullRequestStates: gateway },
+    )
     expect(checkRes3.ok && checkRes3.value?.status).toBe('READY')
 
-    // Conservative max_auto_merge_files=30 -> runCheckGatewayOnce auto-evaluates and downgrades to WAITING_HUMAN (merge_pr.redline)
+    // 合并判断执行默认 30 文件上限，触发 merge_pr.redline 并转 WAITING_HUMAN。
     const downgradedTask = await getManagedTicket(taskId)
     expect(downgradedTask.ok && downgradedTask.value.status).toBe('WAITING_HUMAN')
     expect(downgradedTask.ok && downgradedTask.value.pending_decision_id).not.toBeNull()
@@ -1190,10 +1194,13 @@ describe('Human Escalation Last (#374)', () => {
       now: () => NOW,
     })
     expect(pushRes4.ok && pushRes4.value?.status).toBe('SUCCEEDED')
-    const checkRes4 = await runCheckGatewayOnce({ checks: gateway, now: () => NOW })
+    const checkRes4 = await observeThenEvaluateDelivery(
+      { checks: gateway, now: () => NOW },
+      { pullRequestStates: gateway },
+    )
     expect(checkRes4.ok && checkRes4.value?.status).toBe('READY')
 
-    // Without elevated profile, runCheckGatewayOnce auto-evaluates pre-merge and MUST fail closed to WAITING_HUMAN even with empty protected_paths!
+    // 合并判断必须拦住未设加审档位的敏感改动，即使 protected_paths 为空。
     const blockedTask = await getManagedTicket(taskId)
     expect(blockedTask.ok && blockedTask.value.status).toBe('WAITING_HUMAN')
     expect(blockedTask.ok && blockedTask.value.pending_decision_id).not.toBeNull()
