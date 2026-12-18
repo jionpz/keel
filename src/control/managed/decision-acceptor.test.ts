@@ -200,6 +200,44 @@ describe('确定性决策接纳器', () => {
     expect(result.value.delegation_policy_id).toBe(POLICY_ID)
   })
 
+  it('同一监督事实缺口不授予权限，也不会遮盖已撤销或显式拒绝的委托', () => {
+    const req = request({ kind: 'recovery', action_category: 'supervisor_recovery' })
+    const p = proposal(req, {
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+      unresolved_conflicts: ['GitHub runner 的结果尚未确认'],
+    })
+    const base = policy()
+    const grant = {
+      ...base,
+      rules: base.rules.map((rule) => ({
+        ...rule,
+        actions: ['supervisor_recovery'],
+        decision_kinds: ['recovery'] as ['recovery'],
+      })),
+    }
+    const evaluate = (proposalValue = p, projectPolicy = grant) =>
+      acceptDecision(input({ request: req, proposal: proposalValue, policy: projectPolicy }))
+    expect(evaluate({ ...p, unresolved_conflicts: [] })).toMatchObject({
+      ok: true,
+      value: { disposition: 'delegated' },
+    })
+    expect(evaluate()).toMatchObject({ ok: false, error: { kind: 'STALE_EVIDENCE' } })
+    expect(evaluate({ ...p, missing_authority: ['缺少明确授权'] })).toMatchObject({
+      ok: true,
+      value: { disposition: 'owner_required' },
+    })
+    expect(evaluate(p, { ...grant, revoked_at: PAST })).toMatchObject({
+      ok: true,
+      value: { disposition: 'owner_required' },
+    })
+    expect(
+      evaluate(p, {
+        ...grant,
+        rules: grant.rules.map((rule) => ({ ...rule, mode: 'deny' as const })),
+      }),
+    ).toMatchObject({ ok: true, value: { disposition: 'denied' } })
+  })
+
   it('自称 E3 但没有任何可信引用 → owner_required', () => {
     const result = acceptDecision(input())
     expect(result.ok).toBe(true)

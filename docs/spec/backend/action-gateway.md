@@ -130,7 +130,7 @@ push 或 PR 结果不确定时：
 并取消仍在等待的 decision request。已经 `EXECUTING` 的动作不会被谎报为已撤销；
 系统写入 `ManagedActionControlBoundary`，要求回查远端或执行补偿。
 
-`ticket-resume` 只接受未绑定 check target 的 `PAUSED` ticket，并再次递增控制代次。
+`ticket-resume` 只接受 `PAUSED` ticket，并再次递增控制代次。存在 check target 时通常仍须只读对账；仅在人工显式指定 `--reset-worktree`、当前 `execute` 正返工最新的已失败检查（同 PR、同提交、无检查租约），且没有未决远端写动作或已合并回执时，允许备份并恢复本地返工。原检查、提交和权限证据保留；恢复不重跑远端 CI、不直接跳到交付。
 已绑定 PR 的暂停 ticket 可通过 `action-checks --task <task-uuid>` 找到 target，
 再用 `action-check-reconcile <target-uuid>` 只读对账。旧 permit、旧 worker 和旧决定
 都不能恢复执行。`ticket-override` 在任务继续前创建 `revision + 1` 的人工决议，并

@@ -206,6 +206,14 @@ function alignOwnerQuestion(question: string, options: readonly string[]): strin
     .join(' ')
 }
 
+function isNewOwnerOptionText(text: string): boolean {
+  if (text === '') return false
+  // 模型也会用「动作名 (option-编号)」复述同一技术菜单，不把它当作新的人工作业选项。
+  // 不重排持久历史选项：那些已有精确编号、可以按原控件语义显示。
+  const action = text.replace(/\s*[（(]option-\d+[）)](?=\s|$|[:：]).*$/i, '')
+  return !isInternalSupervisoryOptionText(action)
+}
+
 export function buildCleanOwnerEscalationSpec(input: {
   readonly currentActionCategory: string
   readonly currentQuestion: string
@@ -224,7 +232,7 @@ export function buildCleanOwnerEscalationSpec(input: {
   if (esc !== undefined && esc !== null) {
     const sanitized = esc.options
       .map((item) => item.trim())
-      .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+      .filter(isNewOwnerOptionText)
       .slice(0, 4)
     if (sanitized.length >= 2) {
       const specs: CleanOwnerOptionSpec[] = sanitized.map((text) => ({
@@ -258,7 +266,7 @@ export function buildCleanOwnerEscalationSpec(input: {
   const missingAuth = (input.missingAuthority ?? []).map((item) => item.trim()).filter(Boolean)
   const cleanAlts = (input.alternatives ?? [])
     .map((item) => item.trim())
-    .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+    .filter(isNewOwnerOptionText)
 
   const optionSpecs: CleanOwnerOptionSpec[] = []
   for (const alt of cleanAlts) {

@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageName,
@@ -7,15 +8,18 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
-import { ticketHasBoundCheckTarget } from './check-store.js'
+import { lockCheckTargetForRecovery, ticketHasBoundCheckTarget } from './check-store.js'
 import {
   adoptManagedTicketCommitInTx,
   assessTicketResumeWorktree,
   reverifyAcceptedExecuteInTx,
 } from './ticket-resume.js'
+import { ciReworkForInput } from './ticket-rework.js'
 import { expandManagedTicketScopeInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
+  expectedInputCommit,
+  listManagedTicketStagesInTx,
   ticketEvent,
   validateManagedTicketStatusTransition,
 } from './ticket-store.js'
@@ -149,6 +153,50 @@ export async function cancelManagedTicket(
   return controlTicket(taskId, 'CANCELLED', reason, now)
 }
 
+/**
+ * 显式暂停后的 CI 返工可以回到同一个已接受的本地提交，不重观测旧 PR，也不继承旧凭据。
+ * 历史检查记录保留，新的修复仍经过 execute / verify / review / land。
+ */
+async function canResetBoundCiRework(c: PoolClient, task: ManagedTicketTask): Promise<boolean> {
+  if (
+    task.current_stage !== 'execute' ||
+    task.pending_decision_id !== null ||
+    task.lease_token !== null
+  )
+    return false
+  const stages = await listManagedTicketStagesInTx(c, task.id)
+  const rework = ciReworkForInput(task.handoff, expectedInputCommit(task, stages))
+  if (rework === null) return false
+  const latest = (
+    await c.query<{ id: string }>(
+      'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',
+      [task.id],
+    )
+  ).rows[0]
+  if (latest?.id !== rework.target_id) return false
+  const target = await lockCheckTargetForRecovery(c, latest.id, 'skip')
+  if (
+    target === null ||
+    target.status !== 'FAILED' ||
+    !['CHECK_RED', 'CHECK_TIMEOUT', 'CHECK_NOT_TRIGGERED'].includes(target.failure_kind ?? '') ||
+    target.lease_token !== null ||
+    target.head_sha !== rework.head_sha ||
+    target.pr_number !== rework.pr_number ||
+    target.pr_url !== rework.pr_url
+  )
+    return false
+  const effects = await c.query(
+    `SELECT 1
+       FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id
+      WHERE i.task_id=$1 AND
+        (o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN')
+         OR (i.action='merge_pr' AND o.status='SUCCEEDED'))
+      LIMIT 1`,
+    [task.id],
+  )
+  return effects.rowCount === 0
+}
+
 export async function resumeManagedTicket(
   taskId: string,
   now: string,
@@ -169,13 +217,19 @@ export async function resumeManagedTicket(
     if (row.status !== 'PAUSED')
       return err(makeError('CONFLICT', `ticket task 当前是 ${row.status}，不是 PAUSED`))
     assertManagedTicketStatusTransition(row.status, 'READY', 'ResumeTicket')
-    if (await ticketHasBoundCheckTarget(taskId, c))
-      return err(
-        makeError(
-          'CONFLICT',
-          `ticket 已绑定 PR，请用 action-checks --task ${taskId} 查找 target，再用 action-check-reconcile 只读对账`,
-        ),
-      )
+    if (await ticketHasBoundCheckTarget(taskId, c)) {
+      const resettable = await canResetBoundCiRework(c, row)
+      if (!resettable || mode !== 'reset-worktree' || options.expandScope !== undefined) {
+        return err(
+          makeError(
+            'CONFLICT',
+            resettable
+              ? `当前 CI 返工可备份并恢复本地工作区：ticket-resume ${taskId} --reset-worktree；此操作不调整范围或改写远端检查`
+              : `ticket 已绑定 PR，请用 action-checks --task ${taskId} 查找 target，再用 action-check-reconcile 只读对账`,
+          ),
+        )
+      }
+    }
 
     const budgetCheck = await checkRootBudgetForExplicitResumeInTx(c, {
       taskId,

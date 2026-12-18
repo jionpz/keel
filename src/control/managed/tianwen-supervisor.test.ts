@@ -2390,6 +2390,66 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(dirtyStatus).toBe('')
   })
 
+  it('已授权的监督恢复缺少技术事实时只保留暂停，不制造本人授权卡或执行重置', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'keel-ci-supervisor-facts-'))
+    const fixture = await initGitFixture(baseDir, NOW)
+    const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+    const { taskId } = await createSingleNodeTask({
+      baseDir,
+      repoId,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+    })
+    const original = await getManagedTicket(taskId)
+    if (!original.ok) throw new Error(original.error.detail)
+    const head = await git(original.value.worktree_path, 'rev-parse', 'HEAD')
+    await writeFile(join(original.value.worktree_path, 'keep.tmp'), 'keep working state\n')
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET status='PAUSED', last_error='WORKSPACE_ERROR: test CI evidence pending' WHERE id=$1",
+        [taskId],
+      ),
+    )
+    const result = await tickTianwenSupervisor(
+      {
+        decide: async (input) => {
+          const facts = JSON.parse(
+            input.context.sections.find((section) => section.id === 'facts')?.content ?? '{}',
+          ) as { request: { options: readonly { readonly id: string; readonly text: string }[] } }
+          const p = makeSupervisorOptionDecision({
+            requestOptions: facts.request.options,
+            action: 'reset_worktree',
+            policyId: policy.id,
+            policyVersion: policy.version,
+            plan: {
+              fault_class: 'worktree_anomaly',
+              root_cause_code: 'ci.evidence_missing',
+              diagnosis: '尚待核对 CI 与本地工作区的证据',
+              expected_effect: '保留现有证据',
+              rescue_budget: { max_rescue_attempts: 1 },
+              rollback_method: '保护现场',
+            },
+          })
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: { ...p, unresolved_conflicts: ['CI 事实待核实'] },
+            },
+          }
+        },
+      },
+      { taskId },
+    )
+    expect(result).toMatchObject({ ok: true, value: { kind: 'rejected', status: 'PAUSED' } })
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', pending_decision_id: null },
+    })
+    expect(await git(original.value.worktree_path, 'rev-parse', 'HEAD')).toBe(head)
+    expect(await git(original.value.worktree_path, 'status', '--porcelain')).toContain('keep.tmp')
+  })
+
   it('#593 孤立人工等待诊断失败或提案格式违规闭锁至 PAUSED 零打扰，且合法待答请求原样保留', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-sup-orphan-guard-'))
     const fixture = await initGitFixture(dir)
