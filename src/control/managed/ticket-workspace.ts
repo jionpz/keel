@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { execFile, spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdtemp, readlink, realpath, rm } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
@@ -581,8 +581,9 @@ export async function diffDigest(
 ): Promise<Result<string>> {
   if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
     return err(makeError('WORKSPACE_ERROR', 'diff 基线或目标 commit 不存在'))
-  try {
-    const output = await run(
+  // 保留历史 utf8 摘要定义；不把整个 diff 堆在内存中，也不对未读完的前缀签发摘要。
+  return new Promise((resolve) => {
+    const child = spawn(
       'git',
       [
         ...SAFE_GIT_ARGS,
@@ -595,23 +596,26 @@ export async function diffDigest(
         `${baseline}..${head}`,
       ],
       {
-        encoding: 'utf8',
-        env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_NO_REPLACE_OBJECTS: '1',
-          GIT_OPTIONAL_LOCKS: '0',
-        },
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: 15000,
+        env: safeGitEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 180_000,
+        killSignal: 'SIGKILL',
       },
     )
-    return ok(sha256Text(output.stdout))
-  } catch {
-    return err(makeError('WORKSPACE_ERROR', '无法读取 ticket diff'))
-  }
+    const hash = createHash('sha256')
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => hash.update(chunk))
+    const failed = () =>
+      resolve(err(makeError('WORKSPACE_ERROR', 'ticket diff 未读完，未生成摘要')))
+    child.stdout.once('error', () => {
+      child.kill('SIGKILL')
+      failed()
+    })
+    child.once('error', failed)
+    child.once('close', (code, signal) => {
+      if (code === 0 && signal === null) resolve(ok(hash.digest('hex')))
+      else failed()
+    })
+  })
 }
 
 export async function changedFiles(

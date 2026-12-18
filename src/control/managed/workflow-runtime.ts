@@ -119,7 +119,7 @@ import {
   listWorkflowNodes,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
-  releaseWorkflowCancellationClaimsInTx,
+  releaseWorkflowAndUnarchivedClaimsInTx,
   unlockWorkflow,
   withManagedWorkflowClaim,
   withManagedWorkflowHeartbeat,
@@ -134,6 +134,7 @@ export interface CreateManagedWorkflowOptions {
   readonly ownerAuthorizedScopePaths?: readonly string[]
   readonly worktreeRoot: string
   readonly externalIssue?: string
+  readonly skipExistingIssue?: true
   readonly intakeIssueBodyDigest?: string
   readonly operatorRedrive?: true
   /** 来源独立对账还原的首次符合接单条件时间；逾期补接时保留原始时限不顺延 */
@@ -368,6 +369,7 @@ export async function createManagedWorkflow(
           repo_id: repoId,
           issue_ref: externalIssue,
           owner_kind: 'managed_workflow',
+          ...(options.skipExistingIssue ? { skipExistingIssue: true as const } : {}),
           owner_id: id,
         })
         if (!claimed.ok) throw claimed.error
@@ -1102,6 +1104,10 @@ export async function tickManagedWorkflow(
         ...(options.eventPayload ?? {}),
       })
       const finishNow = new Date().toISOString()
+      // 完成只交还父流程占用。已归档子项的归属与历史工作流继续拦住重复接单。
+      if (status === 'DONE') {
+        await releaseWorkflowAndUnarchivedClaimsInTx(c, claim.workflow.id, [], finishNow)
+      }
       if (
         status === 'DONE' &&
         claim.workflow.completion_target === 'merged' &&
@@ -1154,7 +1160,12 @@ export async function tickManagedWorkflow(
                 claim.workflow.current_graph_version,
               )
             : [])
-        await releaseWorkflowCancellationClaimsInTx(c, claim.workflow.id, nodesForCancel, finishNow)
+        await releaseWorkflowAndUnarchivedClaimsInTx(
+          c,
+          claim.workflow.id,
+          nodesForCancel,
+          finishNow,
+        )
         await enqueueManagedWorkflowWriteback(c, {
           workflowId: claim.workflow.id,
           event: 'cancelled',

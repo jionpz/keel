@@ -57,7 +57,7 @@ workflow `PR_READY`，ticket 的执行状态按现有节点映射处理。枚举
 
 `workflow-cancel` 必须携带当前准确 `graph_version`。workflow 或任一 ticket 为
 `RUNNING`，或未归档节点仍有 `EXECUTING` / `UNCERTAIN` / `SUCCEEDED` 外部动作时，
-取消整体拒绝。只在静止边界把 workflow 置为 `CANCELLED`，取消非终态 ticket 与
+默认取消整体拒绝；仅在下文所述的具名目标对账后才有不补验收的结案出口。只在静止边界把 workflow 置为 `CANCELLED`，取消非终态 ticket 与
 待答 decision，递增 `control_generation`、清空 lease、阻断 `PENDING` / `LEASED`
 outbox 并撤销 `VALID` permit。详细约束见
 [workflow-routing](./spec/backend/workflow-routing.md#6-取消与静止边界)。
@@ -162,6 +162,16 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 请求版本，消耗 target 的一次独立观测窗口并回到 `CHECKING`。原截止时间、阶段历史、
 执行预算和返工预算保留。观测结算须持相同 token 与尚未过期的租约。
 等待答复期间可只读对账。已合并、关闭未合并和 head 漂移会分别报告。
+
+### CI 中断不是代码返工凭证
+
+必检项只有取消或超时（没有明确失败）时，在原 PR/head 与原期限内只读等待新结果。不重跑远端、不延长预算、不把中断当作通过；明确的失败汇总仍保持红色，即使其他步骤被取消。只有新出现的真实成功结论才能解除门禁。执行器不得用空提交或空白改动制造 CI 通过证据。监督器按网关实际记录的检查名和失败步骤展示事实；未获准的工作树重置不会仅因建议文字被加入可执行选项。
+
+### 外部已合并但缺本地验收
+
+若明确停止跟踪，操作者可调用 `keel managed workflow-cancel --workflow UUID --graph-version N --reason TEXT --reconcile-merged-target UUID`。只读核实原 PR、分支、head 和合并提交，并在当前图上核对每笔成功动作；仍有未知发送/待执行动作、其他 PR、对象不符或远端不可达，均不结案。成功仅表示 **CANCELLED / 结束本地跟踪**，不是通过 CI，不补签归档、不撤回远端合并，重复操作不会重复发送外部动作。常规取消守卫不变。
+
+父流程正常完成交还自己的 Issue 占用。已归档子项保留原所有权，扫描仍识别历史工作流，不会把完成单重新派发。旧版本若残留终态父占用，只在下次明确登记同一原单时在原锁内交接，不做全表回填。`service-status.queues` 保留全部历史状态；是否需处理看 `pending`、`recovery` 和 `dead_letter`。终态旧单的 FAILED/BLOCKED 回执不代表当前故障，远端结果不确定的动作仍须对账。历史检查目标与观测是验收证据，并非待删垃圾；检查工人只领取当前仍需检查工单的目标。
 
 ## 保留边界
 

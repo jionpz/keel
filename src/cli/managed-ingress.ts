@@ -554,6 +554,7 @@ export async function runManagedIssue(
     ownerAuthorizedScopePaths: m.scopePaths,
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
+    ...(m.operatorRedrive || continuation ? {} : { skipExistingIssue: true as const }),
     ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
     ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
     ...(m.backfill === true ? { backfillOfMissedIntake: true } : {}),

@@ -55,6 +55,25 @@ async function fixture() {
   return { base, repo, head: git(repo, 'rev-parse', 'HEAD') }
 }
 
+it('完整摘要不受旧 32 MiB 缓冲区上限影响，与原 UTF-8 摘要兼容', async () => {
+  const { repo, head: base } = await fixture()
+  // 生成一条大于旧上限的文本差异；仅测试对照方保存完整输出。
+  await writeFile(join(repo, 'large.txt'), '开发记录。'.repeat(2_300_000))
+  git(repo, 'add', 'large.txt')
+  git(repo, 'commit', '-m', 'synthetic diff')
+  const head = git(repo, 'rev-parse', 'HEAD')
+  const previous = execFileSync(
+    'git',
+    ['-C', repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', `${base}..${head}`],
+    { maxBuffer: 48 * 1024 * 1024 },
+  )
+  expect(previous.length).toBeGreaterThan(32 * 1024 * 1024)
+  expect(await diffDigest(repo, base, head)).toEqual({
+    ok: true,
+    value: sha256Text(previous.toString('utf8')),
+  })
+}, 30_000)
+
 it('从 linked source 建立独立副本，真实提交不改宿主 refs/config/worktree 管理记录', async () => {
   const { base, repo, head } = await fixture()
   const linked = join(base, 'linked')

@@ -79,7 +79,7 @@ import {
   finishManagedWorkflowCancellationInTx,
   listWorkflowNodesInTx,
   moveWorkflowNodeAndSyncInTx,
-  releaseWorkflowCancellationClaimsInTx,
+  releaseWorkflowAndUnarchivedClaimsInTx,
   syncManagedWorkflowStatusInTx,
   workflowEvent,
 } from './workflow-store.js'
@@ -1917,7 +1917,7 @@ export async function answerManagedTicketDecision(
             if (nodes.length === 0 || !nodes.every((node) => node.status === 'ARCHIVED')) {
               return err(makeError('CONFLICT', 'workflow 根级停止要求当前图的所有节点已归档'))
             }
-            releasedClaimIds = await releaseWorkflowCancellationClaimsInTx(
+            releasedClaimIds = await releaseWorkflowAndUnarchivedClaimsInTx(
               c,
               workflowId,
               nodes,

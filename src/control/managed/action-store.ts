@@ -19,6 +19,7 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   COMMIT_POLICY_COLUMNS,
   commitPolicyFromRow,
@@ -262,9 +263,17 @@ export async function enqueueActionIntent(
   let intentId: string = randomUUID()
   let outboxId: string = randomUUID()
   const action = input.action ?? 'push_and_pr'
+  const proofKey =
+    action === 'merge_pr' && !input.decision
+      ? ':proof:' +
+        sha256CanonicalJson([
+          input.review_evidence_digest ?? null,
+          input.check_evidence_digest ?? null,
+        ])
+      : ''
   const idempotencyKey =
     input.decision === undefined
-      ? `ticket:${input.task_id}:${action}:${input.head_sha}`
+      ? `ticket:${input.task_id}:${action}:${input.head_sha}${proofKey}`
       : `ticket:${input.task_id}:${action}:${input.head_sha}:decision:${input.decision.resolution_id}`
   const inserted = await c.query(
     `INSERT INTO managed_action_intent(
@@ -402,15 +411,21 @@ export interface EnqueueMergeActionInput extends Omit<EnqueueActionInput, 'actio
 async function tryRearmBlockedAutonomousMergeInTx(
   c: PoolClient,
   input: EnqueueMergeActionInput,
-): Promise<EnqueuedAction | null> {
+): Promise<(EnqueuedAction & { readonly originalDeleteBranch: boolean }) | null> {
   const resolutionId = input.decision?.resolution_id ?? null
-  const existing = (
+  const prior = (
     await c.query<{
       intent_id: string
       outbox_id: string
       outbox_status: string
       outbox_permit_id: string | null
       outbox_last_error: string | null
+      approved: boolean
+      target_matches: boolean
+      base_sha: string | null
+      integration_tree_sha: string | null
+      delete_branch: boolean
+      issued_permit: boolean
       diff_digest: string
       pr_number: number | null
       review_evidence_digest: string | null
@@ -421,6 +436,11 @@ async function tryRearmBlockedAutonomousMergeInTx(
               o.status AS outbox_status,
               o.permit_id AS outbox_permit_id,
               o.last_error AS outbox_last_error,
+              (i.decision_resolution_id IS NOT NULL) AS approved,
+              (i.repo_id=$4 AND i.remote_url=$5 AND i.head_branch=$6 AND i.base_branch=$7
+               AND i.merge_method=$8 AND i.diff_digest=$9 AND i.pr_number=$10) AS target_matches,
+              i.base_sha, i.integration_tree_sha, i.delete_branch,
+              EXISTS (SELECT 1 FROM managed_execution_permit p WHERE p.action_intent_id=i.id) AS issued_permit,
               i.diff_digest,
               i.pr_number,
               i.review_evidence_digest,
@@ -430,31 +450,77 @@ async function tryRearmBlockedAutonomousMergeInTx(
        WHERE i.task_id=$1
          AND i.action='merge_pr'
          AND i.head_sha=$2
-         AND i.decision_resolution_id IS NOT DISTINCT FROM $3
-       LIMIT 1
+         AND ($3::uuid IS NULL OR i.decision_resolution_id=$3)
+       ORDER BY i.created_at DESC,i.id
        FOR UPDATE OF o`,
-      [input.task_id, input.head_sha, resolutionId],
+      [
+        input.task_id,
+        input.head_sha,
+        resolutionId,
+        input.repo_id,
+        input.remote_url,
+        input.head_branch,
+        input.base_branch,
+        input.merge_method,
+        input.diff_digest,
+        input.pr_number,
+      ],
     )
-  ).rows[0]
+  ).rows
+  if (resolutionId === null && prior.some((row) => row.approved))
+    throw makeError('STALE_EVIDENCE', '具名批准不可换成自动合并，需先复核原决议')
+  const existing = prior.find(
+    (row) =>
+      row.review_evidence_digest === input.review_evidence_digest &&
+      row.check_evidence_digest === input.check_evidence_digest,
+  )
+  if (
+    prior.some((row) => {
+      if (!row.target_matches) return true
+      // Same proof reuses the original immutable action, never the wider proposal. Legacy
+      // unbound bases may gain an exact current slot; already-bound targets cannot change.
+      if (row === existing)
+        return (
+          (((row.base_sha === null && input.base_sha != null) ||
+            (row.integration_tree_sha === null && input.integration_tree_sha != null)) &&
+            (!input.merge_slot_lease_token || input.merge_slot_generation == null)) ||
+          (row.base_sha !== null && row.base_sha !== input.base_sha) ||
+          (row.integration_tree_sha !== null &&
+            row.integration_tree_sha !== input.integration_tree_sha) ||
+          (row.delete_branch && !input.delete_branch)
+        )
+      // A different proof would create a new action: require exactly the same target and effects.
+      return (
+        row.base_sha !== (input.base_sha ?? null) ||
+        row.integration_tree_sha !== (input.integration_tree_sha ?? null) ||
+        row.delete_branch !== input.delete_branch
+      )
+    })
+  )
+    throw makeError('STALE_EVIDENCE', '原合并意图的仓库、PR、提交或交付目标已变，未再次入队')
+  if (
+    prior.some(
+      (row) =>
+        row !== existing &&
+        (row.outbox_status !== 'BLOCKED' || row.issued_permit || row.outbox_permit_id !== null),
+    )
+  ) {
+    throw makeError('STALE_EVIDENCE', '旧合并意图可能已触达远端，须先对账；未换证重送')
+  }
+  if (!existing) {
+    if (prior.length && resolutionId !== null)
+      throw makeError('STALE_EVIDENCE', '具名批准绑定原有证据，不用于新的合并意图')
+    // 旧动作从未取得执行许可才能用新证据建立独立意图；许可仍须由网关重新签发。
+    return null
+  }
   const canRearmBlocked =
-    existing !== undefined &&
-    (existing.outbox_status === 'BLOCKED' || existing.outbox_status === 'FAILED') &&
-    resolutionId === null
+    ['BLOCKED', 'FAILED'].includes(existing.outbox_status) && resolutionId === null
   const canRearmLostSlot =
-    existing !== undefined &&
     existing.outbox_status === 'BLOCKED' &&
     existing.outbox_permit_id === null &&
     (existing.outbox_last_error ?? '').startsWith('MERGE_SLOT_LOST:')
-  if (
-    existing === undefined ||
-    (!canRearmBlocked && !canRearmLostSlot) ||
-    existing.diff_digest !== input.diff_digest ||
-    existing.pr_number !== input.pr_number ||
-    existing.review_evidence_digest !== input.review_evidence_digest ||
-    existing.check_evidence_digest !== input.check_evidence_digest
-  ) {
-    return null
-  }
+  if (!canRearmBlocked && !canRearmLostSlot)
+    throw makeError('STALE_EVIDENCE', `当前合并意图已有 ${existing.outbox_status} 回执；未重复入队`)
   await c.query(
     `UPDATE managed_action_outbox
      SET status='PENDING',
@@ -474,7 +540,11 @@ async function tryRearmBlockedAutonomousMergeInTx(
       input.merge_slot_generation ?? null,
     ],
   )
-  return { intentId: existing.intent_id, outboxId: existing.outbox_id }
+  return {
+    intentId: existing.intent_id,
+    outboxId: existing.outbox_id,
+    originalDeleteBranch: existing.delete_branch,
+  }
 }
 
 /**
@@ -484,6 +554,8 @@ export async function enqueueMergeActionIntent(
   c: PoolClient,
   input: EnqueueMergeActionInput,
 ): Promise<EnqueuedAction> {
+  // 将同一任务的换证请求串行化；不能因为证据不同把两笔可能发送的动作并排放行。
+  await c.query('SELECT id FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [input.task_id])
   const rearmed = await tryRearmBlockedAutonomousMergeInTx(c, input)
   const enqueued = rearmed ?? (await enqueueActionIntent(c, { ...input, action: 'merge_pr' }))
   const allowedStatuses = input.allowedFromStatuses ?? ['PR_READY']
@@ -503,6 +575,7 @@ export async function enqueueMergeActionIntent(
       currentTask.status === 'WAITING_HUMAN' ? 'PrDecisionApprove' : 'QueueAutoMerge',
     )
   }
+  const effectiveDeleteBranch = rearmed?.originalDeleteBranch ?? input.delete_branch
   const extraHandoff = input.extraHandoff ?? {}
   const setClauses = [
     `status='MERGING'`,
@@ -534,7 +607,7 @@ export async function enqueueMergeActionIntent(
           head_sha: input.head_sha,
           diff_digest: input.diff_digest,
           merge_method: input.merge_method,
-          delete_branch: input.delete_branch,
+          delete_branch: effectiveDeleteBranch,
           review_evidence_digest: input.review_evidence_digest,
           check_evidence_digest: input.check_evidence_digest,
           queued_at: input.created_at,
@@ -556,11 +629,11 @@ export async function enqueueMergeActionIntent(
     prNumber: input.pr_number,
     headSha: input.head_sha,
     mergeMethod: input.merge_method,
-    deleteBranch: input.delete_branch,
+    deleteBranch: effectiveDeleteBranch,
     reviewEvidenceDigest: input.review_evidence_digest,
     checkEvidenceDigest: input.check_evidence_digest,
   })
-  return enqueued
+  return { intentId: enqueued.intentId, outboxId: enqueued.outboxId }
 }
 
 export interface ActionOutboxMergeSlotBinding {

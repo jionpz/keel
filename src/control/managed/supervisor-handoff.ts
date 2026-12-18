@@ -189,6 +189,23 @@ export interface CleanOwnerEscalationSpec {
   readonly actionCategory: string
 }
 
+/** 模型建议不授予恢复权限，问题不能指向本次所有者菜单没有的按钮。 */
+function alignOwnerQuestion(question: string, options: readonly string[]): string {
+  const reset = /\breset_worktree\b|重置(?:当前)?工作(?:树|区)/i
+  if (!reset.test(question) || options.some((text) => reset.test(text))) return question
+  const context = question
+    .split(/(?<=[。！？；])|\n/)
+    .filter((s) => !reset.test(s))
+    .join('')
+    .trim()
+  return [
+    context,
+    '本轮没有“备份并重置工作区”这个选项，不会执行重置。请选择下面实际可用的处理方式。',
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
 export function buildCleanOwnerEscalationSpec(input: {
   readonly currentActionCategory: string
   readonly currentQuestion: string
@@ -219,7 +236,7 @@ export function buildCleanOwnerEscalationSpec(input: {
             : 'approve_once',
       }))
       return {
-        question: esc.question.trim(),
+        question: alignOwnerQuestion(esc.question.trim(), sanitized),
         options: sanitized,
         optionSpecs: specs,
         whyOwnerNeeded: esc.why_owner_needed.trim(),
@@ -282,7 +299,10 @@ export function buildCleanOwnerEscalationSpec(input: {
       : input.currentActionCategory
 
   return {
-    question: cleanSummary.slice(0, 4000),
+    question: alignOwnerQuestion(
+      cleanSummary.slice(0, 4000),
+      finalSpecs.map((s) => s.text),
+    ),
     options: finalSpecs.map((entry) => entry.text),
     optionSpecs: finalSpecs,
     whyOwnerNeeded: whyOwnerNeeded.slice(0, 1000),

@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { RUN_PID_ENV, workerDatabaseUrl } from '../../../vitest.db.js'
+import { findManagedIssueWorkflowStatus } from '../../cli/managed-ingress.js'
 import { err, makeError, ok } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageRunner,
@@ -588,6 +589,63 @@ describe('managed workflow cancellation', () => {
     expect((await retryManagedWorkflow(seeded.workflowId, 'ticket-1')).ok).toBe(false)
   })
 
+  it('原单正常完成后释放父流程占用，保留历史工作流和已归档子单所有权', async () => {
+    const externalIssue = 'fixture/repo#parent'
+    const seeded = await seedWorkflow(issuePlan(), {
+      externalIssue,
+      completionTarget: 'branch_ready',
+    })
+    const trace = await tickUntil(
+      seeded.workflowId,
+      happyWorker(),
+      (step) => step.status === 'DONE',
+    )
+    expect(trace.at(-1)?.status).toBe('DONE')
+    const claims = await asRole('keel_control', (c) =>
+      c.query(
+        'SELECT owner_kind,status FROM managed_issue_claim WHERE repo_id=$1 ORDER BY owner_kind',
+        [seeded.repoId],
+      ),
+    )
+    expect(claims.rows).toEqual([
+      { owner_kind: 'managed_node', status: 'ACTIVE' },
+      { owner_kind: 'managed_node', status: 'ACTIVE' },
+      { owner_kind: 'managed_workflow', status: 'RELEASED' },
+    ])
+    expect(await findManagedIssueWorkflowStatus(seeded.repoId, externalIssue)).toBe('DONE')
+  })
+
+  it('显式登记可修复明确终态父单的旧占用；扫描不自动重开，其他旧单无写入', async () => {
+    const ref = 'fixture/repo#old'
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), { externalIssue: ref })
+    await asOwner((c) =>
+      c.query("UPDATE managed_workflow SET status='CANCELLED' WHERE id=$1", [seeded.workflowId]),
+    )
+    expect(await findManagedIssueWorkflowStatus(seeded.repoId, ref)).toBe('CANCELLED')
+    const replacement = await createManagedWorkflow(
+      seeded.repoId,
+      join(dirname(seeded.repo), 'route-package.json'),
+      'new explicit order',
+      {
+        externalIssue: ref,
+        scopePaths: ['src'],
+        worktreeRoot: join(seeded.worktreeRoot, 'explicit'),
+      },
+    )
+    if (!replacement.ok) throw new Error(replacement.error.detail)
+    const rows = (
+      await asRole('keel_control', (c) =>
+        c.query(
+          'SELECT owner_id,status FROM managed_issue_claim WHERE repo_id=$1 AND issue_ref=$2 ORDER BY status',
+          [seeded.repoId, ref],
+        ),
+      )
+    ).rows
+    expect(rows).toEqual([
+      { owner_id: replacement.value, status: 'ACTIVE' },
+      { owner_id: seeded.workflowId, status: 'RELEASED' },
+    ])
+  })
   it('保留已归档前驱及其 claim，只释放未完成后继', async () => {
     const seeded = await seedWorkflow(issuePlan(), { completionTarget: 'branch_ready' })
     for (let tick = 0; tick < 10; tick += 1) {
@@ -920,8 +978,38 @@ describe('managed workflow runtime', () => {
       expect(projection.value.workflow.last_error).toContain('head 已变化')
     if (scenario === 'closed_unmerged')
       expect(projection.value.workflow.last_error).toContain('PR_CLOSED_UNMERGED')
-    if (scenario === 'merged_missing_evidence')
+    if (scenario === 'merged_missing_evidence') {
       expect(projection.value.workflow.last_error).toContain('PR_MERGED_EVIDENCE_MISSING')
+      const id = (
+        await asOwner((c) =>
+          c.query('SELECT id FROM managed_check_target WHERE task_id=$1', [node.ticket_task_id]),
+        )
+      ).rows[0].id as string
+      const cancel = (reconcileMerged?: { targetId: string; gateway: typeof pullRequests }) =>
+        cancelManagedWorkflow(
+          seeded.workflowId,
+          1,
+          '只结束本地跟踪；不代表通过验收',
+          new Date().toISOString(),
+          reconcileMerged ? { reconcileMerged } : {},
+        )
+      expect((await cancel()).ok).toBe(false)
+      expect((await cancel({ targetId: id, gateway: pullRequests })).ok).toBe(false) // 远端没有合并 SHA
+      const response = await cancel({
+        targetId: id,
+        gateway: {
+          async getPullRequest(input) {
+            const remote = await pullRequests.getPullRequest(input)
+            return remote.ok ? ok({ ...remote.value, mergeSha: 'c'.repeat(40) }) : remote
+          },
+        },
+      })
+      expect(response).toMatchObject({ ok: true, value: { status: 'CANCELLED' } })
+      const end = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!end.ok) throw new Error(end.error.detail)
+      expect(end.value.evidence.filter((e) => e.stage === 'archive')).toHaveLength(0)
+      expect(end.value.workflow.status).toBe('CANCELLED')
+    }
     expect(await tickManagedWorkflow(worker, seeded.workflowId)).toEqual({ ok: true, value: null })
   })
 

@@ -230,6 +230,31 @@ describe('service health', () => {
     expect(rows.rows[0]?.count).toBe(0)
   })
 
+  it.each(['FAILED', 'BLOCKED', 'UNCERTAIN'])(
+    '结案不删除历史 %s 动作，未知远端效果仍告警',
+    async (status) => {
+      await recordRequired()
+      await seedQueues()
+      await asOwner(async (c) => {
+        // 插入已存在的历史事实，而非绕过状态转移触发器重写正在运行的动作。
+        await c.query('DELETE FROM managed_action_outbox')
+        await c.query(
+          `INSERT INTO managed_action_outbox(id,action_intent_id,status)
+        SELECT $1,id,$2 FROM managed_action_intent`,
+          [randomUUID(), status],
+        )
+      })
+      expect((await readServiceStatus({ now: NOW })).state).toBe('degraded')
+      await asOwner((c) => c.query("UPDATE managed_ticket_task SET status='CANCELLED'"))
+      const settled = await readServiceStatus({ now: NOW })
+      expect(settled.queues.outbox[status]).toBe(1)
+      expect(settled.dead_letter.outbox).toBe(0)
+      expect(settled.recovery.blocked_actions).toBe(0)
+      expect(settled.pending.outbox).toBe(Number(status === 'UNCERTAIN'))
+      expect(settled.state).toBe(status === 'UNCERTAIN' ? 'degraded' : 'healthy')
+    },
+  )
+
   it('已取消工作流下的历史 FAILED ticket 不计入活跃 dead_letter，未取消时仍标记 degraded', async () => {
     await recordRequired()
     const repoId = randomUUID()
@@ -278,10 +303,22 @@ describe('service health', () => {
                   'S','[]'::jsonb,'["README.md"]'::jsonb,'["ok"]'::jsonb,'CANCELLED',$3)`,
         [cancelledNodeId, cancelledWorkflowId, cancelledTicketId],
       )
+      const intent = randomUUID()
+      await c.query(
+        `INSERT INTO managed_action_intent(id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,head_sha,diff_digest,environment,reversibility,affected_resources,pr_title,pr_body,idempotency_key)
+        VALUES($1,$2,$3,$3,'push_and_pr','file:///tmp/example','main','ai/test',$4,$5,'local','reversible','["branch"]','test','test',$6)`,
+        [intent, cancelledTicketId, repoId, 'a'.repeat(40), HASH, randomUUID()],
+      )
+      await c.query(
+        "INSERT INTO managed_action_outbox(id,action_intent_id,status) VALUES($1,$2,'BLOCKED')",
+        [randomUUID(), intent],
+      )
     })
 
     const cleanStatus = await readServiceStatus({ now: NOW, staleAfterMs: 30_000 })
     expect(cleanStatus.queues.tickets.FAILED).toBe(1)
+    expect(cleanStatus.queues.outbox.BLOCKED).toBe(1)
+    expect(cleanStatus.recovery.blocked_actions).toBe(0)
     expect(cleanStatus.dead_letter.tickets).toBe(0)
     expect(cleanStatus.state).toBe('healthy')
     expect(cleanStatus.ok).toBe(true)

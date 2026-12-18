@@ -336,3 +336,7 @@ if (!token.ok) return token
 - 当前只从 GitHub.com 或标准 GHE.com HTTPS API 提取 [GitHub 文档化的 PR 队列字段](https://docs.github.com/en/graphql/reference/pulls#pullrequest)。配置代理、GHES、不可用凭据或查询不可用时明确保留未知，不回退或请求扩大权限。远端错误正文等文本不进入工具输出。
 - 优先发起包含精确绑定 `mergeQueueEntry`（`position`、`baseCommit.oid`、`headCommit.oid` 与 `statusCheckRollup` 前 50 条上下文）的固定只读 GraphQL `query`；当旧版 GraphQL schema 返回字段不存在错误（`undefinedField` / `Cannot query field`）时，仅回退一次到基础 `PULL_REQUEST_MERGE_QUEUE_QUERY`，并在该情况下将 `mergeGroup.state` 保留为 `group_unknown`（`reason: 'query_field_unavailable'`）。
 - 当 PR 确认 `isInMergeQueue === true` 且 `mergeQueueEntry.headCommit.oid` 为有效 40 位 SHA（且外部字段不含凭据片段）时，返回 `mergeGroup.state = 'observed'` 及其组提交与检查 rollup 摘要；未入队、缺组提交或无法核验时保持 `group_unknown`，绝不从 `gh-readonly-queue/*` 分支名或 PR head 猜测。原有 `checks` 视图仍只报告准确 PR head 的检查。这里只读，不改变自动合并或审批逻辑。
+
+### 企业原生合并队列
+
+GitHub Enterprise Server 的 REST 根是同源 `/api/v3`，而 GraphQL 是同源 `/api/graphql`。只有管理员明确将准确主机（非默认端口需含端口）加入 `KEEL_GHES_MERGE_QUEUE_HOSTS`（逗号分隔，默认空）才尝试队列。仓库绑定、HTTPS 与标准 API 根必须一致；通配符、第三方代理和重定向不会放行。此配置不是合并授权。查询仍须确认仓库、PR、base、head 和队列能力；不满足时不发送入队操作，也不改走直合。企业版本和仓库是否开启队列须在部署侧确认。

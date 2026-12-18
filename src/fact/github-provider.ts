@@ -656,6 +656,14 @@ export class GitHubProvider
   private readonly tokenResolver: TokenResolver
   private readonly fetchFn: typeof fetch
   private readonly apiRootsEnv: string | undefined
+  /** 仅接受部署方逐项批准的企业端点，不把仓库或 Issue 内容当作端点授权。 */
+  private readonly enterpriseQueueAuthorities = new Set(
+    (process.env.KEEL_GHES_MERGE_QUEUE_HOSTS ?? '')
+      .split(',')
+      .map((host) => host.trim().toLowerCase())
+      .filter(Boolean),
+  )
+
   private apiRootEnvBoundHost: string | undefined
   /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
@@ -723,6 +731,19 @@ export class GitHubProvider
   private readonly pollIntervalMs: number
   private readonly pollTimeoutMs: number
   private readonly emptySettleMs: number
+
+  private nativeQueueGraphql(parsed: ParsedRemote, restRoot: string): string | null {
+    const { host, origin } = parsed
+    const authority = parsed.authority ?? host
+    if (origin !== `https://${authority}`) return null
+    if (host === 'github.com' || isGheCloudHost(host)) {
+      const canonical = host === 'github.com' ? DEFAULT_API_ROOT : `https://api.${host}`
+      return authority === host && restRoot === canonical ? `${canonical}/graphql` : null
+    }
+    return this.enterpriseQueueAuthorities.has(authority) && restRoot === `${origin}/api/v3`
+      ? `${origin}/api/graphql`
+      : null
+  }
 
   /**
    * 取某 host/authority 的 token。
@@ -838,7 +859,15 @@ export class GitHubProvider
     }
     const root = this.rootFor(target)
     if (!root.ok) return root
-    const baseUrl = new URL(`${root.value}${path}`)
+    const endpoint =
+      path === '/graphql' && id.parsed
+        ? this.nativeQueueGraphql(id.parsed, root.value)
+        : `${root.value}${path}`
+    if (!endpoint)
+      return err(
+        makeError('CAPABILITY_UNSUPPORTED', '未启用此受信主机的原生合并队列端点，无请求发出'),
+      )
+    const baseUrl = new URL(endpoint)
     const rootOrigin = new URL(root.value).origin
     const readScope =
       method !== 'GET'
@@ -1463,7 +1492,7 @@ export class GitHubProvider
 
   /**
    * 通过 GitHub 原生 GraphQL `enqueuePullRequest` 将精确绑定 repository / PR / base / head 的 PR 入队。
-   * 仅在 Canonical GitHub / GHE Cloud GraphQL 端点执行；禁用 jump/bypass；只表示入队受理而非已合并。
+   * 仅在受信的标准 GitHub / GHE GraphQL 端点执行；禁用 jump/bypass；只表示入队受理而非已合并。
    */
   async enqueuePullRequestMergeQueue(
     input: PullRequestMergeQueueEnqueueInput,
@@ -1481,13 +1510,11 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo, origin } = parsed.value
+    const { host, owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
-    const canonicalCloudRoot =
-      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
     const root = this.rootFor(parsed.value)
     if (!root.ok) return root
-    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot) {
+    if (!this.nativeQueueGraphql(parsed.value, root.value)) {
       return err(
         withOperationalFact(
           makeError(
@@ -1601,6 +1628,13 @@ export class GitHubProvider
     ) {
       return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
     }
+    if (
+      typeof prNode.merged !== 'boolean' ||
+      typeof prNode.isMergeQueueEnabled !== 'boolean' ||
+      typeof prNode.isInMergeQueue !== 'boolean' ||
+      prNode.mergeQueueEntry === undefined
+    )
+      return err(makeError('PROTOCOL_ERROR', 'PR 队列能力或成员关系不完整，未发送入队请求'))
     if (prNode.merged === true || prNode.state !== 'OPEN') {
       return err(
         withOperationalFact(
@@ -1804,13 +1838,11 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo, origin } = parsed.value
+    const { host, owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
-    const canonicalCloudRoot =
-      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
     const root = this.rootFor(parsed.value)
     if (!root.ok) return root
-    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot) {
+    if (!this.nativeQueueGraphql(parsed.value, root.value)) {
       return err(
         makeError('WORKSPACE_ERROR', `目标主机 ${host} 未验证原生 GitHub GraphQL 合并队列端点`),
       )
@@ -1892,13 +1924,20 @@ export class GitHubProvider
     ) {
       return err(makeError('NOT_FOUND', `未找到绑定的 ${slug}#${input.prNumber} GraphQL PR 对象`))
     }
-    if (prNode.merged === true || prNode.state !== 'OPEN') {
+    if (
+      typeof prNode.merged !== 'boolean' ||
+      typeof prNode.state !== 'string' ||
+      typeof prNode.isInMergeQueue !== 'boolean' ||
+      prNode.mergeQueueEntry === undefined
+    )
+      return err(makeError('PROTOCOL_ERROR', 'PR 队列成员关系不完整，未发送退队请求'))
+    if (prNode.merged || prNode.state !== 'OPEN') {
       return ok({ state: 'not_queued', entryId: null })
     }
     if (
       input.expectedHeadSha !== undefined &&
-      typeof prNode.headRefOid === 'string' &&
-      prNode.headRefOid.toLowerCase() !== input.expectedHeadSha.toLowerCase()
+      (typeof prNode.headRefOid !== 'string' ||
+        prNode.headRefOid.toLowerCase() !== input.expectedHeadSha.toLowerCase())
     ) {
       return err(makeError('STALE_EVIDENCE', `PR #${input.prNumber} head SHA 已变化，拒绝退队`))
     }
@@ -2172,7 +2211,7 @@ export class GitHubProvider
 
   /**
    * 固定查询：由已注册仓库和精确 PR 参数绑定，GraphQL POST 不代表写操作。
-   * 不适配未证实的代理或 GHES 路由，不回退到任意 URL，也不采纳临时 ref 推断。
+   * 拒绝代理及未经显式声明的 GHES 端点，不回退到任意 URL，也不采纳临时 ref 推断。
    */
   async readPullRequestMergeQueue(
     input: PullRequestMergeQueueInput,
@@ -2188,16 +2227,14 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo, origin } = parsed.value
+    const { host, owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
     const repository = `${parsed.value.authority ?? host}/${slug}`.toLowerCase()
     const unavailable = (reason: 'unsupported_endpoint' | 'query_unavailable') =>
       ok(unavailablePullRequestMergeQueue(repository, input.number, reason))
-    const canonicalCloudRoot =
-      host === 'github.com' ? DEFAULT_API_ROOT : isGheCloudHost(host) ? `https://api.${host}` : null
     const root = this.rootFor(parsed.value)
     if (!root.ok) return unavailable('unsupported_endpoint')
-    if (origin !== `https://${host}` || root.value !== canonicalCloudRoot)
+    if (!this.nativeQueueGraphql(parsed.value, root.value))
       return unavailable('unsupported_endpoint')
 
     const runQueueQuery = async (query: string) =>

@@ -297,7 +297,7 @@ policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
-workflow-cancel --workflow UUID --graph-version N --reason TEXT
+workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID]
 issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
 action-list [--task TASK_UUID]
 action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
@@ -638,14 +638,28 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         printJson(await listManagedWorkflowProjections())
         return
       case 'workflow-cancel': {
-        const flags = parseFlags(rest, ['workflow', 'graph-version', 'reason'])
+        const flags = parseFlags(rest, [
+          'workflow',
+          'graph-version',
+          'reason',
+          'reconcile-merged-target',
+        ])
         const version = required(flags, 'graph-version')
         if (!/^(0|[1-9]\d*)$/.test(version)) throw new Error('graph-version 必须是非负整数')
+        const target = optional(flags, 'reconcile-merged-target')
         const result = await cancelManagedWorkflow(
           uuid(required(flags, 'workflow'), 'workflow ID'),
           Number(version),
           required(flags, 'reason'),
           new Date().toISOString(),
+          target
+            ? {
+                reconcileMerged: {
+                  targetId: uuid(target, '检查目标'),
+                  gateway: new GitHubProvider(),
+                },
+              }
+            : {},
         )
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
