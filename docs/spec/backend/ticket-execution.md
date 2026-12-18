@@ -73,11 +73,14 @@ route 工作流还会把节点 `scope_paths` 与 `acceptance` 保存到
 
 每次认领插入一条 `managed_ticket_stage`，保存 stage、attempt、package digest、
 baseline、输入 commit、输入摘要、输出摘要、证据摘要、结构化 result/evidence 与 usage。
-已结束的阶段行不可改写。
+已结束的阶段行不可改写。 如果恢复的是已接纳提交的同头重入，
+只有现行包、精确工作树和原执行证据仍吻合且没有新需求或返工时，现有恢复入口才把原提交送回验证。
+它不补造 execute 提交，不沿用旧验证或评审。
 
 managed 阶段、天问与路线规划的墙钟上限缺省为 15 分钟。`plan` / `execute` / `verify` /
 `review` / `land` / `tianwen` 的上限均可在模型 profile 的阶段条目里用 `timeout_s` 调整
 （60 到 14400 秒，见 [model-routing.md](./model-routing.md)）；只读调查走自己的 90 秒路径。
+超时报告使用本次实际传入的阶段上限；执行器报告超时不等于已确认模型或供应商故障。
 所有阶段（含天问）不再强加固定回合数上限（仅以墙钟作单次运行切片边界）；`execute` 阶段上下文直接注入控制面已核实的工作树根目录、当前分支名、HEAD 与干净状态，引导模型跳过首轮冗余目录探测并在读取后直接转入编辑。运行中若出现连续无进展只读探测（尚未编辑且连续 12 轮工作区确认或重复同一读取），适配器流式触发 `RUN_STALLED` 提前收束；超时或停滞后将工作轮次状态（含 `repeated_probe` 类别、轮次与耗时）写入 `work_turn_handoff`，同控制代次下同错误连续 2 次无新提交时标记 `repeated_failure` 优先交天问换策略，并在 `CAP-RESUME` 且工作区/指令版本未漂移时安全复用原生会话（无重复探测停滞前提下，单次平滑回退重建）。交给 Harness 的 `limits.wall_clock_s` 与本进程强制中断的计时器是同一个数。超时会调用 Harness 的 `interrupt(..., 'timeout')`，最多等待 5 秒收敛并保留已上报 usage，然后才清理执行环境。
 
 ticket 与 workflow 的租约由 worker 的最长单次运行派生：

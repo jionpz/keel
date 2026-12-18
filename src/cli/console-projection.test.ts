@@ -302,6 +302,54 @@ describe('服务端 Ticket 视图模型投影', () => {
     expect(projectTicketViewModel(pausedPr).inspector.nextStep.inlineAction?.kind).toBe(
       'reconcile_pr',
     )
+    const waitingPr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: { ...pausedPr.ticket, status: 'WAITING_HUMAN' },
+    })
+    expect(waitingPr.inspector.nextStep).toMatchObject({
+      kind: 'waiting_human',
+      detail: expect.stringContaining('没有可作答的请求'),
+      inlineAction: { kind: 'reconcile_pr', targetId: TICKET_ID },
+    })
+    const conflictPr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: {
+        ...pausedPr.ticket,
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        last_error: 'CI_REWORK_LIMIT: PR_CONFLICT',
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'fixture.ci.rework',
+          kind: 'recovery',
+          question: '冲突修复后要重新检查吗？',
+          options: [],
+          action_category: 'ticket.ci.rework-limit',
+          status: 'WAITING_HUMAN',
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+      checkTargets: pausedPr.checkTargets.map((target) => ({
+        ...target,
+        status: 'FAILED',
+        failure_kind: 'PR_CONFLICT',
+      })),
+    })
+    expect(conflictPr.inspector.nextStep).toMatchObject({
+      kind: 'waiting_human',
+      detail: expect.stringContaining('不会批准合并'),
+      inlineAction: {
+        kind: 'reobserve_checks',
+        targetId: TICKET_ID,
+        checkTargetId: 'chk-paused',
+        headSha: 'c'.repeat(40),
+      },
+    })
 
     const failedChecks = makeTicketDetail({
       ticket: { status: 'PR_CHECKS_FAILED', current_stage: 'land' },

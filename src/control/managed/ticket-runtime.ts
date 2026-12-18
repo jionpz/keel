@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
-import { makeError, ok, type Result } from '../../contracts/errors.js'
+import { errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   ManagedExecutionProvenance,
   ManagedTicketStageInput,
@@ -1922,13 +1922,14 @@ async function runClaimedManagedTicket(
     }
     return ok({ taskId: claim.task.id, status: persisted.value, stage })
   } catch (error) {
+    const failure = errorFrom(error, 'WORKSPACE_ERROR', '未能保存阶段结果')
     return failStage(
       claim,
       stageId,
-      'PERSISTENCE_ERROR',
+      failure.kind === 'STALE_EVIDENCE' ? failure.kind : 'PERSISTENCE_ERROR',
       stageUsage,
       true,
-      error instanceof Error ? error.message : String(error),
+      failure.detail,
     )
   }
 }

@@ -90,9 +90,13 @@ export function TriageInboxView({
     setBusyId(`${ticketTaskId}:${endpoint}`)
     setActionFeedback(null)
     try {
-      await postAction(`/api/tickets/${encodeURIComponent(ticketTaskId)}/${endpoint}`, {})
-      setActionFeedback({ kind: 'success', text: successMsg })
-      msgApi.success(successMsg)
+      const result = await postAction<{ ok?: boolean; error?: string; summary?: string }>(
+        `/api/tickets/${encodeURIComponent(ticketTaskId)}/${endpoint}`,
+        {},
+      )
+      const feedback = endpoint === 'reconcile-pr' ? (result.summary ?? successMsg) : successMsg
+      setActionFeedback({ kind: 'success', text: feedback })
+      msgApi.success(feedback)
       onActionSuccess()
     } catch (err) {
       const errText = err instanceof Error ? err.message : '操作失败'
@@ -598,7 +602,9 @@ export function TriageInboxView({
                             查看 PR
                           </Button>
                         ) : null}
-                        {ticketTaskId && recordHasUncertainGateway(item) ? (
+                        {ticketTaskId &&
+                        (recordHasUncertainGateway(item) ||
+                          (item.pr_url && item.status === 'WAITING_HUMAN')) ? (
                           <Button
                             size="small"
                             icon={<SyncOutlined />}
@@ -607,7 +613,7 @@ export function TriageInboxView({
                               void handleQuickAction(
                                 ticketTaskId,
                                 'reconcile-pr',
-                                '已触发远端 PR 状态对账',
+                                '已核对远端 PR，未改变 Keel 的工单状态。',
                               )
                             }
                           >

@@ -46,7 +46,7 @@ import {
   type VerifyRecoveryEvidence,
   verifyFailureSummary,
 } from './ticket-gates.js'
-import { stageGateDigest } from './ticket-protocol.js'
+import { stageGateDigest, validateTicketStageResult } from './ticket-protocol.js'
 import {
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
@@ -54,6 +54,7 @@ import {
   integrationConflictForTask,
   interruptedExecuteRecovery,
   MANAGED_TICKET_REWORK_LIMIT,
+  readActiveReworkEnvelope,
   verifyCheckFailure,
   verifyRecoveryRemaining,
   verifyWorktreeCommitProvenance,
@@ -68,6 +69,7 @@ import {
   expectedInputCommit,
   listManagedTicketStagesInTx,
   type ManagedTicketClaim,
+  objectRecord,
   readLiveConflictBaselineAnchor,
   ticketEvent,
   watchManagedTicketOwnership,
@@ -389,6 +391,134 @@ export async function assessTicketResumeWorktree(
     head: worktree.value.head,
     clean: worktree.value.clean,
   }
+}
+
+/** 确认是已接纳成品的同头重入，不把“没有新提交”当作已完成的证据。 */
+export async function reverifyAcceptedExecuteInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  now: string,
+): Promise<boolean> {
+  if (
+    task.current_stage !== 'execute' ||
+    task.pending_decision_id !== null ||
+    task.last_error?.startsWith('STAGE_GATE_FAILED: execute 未产生新提交，') !== true
+  )
+    return false
+  const previous = await listManagedTicketStagesInTx(c, task.id)
+  const last = previous.at(-1)
+  if (last?.stage !== 'execute' || last.status !== 'FAILED' || last.error !== 'STAGE_GATE_FAILED')
+    return false
+  const head = expectedInputCommit(task, previous)
+  if (task.last_error !== `STAGE_GATE_FAILED: execute 未产生新提交，HEAD 仍停留在输入提交 ${head}`)
+    return false
+  const handoff = objectRecord(task.handoff)
+  if (
+    readActiveReworkEnvelope(handoff, head) !== null ||
+    integrationConflictForTask(handoff) !== null
+  )
+    return false
+
+  const source = previous.findLast(
+    (record) => record.stage === 'execute' && record.status === 'SUCCEEDED',
+  )
+  if (
+    source === undefined ||
+    source.output_commit !== head ||
+    source.input_commit === head ||
+    source.package_digest !== task.package_digest ||
+    source.baseline_commit !== task.baseline_commit ||
+    source.ended_at === null ||
+    previous.some(
+      (record) =>
+        record.attempt > source.attempt &&
+        (record.status === 'REWORK' || record.status === 'MUST_STOP'),
+    )
+  )
+    return false
+  const sourceTime = new Date(source.ended_at).getTime()
+  if (
+    [
+      objectRecord(handoff?.spec_supplement_latest)?.received_at,
+      objectRecord(handoff?.supervisor_guidance)?.recorded_at,
+    ].some(
+      (value) =>
+        value !== undefined && (typeof value !== 'string' || !(Date.parse(value) < sourceTime)),
+    )
+  )
+    return false
+
+  const result = validateTicketStageResult(source.result)
+  const git = objectRecord(objectRecord(source.evidence)?.git)
+  if (
+    !result.ok ||
+    result.value.stage !== 'execute' ||
+    result.value.status !== 'completed' ||
+    git?.output_commit !== head ||
+    git.input_commit !== source.input_commit ||
+    git.baseline_commit !== task.baseline_commit ||
+    git.clean !== true ||
+    source.output_digest !== sha256CanonicalJson(source.result) ||
+    source.evidence_digest !== sha256CanonicalJson(source.evidence)
+  )
+    return false
+
+  const worktree = await inspectTicketWorktree(task.worktree_path)
+  if (
+    !worktree.ok ||
+    !worktree.value.clean ||
+    worktree.value.head !== head ||
+    worktree.value.branch !== git.branch
+  )
+    return false
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (workflowNode !== null) {
+    const priorProof = await c.query(
+      `SELECT id FROM managed_workflow_evidence
+       WHERE workflow_id=$1 AND node_id=$2 AND stage='execute' AND status='VALID'
+         AND input_commit=$3 AND result_digest=$4 AND evidence_digest=$5
+       LIMIT 1`,
+      [
+        workflowNode.workflow_id,
+        workflowNode.id,
+        head,
+        source.output_digest,
+        source.evidence_digest,
+      ],
+    )
+    if (priorProof.rowCount !== 1) return false
+  }
+  const provenance = await verifyWorktreeCommitProvenance({
+    task,
+    previous,
+    workflowNode,
+    repoBinding: await getRepoBinding(task.repo_id, c),
+    expectedInput: source.input_commit,
+    worktree: worktree.value,
+    mode: 'operator_explicit',
+    dbClient: c,
+    now,
+  })
+  if (
+    !provenance.ok ||
+    provenance.value.diffDigestValue !== git.diff_digest ||
+    (provenance.value.autoExpandPaths?.length ?? 0) > 0
+  )
+    return false
+  if (workflowNode !== null)
+    await invalidateNodeEvidence(
+      c,
+      workflowNode.workflow_id,
+      workflowNode.id,
+      'accepted execute head needs fresh verification',
+      ['verify', 'review', 'land'],
+    )
+  await ticketEvent(c, task.id, 'ManagedTicketAcceptedExecuteReverifyRequested', {
+    stageId: source.id,
+    headSha: head,
+    diffDigest: provenance.value.diffDigestValue,
+  })
+  return true
 }
 
 /**

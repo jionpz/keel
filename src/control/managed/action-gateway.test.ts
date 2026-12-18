@@ -400,6 +400,39 @@ function requireResult(
 }
 
 describe('managed action gateway', () => {
+  it('重复同一交付意图复用持久动作，不重复排队或改变已交付 PR', async () => {
+    const seeded = await seedAction()
+    const old = await getActionOutbox(seeded.outboxId)
+    if (old === null) throw new Error('fixture action outbox missing')
+    const intent = await getActionIntent(old.action_intent_id)
+    if (intent === null) throw new Error('fixture action intent missing')
+    const replay = (prBody = intent.pr_body) =>
+      asRole('keel_control', (c) =>
+        enqueueActionIntent(c, { ...intent, pr_body: prBody, created_at: LATER }),
+      )
+
+    expect(await replay()).toEqual({ intentId: intent.id, outboxId: seeded.outboxId })
+    const ready = await getActionOutbox(seeded.outboxId)
+    expect(ready).toEqual(old)
+    await expect(replay('别的交付内容')).rejects.toMatchObject({ kind: 'STALE_EVIDENCE' })
+    const provider = new FakePullRequests()
+    const sent = await runActionGatewayOnce(deps(new GitCliPushGateway(null), provider, NOW))
+    expect(sent.ok && sent.value?.status).toBe('SUCCEEDED')
+    expect(await replay()).toEqual({ intentId: intent.id, outboxId: seeded.outboxId })
+    expect(await runActionGatewayOnce(deps(new GitCliPushGateway(null), provider, LATER))).toEqual(
+      ok(null),
+    )
+    const task = await getManagedTicket(seeded.taskId)
+    expect(task.ok && task.value.status).toBe('PR_OPENED')
+    const events = await asRole('keel_control', (c) =>
+      c.query(
+        "SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketActionQueued'",
+        [seeded.taskId],
+      ),
+    )
+    expect(events.rowCount).toBe(1)
+  })
+
   it('重验 SHA/diff/授权后推送并幂等创建 PR', async () => {
     const seeded = await seedAction()
     const pullRequests = new FakePullRequests()

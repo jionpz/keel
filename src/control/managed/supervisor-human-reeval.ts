@@ -17,6 +17,7 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import { reobserveClearedPrConflict } from './check-recovery.js'
 import {
   checkAuthorizationAvailable,
   lockCheckTargetForRecovery,
@@ -698,7 +699,20 @@ export async function tryReevaluateWaitingHuman(
   deps: TianwenSupervisorDeps,
 ): Promise<TianwenSupervisorTickResult | null> {
   if (candidate.anomaly !== 'recheck_waiting_human') return null
-  const now = (deps.now ?? (() => new Date().toISOString()))()
+  const nowFn = deps.now ?? (() => new Date().toISOString())
+  if (
+    deps.pullRequestStates !== undefined &&
+    candidate.task.last_error?.startsWith('CI_REWORK_LIMIT:') === true &&
+    (await reobserveClearedPrConflict(candidate.task.id, deps.pullRequestStates, nowFn))
+  )
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: 'auto_reobserve_checks',
+      status: 'CHECKING',
+      detail: 'GitHub 确认当前 PR 与原提交的冲突已消失，重新读取必需检查。',
+    }
+  const now = nowFn()
 
   const phase1 = await asRole('keel_control', async (c) => {
     const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)

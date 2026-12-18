@@ -184,18 +184,89 @@ export interface EnqueuedAction {
   readonly outboxId: string
 }
 
+async function replayPushIntentInTx(
+  c: PoolClient,
+  input: EnqueueActionInput,
+  idempotencyKey: string,
+): Promise<EnqueuedAction & { readonly alreadyAttached: boolean }> {
+  const row = (
+    await c.query<{ intent_id: string; outbox_id: string; status: ManagedActionOutboxStatus }>(
+      `SELECT i.id AS intent_id,o.id AS outbox_id,o.status
+       FROM managed_action_intent i JOIN managed_action_outbox o ON o.action_intent_id=i.id
+       WHERE i.idempotency_key=$1`,
+      [idempotencyKey],
+    )
+  ).rows[0]
+  if (row === undefined) throw makeError('STALE_EVIDENCE', '已有推送意图但没有可核实的投递记录')
+  const original = await getActionIntent(row.intent_id, c)
+  const { affected_resources, project_required_checks, ...target } = input
+  if (
+    original === null ||
+    original.action !== 'push_and_pr' ||
+    original.task_id !== input.task_id ||
+    original.project_id !== input.project_id ||
+    original.repo_id !== input.repo_id ||
+    original.head_sha !== input.head_sha ||
+    original.diff_digest !== input.diff_digest ||
+    original.decision?.request_id !== input.decision?.request_id ||
+    original.decision?.request_revision !== input.decision?.request_revision ||
+    original.decision?.resolution_id !== input.decision?.resolution_id ||
+    original.decision?.digest !== input.decision?.digest ||
+    actionTargetDigest(original) !==
+      actionTargetDigest({
+        ...target,
+        affected_resources: [...affected_resources],
+        ...(project_required_checks === undefined
+          ? {}
+          : { project_required_checks: [...project_required_checks] }),
+      })
+  )
+    throw makeError(
+      'STALE_EVIDENCE',
+      '同一提交已有不同的推送意图，保留原动作，不覆盖其目标或授权证据',
+    )
+
+  const task = (
+    await c.query<{
+      status: ManagedTicketStatus
+      action_id: string | null
+      outbox_id: string | null
+    }>(
+      `SELECT status, handoff->>'action_intent_id' AS action_id, handoff->>'outbox_id' AS outbox_id
+       FROM managed_ticket_task WHERE id=$1`,
+      [input.task_id],
+    )
+  ).rows[0]
+  if (
+    task?.action_id === row.intent_id &&
+    task.outbox_id === row.outbox_id &&
+    ['WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY', 'MERGING', 'MERGED', 'DONE'].includes(
+      task.status,
+    )
+  ) {
+    return { intentId: row.intent_id, outboxId: row.outbox_id, alreadyAttached: true }
+  }
+  // 只把尚未开始的同一动作接回当前合法 land；不把已发送、失败、未知或人工控制的状态重排。
+  if (task?.status !== 'RUNNING' || row.status !== 'PENDING')
+    throw makeError(
+      'STALE_EVIDENCE',
+      `同一提交已有推送记录（${row.status}），须先核实原交付结果；未再次推送`,
+    )
+  return { intentId: row.intent_id, outboxId: row.outbox_id, alreadyAttached: false }
+}
+
 export async function enqueueActionIntent(
   c: PoolClient,
   input: EnqueueActionInput,
 ): Promise<EnqueuedAction> {
-  const intentId = randomUUID()
-  const outboxId = randomUUID()
+  let intentId: string = randomUUID()
+  let outboxId: string = randomUUID()
   const action = input.action ?? 'push_and_pr'
   const idempotencyKey =
     input.decision === undefined
       ? `ticket:${input.task_id}:${action}:${input.head_sha}`
       : `ticket:${input.task_id}:${action}:${input.head_sha}:decision:${input.decision.resolution_id}`
-  await c.query(
+  const inserted = await c.query(
     `INSERT INTO managed_action_intent(
       id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
       head_sha,base_sha,integration_tree_sha,diff_digest,environment,reversibility,affected_resources,
@@ -205,7 +276,7 @@ export async function enqueueActionIntent(
     ) VALUES(
       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,
       $18,$19,$20,$21,$22,$23,$24::jsonb,$25,$26,$27,$28,$29
-    )`,
+    ) ${action === 'push_and_pr' ? 'ON CONFLICT (idempotency_key) DO NOTHING' : ''}`,
     [
       intentId,
       input.task_id,
@@ -240,19 +311,27 @@ export async function enqueueActionIntent(
       input.check_evidence_digest ?? null,
     ],
   )
-  await c.query(
-    `INSERT INTO managed_action_outbox(
-       id,action_intent_id,status,merge_slot_lease_token,merge_slot_generation,created_at,updated_at
-     )
-     VALUES($1,$2,'PENDING',$3,$4,$5,$5)`,
-    [
-      outboxId,
-      intentId,
-      input.merge_slot_lease_token ?? null,
-      input.merge_slot_generation ?? null,
-      input.created_at,
-    ],
-  )
+  const replayed = inserted.rowCount === 0
+  if (replayed) {
+    const replay = await replayPushIntentInTx(c, input, idempotencyKey)
+    intentId = replay.intentId
+    outboxId = replay.outboxId
+    if (replay.alreadyAttached) return { intentId, outboxId }
+  } else {
+    await c.query(
+      `INSERT INTO managed_action_outbox(
+         id,action_intent_id,status,merge_slot_lease_token,merge_slot_generation,created_at,updated_at
+       )
+       VALUES($1,$2,'PENDING',$3,$4,$5,$5)`,
+      [
+        outboxId,
+        intentId,
+        input.merge_slot_lease_token ?? null,
+        input.merge_slot_generation ?? null,
+        input.created_at,
+      ],
+    )
+  }
   if (action === 'push_and_pr') {
     const taskRow = (
       await c.query<{ status: ManagedTicketStatus; completion_target: string }>(
@@ -290,16 +369,21 @@ export async function enqueueActionIntent(
       ],
     )
   }
-  await ticketEvent(c, input.task_id, 'ManagedTicketActionQueued', {
-    actionIntentId: intentId,
-    outboxId,
-    action,
-    remoteUrl: input.remote_url,
-    baseBranch: input.base_branch,
-    headBranch: input.head_branch,
-    headSha: input.head_sha,
-    diffDigest: input.diff_digest,
-  })
+  await ticketEvent(
+    c,
+    input.task_id,
+    replayed ? 'ManagedTicketActionReattached' : 'ManagedTicketActionQueued',
+    {
+      actionIntentId: intentId,
+      outboxId,
+      action,
+      remoteUrl: input.remote_url,
+      baseBranch: input.base_branch,
+      headBranch: input.head_branch,
+      headSha: input.head_sha,
+      diffDigest: input.diff_digest,
+    },
+  )
   return { intentId, outboxId }
 }
 

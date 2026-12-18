@@ -2020,12 +2020,45 @@ export function projectTicketViewModel(
       linkLabel: null,
     }
   } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
+    const conflictTarget =
+      ticket.last_error?.startsWith('CI_REWORK_LIMIT:') === true &&
+      activeDecision?.action_category === 'ticket.ci.rework-limit' &&
+      latestCt?.status === 'FAILED' &&
+      latestCt.failure_kind === 'PR_CONFLICT' &&
+      !latestCt.reobserve_deadline_at
+        ? latestCt
+        : null
     nextStep = {
       kind: 'waiting_human',
       title: redlineEvidence ? '触发红线门禁，等待你拍板' : '等待你确认后继续',
-      detail: activeDecision?.question ?? '请在下方选择一个选项后继续。',
+      detail:
+        conflictTarget !== null
+          ? '如果 GitHub 上的冲突已修好，可以重读当前提交的必需检查。不必重跑开发，也不会批准合并。'
+          : (activeDecision?.question ??
+            (hasBoundPr
+              ? '没有可作答的请求。先核对 GitHub 上的 PR 状态，避免重复操作。'
+              : '当前没有有效的待办选项。请查看工单详情中的阻塞原因。')),
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
+      ...(conflictTarget !== null
+        ? {
+            inlineAction: {
+              kind: 'reobserve_checks',
+              label: '冲突修复后复查',
+              targetId: ticket.id,
+              checkTargetId: conflictTarget.id,
+              headSha: conflictTarget.head_sha,
+            },
+          }
+        : hasBoundPr
+          ? {
+              inlineAction: {
+                kind: 'reconcile_pr',
+                label: '核对远端 PR 状态',
+                targetId: ticket.id,
+              },
+            }
+          : {}),
     }
   } else if (ticket.status === 'PAUSED') {
     nextStep = hasBoundPr

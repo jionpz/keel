@@ -201,6 +201,22 @@ describe('tool policy 解析与解析器', () => {
     expect(agent.ok && agent.value.native_tools).toContain('Agent')
   })
 
+  it('Pi 缺少必需的 Agent 说明下一步，不降级或跳过委派', () => {
+    expect(
+      resolveToolPolicy(makePolicy(), {
+        stage: 'execute',
+        harness: 'pi',
+        inventory: ['read', 'write', 'bash'],
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'CAPABILITY_UNSUPPORTED',
+        detail: expect.stringContaining('这个阶段需要子代理工具'),
+      },
+    })
+  })
+
   it('未知 profile 和缺失阶段引用都拒绝', () => {
     const policy = makePolicy()
     expect(resolveToolPolicy(policy, { role: 'nope', harness: 'pi', inventory: ['read'] }).ok).toBe(

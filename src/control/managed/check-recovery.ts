@@ -14,12 +14,15 @@ import {
 } from './check-store.js'
 import {
   CHECK_REOBSERVATION_CATEGORY,
+  cancelStaleDecisionRequestForReevalInTx,
   defaultTechnicalDecisionExpiresAt,
   getDecisionRequest,
   openDecisionRequestForTicket,
   resolveCheckReobservationDecision,
 } from './decision-store.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
 
 function decisionKey(task: ManagedTicketTask, target: ManagedCheckTargetRecord): string {
   return `check-reobserve.${sha256CanonicalJson({
@@ -239,4 +242,138 @@ export async function answerCheckReobservation(
   } catch (cause) {
     return err(errorFrom(cause, 'CONFLICT', '无法结算 check 恢复决定'))
   }
+}
+
+/** 只消除已经被新事实清除的技术冲突，不代答、补预算或继续同一份失败证据。 */
+export async function reobserveClearedPrConflict(
+  taskId: string,
+  gateway: PullRequestStateGateway,
+  now: () => string,
+  expected?: { readonly targetId: string; readonly headSha: string },
+): Promise<boolean> {
+  const snapshot = await asRole('keel_control', async (c) => {
+    const row = (
+      await c.query<{
+        id: string
+        control_generation: string
+        request_id: string
+        revision: number
+        input_digest: string
+        target_id: string
+      }>(
+        `SELECT t.id,t.control_generation,r.id AS request_id,r.revision,r.input_digest,ct.id AS target_id
+         FROM managed_ticket_task t
+         JOIN managed_decision_request r ON r.id=t.pending_decision_id
+           AND r.revision=t.pending_decision_revision
+         JOIN LATERAL (
+           SELECT id,status,failure_kind,reobserve_deadline_at,lease_token
+           FROM managed_check_target WHERE task_id=t.id ORDER BY created_at DESC,id DESC LIMIT 1
+         ) ct ON true
+         WHERE t.id=$1 AND t.status='WAITING_HUMAN' AND t.current_stage='land'
+           AND t.last_error LIKE 'CI_REWORK_LIMIT:%' AND t.lease_token IS NULL
+           AND r.managed_ticket_task_id=t.id AND r.repo_id=t.repo_id
+           AND r.status='WAITING_HUMAN' AND r.kind='recovery'
+           AND r.action_category='ticket.ci.rework-limit'
+           AND r.impact->'affected_resources'=jsonb_build_array('check-target:' || ct.id::text)
+           AND ct.status='FAILED' AND ct.failure_kind='PR_CONFLICT'
+           AND ct.reobserve_deadline_at IS NULL AND ct.lease_token IS NULL`,
+        [taskId],
+      )
+    ).rows[0]
+    if (row === undefined) return null
+    const target = await lockCheckTargetForRecovery(c, row.target_id)
+    if (
+      target === null ||
+      (expected !== undefined &&
+        (target.id !== expected.targetId || target.head_sha !== expected.headSha)) ||
+      !(await checkAuthorizationAvailable(c, target, Number(row.control_generation), now()))
+    )
+      return null
+    return { ...row, target }
+  })
+  if (snapshot === null) return false
+
+  const remote = await observeBoundPullRequest(snapshot.target, gateway)
+  if (
+    !remote.ok ||
+    remote.value.disposition !== 'OPEN' ||
+    remote.value.mergeable !== true ||
+    !['clean', 'blocked', 'unstable'].includes(remote.value.mergeableState ?? '') ||
+    !/^[a-f0-9]{40}$/.test(remote.value.baseSha ?? '')
+  )
+    return false
+
+  return asRole('keel_control', async (c) => {
+    if (!(await lockWorkflowForTaskResumeInTx(c, taskId)).ok) return false
+    const lockedRequest = await c.query(
+      `SELECT id FROM managed_decision_request
+       WHERE id=$1 AND revision=$2 AND input_digest=$3 AND status='WAITING_HUMAN'
+       FOR UPDATE SKIP LOCKED`,
+      [snapshot.request_id, snapshot.revision, snapshot.input_digest],
+    )
+    if (lockedRequest.rowCount !== 1) return false
+    const target = await lockCheckTargetForRecovery(c, snapshot.target.id)
+    const task = (
+      await c.query<ManagedTicketTask>(
+        'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+        [taskId],
+      )
+    ).rows[0]
+    const at = now()
+    if (
+      task?.status !== 'WAITING_HUMAN' ||
+      task.current_stage !== 'land' ||
+      task.last_error?.startsWith('CI_REWORK_LIMIT:') !== true ||
+      Number(task.control_generation) !== Number(snapshot.control_generation) ||
+      task.pending_decision_id !== snapshot.request_id ||
+      task.pending_decision_revision !== snapshot.revision ||
+      task.lease_token !== null ||
+      target?.status !== 'FAILED' ||
+      target.failure_kind !== 'PR_CONFLICT' ||
+      target.lease_token !== null ||
+      target.reobserve_deadline_at !== null ||
+      target.permit_id !== snapshot.target.permit_id ||
+      target.head_sha !== snapshot.target.head_sha ||
+      target.attempts !== snapshot.target.attempts ||
+      !(await checkAuthorizationAvailable(c, target, task.control_generation, at)) ||
+      !(await checkHighAutonomyRootBudgetInTx(c, { taskId, repoId: task.repo_id, now: at })).allowed
+    )
+      return false
+    const latest = await c.query<{ id: string }>(
+      'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',
+      [taskId],
+    )
+    if (latest.rows[0]?.id !== target.id) return false
+    const worktree = await validateCheckWorktree(task, target)
+    if (!worktree.ok) return false
+    const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+      c,
+      snapshot.request_id,
+      snapshot.revision,
+      at,
+    )
+    if (!cancelled.ok) return false
+    assertManagedTicketStatusTransition(task.status, 'CHECKING', 'SupervisorReobserve')
+    await c.query(
+      `UPDATE managed_check_target SET status='CHECKING',next_attempt_at=$2,
+         reobserve_deadline_at=$2::timestamptz+(deadline_at-created_at),updated_at=$2
+       WHERE id=$1`,
+      [target.id, at],
+    )
+    await c.query(
+      `UPDATE managed_ticket_task SET status='CHECKING',pending_decision_id=NULL,
+         pending_decision_revision=NULL,last_error=NULL,updated_at=$2 WHERE id=$1`,
+      [taskId, at],
+    )
+    await syncWorkflowOnTaskResumeInTx(c, taskId, at)
+    await ticketEvent(c, taskId, 'ManagedCheckAutoReobserved', {
+      targetId: target.id,
+      prNumber: target.pr_number,
+      headSha: target.head_sha,
+      baseSha: remote.value.baseSha,
+      previousFailureKind: 'PR_CONFLICT',
+      reason: 'remote_conflict_cleared',
+    })
+    return true
+  })
 }

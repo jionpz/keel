@@ -501,29 +501,14 @@ export function RightInspector({
     setActionMsg(null)
     try {
       if (action.kind === 'reconcile_pr') {
-        const res = await postAction<{
-          ok?: boolean
-          error?: string
-          reason?: string | null
-          pullRequest?: {
-            number?: number
-            state?: string
-            disposition?: 'OPEN' | 'MERGED' | 'CLOSED_UNMERGED'
-          }
-          missingCheckEvidence?: boolean
-        }>(`/api/tickets/${encodeURIComponent(action.targetId)}/reconcile-pr`, {})
-        const prNum = res.pullRequest?.number ? `PR #${res.pullRequest.number}` : '关联 PR'
-        const disp = res.pullRequest?.disposition
-        const summary =
-          disp === 'CLOSED_UNMERGED' || res.reason === 'PR_CLOSED_UNMERGED'
-            ? `${prNum} 已关闭且未合并，可取消工作项或触发返工重推。`
-            : disp === 'MERGED' &&
-                (res.missingCheckEvidence || res.reason === 'PR_MERGED_EVIDENCE_MISSING')
-              ? `${prNum} 在远端已合并，但缺少完整的 CI 检查记录，请人工核查。`
-              : disp === 'MERGED'
-                ? `${prNum} 在远端已合并，状态已同步更新。`
-                : `${prNum} 在远端仍为开启状态，已同步最新信息。`
-        setActionMsg({ kind: 'success', text: summary })
+        const res = await postAction<{ ok?: boolean; error?: string; summary?: string }>(
+          `/api/tickets/${encodeURIComponent(action.targetId)}/reconcile-pr`,
+          {},
+        )
+        setActionMsg({
+          kind: 'success',
+          text: res.summary ?? '已核对远端 PR，未改变 Keel 的工单状态。',
+        })
       } else if (action.kind === 'reobserve_checks') {
         await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {
           ...(action.checkTargetId ? { target_id: action.checkTargetId } : {}),
@@ -1055,7 +1040,7 @@ export function RightInspector({
               <Alert
                 type="info"
                 showIcon
-                title="AI 顾问（天问）建议"
+                title="AI 顾问（天问）分析"
                 description={
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <div style={{ whiteSpace: 'pre-wrap' }}>{gate.tianwenNote}</div>

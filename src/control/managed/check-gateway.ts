@@ -494,8 +494,20 @@ export async function runCheckGatewayOnce(
   const before = await revalidateBinding(claim.target, now)
   if (!before.ok) return failClaim(claim, before.error.detail, [], now)
 
+  const totalWindowMs = Date.parse(claim.target.deadline_at) - Date.parse(claim.target.created_at)
+  const windowStartMs =
+    claim.target.reobserve_deadline_at === null
+      ? Date.parse(claim.target.created_at)
+      : Date.parse(claim.target.reobserve_deadline_at) - totalWindowMs
+  const standardUntriggeredLimit = untriggeredTimeout(deps)
+  const elapsedBeforeObservation = Date.parse(now) - windowStartMs
+  const recheckingMissingChecks =
+    claim.target.attempts >= 2 &&
+    standardUntriggeredLimit < totalWindowMs &&
+    elapsedBeforeObservation >= standardUntriggeredLimit
   const snapshot = await deps.checks.observeRequiredChecks({
     repoId: claim.target.repo_id,
+    ...(recheckingMissingChecks ? { observeUnstartedWorkflow: true } : {}),
     remoteUrl: claim.target.remote_url,
     prNumber: claim.target.pr_number,
     expectedHeadSha: claim.target.head_sha,
@@ -546,7 +558,7 @@ export async function runCheckGatewayOnce(
   const evaluation = evaluateRequiredChecks(claim.target.required_checks, drafts)
   const digest = evidenceDigest(claim.target, snapshot.value, drafts)
   if (isPullRequestConflicting(snapshot.value)) {
-    const detail = `PR_CONFLICT: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}）与基线 ${claim.target.base_branch} 存在合并冲突（mergeable_state=${snapshot.value.prMergeableState ?? 'dirty'}），CI 不会触发`
+    const detail = `PR_CONFLICT: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}）与基线 ${claim.target.base_branch} 存在合并冲突（mergeable_state=${snapshot.value.prMergeableState ?? 'dirty'}），当前无法合并`
     const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
     const failed = await finalizeCheckFailed(
       claim,
@@ -576,29 +588,24 @@ export async function runCheckGatewayOnce(
     return ok(result(claim, 'FAILED', { error: detail }))
   }
   if (evaluation.status === 'PENDING') {
-    const totalWindowMs = Date.parse(claim.target.deadline_at) - Date.parse(claim.target.created_at)
-    const windowStartMs =
-      claim.target.reobserve_deadline_at === null
-        ? Date.parse(claim.target.created_at)
-        : Date.parse(claim.target.reobserve_deadline_at) - totalWindowMs
     const isBehindBase = snapshot.value.prMergeableState?.toLowerCase() === 'behind'
     const waitingForWorkflow = !isBehindBase && snapshot.value.activePullRequestWorkflow === true
     const untriggeredLimit = isBehindBase
-      ? Math.min(untriggeredTimeout(deps), behindUntriggeredTimeout(deps))
-      : untriggeredTimeout(deps)
+      ? Math.min(standardUntriggeredLimit, behindUntriggeredTimeout(deps))
+      : standardUntriggeredLimit
     if (
       evaluation.allMissing === true &&
       !waitingForWorkflow &&
       snapshot.value.prMergeableState?.toLowerCase() !== 'unknown' &&
       claim.target.attempts >= 2 &&
       untriggeredLimit < totalWindowMs &&
-      Date.parse(checkedAt) - windowStartMs >= untriggeredLimit
+      elapsedBeforeObservation >= untriggeredLimit
     ) {
       const waitWindowLabel =
         untriggeredLimit < 60_000
           ? `${Math.max(1, Math.round(untriggeredLimit / 1000))} 秒`
           : `${Math.round(untriggeredLimit / 60_000) || 1} 分钟`
-      const detail = `CHECK_NOT_TRIGGERED: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}，mergeable_state=${snapshot.value.prMergeableState ?? 'unknown'}）在 ${waitWindowLabel}内未产生任何 required check 运行记录（${claim.target.required_checks.join(',')}）`
+      const detail = `CHECK_NOT_TRIGGERED: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}，mergeable_state=${snapshot.value.prMergeableState ?? 'unknown'}）在 ${waitWindowLabel}内未观察到任何必需检查运行记录（${claim.target.required_checks.join(',')}）；未确认原因`
       const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
       const failed = await finalizeCheckFailed(
         claim,

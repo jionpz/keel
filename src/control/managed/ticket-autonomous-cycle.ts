@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { makeError, ok, type Result } from '../../contracts/errors.js'
+import { errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageInput,
   ManagedTicketStageName,
@@ -651,13 +651,14 @@ export async function runDeterministicLandStage(input: {
     if (!persisted.ok) return persisted
     return ok({ taskId: claim.task.id, status: persisted.value, stage: 'land' })
   } catch (error) {
+    const failure = errorFrom(error, 'WORKSPACE_ERROR', '未能保存阶段结果')
     return failStage(
       claim,
       stageId,
-      'PERSISTENCE_ERROR',
+      failure.kind === 'STALE_EVIDENCE' ? failure.kind : 'PERSISTENCE_ERROR',
       ZERO_USAGE,
       true,
-      error instanceof Error ? error.message : String(error),
+      failure.detail,
     )
   }
 }

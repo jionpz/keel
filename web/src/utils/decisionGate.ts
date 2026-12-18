@@ -172,9 +172,10 @@ export function getGateReasonError(
 export function resolveDefaultGateOption(currentGate: ActiveDecisionGate | null): string {
   if (!currentGate || currentGate.options.length === 0) return ''
   if (!currentGate.suggestedOptionId) return ''
-  return currentGate.options.some((opt) => opt.id === currentGate.suggestedOptionId)
-    ? currentGate.suggestedOptionId
-    : ''
+  const suggested = currentGate.options.find((opt) => opt.id === currentGate.suggestedOptionId)
+  if (!suggested || (suggested.controlEffect ?? suggested.control_effect) === 'stop_and_wait')
+    return ''
+  return suggested.id
 }
 
 export async function submitDecisionGate(

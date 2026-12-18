@@ -389,6 +389,15 @@ export async function syncManagedSpecSupplements(
     const issueNumber = parseExternalIssueNumber(wf.external_issue)
     if (issueNumber === null) continue
 
+    const issue =
+      gateway.getIssue === undefined ? null : await gateway.getIssue(wf.remote_url, issueNumber)
+    // 已关单的评论是交付记录，不是新需求。远端读失败时等下一轮，不根据旧快照撤销评审。
+    if (
+      issue !== null &&
+      (!issue.ok || issue.value.state !== 'open' || issue.value.number !== issueNumber)
+    )
+      continue
+
     const trustedAuthors = normalizeTrustedSpecAuthors(wf.trusted_spec_authors)
     const { knownBotIds, existingCommentIds, latestBodyEdit } = await asRole(
       'keel_control',
@@ -448,47 +457,44 @@ export async function syncManagedSpecSupplements(
       }
     }
 
-    if (gateway.getIssue !== undefined && wf.intake_issue_body_digest !== null) {
-      const issueRes = await gateway.getIssue(wf.remote_url, issueNumber)
-      if (issueRes.ok && issueRes.value.state === 'open') {
-        const issueSnap = issueRes.value
-        if (
-          issueSnap.author !== undefined &&
-          isTrustedSpecAuthor(
-            {
+    if (issue?.ok && wf.intake_issue_body_digest !== null) {
+      const issueSnap = issue.value
+      if (
+        issueSnap.author !== undefined &&
+        isTrustedSpecAuthor(
+          {
+            author: issueSnap.author,
+            ...(issueSnap.authorAssociation === undefined
+              ? {}
+              : { authorAssociation: issueSnap.authorAssociation }),
+          },
+          trustedAuthors,
+        )
+      ) {
+        const sanitizedBody = sanitizeIssueBodyForSpec(issueSnap.body)
+        const bodyDigest = sha256Text(sanitizedBody)
+        const prevDigest = latestBodyEdit?.body_digest ?? wf.intake_issue_body_digest
+        if (sanitizedBody !== '' && bodyDigest !== prevDigest) {
+          const item = await applySingleSpecSupplement({
+            workflowId: wf.workflow_id,
+            repoId: wf.repo_id,
+            issueNumber,
+            candidate: {
+              sourceKind: 'issue_body_edit',
+              commentId: null,
               author: issueSnap.author,
               ...(issueSnap.authorAssociation === undefined
                 ? {}
                 : { authorAssociation: issueSnap.authorAssociation }),
+              createdAt: issueSnap.updatedAt ?? now,
+              sanitizedBody,
+              bodyDigest,
             },
-            trustedAuthors,
-          )
-        ) {
-          const sanitizedBody = sanitizeIssueBodyForSpec(issueSnap.body)
-          const bodyDigest = sha256Text(sanitizedBody)
-          const prevDigest = latestBodyEdit?.body_digest ?? wf.intake_issue_body_digest
-          if (sanitizedBody !== '' && bodyDigest !== prevDigest) {
-            const item = await applySingleSpecSupplement({
-              workflowId: wf.workflow_id,
-              repoId: wf.repo_id,
-              issueNumber,
-              candidate: {
-                sourceKind: 'issue_body_edit',
-                commentId: null,
-                author: issueSnap.author,
-                ...(issueSnap.authorAssociation === undefined
-                  ? {}
-                  : { authorAssociation: issueSnap.authorAssociation }),
-                createdAt: issueSnap.updatedAt ?? now,
-                sanitizedBody,
-                bodyDigest,
-              },
-              maxRounds,
-              highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
-              now,
-            })
-            if (item !== null) applied.push(item)
-          }
+            maxRounds,
+            highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
+            now,
+          })
+          if (item !== null) applied.push(item)
         }
       }
     }

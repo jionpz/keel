@@ -80,6 +80,7 @@ export async function reconcileManagedPullRequest(
     target: ManagedCheckTargetRecord
     pullRequest: BoundPullRequest
     missingCheckEvidence: boolean
+    summary: string
     reason: 'PR_MERGED_EVIDENCE_MISSING' | 'PR_CLOSED_UNMERGED' | null
   }>
 > {
@@ -98,10 +99,20 @@ export async function reconcileManagedPullRequest(
     evidence.target.head_sha,
     evidence.target.diff_digest,
   )
+  const prLabel = `PR #${remote.value.number}`
+  const remoteState =
+    remote.value.disposition === 'CLOSED_UNMERGED'
+      ? '已关闭且未合并'
+      : remote.value.disposition === 'MERGED'
+        ? missingCheckEvidence
+          ? '已合并，但 Keel 缺少该提交的完整 CI 证据'
+          : '已合并'
+        : '仍然开启'
   return ok({
     target: evidence.target,
     pullRequest: remote.value,
     missingCheckEvidence,
+    summary: `GitHub 上的 ${prLabel} ${remoteState}。本次只核对，未改变 Keel 的工单状态。`,
     reason:
       remote.value.disposition === 'CLOSED_UNMERGED'
         ? 'PR_CLOSED_UNMERGED'

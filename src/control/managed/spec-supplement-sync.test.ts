@@ -461,6 +461,40 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
           )
         })
 
+        const closeoutComment: IssueComment = {
+          id: 207,
+          body: '已交付，关单。',
+          author: 'maintainer1',
+          authorAssociation: 'MEMBER',
+          createdAt: '2026-12-03T12:09:00.000Z',
+        }
+        issueComments.push(closeoutComment)
+        const closedSync = await syncManagedSpecSupplements(
+          {
+            ...gateway,
+            getIssue: async (): Promise<Result<IssueInfo>> =>
+              ok({
+                number: 88,
+                title: '初始任务标题',
+                body: '初始主体',
+                labels: ['keel'],
+                state: 'closed',
+                closedAt: '2026-12-03T12:09:00.000Z',
+                isPullRequest: false,
+                openBlockers: 0,
+              }),
+          },
+          '2026-12-03T12:09:01.000Z',
+        )
+        expect(closedSync.applied).toEqual([])
+        const stillWaiting = await asOwner((c) =>
+          c.query('SELECT status, pending_decision_id FROM managed_ticket_task WHERE id=$1', [
+            ticketTaskId,
+          ]),
+        )
+        expect(stillWaiting.rows).toEqual([{ status: 'WAITING_HUMAN', pending_decision_id: reqId }])
+        expect(issueComments.pop()).toBe(closeoutComment)
+
         issueComments.push({
           id: 206,
           body: '补充需求 C（PR 后）：错误输出改写 stderr',

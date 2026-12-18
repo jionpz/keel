@@ -268,7 +268,10 @@ describe('managed 阶段墙钟上限', () => {
     expect(adapter.interrupt).toHaveBeenCalledExactlyOnceWith(handle, 'timeout')
     const settled = await result
     expect(settled.ok).toBe(false)
-    if (!settled.ok) expect(settled.error.kind).toBe('RUN_TIMEOUT')
+    expect(settled).toMatchObject({
+      ok: false,
+      error: { kind: 'RUN_TIMEOUT', detail: expect.stringContaining('配置的单次上限 1800 秒') },
+    })
     expect(wallClocks(adapter)).toEqual([1800])
     expect(vi.getTimerCount()).toBe(0)
   })
