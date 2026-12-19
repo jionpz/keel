@@ -7453,8 +7453,7 @@ describe('managed ingress remote mirror baseline', () => {
         | 'technical-defer'
         | 'technical-reobserve'
         | 'technical-escalation'
-        | 'owner-only-choice'
-        | 'systemic-escalation',
+        | 'owner-only-choice',
     ): TianwenDecision => ({
       recommendation: mode === 'technical-reobserve' ? 'approve' : 'defer',
       operator_summary: mode === 'owner-only-choice' ? rootChoice.question : '根验证暂未取得证据',
@@ -7477,15 +7476,12 @@ describe('managed ingress remote mirror baseline', () => {
         root_cause_code: 'root.verify.synthetic.same_archived_input',
         diagnosis: '复用这一份归档图和根验证事实',
         recommended_action:
-          mode === 'owner-only-choice' ||
-          mode === 'technical-escalation' ||
-          mode === 'systemic-escalation'
+          mode === 'owner-only-choice' || mode === 'technical-escalation'
             ? 'escalate_human'
             : 'reobserve_checks',
         expected_effect: '仅当前证据允许重验，业务兼容选择必须由题目指定的所有者确认',
         rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
         rollback_method: '保留原节点与根证据',
-        ...(mode === 'systemic-escalation' ? { systemic: true } : {}),
         ...(mode === 'owner-only-choice'
           ? { owner_escalation: { ...rootChoice, options: [...rootChoice.options] } }
           : {}),
@@ -7497,7 +7493,6 @@ describe('managed ingress remote mirror baseline', () => {
       'technical-reobserve',
       'technical-escalation',
       'owner-only-choice',
-      'systemic-escalation',
       'persisted-conflict-mislabel',
       'stale-locked-cause',
     ] as const) {
@@ -7560,8 +7555,7 @@ describe('managed ingress remote mirror baseline', () => {
               )
               throw resetArm
             }
-            const reobserve =
-              !conflicting && mode !== 'owner-only-choice' && mode !== 'systemic-escalation'
+            const reobserve = !conflicting && mode !== 'owner-only-choice'
             expect(tried).toMatchObject({
               workflowId: older.workflowId,
               status: reobserve ? 'READY' : 'WAITING_HUMAN',

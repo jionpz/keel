@@ -946,14 +946,6 @@ export function reconstructTaskStateAsOf(input: {
         }
         break
       }
-      case 'ManagedSupervisorSystemicIssueLinked':
-        status = 'PAUSED'
-        lastError = `SYSTEMIC_ISSUE_WAIT:${asString(p?.issueRef) ?? ''}`
-        break
-      case 'ManagedSupervisorSystemicIsolated':
-        status = 'FAILED'
-        lastError = asString(p?.detail) ?? 'SYSTEMIC_ISOLATED'
-        break
       case 'ManagedSupervisorReplanCompleted':
         if (p?.outcome === 'delivered') {
           status = 'CANCELLED'

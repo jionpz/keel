@@ -2,7 +2,6 @@
 #
 # 安装示例：
 #   sudo cp deploy/systemd/keel-serve.service /etc/systemd/system/
-#   # 若开启预授权自升级（KEEL_UPGRADE_POLICY_FILE），还应启用 keel-upgrade.service 与 keel-upgrade.timer
 #   # 在 /etc/keel/keel.env 中显式设置 KEEL_DATABASE_URL=postgres://...（绝不复用通用 DATABASE_URL）
 #   sudo systemctl daemon-reload && sudo systemctl enable --now keel-serve
 #

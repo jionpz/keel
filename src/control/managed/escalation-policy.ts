@@ -485,7 +485,6 @@ export function computeFactEpochTag(facts: {
   readonly checkpointProvenanceStatus?: string | null
   readonly prBaseSha?: string | null
   readonly checkConclusionDigest?: string | null
-  readonly systemicIncidentState?: string | null
 }): string {
   return sha256CanonicalJson({
     controlGeneration: facts.controlGeneration,
@@ -500,7 +499,6 @@ export function computeFactEpochTag(facts: {
     checkpointProvenanceStatus: facts.checkpointProvenanceStatus ?? null,
     prBaseSha: facts.prBaseSha ?? null,
     checkConclusionDigest: facts.checkConclusionDigest ?? null,
-    systemicIncidentState: facts.systemicIncidentState ?? null,
   })
 }
 

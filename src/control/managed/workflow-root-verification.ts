@@ -2978,7 +2978,6 @@ export function canReobserveDeferredRootWithoutNewAuthority(
     plan.replan_spec === undefined &&
     plan.dependency_wait === undefined &&
     plan.diagnostic_profile === undefined &&
-    plan.systemic !== true &&
     (plan.cooldown_ms ?? 0) === 0 &&
     (plan.fault_class === 'repeated_ci_failure' || plan.fault_class === 'model_or_harness_fault') &&
     (plan.recommended_action === 'reobserve_checks' ||

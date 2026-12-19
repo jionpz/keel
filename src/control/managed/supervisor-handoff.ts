@@ -19,10 +19,7 @@ import {
   readNonBusinessExitState,
 } from './escalation-policy.js'
 import type { LivenessAnomalyKind } from './liveness-policy.js'
-import type { SystemicWaitMetadata } from './systemic-healing-policy.js'
 import { readTianwenFailoverState, type TianwenFailoverState } from './tianwen-failover-policy.js'
-
-export type { SystemicWaitMetadata }
 
 export type RescueHistoryEntry = AdaptiveRescueHistoryEntry
 
@@ -42,12 +39,6 @@ export interface SupervisionHandoffState {
   readonly active_rescue?: ActiveRescueSnapshot
   readonly rescue_history?: readonly RescueHistoryEntry[]
   readonly deterministic_fingerprints?: readonly string[]
-  readonly systemic_wait?: SystemicWaitMetadata
-  readonly systemic_isolated?: {
-    readonly isolated_at: string
-    readonly sql_epoch_tag: string | null
-    readonly incident_id: string
-  }
   readonly failover?: TianwenFailoverState
   readonly human_reeval?: HumanEscalationReevalState
   readonly non_business_exit?: NonBusinessExitMetadata
@@ -356,7 +347,6 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
       : undefined
   const nonBusinessExit = readNonBusinessExitState(handoff)
   const rawScopeFollowup = asObjectRecord(raw.scope_followup)
-  const rawSystemicIsolated = asObjectRecord(raw.systemic_isolated)
   const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
   const rawDepWait = asObjectRecord(raw.dependency_wait)
   const rawReplanFollowup = asObjectRecord(raw.replan_followup)
@@ -372,24 +362,6 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
           deterministic_fingerprints: raw.deterministic_fingerprints.filter(
             (v): v is string => typeof v === 'string',
           ),
-        }
-      : {}),
-    ...(asObjectRecord(raw.systemic_wait) !== null
-      ? { systemic_wait: raw.systemic_wait as unknown as SystemicWaitMetadata }
-      : {}),
-    ...(rawSystemicIsolated !== null &&
-    typeof rawSystemicIsolated.isolated_at === 'string' &&
-    typeof rawSystemicIsolated.incident_id === 'string'
-      ? {
-          systemic_isolated: {
-            isolated_at: rawSystemicIsolated.isolated_at,
-            sql_epoch_tag:
-              typeof rawSystemicIsolated.sql_epoch_tag === 'string' &&
-              rawSystemicIsolated.sql_epoch_tag.trim().length > 0
-                ? rawSystemicIsolated.sql_epoch_tag
-                : null,
-            incident_id: rawSystemicIsolated.incident_id,
-          },
         }
       : {}),
     ...(failover !== null ? { failover } : {}),
@@ -472,17 +444,10 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
 
 export interface SupervisionHandoffPatch {
   readonly clearInfraBackoff?: boolean
-  readonly clearSystemicWait?: boolean
   readonly activeRescue?: ActiveRescueSnapshot
   readonly clearActiveRescue?: boolean
   readonly rescueHistory?: readonly RescueHistoryEntry[]
   readonly deterministicFingerprints?: readonly string[]
-  readonly systemicWait?: SystemicWaitMetadata
-  readonly systemicIsolated?: {
-    readonly isolated_at: string
-    readonly sql_epoch_tag: string | null
-    readonly incident_id: string
-  }
   readonly failover?: TianwenFailoverState
   readonly clearFailover?: boolean
   readonly supervisorGuidance?: Record<string, unknown>
@@ -545,12 +510,8 @@ export function mergeSupervisionHandoffJson(
     base.diagnostic_profile_override = patch.diagnosticProfileOverride
   }
   const sup: Record<string, unknown> = { ...(asObjectRecord(base.supervision) ?? {}) }
-  if (patch.clearSystemicWait === true) delete sup.systemic_wait
   if (patch.clearActiveRescue === true) delete sup.active_rescue
   if (patch.clearFailover === true) delete sup.failover
-  if (patch.clearFailover === true || patch.clearInfraBackoff === true) {
-    delete sup.systemic_isolated
-  }
   if (patch.clearHumanReeval === true) delete sup.human_reeval
   if (patch.clearNonBusinessExit === true) delete sup.non_business_exit
   if (patch.clearScopeFollowup === true) delete sup.scope_followup
@@ -561,8 +522,6 @@ export function mergeSupervisionHandoffJson(
   if (patch.deterministicFingerprints !== undefined) {
     sup.deterministic_fingerprints = patch.deterministicFingerprints
   }
-  if (patch.systemicWait !== undefined) sup.systemic_wait = patch.systemicWait
-  if (patch.systemicIsolated !== undefined) sup.systemic_isolated = patch.systemicIsolated
   if (patch.failover !== undefined) sup.failover = patch.failover
   if (patch.humanReeval !== undefined) sup.human_reeval = patch.humanReeval
   if (patch.nonBusinessExit !== undefined) sup.non_business_exit = patch.nonBusinessExit

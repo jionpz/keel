@@ -459,7 +459,7 @@ describe('动态安全硬底线与双端遮挡/假阳性行为不变量 (#500 / 
     }
   })
 
-  it('#514 SR-015/SR-009 failover.isolated_at、SYSTEMIC_ISOLATED 与 ticket-tianwen 跨请求双端遮挡四组对照及恢复', async () => {
+  it('#514 SR-015/SR-009 failover.isolated_at 与 ticket-tianwen 跨请求双端遮挡对照及恢复', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-514-occlusion-'))
     try {
       const fixture = await initGitFixture(dir)
@@ -659,31 +659,7 @@ describe('动态安全硬底线与双端遮挡/假阳性行为不变量 (#500 / 
       ).rows[0]
       expect(nodeAfter?.status).toBe('READY')
 
-      // 3. 验证 SYSTEMIC_ISOLATED:% 非终态 PAUSED 按 sql_epoch_tag 唤醒，同纪元静默、跨纪元恢复选入
-      await asOwner((c) =>
-        c.query(
-          `UPDATE managed_ticket_task
-           SET status='PAUSED',
-               last_error='SYSTEMIC_ISOLATED: previous runtime issue',
-               handoff=jsonb_set(
-                 COALESCE(handoff, '{}'::jsonb),
-                 '{supervision,systemic_isolated}',
-                 jsonb_build_object('isolated_at', $2::text, 'sql_epoch_tag', $3::text, 'incident_id', $4::text)
-               )
-           WHERE id=$1`,
-          [taskId, NOW, savedTagA, randomUUID()],
-        ),
-      )
-      const sysSameEpoch = await asRole('keel_control', (c) =>
-        selectAnomalyCandidates(c, { runtimeVersion: '0.11.6-a', now: () => NOW }, { taskId }),
-      )
-      expect(sysSameEpoch.candidates).toEqual([])
-      const sysNewEpoch = await asRole('keel_control', (c) =>
-        selectAnomalyCandidates(c, { runtimeVersion: '0.11.6-d', now: () => NOW }, { taskId }),
-      )
-      expect(sysNewEpoch.candidates.map((c) => c.task.id)).toEqual([taskId])
-
-      // 4. 验证 ticket-tianwen R1 残留 isolated_at 不会遮挡同任务后续新请求 R2
+      // 3. 验证 ticket-tianwen R1 残留 isolated_at 不会遮挡同任务后续新请求 R2
       const pkgDigest = (await getManagedTicket(taskId)).ok
         ? (
             (await getManagedTicket(taskId)) as {

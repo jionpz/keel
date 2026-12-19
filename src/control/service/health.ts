@@ -126,8 +126,6 @@ export interface ServiceStatusSnapshot {
     readonly manifest_status: string
     readonly draining: boolean
   }
-  readonly systemic_incidents?: StatusCounts
-  readonly runtime_upgrades?: StatusCounts
 }
 
 const CHECKPOINT_LIMIT = 64 * 1024
@@ -325,8 +323,6 @@ export async function readServiceStatus(
       outbox: await statusCounts(c, 'managed_action_outbox'),
       checks: await statusCounts(c, 'managed_check_target'),
     }
-    const systemicIncidents = await statusCounts(c, 'managed_systemic_incident')
-    const runtimeUpgrades = await statusCounts(c, 'managed_runtime_upgrade')
     const serviceRow = healthRows.rows.find((row) => row.name === 'service')
     const serviceCp =
       serviceRow?.checkpoint !== null && typeof serviceRow?.checkpoint === 'object'
@@ -450,8 +446,6 @@ export async function readServiceStatus(
       },
       recovery,
       runtime: runtimeSnapshot,
-      systemic_incidents: systemicIncidents,
-      runtime_upgrades: runtimeUpgrades,
     }
   })
 }

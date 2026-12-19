@@ -9,7 +9,6 @@ import {
   type NonBusinessExitMetadata,
 } from './escalation-policy.js'
 import * as scanner from './supervisor-scanner.js'
-import * as systemic from './systemic-healing-store.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 
 afterEach(() => vi.restoreAllMocks())
@@ -78,7 +77,6 @@ it('#594 复查发现新冷却时完整 tick 不登记诊断，到期按当前�
     expect(role).toBe('keel_control')
     return run(c)
   })
-  vi.spyOn(systemic, 'reconcileSystemicIncidents').mockResolvedValue(null)
   vi.spyOn(adaptive, 'reconcileReplanAndAdaptiveWaits').mockResolvedValue(null)
   vi.spyOn(adaptive, 'reconcileProactiveHotspotCoordination').mockResolvedValue(null)
   const diagnosisPrep = vi

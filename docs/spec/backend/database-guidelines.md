@@ -12,7 +12,7 @@
 不用 ORM 也不用查询构建器，核心理由是直接用 PostgreSQL 角色授权、行级约束、`pg_advisory_xact_lock`、`FOR UPDATE SKIP LOCKED` 与触发器保障控制/执行隔离。
 
 TS 侧手写行类型，Schema 与权限一致性由 [invariants.test.ts](../../../src/fact/invariants.test.ts) 持续校验：
-从 `information_schema` / `pg_proc` / `pg_constraint` 读取实际定义并执行主动越权负例，确保当前 34 张活跃核心表（含 `managed_service_observation`、`managed_source_issue_ledger` 与 `managed_source_scan_record`）及 `keel_control` / `keel_execution` 权限边界不漂移。
+从 `information_schema` / `pg_proc` / `pg_constraint` 读取实际定义并执行主动越权负例，确保当前 31 张活跃核心表（含 `managed_service_observation`、`managed_source_issue_ledger` 与 `managed_source_scan_record`，迁移 `058` 退役跨项目系统自愈与运行时自升级 3 张表）及 `keel_control` / `keel_execution` 权限边界不漂移。
 
 ---
 

@@ -156,7 +156,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
     })
     expect(legacy.status).toBe('degraded')
     const consFinding = legacy.findings.find((f) => f.code === 'autonomy_conservative_mode')
@@ -173,7 +172,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
     })
     expect(noPolicy.status).toBe('degraded')
     expect(noPolicy.findings.some((f) => f.code === 'delegation_policy_missing')).toBe(true)
@@ -186,7 +184,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
     })
     expect(revoked.status).toBe('degraded')
     expect(revoked.findings.some((f) => f.code === 'delegation_policy_revoked')).toBe(true)
@@ -199,7 +196,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
     })
     expect(expired.status).toBe('degraded')
     expect(expired.findings.some((f) => f.code === 'delegation_policy_expired')).toBe(true)
@@ -212,7 +208,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
     })
     expect(badReview.status).toBe('blocker')
     expect(badReview.findings.some((f) => f.code === 'elevated_review_profile_unavailable')).toBe(
@@ -228,17 +223,16 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       now: NOW,
       hostTokenAvailable: true,
       availableBackupModels: new Set(['primary/model-1']),
-      systemicHealingConfigured: true,
     })
     expect(backupMissing.status).toBe('degraded')
     expect(backupMissing.findings.some((f) => f.code === 'backup_model_unavailable')).toBe(true)
   })
 
-  it('缺少可选跨仓路由/升级授权不影响基础交付就绪，路线包缺失或版本不匹配分别报 blocker / degraded', () => {
-    // 缺可选系统自愈与升级授权，但基础仓完全就绪 → status === 'ready'
+  it('缺少可选配置不影响基础交付就绪，路线包缺失或版本不匹配分别报 blocker / degraded', () => {
+    // 缺少可选验证契约但基础仓完全就绪 → status === 'ready'
     const deliveryPreset = preset()
     const onlyOptionalMissing = evaluateRepoReadiness({
-      repo: baseRepo(),
+      repo: baseRepo({ verification_contract: null }),
       policies: [
         {
           ...deliveryPreset,
@@ -250,14 +244,13 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       now: NOW,
       hostTokenAvailable: true,
       availableBackupModels: new Set(['primary/model-1', 'backup/model-2']),
-      systemicHealingConfigured: false,
     })
     expect(onlyOptionalMissing.status).toBe('ready')
     expect(
       onlyOptionalMissing.findings
         .filter((f) => f.severity === 'optional_unavailable')
         .map((f) => f.code),
-    ).toEqual(expect.arrayContaining(['optional_upgrade_authorization_absent']))
+    ).toEqual(expect.arrayContaining(['verification_contract_unconfigured']))
 
     // 缺路线包 → blocker
     const noRoute = evaluateRepoReadiness({
@@ -280,7 +273,6 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       now: NOW,
       hostTokenAvailable: true,
       jstackVersion: '2.0.0',
-      systemicHealingConfigured: true,
     })
     expect(mismatch.status).toBe('degraded')
     expect(mismatch.findings.some((f) => f.code === 'jstack_version_mismatch')).toBe(true)
@@ -293,7 +285,7 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       return []
     }
     const report = await collectAutonomyReadinessWithQuery(query, {
-      env: { ...validEnv, KEEL_SYSTEMIC_TARGET_REPOS_JSON: '{"keel":"repo-2"}' },
+      env: validEnv,
       now: () => NOW,
       gitCapability: git234Cap(),
       resolveToken: async () => 'ghp_ok',

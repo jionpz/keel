@@ -19,8 +19,6 @@ import { promisify } from 'node:util'
 import { Client } from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { withDatabaseName } from '../../vitest.db.js'
-import { executeRuntimeUpgradeRun } from '../control/managed/runtime-upgrade-executor.js'
-import { enqueueRuntimeUpgradeInTx } from '../control/managed/runtime-upgrade-store.js'
 import { asOwner, asRole, closePool, connectionString, verifyConfiguredKeelDatabase } from './db.js'
 import { assertKeelDatabaseIdentity, resolveKeelDatabaseUrl } from './db-identity.js'
 import { runControlledMigrations } from './db-migrate.js'
@@ -418,15 +416,12 @@ describe('PostgreSQL 16 目标数据库身份安全与防隐式回退（#421）'
     }
   }, 30_000)
 
-  it('defaultRunMigrations 与 --expect-db-identity 校验真实目标库身份一致，拒绝跨库迁移', async () => {
-    const tmpDir = await mkdtemp(join(tmpdir(), 'keel-upgrade-db-safety-'))
+  it('runControlledMigrations 与 --expect-db-identity 校验真实目标库身份一致，拒绝跨库迁移', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'keel-db-safety-'))
     tempDirs.push(tmpDir)
-    const relV1 = join(tmpDir, 'releases', 'v0.10.0')
     const relV2 = join(tmpDir, 'releases', 'v0.10.1-rc1')
-    await mkdir(join(relV1, 'migrations'), { recursive: true })
     await mkdir(join(relV2, 'migrations'), { recursive: true })
     await mkdir(join(relV2, 'node_modules', '.bin'), { recursive: true })
-    await writeFile(join(relV1, 'VERSION'), 'v0.10.0\n', 'utf8')
     await writeFile(join(relV2, 'VERSION'), 'v0.10.1-rc1\n', 'utf8')
     await symlink(
       join(REPO_ROOT, 'node_modules', '.bin', 'node-pg-migrate'),
@@ -438,7 +433,7 @@ describe('PostgreSQL 16 目标数据库身份安全与防隐式回退（#421）'
       'utf8',
     )
 
-    // 1. 跨库指纹拦截：用库 A 指纹去迁移空库 urlEmpty 必须拒绝；同库指纹则正常通过
+    // 跨库指纹拦截：用库 A 指纹去迁移空库 urlEmpty 必须拒绝；同库指纹则正常通过
     const clientA = new Client({ connectionString: urlA })
     await clientA.connect()
     let fpA = ''
@@ -462,63 +457,5 @@ describe('PostgreSQL 16 目标数据库身份安全与防隐式回退（#421）'
       env: stripDbEnv({ KEEL_DATABASE_URL: urlA, DATABASE_URL: urlB }),
     })
     expect(sameDbMig.identity.fingerprint).toBe(fpA)
-
-    // 2. 在升级执行器中，若只有 DATABASE_URL=B 且无 KEEL_DATABASE_URL，executeRuntimeUpgradeRun 同样拒绝
-    const savedKeel = process.env.KEEL_DATABASE_URL
-    const savedDb = process.env.DATABASE_URL
-    try {
-      await closePool()
-      process.env.KEEL_DATABASE_URL = urlA
-      delete process.env.DATABASE_URL
-      const repoId = randomUUID()
-      const incidentId = randomUUID()
-      const nowIso = new Date().toISOString()
-      await asOwner(async (c) => {
-        await c.query(
-          `INSERT INTO repo(id, provider, remote_url, default_branch, issue_label)
-             VALUES ($1, 'github', 'https://github.com/acme/upg-db.git', 'main', 'keel')`,
-          [repoId],
-        )
-        await c.query(
-          `INSERT INTO managed_systemic_incident(
-               id, idempotency_key, fingerprint, attribution, root_cause_code,
-               origin_repo_id, target_repo_id, status, issue_marker, created_at, updated_at
-             ) VALUES ($1, $2, $3, 'keel', 'keel.db.test', $4, $4, 'OPEN', 'keel-test', $5, $5)`,
-          [incidentId, `idem-${incidentId}`, `fp-${incidentId}`, repoId, nowIso],
-        )
-        await enqueueRuntimeUpgradeInTx(c, {
-          idempotencyKey: `db-safe-${randomUUID()}`,
-          incidentId,
-          component: 'keel',
-          targetRepoId: repoId,
-          targetRepoAuthority: 'github.com/acme/upg-db',
-          fixMergeSha: 'a'.repeat(40),
-          fromVersion: '0.10.0',
-          toVersion: '0.10.1-rc1',
-          toCommit: 'a'.repeat(40),
-          toDigest: `sha256:${'b'.repeat(64)}`,
-          artifactRef: 'candidate.tar.gz',
-          artifactSha256: 'c'.repeat(64),
-          authorizationPolicyId: 'p1',
-          authorizationDigest: `sha256:${'d'.repeat(64)}`,
-          actor: 'test',
-          now: nowIso,
-        })
-      })
-
-      // 清空 KEEL_DATABASE_URL、仅留 DATABASE_URL=B，验证 executeRuntimeUpgradeRun 在建连前即被拦截
-      await closePool()
-      delete process.env.KEEL_DATABASE_URL
-      process.env.DATABASE_URL = urlB
-      await expect(
-        executeRuntimeUpgradeRun('00000000-0000-4000-8000-000000000001'),
-      ).rejects.toThrow(/缺少显式 KEEL_DATABASE_URL/)
-    } finally {
-      await closePool()
-      if (savedKeel === undefined) delete process.env.KEEL_DATABASE_URL
-      else process.env.KEEL_DATABASE_URL = savedKeel
-      if (savedDb === undefined) delete process.env.DATABASE_URL
-      else process.env.DATABASE_URL = savedDb
-    }
   }, 30_000)
 })

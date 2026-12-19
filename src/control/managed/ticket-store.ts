@@ -320,19 +320,6 @@ export async function claimManagedTicketTask(
              ROW_NUMBER() OVER (
                PARTITION BY cand.repo_id
                ORDER BY
-                 CASE WHEN EXISTS (
-                   SELECT 1
-                   FROM managed_workflow_node n
-                   JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-                   JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
-                   WHERE n.ticket_task_id = cand.id
-                     AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
-                     AND si.issue_number IS NOT NULL
-                     AND (
-                       si.fix_workflow_id = w.id
-                       OR w.external_issue LIKE '%#' || si.issue_number::text
-                     )
-                 ) THEN 0 ELSE 1 END ASC,
                  CASE cand.current_stage
                    WHEN 'land' THEN 0
                    WHEN 'review' THEN 1
@@ -353,11 +340,6 @@ export async function claimManagedTicketTask(
            FROM managed_ticket_task cand
            WHERE ($1::uuid IS NULL OR cand.id=$1)
              AND NOT (cand.id = ANY($2::uuid[]))
-             AND NOT EXISTS (
-               SELECT 1 FROM managed_runtime_upgrade u
-               WHERE u.component='keel'
-                 AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
-             )
              AND (
                (
                  cand.status='READY'
@@ -377,11 +359,6 @@ export async function claimManagedTicketTask(
              )
          ) fair ON fair.id=t.id
          WHERE NOT (t.id = ANY($2::uuid[]))
-           AND NOT EXISTS (
-           SELECT 1 FROM managed_runtime_upgrade u
-           WHERE u.component='keel'
-             AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
-         )
          AND (
            (
              t.status='READY'
@@ -400,19 +377,6 @@ export async function claimManagedTicketTask(
            OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
          )
          ORDER BY
-           CASE WHEN EXISTS (
-             SELECT 1
-             FROM managed_workflow_node n
-             JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-             JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
-             WHERE n.ticket_task_id = t.id
-               AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
-               AND si.issue_number IS NOT NULL
-               AND (
-                 si.fix_workflow_id = w.id
-                 OR w.external_issue LIKE '%#' || si.issue_number::text
-               )
-           ) THEN 0 ELSE 1 END ASC,
            fair.repo_rank ASC,
            COALESCE(
              CASE

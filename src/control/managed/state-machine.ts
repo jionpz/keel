@@ -971,7 +971,6 @@ function isWakeableTechnicalWaitError(lastError: string | null | undefined): boo
     lastError.startsWith('DEPENDENCY_WAIT:') ||
     lastError.startsWith('REPLAN_CHILD_WORKFLOW:') ||
     lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:') ||
-    lastError.startsWith('SYSTEMIC_ISSUE_WAIT:') ||
     lastError.startsWith('NON_BUSINESS_COOLDOWN:')
   )
 }

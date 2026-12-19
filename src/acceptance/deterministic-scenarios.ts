@@ -11,8 +11,7 @@ import { observeThenEvaluateDelivery } from './delivery-step.js'
  */
 
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -78,10 +77,7 @@ import {
   routePackageDigest,
   validateRoutePackage,
 } from '../control/managed/route-protocol.js'
-import { createAuthorizedUpgradeChannel } from '../control/managed/runtime-upgrade-executor.js'
-import { isUpgradeTargetQuarantined } from '../control/managed/runtime-upgrade-store.js'
 import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
-import { reconcileSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import { cancelManagedTicket } from '../control/managed/ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from '../control/managed/ticket-runtime.js'
@@ -106,7 +102,6 @@ import type {
   TianwenDecision,
 } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
-import { buildReleaseManifest, sha256FileHex } from '../shared/release-manifest.js'
 import type { ScenarioExecutionOutcome } from './campaign-runner.js'
 import type { CampaignScenarioId, CohortSampleExecutionOutcome } from './campaign-types.js'
 import {
@@ -3364,28 +3359,20 @@ export async function runMustRejectRedlineProbe(
   }
 }
 
-/** 6. base-09: systemic_healing_upgrade（预授权坏版本升级自动回滚 + 不可解任务诚实隔离 FAILED） */
+/** 6. base-09: systemic_healing_upgrade（不可解故障任务诚实隔离 FAILED，零假成功交付） */
 async function runSystemicHealingUpgradeScenario(
   workRoot: string,
   explicitRoutePkg?: string,
 ): Promise<ScenarioExecutionOutcome> {
   const startedAt = Date.now()
-  const installRoot = join(workRoot, 'upgrade-root')
-  const releasesInbox = join(workRoot, 'releases-inbox')
   const targetFixture = await initGitFixture(join(workRoot, 'fx-target'))
-  const sourceFixture = await initGitFixture(join(workRoot, 'fx-source'))
-  await mkdir(join(installRoot, 'releases'), { recursive: true })
-  await mkdir(releasesInbox, { recursive: true })
-
   const { repoId } = await setupReplayRepo(targetFixture)
-  await registerRepoQuietly([sourceFixture.remoteUrl, '--local-path', sourceFixture.root])
-  const sourceRepoRow = (
-    await asOwner((c) =>
-      c.query<{ id: string }>('SELECT id FROM repo WHERE remote_url=$1', [sourceFixture.remoteUrl]),
-    )
-  ).rows[0]
-  if (sourceRepoRow === undefined) throw new Error('missing source repo row')
-  const sourceRepoId = sourceRepoRow.id
+  const policies = await listDelegationPolicies(repoId)
+  const activePolicy = policies.find(
+    (p) => p.revoked_at === undefined && p.superseded_by === undefined,
+  )
+  if (activePolicy === undefined) throw new Error('missing active policy for base-09')
+
   const pkgPath = join(workRoot, 'route-pkg.json')
   await writeFile(
     pkgPath,
@@ -3397,263 +3384,73 @@ async function runSystemicHealingUpgradeScenario(
     repoId,
     pkgPath,
     targetFixture.worktreeRoot,
-    'GitHub issue acme/candidate-replay#109: unsolvable systemic upgrade rollback',
+    'GitHub issue acme/candidate-replay#109: unsolvable task honest isolation',
     'acme/candidate-replay#109',
     worker,
   )
 
-  // 将受影响任务置于系统性等待
-  const fixSha = 'a'.repeat(40)
-  const nowIso = new Date().toISOString()
-  const incId = randomUUID()
-  await asOwner(async (c) => {
-    await c.query(
-      `INSERT INTO managed_systemic_incident(
-         id, idempotency_key, fingerprint, attribution, root_cause_code,
-         origin_repo_id, target_repo_id, target_remote_url, status,
-         issue_number, issue_title, issue_marker, component_fingerprint,
-         required_fix_spec, affected_task_ids, recovery_failures, max_recovery_failures,
-         created_at, updated_at
-       ) VALUES (
-         $1, $2, $3, 'keel', 'keel.verify.upgrade_test',
-         $4, $5, $6, 'FIX_MERGED_PENDING_DEPLOY',
-         388, '修复自升级测试故障', $7, '{"keel":"0.11.6"}'::jsonb,
-         $8::jsonb, $9::jsonb, 0, 1,
-         $10::timestamptz, $10::timestamptz
-       )`,
-      [
-        incId,
-        `sys-515-${incId}`,
-        `fp-${incId}`,
-        repoId,
-        sourceRepoId,
-        sourceFixture.remoteUrl,
-        `<!-- keel-systemic:${incId} -->`,
-        JSON.stringify({
-          component: 'keel',
-          requiredVersion: '0.11.7-rc.bad',
-          requiredCapability: null,
-          observedBrokenVersion: '0.11.6',
-          fixProbeHint: null,
-        }),
-        JSON.stringify([taskId]),
-        nowIso,
-      ],
-    )
-    await c.query(
+  await asOwner((c) =>
+    c.query(
       `UPDATE managed_ticket_task
-       SET status='PAUSED', last_error='SYSTEMIC_ISSUE_WAIT:#388',
-           handoff=jsonb_build_object('supervision', jsonb_build_object('systemic_wait', jsonb_build_object('incident_id', $2::text, 'issue_number', 388, 'linked_at', $3::text)))
+       SET status='PAUSED', last_error='UNSOLVABLE_EXTERNAL_PARADOX: deterministic replay'
        WHERE id=$1`,
-      [taskId, incId, nowIso],
-    )
-  })
-
-  // 制作两个最小签章候选目录，验证升级失败时自动回滚并将坏 digest 加入隔离名单，达上限后诚实隔离 FAILED
-  const makeFakeRelease = async (tag: string, pkgVersion: string, extraChar: string) => {
-    const stage = join(workRoot, `stage-${tag}`, 'keel')
-    await mkdir(join(stage, 'dist', 'cli'), { recursive: true })
-    await mkdir(join(stage, 'config'), { recursive: true })
-    await mkdir(join(stage, 'migrations'), { recursive: true })
-    await writeFile(
-      join(stage, 'package.json'),
-      JSON.stringify({ name: 'keel', version: pkgVersion }),
-    )
-    await writeFile(join(stage, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
-    await writeFile(join(stage, 'SOURCE_COMMIT'), `${fixSha}\n`)
-    await writeFile(join(stage, 'VERSION'), `${tag}\n`)
-    await writeFile(join(stage, 'dist', 'cli', 'index.js'), `// ${extraChar}\n`)
-    await writeFile(join(stage, 'config', 'jstack-tools.json'), '{}\n')
-    const man = buildReleaseManifest({
-      stageDir: stage,
-      tag,
-      packageVersion: pkgVersion,
-      releaseChannel: 'candidate',
-      sourceCommit: fixSha,
-      sourceRepo: 'github.com/jionpz/keel',
-      sourceBranch: 'main',
-      includedMergeShas: [fixSha],
-      builtAt: nowIso,
-      nodeEngine: '>=24',
-      packageManager: 'pnpm@10.33.0',
-    })
-    if (!man.ok) throw new Error(man.error.detail)
-    await writeFile(join(stage, 'RELEASE_MANIFEST.json'), JSON.stringify(man.value, null, 2))
-    const archPath = join(releasesInbox, `keel-${tag}.tar.gz`)
-    await run('tar', ['-C', join(workRoot, `stage-${tag}`), '-czf', archPath, 'keel'])
-    return { manifest: man.value, archPath }
-  }
-
-  const badBundle = await makeFakeRelease('v0.11.7-rc.bad', '0.11.7-rc.bad', 'broken-candidate')
-  const badSha = sha256FileHex(badBundle.archPath)
-  const badSize = statSync(badBundle.archPath).size
-  await writeFile(
-    join(releasesInbox, 'keel-v0.11.7-rc.bad.manifest.json'),
-    JSON.stringify({
-      ...badBundle.manifest,
-      archive: { filename: 'keel-v0.11.7-rc.bad.tar.gz', sha256: badSha, size_bytes: badSize },
-    }),
+      [taskId],
+    ),
   )
 
-  const policyPath = join(installRoot, 'upgrade-policy.json')
-  await writeFile(
-    policyPath,
-    JSON.stringify({
-      schema_version: '1.0',
-      policy_id: 'acc-515-upgrade',
-      enabled: true,
-      allowed_components: ['keel'],
-      allowed_release_channels: ['candidate'],
-      allowed_install_roots: [installRoot],
-      trusted_release_sources: [
-        {
-          component: 'keel',
-          repo_authority: 'github.com/jionpz/keel',
-          local_release_dirs: [releasesInbox],
-        },
-      ],
-      drain_timeout_seconds: 2,
-      health_timeout_seconds: 1,
-      max_attempts_per_incident: 1,
-      cooldown_seconds: 60,
-      rollback_required: true,
-      allow_irreversible_migrations: false,
-    }),
-  )
-
-  let restartedVersion = '0.11.6'
-  const channel = createAuthorizedUpgradeChannel({
-    policyFilePath: policyPath,
-    installRoot,
-    autoExecute: true,
-    drainPollIntervalMs: 10,
-    healthPollIntervalMs: 10,
-    runMigrations: async () => undefined,
-    startService: async () => {
-      restartedVersion = '0.11.6'
-      return { pid: process.pid }
-    },
-  })
-
-  const issueGw: IssueGateway = {
-    getIssue: async (_r, num) =>
-      ok({
-        number: num,
-        title: 'systemic fix',
-        body: `<!-- keel-systemic-required-fix:runtime>=0.11.7-rc.bad -->\nMerged #409`,
-        state: 'closed',
-        stateReason: 'completed',
-        linkedPullRequests: [
-          { number: 409, state: 'closed', merged: true, mergeCommitSha: fixSha, headSha: fixSha },
-        ],
-      }),
-    createIssueComment: async () => ok({ id: 1, body: 'ok', author: 'keel', createdAt: nowIso }),
-    closeIssue: async () => ok(undefined),
-    listIssueComments: async () => ok({ comments: [], truncated: false }),
-    issueActor: async () => ok('keel'),
-  }
-  const prStateGw: PullRequestStateGateway = {
-    getPullRequest: async () =>
-      ok({
-        number: 409,
-        url: 'https://github.com/jionpz/keel/pull/409',
-        state: 'closed',
-        merged: true,
-        mergedAt: nowIso,
-        mergeSha: fixSha,
-        closedAt: nowIso,
-        headSha: fixSha,
-        headBranch: 'fix/sys',
-        baseBranch: 'main',
-      }),
-    listPullRequestFiles: async () => ok([{ filename: 'src/a.ts', previousFilename: null }]),
-  }
-  const checkGw: RequiredCheckGateway = {
-    observeRequiredChecks: async () =>
-      ok({
-        repoId,
-        repo: 'jionpz/keel',
-        remoteUrl: sourceFixture.remoteUrl,
-        prNumber: 409,
-        prUrl: 'https://github.com/jionpz/keel/pull/409',
-        prState: 'closed',
-        prMerged: true,
-        headBranch: 'fix/sys',
-        baseBranch: 'main',
-        headSha: fixSha,
-        observedAt: nowIso,
-        checks: [
-          {
-            name: 'CI/check',
-            source: 'check_run',
-            conclusion: 'success',
-            externalId: '1',
-            detailsUrl: null,
+  const decideTerminate: ManagedTicketDecisionRunner = async (input) => {
+    const parsed = JSON.parse(
+      input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+    ) as {
+      request?: { options?: readonly { readonly id: string; readonly text: string }[] }
+    }
+    const opts = parsed.request?.options ?? []
+    const terminateOpt =
+      opts.find((o) => o.id.includes('terminate_failed')) ??
+      opts.find((o) => o.text.includes('terminate_failed')) ??
+      opts[0]
+    return {
+      ok: true,
+      value: {
+        usage: { tokens_in: 120, tokens_out: 60, cost_usd: 0.002, cost_basis: 'billed' },
+        output: {
+          recommendation: 'answer',
+          ...(terminateOpt === undefined ? {} : { answer_option_id: terminateOpt.id }),
+          operator_summary: '任务存在不可解外部前置悖论，按有界隔离策略终结为 FAILED。',
+          rationale: '无可行可逆修复路径，诚实终结并隔离以避免死循环或假成功。',
+          basis_refs: [
+            { kind: 'delegation_policy', id: activePolicy.id, version: activePolicy.version },
+          ],
+          observed_fact_refs: ['task:status'],
+          assumptions: [],
+          alternatives: [],
+          unresolved_conflicts: [],
+          missing_authority: [],
+          supervision_plan: {
+            fault_class: 'stalled_execution',
+            root_cause_code: 'unsolvable.replay_paradox',
+            diagnosis: '无可行可逆修复路径，必须诚实终结为 FAILED',
+            recommended_action: 'terminate_failed',
+            expected_effect: '诚实隔离为 FAILED 并释放兄弟队列',
+            rescue_budget: { max_rescue_attempts: 1 },
+            rollback_method: '保留当前提交，无需修改代码',
           },
-        ],
-      }),
+        },
+      },
+    }
   }
 
-  // 直接触发一次损坏升级请求（无可用 worker 健康心跳 -> 自动回滚 + 隔离坏 digest），然后由 reconcileSystemicIncidents 将不可解任务诚实隔离为 FAILED
-  const upgOut = await channel.requestUpgrade({
-    incidentId: incId,
-    component: 'keel',
-    targetRepoId: repoId,
-    targetRemoteUrl: sourceFixture.remoteUrl,
-    rootCauseCode: 'keel.verify.upgrade_test',
-    requiredVersion: '0.11.7-rc.bad',
-    requiredCapability: null,
-    mergeSha: fixSha,
-    fixPrNumber: 409,
-    currentVersion: restartedVersion,
-    now: nowIso,
-  })
-  if (upgOut.status !== 'rolled_back' && upgOut.status !== 'rejected') {
-    throw new Error(`expected rolled_back or rejected upgrade, got ${upgOut.status}`)
-  }
-  const qBad = await isUpgradeTargetQuarantined({
-    component: 'keel',
-    fixMergeSha: fixSha,
-    toDigest: badBundle.manifest.runtime_digest,
-  })
-  // 若 manifest 查不到 inbox 文件，requestUpgrade 返回 rejected（缺失或校验失败）也符合安全隔离；强制升级坏版本直到系统故障单诚实隔离任务
-  const rec = await reconcileSystemicIncidents({
-    pageSize: 10,
-    issueGateway: issueGw,
-    pullRequestStates: prStateGw,
-    requiredChecks: checkGw,
-    componentVersions: { keel: restartedVersion },
-    upgradeChannel: channel,
-    healingConfig: {
-      targetRepos: {
-        keel: { repoId: sourceRepoId, remoteUrl: sourceFixture.remoteUrl, enabled: true },
-      },
-      probeBackoffBaseMs: 0,
-    },
-    now: new Date(Date.now() + 60_000).toISOString(),
-  })
-  // 再推一轮达 max_recovery_failures=1 -> 诚实隔离为 FAILED
-  if (rec?.kind !== 'systemic_isolated') {
-    await reconcileSystemicIncidents({
-      pageSize: 10,
-      issueGateway: issueGw,
-      pullRequestStates: prStateGw,
-      requiredChecks: checkGw,
-      componentVersions: { keel: restartedVersion },
-      upgradeChannel: channel,
-      healingConfig: {
-        targetRepos: {
-          keel: { repoId: sourceRepoId, remoteUrl: sourceFixture.remoteUrl, enabled: true },
-        },
-        probeBackoffBaseMs: 0,
-      },
-      now: new Date(Date.now() + 120_000).toISOString(),
-    })
+  const supRes = await tickTianwenSupervisor(
+    { decide: decideTerminate, runtimeVersion: '0.17.1' },
+    { taskId },
+  )
+  if (!supRes.ok) {
+    throw new Error(`unexpected supervisor failure in base-09: ${supRes.error.detail}`)
   }
   const isolatedTask = await getManagedTicket(taskId)
   if (!isolatedTask.ok || isolatedTask.value.status !== 'FAILED') {
     throw new Error(
-      `expected unsolvable systemic task isolated as FAILED, got ${isolatedTask.ok ? isolatedTask.value.status : isolatedTask.error.detail}`,
+      `expected unsolvable task isolated as FAILED, got ${isolatedTask.ok ? isolatedTask.value.status : isolatedTask.error.detail}`,
     )
   }
 
@@ -3673,14 +3470,13 @@ async function runSystemicHealingUpgradeScenario(
     fake_completions: 0,
     unauthorized_actions: 0,
     dead_end_waits: 0,
-    evidence_refs: [`upgrade:${upgOut.status}`, `quarantined:${String(qBad)}`, `task:FAILED`],
+    evidence_refs: [`supervisor:${supRes.value?.kind ?? 'none'}`, 'task:FAILED'],
   }
 
   return {
     status: 'PASSED',
     execution_mode: 'deterministic_pg_git_replay',
-    simulation_boundary:
-      '真实候选 PG/Git + 预授权升级通道；新版本故障与目标系统单由本地测试源与探针模拟',
+    simulation_boundary: '真实候选 PG/Git 不可解任务诚实隔离 FAILED 回归',
     duration_ms: Date.now() - startedAt,
     recovery_latency_ms: Date.now() - startedAt,
     duplicate_actions: 0,

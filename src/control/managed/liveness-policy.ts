@@ -8,16 +8,16 @@
  */
 
 import type { ManagedTicketStatus } from '../../contracts/managed.js'
-import {
-  isManualPauseError,
-  parseSystemicExternalWaitIncidentId,
-  parseSystemicIsolatedReason,
-  SYSTEMIC_ISSUE_WAIT_PREFIX,
-} from './systemic-healing-policy.js'
-
-export { isManualPauseError }
-
 import { readTianwenFailoverState } from './tianwen-failover-policy.js'
+
+export function isManualPauseError(lastError: string | null | undefined): boolean {
+  if (typeof lastError !== 'string' || lastError.length === 0) return false
+  return (
+    lastError.startsWith('PAUSED:') ||
+    lastError.startsWith('PAUSED_BY_USER') ||
+    lastError.startsWith('MANUALLY_PAUSED')
+  )
+}
 
 export type LivenessOwner =
   | 'ticket_worker'
@@ -27,7 +27,6 @@ export type LivenessOwner =
   | 'workflow_archive'
   | 'tianwen_decision'
   | 'tianwen_supervisor'
-  | 'systemic_reconciler'
   | 'human_operator'
   | 'none'
 
@@ -74,8 +73,6 @@ export interface LivenessThresholds {
   readonly mergedArchiveGraceMs: number
   /** PROCESSING 决策租约过期后的宽限期（毫秒）。 */
   readonly decisionProcessingGraceMs: number
-  /** SYSTEMIC_ISSUE_WAIT 系统依赖等待的最大展示期限（毫秒）。 */
-  readonly systemicWaitMaxMs: number
 }
 
 export const DEFAULT_LIVENESS_THRESHOLDS: LivenessThresholds = {
@@ -88,7 +85,6 @@ export const DEFAULT_LIVENESS_THRESHOLDS: LivenessThresholds = {
   prReadyMergeGraceMs: 5 * 60 * 1000,
   mergedArchiveGraceMs: 5 * 60 * 1000,
   decisionProcessingGraceMs: 60 * 1000,
-  systemicWaitMaxMs: 7 * 24 * 60 * 60 * 1000,
 }
 
 export interface LifecycleLivenessRule {
@@ -135,13 +131,10 @@ export const LIFECYCLE_LIVENESS_MATRIX: readonly LifecycleLivenessRule[] = [
   },
   {
     status: 'PAUSED',
-    validWaitCondition:
-      '人工显式暂停（PAUSED:/无 code 暂停事件）、SYSTEMIC_ISSUE_WAIT:#<N> 或 SYSTEMIC_EXTERNAL_WAIT:<id>',
-    deadlineRule:
-      '人工暂停无自动截止；系统依赖等待展示 wait_deadline_at 或 linked_at + systemicWaitMaxMs',
+    validWaitCondition: '人工显式暂停（PAUSED:/无 code 暂停事件）或可唤醒技术冷却/依赖等待',
+    deadlineRule: '人工暂停无自动截止；冷却/依赖等待按各自截止时间唤醒',
     owner: 'human_operator',
-    expiredNextAction:
-      '非人工/非系统等待的停滞 PAUSED 由确定性恢复或天问诊断推进；SYSTEMIC_ISOLATED 等待根因解除',
+    expiredNextAction: '非人工暂停的停滞 PAUSED 由确定性恢复或天问诊断推进',
   },
   {
     status: 'PR_OPENED',
@@ -297,8 +290,6 @@ export const PAUSE_LIFECYCLE_EVENT_TYPES = [
   'ManagedTicketDecisionDelegated',
   'ManagedSupervisorActionExecuted',
   'ManagedSupervisorDeterministicRecovery',
-  'ManagedSupervisorSystemicIssueLinked',
-  'ManagedSupervisorSystemicIssueReconciled',
 ] as const
 
 export function isManualPauseEventRow(
@@ -307,15 +298,6 @@ export function isManualPauseEventRow(
   if (row?.type !== 'ManagedTicketPaused') return false
   const payload = asObject(row.payload)
   return payload === null || typeof payload.code !== 'string' || payload.code.trim() === ''
-}
-
-export function parseSystemicWaitIssueNumber(lastError: string | null | undefined): number | null {
-  if (typeof lastError !== 'string' || !lastError.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX))
-    return null
-  const match = /^SYSTEMIC_ISSUE_WAIT:#([1-9]\d*)/.exec(lastError)
-  if (match === null) return null
-  const num = Number(match[1])
-  return Number.isSafeInteger(num) && num > 0 ? num : null
 }
 
 export function isPureHeartbeatProgressKind(kind: string | null | undefined): boolean {
@@ -358,24 +340,6 @@ function extractInfraRetryAfter(handoff: unknown): string | null {
   const backoff = asObject(root?.infra_backoff)
   const raw = backoff?.retry_after
   return typeof raw === 'string' && parseMs(raw) !== null ? raw : null
-}
-
-function extractSystemicWaitInfo(handoff: unknown): {
-  readonly linkedAt: string | null
-  readonly waitDeadlineAt: string | null
-  readonly nextProbeAt: string | null
-} {
-  const root = asObject(handoff)
-  const sup = asObject(root?.supervision)
-  const wait = asObject(sup?.systemic_wait)
-  const linked = wait?.linked_at
-  const deadline = wait?.wait_deadline_at
-  const probe = wait?.next_probe_at
-  return {
-    linkedAt: typeof linked === 'string' && parseMs(linked) !== null ? linked : null,
-    waitDeadlineAt: typeof deadline === 'string' && parseMs(deadline) !== null ? deadline : null,
-    nextProbeAt: typeof probe === 'string' && parseMs(probe) !== null ? probe : null,
-  }
 }
 
 export function normalizedErrorCode(lastError: string | null | undefined): string {
@@ -1172,47 +1136,6 @@ export function evaluateTicketLiveness(
           next_eligible_action: 'reconcile_non_business_cooldown',
           next_eligible_at: nonBizRetryAt,
           anomaly: null,
-        }
-      }
-
-      const systemicIssue = parseSystemicWaitIssueNumber(facts.lastError)
-      const systemicExternalId = parseSystemicExternalWaitIncidentId(facts.lastError)
-      if (systemicIssue !== null || systemicExternalId !== null) {
-        const waitInfo = extractSystemicWaitInfo(facts.handoff)
-        const linkedMs = parseMs(waitInfo.linkedAt) ?? updatedMs
-        return {
-          status: facts.status,
-          liveness_state: 'valid_wait',
-          owner: 'systemic_reconciler',
-          waiting_reason:
-            systemicIssue !== null
-              ? `等待系统级修复单 #${systemicIssue} 修复合入、CI、兼容版本与探针验证`
-              : `等待外部依赖（${systemicExternalId}）定向健康探针恢复`,
-          last_meaningful_progress_at: lastMeaningful,
-          last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: waitInfo.waitDeadlineAt ?? addMsIso(linkedMs, thresholds.systemicWaitMaxMs),
-          next_eligible_action:
-            systemicIssue !== null
-              ? `reconcile_systemic_issue_#${systemicIssue}`
-              : `probe_external_dependency_${systemicExternalId}`,
-          next_eligible_at: waitInfo.nextProbeAt,
-          anomaly: null,
-        }
-      }
-
-      const isolatedReason = parseSystemicIsolatedReason(facts.lastError)
-      if (isolatedReason !== null) {
-        return {
-          status: facts.status,
-          liveness_state: 'anomalous',
-          owner: 'human_operator',
-          waiting_reason: `系统性自愈验证/等待达到有界上限，已安全隔离：${isolatedReason}`,
-          last_meaningful_progress_at: lastMeaningful,
-          last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: null,
-          next_eligible_action: 'fix_systemic_root_cause_and_reopen',
-          next_eligible_at: null,
-          anomaly: 'stalled_paused',
         }
       }
 

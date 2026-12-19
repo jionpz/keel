@@ -2019,7 +2019,6 @@ describe('#591 开放授权内 GitHub 观测注入、安全边界与消融对照
                 action === 'cooldown_reschedule'
                   ? 'merge_queue_pending'
                   : 'merge_group_check_failed',
-              systemic: false,
               diagnosis: '已读取 github_observations 队列与组检查事实',
               expected_effect: '恢复自动推进',
               rescue_budget: { max_rescue_attempts: 2 },

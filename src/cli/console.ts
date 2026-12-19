@@ -460,31 +460,6 @@ const WORKER_HEALTH_SQL = `
   FROM public.worker_health
   ORDER BY name`
 
-/** 跨项目系统故障台账（只读摘要，Control Plane 查询）。 */
-const SYSTEMIC_INCIDENTS_SQL = `
-  SELECT id, fingerprint, attribution, root_cause_code,
-         origin_repo_id, target_repo_id, target_remote_url,
-         status, issue_number, issue_title, fix_workflow_id,
-         recovery_failures, max_recovery_failures,
-         next_probe_at, wait_deadline_at, last_error,
-         fix_evidence, affected_task_ids,
-         created_at, updated_at, resolved_at
-  FROM public.managed_systemic_incident
-  ORDER BY updated_at DESC
-  LIMIT 30`
-
-/** 预授权运行时升级与自动回滚台账（只读摘要，Control Plane 查询）。 */
-const RUNTIME_UPGRADES_SQL = `
-  SELECT id, incident_id, component, target_repo_authority,
-         fix_pr_number, fix_merge_sha,
-         from_version, from_digest, to_version, to_commit, to_digest,
-         status, attempt, max_attempts, cooldown_until,
-         rollback_ref, rollback_verified, last_error,
-         created_at, updated_at, completed_at
-  FROM public.managed_runtime_upgrade
-  ORDER BY updated_at DESC
-  LIMIT 30`
-
 /** 轻量全局水位探针：用于 GET /api/workflows?since=<watermark> O(1) 增量短路。 */
 const WORKFLOWS_WATERMARK_SQL = `
   SELECT concat_ws(
@@ -1017,16 +992,6 @@ const defaultActions: ConsoleActions = {
     }
     let allowedProfiles: readonly string[] = []
     let runtimeVersion = readRuntimeVersion()
-    let systemicHealing: Awaited<
-      ReturnType<typeof resolveSupervisorRuntimeConfig>
-    >['systemicHealing']
-    let componentVersions: Awaited<
-      ReturnType<typeof resolveSupervisorRuntimeConfig>
-    >['componentVersions'] = {
-      keel: runtimeVersion,
-    }
-    let getComponentVersions: (() => typeof componentVersions) | undefined
-    let upgradeChannel: Awaited<ReturnType<typeof resolveSupervisorRuntimeConfig>>['upgradeChannel']
     let decide: ManagedTicketDecisionRunner | undefined
     try {
       const runtime = await resolveSupervisorRuntimeConfig({
@@ -1034,10 +999,6 @@ const defaultActions: ConsoleActions = {
       })
       allowedProfiles = runtime.allowedProfiles
       runtimeVersion = runtime.runtimeVersion
-      componentVersions = runtime.componentVersions
-      getComponentVersions = runtime.getComponentVersions
-      systemicHealing = runtime.systemicHealing
-      upgradeChannel = runtime.upgradeChannel
       decide = runtime.decide
     } catch {
       // 控制台未配置有效模型路由或 LLM 执行凭据时仍执行确定性监督恢复
@@ -1056,9 +1017,6 @@ const defaultActions: ConsoleActions = {
         ...(provider === undefined ? {} : { requiredChecks: provider, issueGateway: provider }),
         allowedProfiles,
         runtimeVersion,
-        componentVersions: getComponentVersions ?? componentVersions,
-        ...(systemicHealing === undefined ? {} : { systemicHealing }),
-        ...(upgradeChannel === undefined ? {} : { upgradeChannel }),
         ...(decide === undefined ? {} : { decide }),
       },
       { taskId: ticketTaskId },
@@ -1704,16 +1662,12 @@ export function createConsoleHandler(
     if (path === '/api/stats') {
       try {
         const refreshAutonomy = url.searchParams.get('refresh') === '1'
-        const [days, totals, funnelRows, healthRows, systemicRows, upgradeRows] = await Promise.all(
-          [
-            deps.query(STATS_DAYS_SQL, []),
-            deps.query(STATS_TOTALS_SQL, []),
-            deps.query(STATS_FUNNEL_SQL, []),
-            deps.query(WORKER_HEALTH_SQL, []),
-            deps.query(SYSTEMIC_INCIDENTS_SQL, []).catch(() => [] as readonly Row[]),
-            deps.query(RUNTIME_UPGRADES_SQL, []).catch(() => [] as readonly Row[]),
-          ],
-        )
+        const [days, totals, funnelRows, healthRows] = await Promise.all([
+          deps.query(STATS_DAYS_SQL, []),
+          deps.query(STATS_TOTALS_SQL, []),
+          deps.query(STATS_FUNNEL_SQL, []),
+          deps.query(WORKER_HEALTH_SQL, []),
+        ])
         const nowMs = Date.now()
         let autonomyReport: Awaited<ReturnType<typeof evaluateAutonomyWithQuery>> | null
         if (
@@ -1751,8 +1705,6 @@ export function createConsoleHandler(
             runtime_digest: rtIdentity.runtimeDigest,
             manifest_status: rtIdentity.manifestStatus,
           },
-          systemic_incidents: systemicRows,
-          runtime_upgrades: upgradeRows,
           ...(autonomyReport === null
             ? {}
             : {
@@ -1839,40 +1791,6 @@ export function createConsoleHandler(
                   })),
                 },
               }),
-          generated_at: new Date().toISOString(),
-        })
-      } catch (e) {
-        sendJson(res, 503, {
-          error: '数据库不可用',
-          detail: message(e),
-          connection: redactedConnectionString(),
-        })
-      }
-      return
-    }
-
-    if (path === '/api/systemic-incidents') {
-      try {
-        const incidents = await deps.query(SYSTEMIC_INCIDENTS_SQL, [])
-        sendJson(res, 200, {
-          incidents,
-          generated_at: new Date().toISOString(),
-        })
-      } catch (e) {
-        sendJson(res, 503, {
-          error: '数据库不可用',
-          detail: message(e),
-          connection: redactedConnectionString(),
-        })
-      }
-      return
-    }
-
-    if (path === '/api/upgrades') {
-      try {
-        const upgrades = await deps.query(RUNTIME_UPGRADES_SQL, [])
-        sendJson(res, 200, {
-          upgrades,
           generated_at: new Date().toISOString(),
         })
       } catch (e) {

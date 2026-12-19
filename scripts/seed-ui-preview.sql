@@ -151,15 +151,6 @@ INSERT INTO repo_issue_intake_status (
   (md5('repo-beta')::uuid,  205, '拆分 runtime 升级流程', 'blocked_dependency', '依赖 issue 未关闭',  '[201,203]', NULL, NULL, now() - interval '1 day', now() - interval '30 minute'),
   (md5('repo-gamma')::uuid, 310, '讨论：长期路线图',      'filtered_out',       '缺少 keel 标签',     '[]',        NULL, NULL, now() - interval '3 day', now() - interval '3 day');
 
--- 系统性故障
-INSERT INTO managed_systemic_incident (
-  id, idempotency_key, fingerprint, attribution, root_cause_code, origin_repo_id, status,
-  issue_number, issue_title, issue_marker, affected_task_ids, last_error, created_at, updated_at)
-VALUES (md5('incident-1')::uuid, 'preview-incident-1', 'fp-preview-check-timeout', 'external_dependency',
-        'CHECK_TIMEOUT', md5('repo-gamma')::uuid, 'EXTERNAL_WAIT', 42, 'CI 检查持续超时',
-        'keel-incident:preview-1', jsonb_build_array(md5('task-10')::uuid, md5('task-11')::uuid),
-        'required check 30 分钟未上报', now() - interval '3 hour', now() - interval '10 minute');
-
 -- worker 健康
 INSERT INTO worker_health (name, last_seen_at, status, started_at, last_success_at) VALUES
   ('managed-runner', now() - interval '10 second', 'RUNNING', now() - interval '6 hour', now() - interval '10 second'),
@@ -177,6 +168,5 @@ UNION ALL SELECT 'task', count(*) FROM managed_ticket_task
 UNION ALL SELECT 'stage', count(*) FROM managed_ticket_stage
 UNION ALL SELECT 'decision', count(*) FROM managed_decision_request
 UNION ALL SELECT 'intake', count(*) FROM repo_issue_intake_status
-UNION ALL SELECT 'incident', count(*) FROM managed_systemic_incident
 UNION ALL SELECT 'workflow', count(*) FROM managed_workflow
 UNION ALL SELECT 'node', count(*) FROM managed_workflow_node;

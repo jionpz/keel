@@ -1316,7 +1316,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       routing: loadModelRoutingSettings({}),
       selectedHarness: 'claude',
       hostTokenAvailable: true,
-      systemicHealingConfigured: true,
       now: '2026-12-09T05:00:00.000Z',
     })
     const codes = readiness.findings.map((f) => f.code)

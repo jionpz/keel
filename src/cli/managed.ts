@@ -43,16 +43,6 @@ import {
   applyManagedRecovery,
   diagnoseManagedRecovery,
 } from '../control/managed/recovery-diagnosis.js'
-import {
-  reconcileUncertainUpgrades,
-  runRuntimeUpgradeOnce,
-} from '../control/managed/runtime-upgrade-executor.js'
-import {
-  getRuntimeUpgradeById,
-  listRuntimeUpgradeEvents,
-  listRuntimeUpgrades,
-} from '../control/managed/runtime-upgrade-store.js'
-import { listSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
@@ -309,10 +299,6 @@ rule-list --project REPO_UUID [--active-only]
 rule-revoke DECISION_UUID --owner OWNER --reason TEXT --confirm
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
 autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--service-observations FILE] [--json] [--markdown]
-systemic-list [--active-only]
-upgrade-status [--limit N] [--id UPGRADE_UUID]
-upgrade-run-once [--policy FILE] [--install-root DIR]
-upgrade-reconcile [--policy FILE] [--install-root DIR]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 日常接入与自动执行统一由 keel serve 驱动。`)
       return
@@ -870,13 +856,6 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             issueGateway: provider,
             allowedProfiles: runtime.allowedProfiles,
             runtimeVersion: runtime.runtimeVersion,
-            componentVersions: runtime.getComponentVersions,
-            ...(runtime.systemicHealing === undefined
-              ? {}
-              : { systemicHealing: runtime.systemicHealing }),
-            ...(runtime.upgradeChannel === undefined
-              ? {}
-              : { upgradeChannel: runtime.upgradeChannel }),
             ...(runtime.decide === undefined ? {} : { decide: runtime.decide }),
           },
           {
@@ -964,49 +943,6 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         } else {
           console.log(formatAutonomyReportText(report))
         }
-        return
-      }
-      case 'systemic-list': {
-        const flags = parseFlags(rest, ['active-only'], ['active-only'])
-        const items = await listSystemicIncidents({ activeOnly: flags.has('active-only') })
-        printJson(items)
-        return
-      }
-      case 'upgrade-status': {
-        const flags = parseFlags(rest, ['id', 'limit'])
-        const idRaw = optional(flags, 'id')
-        if (idRaw !== undefined) {
-          const upgradeId = uuid(idRaw, '--id')
-          const row = await getRuntimeUpgradeById(upgradeId)
-          const events = row === null ? [] : await listRuntimeUpgradeEvents(upgradeId)
-          printJson({ upgrade: row, events })
-          return
-        }
-        const limitRaw = optional(flags, 'limit')
-        const limit = limitRaw === undefined ? 20 : positiveInteger(limitRaw, '--limit')
-        printJson(await listRuntimeUpgrades({ limit }))
-        return
-      }
-      case 'upgrade-run-once': {
-        const flags = parseFlags(rest, ['policy', 'install-root'])
-        const policyFilePath = optional(flags, 'policy') ?? process.env.KEEL_UPGRADE_POLICY_FILE
-        const installRoot = optional(flags, 'install-root')
-        const row = await runRuntimeUpgradeOnce({
-          ...(policyFilePath === undefined ? {} : { policyFilePath }),
-          ...(installRoot === undefined ? {} : { installRoot }),
-        })
-        printJson(row ?? { idle: true })
-        return
-      }
-      case 'upgrade-reconcile': {
-        const flags = parseFlags(rest, ['policy', 'install-root'])
-        const policyFilePath = optional(flags, 'policy') ?? process.env.KEEL_UPGRADE_POLICY_FILE
-        const installRoot = optional(flags, 'install-root')
-        const rows = await reconcileUncertainUpgrades({
-          ...(policyFilePath === undefined ? {} : { policyFilePath }),
-          ...(installRoot === undefined ? {} : { installRoot }),
-        })
-        printJson(rows)
         return
       }
       case 'ticket-worker':

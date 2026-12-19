@@ -58,7 +58,6 @@ import { getActiveMergeQueueSlot } from './merge-queue-store.js'
 import { queryOwnerAttentionProjection } from './owner-decision-card.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { projectManagedTicketLifecycle } from './state-machine.js'
-import { evaluateSystemicRecoveryEvidence } from './systemic-healing-policy.js'
 import { getManagedTicket, type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
@@ -1413,149 +1412,8 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
     )
   })
 
-  it('场景 C（共因系统性 4 门禁恢复证明 + merge_pr 超时 UNCERTAIN 对账）：仅建单或未部署绝不误恢复，UNCERTAIN 对账零重复合并收敛 DONE', async () => {
-    const fixSha = 'c'.repeat(40)
-    const nowIso = '2026-12-09T12:00:00.000Z'
-
-    // 1. 仅提了 Issue（仍 open） -> pending_open，绝不当作已修复
-    const openOnly = evaluateSystemicRecoveryEvidence({
-      attribution: 'keel',
-      issue: { number: 701, title: 'systemic bug', body: 'marker', state: 'open' },
-      linkedPullRequests: [],
-      requiredSpec: {
-        component: 'keel',
-        requiredVersion: '0.10.2',
-        requiredCapability: null,
-        observedBrokenVersion: '0.10.1',
-        fixProbeHint: null,
-      },
-      currentComponents: { keel: '0.10.1' },
-      checksVerified: false,
-      passedChecks: [],
-      failedChecks: [],
-      fixMergedToTargetBranch: false,
-      probeResult: null,
-      now: nowIso,
-    })
-    expect(openOnly.verdict).toBe('pending_open')
-
-    // 2. Issue 以 not_planned 取消关闭 -> blocked_closed_unfixed
-    const cancelledIssue = evaluateSystemicRecoveryEvidence({
-      attribution: 'keel',
-      issue: {
-        number: 701,
-        title: 'systemic bug',
-        body: 'marker',
-        state: 'closed',
-        stateReason: 'not_planned',
-      },
-      linkedPullRequests: [],
-      requiredSpec: {
-        component: 'keel',
-        requiredVersion: '0.10.2',
-        requiredCapability: null,
-        observedBrokenVersion: '0.10.1',
-        fixProbeHint: null,
-      },
-      currentComponents: { keel: '0.10.1' },
-      checksVerified: false,
-      passedChecks: [],
-      failedChecks: [],
-      fixMergedToTargetBranch: false,
-      probeResult: null,
-      now: nowIso,
-    })
-    expect(cancelledIssue.verdict).toBe('blocked_closed_unfixed')
-
-    // 3. 修复 PR 已合入且 CI 全绿，但当前运行实例尚未部署含 fixSha 的可信版本 -> pending_deploy（绝不误唤醒）
-    const mergedNotDeployed = evaluateSystemicRecoveryEvidence({
-      attribution: 'keel',
-      issue: {
-        number: 701,
-        title: 'systemic bug',
-        body: 'marker',
-        state: 'closed',
-        stateReason: 'completed',
-      },
-      linkedPullRequests: [
-        {
-          number: 88,
-          state: 'closed',
-          merged: true,
-          mergeCommitSha: fixSha,
-          headSha: 'd'.repeat(40),
-        },
-      ],
-      requiredSpec: {
-        component: 'keel',
-        requiredVersion: '0.10.2',
-        requiredCapability: null,
-        observedBrokenVersion: '0.10.1',
-        fixProbeHint: null,
-      },
-      currentComponents: {
-        keel: '0.10.1',
-        keelCommit: 'a'.repeat(40),
-        keelDigest: `sha256:${'1'.repeat(64)}`,
-        keelSourceRepo: 'https://github.com/jionpz/keel.git',
-        keelIncludedMergeShas: [],
-        keelManifestStatus: 'verified',
-      },
-      targetRemoteUrl: 'https://github.com/jionpz/keel.git',
-      checksVerified: true,
-      passedChecks: ['check'],
-      failedChecks: [],
-      fixMergedToTargetBranch: true,
-      probeResult: { passed: true, summary: 'probe ok', checkedAt: nowIso },
-      now: nowIso,
-    })
-    expect(mergedNotDeployed.verdict).toBe('pending_deploy')
-
-    // 4. 全部 4 道门禁（completed 关闭 + 已合并 PR & CI 全绿 + 已部署可信清单包含 fixSha + 定向探针实测通过）全部满足 -> verified_ready！
-    const allFourGatesPassed = evaluateSystemicRecoveryEvidence({
-      attribution: 'keel',
-      issue: {
-        number: 701,
-        title: 'systemic bug',
-        body: 'marker',
-        state: 'closed',
-        stateReason: 'completed',
-      },
-      linkedPullRequests: [
-        {
-          number: 88,
-          state: 'closed',
-          merged: true,
-          mergeCommitSha: fixSha,
-          headSha: 'd'.repeat(40),
-        },
-      ],
-      requiredSpec: {
-        component: 'keel',
-        requiredVersion: '0.10.2',
-        requiredCapability: null,
-        observedBrokenVersion: '0.10.1',
-        fixProbeHint: null,
-      },
-      currentComponents: {
-        keel: '0.10.2',
-        keelCommit: fixSha,
-        keelDigest: `sha256:${'2'.repeat(64)}`,
-        keelSourceRepo: 'https://github.com/jionpz/keel.git',
-        keelIncludedMergeShas: [fixSha],
-        keelManifestStatus: 'verified',
-      },
-      targetRemoteUrl: 'https://github.com/jionpz/keel.git',
-      checksVerified: true,
-      passedChecks: ['check'],
-      failedChecks: [],
-      fixMergedToTargetBranch: true,
-      probeResult: { passed: true, summary: 'probe ok', checkedAt: nowIso },
-      now: nowIso,
-    })
-    expect(allFourGatesPassed.verdict).toBe('verified_ready')
-
-    // 5. 模拟 merge_pr 执行期网络超时导致 outbox 落入 UNCERTAIN（实际远端已合并），验证 reconcileAction 零重复合并对账收敛 DONE 并释放合并槽
+  it('场景 C（merge_pr 超时 UNCERTAIN 对账）：网络超时后经 reconcileAction 零重复合并收敛 DONE 并释放合并槽', async () => {
+    // 模拟 merge_pr 执行期网络超时导致 outbox 落入 UNCERTAIN（实际远端已合并），验证 reconcileAction 零重复合并对账收敛 DONE 并释放合并槽
     const rawDir = await mkdtemp(join(tmpdir(), 'keel-uncertain-merge-'))
     const baseDir = await realpath(rawDir)
     createdDirs.push(baseDir)

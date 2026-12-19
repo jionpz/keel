@@ -1092,15 +1092,13 @@ function classifyAsOfCategory(input: {
   }
   if (input.status === 'PAUSED') {
     const errText = String(input.lastError ?? '')
-    const isSystemicWait =
-      errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') || errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
     const isAdaptiveWait =
       errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
       errText.startsWith('DEPENDENCY_WAIT:') ||
       errText.startsWith('REPLAN_CHILD_WORKFLOW:') ||
       errText.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
     const hasWaitHumanReq = input.pendingDecisionId !== null
-    if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
+    if (isAdaptiveWait || hasWaitHumanReq) {
       return 'in_progress'
     }
     if (errText.startsWith('OWNER_BUDGET_EXHAUSTED:')) {

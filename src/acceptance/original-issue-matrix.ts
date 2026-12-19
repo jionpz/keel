@@ -406,10 +406,10 @@ export const ORIGINAL_ISSUE_ACCEPTANCE_MATRIX: readonly FrozenOriginalIssueSampl
     },
     counterexample_tamper_check: '无能力即唤醒、撤权/暂停任务被误恢复或递归开单均判失败',
     repro_command:
-      'KEEL_DATABASE_URL="postgres://localhost/keel_test" pnpm exec vitest run systemic-self-healing systemic-healing-policy liveness',
+      'KEEL_DATABASE_URL="postgres://localhost/keel_test" pnpm exec vitest run tianwen-supervisor liveness',
     evidence_paths: [
-      'src/control/managed/systemic-healing-store.ts',
-      'src/control/managed/systemic-healing-policy.ts',
+      'src/control/managed/tianwen-supervisor.ts',
+      'src/control/managed/liveness-policy.ts',
     ],
     baseline_9ccefdac_result: {
       status: 'missing_historical_capability',
