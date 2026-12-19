@@ -580,7 +580,22 @@ function verifyReferences(
 }
 
 export function acceptDecision(input: DecisionAcceptanceInput): Result<DecisionResolution> {
-  return evaluateDecision(input, false)
+  const accepted = evaluateDecision(input, false)
+  if (
+    accepted.ok &&
+    accepted.value.disposition === 'delegated' &&
+    isSupervisoryRecoveryRequest(input.request) &&
+    input.proposal.unresolved_conflicts.length > 0
+  ) {
+    // 只有实际通过全部授权门禁的监督提案，才能把未核实事实归入技术缺口。
+    // 返回失败，不签发决议或执行动作；禁止用本人批准代替事实。
+    return err(makeError('STALE_EVIDENCE', '监督恢复的技术事实仍待核实，未执行动作'))
+  }
+  return accepted
+}
+
+function isSupervisoryRecoveryRequest(request: DecisionRequest): boolean {
+  return request.kind === 'recovery' && request.action_category === 'supervisor_recovery'
 }
 
 /** 只重新求值已接纳决议的当前授权，不写入新请求或决议。 */
@@ -662,7 +677,11 @@ function evaluateDecision(
       '受管 scope_paths 扩圈超出工作流边界或命中保护路径，必须由人工显式确认',
     )
   }
-  if (input.proposal.unresolved_conflicts.length > 0 || input.proposal.missing_authority.length > 0)
+  if (
+    input.proposal.missing_authority.length > 0 ||
+    (input.proposal.unresolved_conflicts.length > 0 &&
+      (recheck || !isSupervisoryRecoveryRequest(input.request)))
+  )
     return ownerRequired(input, '提案仍有未解决冲突或缺失授权')
   const observed = verifyObservedFacts(input)
   if (!observed.ok) return finish(observed.resolution)
@@ -784,8 +803,7 @@ function evaluateDecision(
   }
 
   const approvalRequest = input.request.kind === 'approval'
-  const isSupervisoryRecovery =
-    input.request.kind === 'recovery' && input.request.action_category === 'supervisor_recovery'
+  const isSupervisoryRecovery = isSupervisoryRecoveryRequest(input.request)
   if (isExpandableScopeExpansion && (!refs.value.policyReferenced || refs.value.policy === null)) {
     return ownerRequired(input, '受管 scope_paths 自动扩圈必须引用有效 DelegationPolicy')
   }

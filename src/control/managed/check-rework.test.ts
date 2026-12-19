@@ -28,7 +28,7 @@ import { runActionGatewayOnce } from './action-gateway.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { extractTaskGitHubObservationFromHandoff } from './budget-evidence.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
-import { reobserveClearedPrConflict } from './check-recovery.js'
+import { reobserveClearedPrConflict, requestCheckReobservation } from './check-recovery.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { listCheckEvidence } from './check-store.js'
 import {
@@ -37,7 +37,7 @@ import {
   revokeDelegationPolicy,
 } from './decision-store.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
-import { pauseManagedTicket } from './ticket-control.js'
+import { pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -450,6 +450,102 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     expect(readyTask.ok && readyTask.value.status).toBe('PR_READY')
     const evidence = await listCheckEvidence({ taskId: seeded.taskId })
     expect(evidence).toHaveLength(2)
+  })
+
+  it('已绑定 PR 的失败返工只在人工暂停后备份恢复，原 SHA 和检查证据不变', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const fixVersion = { value: 1 }
+    const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline, fixVersion })
+    const original = await driveTicketToGateway(seeded.taskId, worker)
+    checks.bySha.set(original, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'old-failed-run',
+        detailsUrl: null,
+      },
+    ])
+    await runActionGatewayOnce({ push, pullRequests, now: () => NOW })
+    await runCheckGatewayOnce({ checks, now: () => LATER })
+    const rework = await tickManagedTicket(worker, seeded.taskId)
+    expect(rework).toMatchObject({ ok: true, value: { status: 'READY' } })
+
+    // 以真正 Git 记录重现失败返工后只多一个空提交；不把空提交当可交付修复。
+    const task = await getManagedTicket(seeded.taskId)
+    if (!task.ok) throw new Error(task.error.detail)
+    await git(task.value.worktree_path, 'commit', '--allow-empty', '-m', 'test: empty CI retrigger')
+    const empty = await git(task.value.worktree_path, 'rev-parse', 'HEAD')
+    const [before] = await listCheckEvidence({ taskId: seeded.taskId })
+    if (before === undefined) throw new Error('expected failed check evidence')
+    expect(before.target.status).toBe('FAILED')
+    expect(await requestCheckReobservation(before.target.id, LATER)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(
+      await resumeManagedTicket(seeded.taskId, LATER, { mode: 'reset-worktree' }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await pauseManagedTicket(seeded.taskId, 'operator explicitly pauses failed CI rework', LATER),
+    ).toMatchObject({ ok: true })
+    expect(await resumeManagedTicket(seeded.taskId, LATER)).toMatchObject({ ok: false })
+    expect(
+      await resumeManagedTicket(seeded.taskId, LATER, {
+        mode: 'reset-worktree',
+        expandScope: ['app.ts'],
+      }),
+    ).toMatchObject({ ok: false })
+    // 精确绑定被更新或更换时，不能替远端 PR 假定正确的原提交。
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET handoff=jsonb_set(handoff,'{ci_rework,head_sha}',to_jsonb($2::text)) WHERE id=$1",
+        [seeded.taskId, empty],
+      ),
+    )
+    expect(
+      await resumeManagedTicket(seeded.taskId, LATER, { mode: 'reset-worktree' }),
+    ).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+    expect(await git(task.value.worktree_path, 'rev-parse', 'HEAD')).toBe(empty)
+    await asOwner((c) =>
+      c.query(
+        "UPDATE managed_ticket_task SET handoff=jsonb_set(handoff,'{ci_rework,head_sha}',to_jsonb($2::text)) WHERE id=$1",
+        [seeded.taskId, original],
+      ),
+    )
+    const resumed = await resumeManagedTicket(seeded.taskId, LATER, { mode: 'reset-worktree' })
+    expect(resumed).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    if (!resumed.ok || resumed.value.worktreeBackupRef === undefined)
+      throw new Error('expected backed-up local worktree before resuming')
+    expect(await git(task.value.worktree_path, 'rev-parse', resumed.value.worktreeBackupRef)).toBe(
+      empty,
+    )
+    expect(await git(task.value.worktree_path, 'rev-parse', 'HEAD')).toBe(original)
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(original)
+    expect(await listCheckEvidence({ taskId: seeded.taskId })).toEqual([before])
+    expect(pullRequests.calls).toHaveLength(1)
+
+    fixVersion.value = 2
+    const repaired = await driveTicketToGateway(seeded.taskId, worker)
+    expect(repaired).not.toBe(original)
+    checks.bySha.set(repaired, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'new-verified-run',
+        detailsUrl: null,
+      },
+    ])
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => LATER })).ok).toBe(true)
+    const observed = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(observed).toMatchObject({ ok: true, value: { status: 'READY' } })
+    expect(pullRequests.calls).toHaveLength(2)
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(repaired)
+    expect(await listCheckEvidence({ taskId: seeded.taskId })).toHaveLength(2)
   })
 
   it.each([

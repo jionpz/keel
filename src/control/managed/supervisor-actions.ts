@@ -532,7 +532,8 @@ export async function executeApprovedSupervisorActionInTx(
     const hasOwnerBoundary =
       offeredPlan?.fault_class === 'business_or_redline_stop' ||
       offeredPlan?.recommended_action === 'escalate_human' ||
-      decision.unresolved_conflicts.length > 0 ||
+      (decision.unresolved_conflicts.length > 0 &&
+        (resolved.ok || resolved.error.kind !== 'STALE_EVIDENCE')) ||
       decision.missing_authority.some((item) => item.trim().length > 0) ||
       (resolved.ok && resolved.value.disposition === 'denied') ||
       (!resolved.ok &&

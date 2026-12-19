@@ -184,10 +184,11 @@ function observationRow(row: Record<string, unknown>): ManagedCheckObservationRe
 export async function lockCheckTargetForRecovery(
   c: PoolClient,
   targetId: string,
+  locked: 'nowait' | 'skip' = 'nowait',
 ): Promise<ManagedCheckTargetRecord | null> {
   const row = (
     await c.query<Record<string, unknown>>(
-      'SELECT * FROM managed_check_target WHERE id=$1 FOR UPDATE NOWAIT',
+      `SELECT * FROM managed_check_target WHERE id=$1 FOR UPDATE ${locked === 'skip' ? 'SKIP LOCKED' : 'NOWAIT'}`,
       [targetId],
     )
   ).rows[0]
