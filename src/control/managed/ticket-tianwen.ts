@@ -19,6 +19,7 @@ import {
   evaluateOwnerBudgetGate,
   hasExplicitOwnerBudgetCap,
 } from './adaptive-rescue-policy.js'
+import { readRepoAutonomyCapabilitiesInTx } from './autonomy-runtime.js'
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
@@ -430,12 +431,8 @@ async function claimTianwenInput(
       }
       return { kind: 'immediate', result: escalated }
     }
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        task.repo_id,
-      ])
-    ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, task.repo_id)
+    const highAutonomy = autonomyCaps.adaptiveFailoverPolicy
     const policies = await readRepoDelegationPoliciesInTx(c, task.repo_id)
     const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now })
     const ownerCaps = deriveRepoOwnerBudgetCaps(policies, now, {

@@ -498,18 +498,14 @@ export async function verifyWorktreeCommitProvenance(input: {
   const repoCommitPolicy = repoBinding?.commit_policy ?? {}
   if (Object.keys(repoCommitPolicy).length > 0) {
     let policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
-    if (
-      !policyCheck.ok &&
-      input.mode === 'autonomous' &&
-      repoBinding?.autonomy_preset === 'high_autonomy'
-    ) {
+    if (!policyCheck.ok && input.mode === 'autonomous') {
       const repaired = await tryAutoNormalizeBranchCommitsMetadata({
         worktreePath: worktree.path,
         baseCommit: expectedInput,
         headCommit: effectiveHead,
         policy: repoCommitPolicy,
         commits,
-        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+        defaultScope: repoBinding?.default_scope_paths?.[0] ?? null,
       })
       if (repaired.ok && repaired.value.repaired) {
         normalizedCommitMetadata = {
@@ -1530,21 +1526,6 @@ export async function interruptedExecuteRecovery(
   // 优先走严格来源与 checkpoint 核验，确认无误后进入回执补齐/复核而不重复扣代码返工次数。
   if (worktree.clean && worktree.head !== expectedInput) {
     const repoBinding = await getRepoBinding(task.repo_id)
-    if (
-      repoBinding?.autonomy_preset !== 'high_autonomy' &&
-      CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) &&
-      decisionBinding === undefined
-    ) {
-      const budget = readProtocolRecoveryBudget(task.handoff)
-      if (budget.count >= budget.limit) {
-        return err(
-          makeError(
-            'WORKSPACE_ERROR',
-            `PROTOCOL_RECOVERY_BUDGET_EXHAUSTED: 协议/回执 checkpoint 恢复次数已达上限（${budget.count}/${budget.limit}）`,
-          ),
-        )
-      }
-    }
     const provenance = await verifyWorktreeCommitProvenance({
       task,
       previous,

@@ -21,6 +21,7 @@ import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
 } from './adaptive-rescue-policy.js'
+import { computeNextAttemptSlice, readRepoAutonomyCapabilitiesInTx } from './autonomy-runtime.js'
 import {
   readRootWorkflowBudgetUsageInTx,
   readTaskAvailableEvidence,
@@ -258,12 +259,7 @@ async function controlForRequest(
       )
     ).rows[0]
     if (task === undefined) throw new Error('decision request 引用的 managed ticket task 不存在')
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        task.repo_id,
-      ])
-    ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, task.repo_id)
     const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
       taskId: request.managed_ticket_task_id,
       now,
@@ -281,15 +277,15 @@ async function controlForRequest(
       now,
     )
     const ownerAllowsBudget = !gate.exhausted
-    const sliceOrHighAutonomyAvailable =
-      highAutonomy ||
+    const sliceOrAutoExtendAvailable =
+      autonomyCaps.autoExtendAttempts ||
       (options?.forRecheck === true
         ? task.attempts <= task.max_attempts
         : task.attempts < task.max_attempts)
     return {
       state: task.status === 'CANCELLED' ? 'cancelled' : 'active',
       task_active: !['DONE', 'FAILED', 'CANCELLED'].includes(task.status),
-      budget_available: ownerAllowsBudget && sliceOrHighAutonomyAvailable,
+      budget_available: ownerAllowsBudget && sliceOrAutoExtendAvailable,
     }
   }
   return { state: 'paused', task_active: false, budget_available: false }
@@ -341,12 +337,8 @@ async function maybeExtendHighAutonomyAttemptsInTx(
     )
   ).rows[0]
   if (taskSlice === undefined || taskSlice.attempts < taskSlice.max_attempts) return
-  const repoRow = (
-    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-      taskSlice.repo_id,
-    ])
-  ).rows[0]
-  if (repoRow?.autonomy_preset !== 'high_autonomy') return
+  const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, taskSlice.repo_id)
+  if (!autonomyCaps.autoExtendAttempts) return
   const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
     taskId,
     now,
@@ -354,11 +346,13 @@ async function maybeExtendHighAutonomyAttemptsInTx(
   const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
   const remainingExplicit =
     explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
-  if (remainingExplicit !== null && remainingExplicit <= 0) return
-  const desired = Math.max(taskSlice.max_attempts, taskSlice.attempts + 4)
-  const nextMaxAttempts =
-    remainingExplicit === null ? desired : Math.min(desired, taskSlice.attempts + remainingExplicit)
-  if (nextMaxAttempts > taskSlice.max_attempts) {
+  const nextMaxAttempts = computeNextAttemptSlice({
+    attempts: taskSlice.attempts,
+    maxAttempts: taskSlice.max_attempts,
+    remainingExplicitAttempts: remainingExplicit,
+    allowAutoExtend: autonomyCaps.autoExtendAttempts,
+  })
+  if (nextMaxAttempts !== null) {
     await c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
       taskId,
       nextMaxAttempts,

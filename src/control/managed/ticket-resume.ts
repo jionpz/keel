@@ -26,6 +26,10 @@ import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recov
 import { selectRecovery } from '../recovery-policy.js'
 import { enqueueActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import {
+  readRepoAutonomyCapabilitiesInTx,
+  resolveAutonomyRuntimeCapabilities,
+} from './autonomy-runtime.js'
+import {
   extractStageObligationSnapshot,
   validateStageObligationVerifications,
 } from './requirement-obligations.js'
@@ -222,15 +226,10 @@ export async function failVerifyRunner(
       : { worktreeUnchangedInAttempt: options.worktreeUnchangedInAttempt }),
   })
   if (admissionExempt && binding.commit !== null) {
-    const highAutonomy = await asRole('keel_control', async (c) => {
-      const repoRow = (
-        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-          claim.task.repo_id,
-        ])
-      ).rows[0]
-      return repoRow?.autonomy_preset === 'high_autonomy'
-    })
-    if (highAutonomy) {
+    const autonomyCaps = await asRole('keel_control', (c) =>
+      readRepoAutonomyCapabilitiesInTx(c, claim.task.repo_id),
+    )
+    if (autonomyCaps.autoExtendAttempts) {
       const previousStages = await asRole('keel_control', (c) =>
         listManagedTicketStagesInTx(c, claim.task.id),
       )
@@ -1050,8 +1049,9 @@ export async function validateVerifyStageResult(input: {
     )
   }
 
-  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
-  const verifyProgress = highAutonomy
+  const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+  const autoRework = autonomyCaps.autoReworkAndRootRecovery
+  const verifyProgress = autoRework
     ? evaluateVerifyReworkProgress({
         previousStages: previous,
         currentDiffDigest: changedDiffDigest,
@@ -1067,7 +1067,7 @@ export async function validateVerifyStageResult(input: {
     failure,
     history: verifyHistory,
     remaining:
-      highAutonomy && verifyProgress?.progressed === true
+      autoRework && verifyProgress?.progressed === true
         ? { ...remaining, code: Math.max(remaining.code, sliceRemaining) }
         : remaining,
   })
@@ -1079,10 +1079,10 @@ export async function validateVerifyStageResult(input: {
     ...(verifyProgress === null ? {} : { rework_progress: verifyProgress }),
   }
   const reworkAlreadyDispatched = verifyHistory.some((attempt) => attempt.action === 'rework')
-  const withinCodeReworkBudget = highAutonomy
+  const withinCodeReworkBudget = autoRework
     ? (verifyProgress?.progressed ?? false)
     : claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT
-  const hasSliceAttempt = highAutonomy
+  const hasSliceAttempt = autoRework
     ? claim.attempt < claim.task.max_attempts
     : claim.attempt + 1 < claim.task.max_attempts
   if (
@@ -1100,7 +1100,7 @@ export async function validateVerifyStageResult(input: {
       stageUsage,
       verifyRecovery,
       workflowNode,
-      highAutonomy,
+      autoRework,
     )
   }
   if (
@@ -1123,7 +1123,7 @@ export async function validateVerifyStageResult(input: {
   }
   const stopForReworkLimit =
     selection.action !== 'reverify' &&
-    (highAutonomy
+    (autoRework
       ? verifyProgress?.progressed === false
       : claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
   return failStage(

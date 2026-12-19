@@ -52,6 +52,12 @@ import {
   validateControlledReplanSpec,
 } from './adaptive-rescue-policy.js'
 import {
+  computeNextAttemptSlice,
+  isAnyPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+  resolveAutonomyRuntimeCapabilities,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   readTaskBudgetUsage,
@@ -626,7 +632,10 @@ export async function spawnControlledReplanWorkflowInTx(
 
   const protectedList = [
     ...effectiveProtectedPaths(repoBinding?.protected_paths),
-    ...(repoBinding?.autonomy_preset === 'high_autonomy' ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : []),
+    ...(resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+      .enforceSensitiveCodeElevatedReview
+      ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
+      : []),
   ]
   const specCheck = validateControlledReplanSpec({
     spec: input.spec,
@@ -1503,30 +1512,24 @@ export async function reconcileReplanAndAdaptiveWaits(
         const caps = deriveRepoOwnerBudgetCaps(policies, now, {
           hardDeadlineAt: usage.ownerHardDeadlineAt,
         })
-        if (
-          caps.policyRevokedWithoutActive === true ||
-          caps.budgetedPolicyRevokedWithoutActive === true
-        ) {
+        if (isAnyPolicyRevocationBlocked(caps)) {
           return false
         }
         if (evaluateOwnerBudgetGate(caps, effectiveUsage, now).exhausted) return false
-        const repoRow = (
-          await c.query<{ autonomy_preset: string }>(
-            'SELECT autonomy_preset FROM repo WHERE id=$1',
-            [locked.repo_id],
-          )
-        ).rows[0]
-        const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+        const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, locked.repo_id)
         let nextMaxAttempts: number | null = null
         if (locked.attempts >= locked.max_attempts) {
-          if (!highAutonomy) return false
           const remainingExplicit =
             caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
               ? null
               : Math.max(0, caps.explicitMaxAttempts - effectiveUsage.knownAttempts)
-          if (remainingExplicit !== null && remainingExplicit <= 0) return false
-          const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
-          nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
+          nextMaxAttempts = computeNextAttemptSlice({
+            attempts: locked.attempts,
+            maxAttempts: locked.max_attempts,
+            remainingExplicitAttempts: remainingExplicit,
+            allowAutoExtend: autonomyCaps.autoExtendAttempts,
+          })
+          if (nextMaxAttempts === null) return false
         }
         const driftRej = objectRecord(objectRecord(locked.handoff)?.head_drift_rejection)
         if (driftRej?.reason === 'OWNER_BUDGET_EXHAUSTED') {

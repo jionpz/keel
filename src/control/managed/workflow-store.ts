@@ -28,6 +28,11 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  computeNextAttemptSlice,
+  isAnyPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
@@ -664,10 +669,7 @@ export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
-    if (
-      caps.policyRevokedWithoutActive === true ||
-      caps.budgetedPolicyRevokedWithoutActive === true
-    ) {
+    if (isAnyPolicyRevocationBlocked(caps)) {
       continue
     }
     if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
@@ -696,13 +698,14 @@ export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
     }
     let nextMaxAttempts: number | null = null
     if (graphVer === 0 && lockedWf.attempts >= lockedWf.max_attempts) {
-      const repoRow = (
-        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-          lockedWf.repo_id,
-        ])
-      ).rows[0]
-      if (repoRow?.autonomy_preset !== 'high_autonomy') continue
-      nextMaxAttempts = Math.max(lockedWf.max_attempts, lockedWf.attempts + 4)
+      const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, lockedWf.repo_id)
+      nextMaxAttempts = computeNextAttemptSlice({
+        attempts: lockedWf.attempts,
+        maxAttempts: lockedWf.max_attempts,
+        remainingExplicitAttempts: null,
+        allowAutoExtend: autonomyCaps.autoExtendAttempts,
+      })
+      if (nextMaxAttempts === null) continue
     }
     const targetStatus: 'ROUTING' | 'READY' = graphVer === 0 ? 'ROUTING' : 'READY'
     const trigger = targetStatus === 'ROUTING' ? 'WorkflowReplan' : 'WorkflowRetry'

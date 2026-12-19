@@ -48,6 +48,7 @@ import {
   readIndependentBudgetLedgerInTx,
   spawnControlledReplanWorkflowInTx,
 } from './adaptive-rescue-store.js'
+import { computeNextAttemptSlice, resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import {
   extractTaskGitHubObservationFromHandoff,
   readRootWorkflowBudgetUsageInTx,
@@ -465,16 +466,17 @@ export async function executeApprovedSupervisorActionInTx(
     )
 
   await c.query('SAVEPOINT keel_supervisor_before_accept')
+  const preparedCaps = resolveAutonomyRuntimeCapabilities(prepared.autonomyPreset)
   if (isResumableRescueAction && locked.attempts >= locked.max_attempts) {
-    let nextMaxAttempts: number | null = null
-    if (prepared.autonomyPreset === 'high_autonomy') {
-      const desired = Math.max(locked.max_attempts, locked.attempts + 4)
-      if (remainingExplicitAttempts === null) {
-        nextMaxAttempts = desired
-      } else if (remainingExplicitAttempts >= 1) {
-        nextMaxAttempts = Math.min(desired, locked.attempts + remainingExplicitAttempts)
-      }
-    } else if (
+    let nextMaxAttempts = computeNextAttemptSlice({
+      attempts: locked.attempts,
+      maxAttempts: locked.max_attempts,
+      remainingExplicitAttempts,
+      allowAutoExtend: preparedCaps.autoExtendAttempts,
+    })
+    if (
+      nextMaxAttempts === null &&
+      !preparedCaps.autoExtendAttempts &&
       (offeredPlan.recommended_action === 'rework' ||
         offeredPlan.recommended_action === 'targeted_investigate') &&
       boundedRequestedExtra > 0 &&
@@ -506,7 +508,7 @@ export async function executeApprovedSupervisorActionInTx(
   const effectiveRescuesUsed =
     settleBudgetState.ledger.supervisory_rescue_count + settleBudgetState.ledger.inherited_rescues
   const allowConservativeUnobservableBudget =
-    prepared.autonomyPreset === 'high_autonomy' || effectiveRescuesUsed < unobservableCap
+    preparedCaps.tokenFallbackForCostBudget || effectiveRescuesUsed < unobservableCap
 
   const resolved = await resolveTianwenProposalInTx(
     c,
@@ -1052,12 +1054,13 @@ export async function executeApprovedSupervisorActionInTx(
           return rejectActionWithAudit('expand_scope 缺少合法的 expand_scope_paths')
         }
         const binding = await getRepoBinding(locked.repo_id, c)
+        const bindingCaps = resolveAutonomyRuntimeCapabilities(binding?.autonomy_preset)
         const protectedList =
           binding === null
             ? []
             : [
                 ...effectiveProtectedPaths(binding.protected_paths),
-                ...(binding.autonomy_preset === 'high_autonomy'
+                ...(bindingCaps.enforceSensitiveCodeElevatedReview
                   ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
                   : []),
               ]
@@ -1069,16 +1072,15 @@ export async function executeApprovedSupervisorActionInTx(
             `expand_scope 路径命中保护/敏感路径 [${hitSensitive.join(', ')}]，禁止自动扩圈`,
           )
         }
-        // high_autonomy 下同仓任务各自运行在隔离私有 worktree 并由 merge queue + 新基线重验串行协调，不在节点扩圈前以静态重叠阻断
-        const parallelConflicts =
-          binding?.autonomy_preset === 'high_autonomy'
-            ? []
-            : await findParallelActiveScopeConflictsInTx(
-                c,
-                locked.repo_id,
-                locked.id,
-                normalized.value,
-              )
+        // 开启就地扩圈能力时同仓任务各自运行在隔离私有 worktree 并由 merge queue + 新基线重验串行协调，不在节点扩圈前以静态重叠阻断
+        const parallelConflicts = bindingCaps.allowInPlaceScopeExpansion
+          ? []
+          : await findParallelActiveScopeConflictsInTx(
+              c,
+              locked.repo_id,
+              locked.id,
+              normalized.value,
+            )
         if (parallelConflicts.length > 0) {
           const preview = parallelConflicts
             .slice(0, 4)
@@ -1550,7 +1552,7 @@ export async function executeApprovedSupervisorActionInTx(
       case 'terminate_failed': {
         const targetStatus = plan.recommended_action === 'isolate_cancel' ? 'CANCELLED' : 'FAILED'
         if (
-          prepared.autonomyPreset === 'high_autonomy' &&
+          preparedCaps.softEmpiricalRescueLimits &&
           plan.recommended_action === 'terminate_failed'
         ) {
           const allApplicableExhausted =

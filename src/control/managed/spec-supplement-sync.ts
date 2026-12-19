@@ -21,6 +21,7 @@ import {
   sanitizeSupplementBody,
 } from '../trusted-comments.js'
 import { blockPendingActionsInTx } from './action-control.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import {
   applySourceRevisionToObligationLedgerInTx,
@@ -462,7 +463,9 @@ export async function syncManagedSpecSupplements(
               bodyDigest: sha256Text(sanitized),
             },
             maxRounds,
-            highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
+            highAutonomyUnlimited:
+              resolveAutonomyRuntimeCapabilities(wf.autonomy_preset).autoReworkAndRootRecovery &&
+              !explicitMaxRounds,
             now,
           })
           if (item !== null) applied.push(item)
@@ -503,7 +506,9 @@ export async function syncManagedSpecSupplements(
                 bodyDigest,
               },
               maxRounds,
-              highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
+              highAutonomyUnlimited:
+                resolveAutonomyRuntimeCapabilities(wf.autonomy_preset).autoReworkAndRootRecovery &&
+                !explicitMaxRounds,
               now,
             })
             if (item !== null) applied.push(item)

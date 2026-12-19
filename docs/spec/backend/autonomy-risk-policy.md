@@ -6,7 +6,7 @@
 
 ## 1. 设计原则
 
-1. **统一策略来源，不建第二套状态机**：所有自动推进、代答与外部动作均受同一套 `repo` 红线配置 + 持久 `DelegationPolicyVersion` 约束，并通过 [managed 状态机](../../managed-state-machine.md) 推进。
+1. **统一策略来源，不建第二套状态机**：所有自动推进、代答与外部动作均受同一套 `repo` 红线配置 + 持久 `DelegationPolicyVersion` 约束，并通过 [managed 状态机](../../managed-state-machine.md) 推进。运行态能力由 `src/control/managed/autonomy-runtime.ts`（`resolveAutonomyRuntimeCapabilities` / `readRepoAutonomyCapabilitiesInTx` / `computeNextAttemptSlice` / `isBudgetedPolicyRevocationBlocked` / `isAnyPolicyRevocationBlocked`）单一收口，不再在控制面各处散落重复查询与分叉判断；带预算策略撤销阻断、提交元数据树摘要不变规范化与干净提交回执恢复对所有预设统一生效。
 2. **可逆性阈值匹配（向上兼容易逆任务）**：`DelegationPolicy` 规则的 `reversibility` 作为**最大允许风险上限**——规则声明 `partially_reversible` 时可匹配 `reversible` 与 `partially_reversible` 请求（`decision-acceptor` 对非 `approval` 类请求仍守住非 `reversible` 不由 E1/E2 代答的底线；`approval` 类规则仍须精确非通配选择器）。
 3. **区分“修改敏感代码”与“执行生产副作用”**：
    - 在 `conservative` 默认模式下，`DEFAULT_PROTECTED_PATHS`（含 `.github/workflows/**`、`migrations/**`、`docs/schemas/**`、`deploy/**`、`infra/**`、`.env*` 等）与 `DEFAULT_MAX_AUTO_MERGE_FILES = 30` 默认启用；

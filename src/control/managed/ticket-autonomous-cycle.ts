@@ -26,6 +26,7 @@ import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
 import type { RecoveryBinding } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import type { RepoActionBinding } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import {
   buildCanonicalExecutionIdentity,
   buildManagedExecutionBinding,
@@ -906,10 +907,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     .filter((record) => record.status === 'REWORK')
     .flatMap((record) => openFindings(record.result))
 
-  // 高自治下，旧返工计数不能拒绝新发现；已处理过的相同意见与 diff 回滚仍走防循环阻断。
-  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+  // 开启持续返工能力时，旧返工计数不能拒绝新发现；已处理过的相同意见与 diff 回滚仍走防循环阻断。
+  const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+  const autoRework = autonomyCaps.autoReworkAndRootRecovery
   const mayRework = (result: unknown, currentDiffDigest: string) => {
-    if (!highAutonomy) return claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT
+    if (!autoRework) return claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT
     const verdict = evaluateReviewReworkProgress({
       previousStages: previous,
       currentDiffDigest,
@@ -1534,7 +1536,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         after.value.head &&
       reviewForCombinedRework.diff_digest === changedDiff.value &&
       mayRework(parsedReview.result, changedDiff.value) &&
-      (highAutonomy ? claim.attempt : claim.attempt + 1) < claim.task.max_attempts
+      (autoRework ? claim.attempt : claim.attempt + 1) < claim.task.max_attempts
     ) {
       const reviewGate = await validateReviewStageResult({
         stageWorker: reviewBranch.stageWorker,
@@ -1577,7 +1579,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           recovery: verifyRecovery,
         }
         const combined = await withManagedTicketClaim(claim, async (c) => {
-          if (highAutonomy) {
+          if (autoRework) {
             const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
               taskId: claim.task.id,
               repoId: claim.task.repo_id,
@@ -1646,7 +1648,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
                max_attempts=CASE WHEN $2::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure',
                lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-            [claim.task.id, highAutonomy],
+            [claim.task.id, autonomyCaps.autoExtendAttempts],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
             stageId: reviewBranch.stageId,
@@ -2007,7 +2009,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
 
     const reviewOutcome = await withManagedTicketClaim(claim, async (c) => {
-      if (rework && highAutonomy) {
+      if (rework && autoRework) {
         const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
           taskId: claim.task.id,
           repoId: claim.task.repo_id,
@@ -2061,7 +2063,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
              max_attempts=CASE WHEN $2::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-          [claim.task.id, highAutonomy],
+          [claim.task.id, autonomyCaps.autoExtendAttempts],
         )
         await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
           stageId: reviewBranch.stageId,

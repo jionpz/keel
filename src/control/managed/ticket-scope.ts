@@ -22,6 +22,7 @@ import {
   type ReplanBudgetInheritance,
   readReplanBudgetInheritance,
 } from './adaptive-rescue-policy.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
 import {
   findParallelScopeConflicts,
@@ -244,7 +245,10 @@ export async function evaluateAutoScopeExpansionAuthorizationInTx(
       blockedPaths: outsideCeiling,
     }
   }
-  if (input.repoBinding?.autonomy_preset !== 'high_autonomy') {
+  if (
+    !resolveAutonomyRuntimeCapabilities(input.repoBinding?.autonomy_preset)
+      .allowInPlaceScopeExpansion
+  ) {
     return {
       allowed: false,
       reason: 'conservative_preset',
@@ -614,10 +618,10 @@ export async function prepareScopeExpansionDecisionInTx(
     outsideWorkflow.length === 0 &&
     protectedPaths.length === 0
   ) {
-    const conflicts =
-      repoBinding?.autonomy_preset === 'high_autonomy'
-        ? []
-        : await findParallelActiveScopeConflictsInTx(c, task.repo_id, task.id, addedPaths)
+    const conflicts = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+      .allowInPlaceScopeExpansion
+      ? []
+      : await findParallelActiveScopeConflictsInTx(c, task.repo_id, task.id, addedPaths)
     if (conflicts.length > 0) {
       const conflictSummary = conflicts
         .slice(0, 4)

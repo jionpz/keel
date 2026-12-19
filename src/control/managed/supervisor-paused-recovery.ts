@@ -34,6 +34,10 @@ import {
 } from './action-store.js'
 import { deriveRepoOwnerBudgetCaps, evaluateOwnerBudgetGate } from './adaptive-rescue-policy.js'
 import {
+  isAnyPolicyRevocationBlocked,
+  resolveAutonomyRuntimeCapabilities,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
@@ -1197,8 +1201,7 @@ export async function tryRecoverPausedCiNoPathOnNewFacts(
       hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
     })
     if (
-      caps.policyRevokedWithoutActive === true ||
-      caps.budgetedPolicyRevokedWithoutActive === true ||
+      isAnyPolicyRevocationBlocked(caps) ||
       evaluateOwnerBudgetGate(caps, rootUsage, now).exhausted
     ) {
       return null
@@ -1510,7 +1513,9 @@ async function recoverPausedMergeSyncNewBase(
     }
     const repo = await getRepoBinding(task.repo_id, c)
     if (repo === null) return null
-    const highAutonomy = repo.autonomy_preset === 'high_autonomy'
+    const highAutonomy = resolveAutonomyRuntimeCapabilities(
+      repo.autonomy_preset,
+    ).autoReworkAndRootRecovery
     if (isLimitPause && !highAutonomy) return null
 
     const ctRow = (

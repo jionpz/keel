@@ -14,6 +14,10 @@ import {
   type OwnerBudgetGateResult,
   type RepoOwnerBudgetCaps,
 } from './adaptive-rescue-policy.js'
+import {
+  isBudgetedPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+} from './autonomy-runtime.js'
 import type { VerifiedObservedFact } from './decision-acceptor.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { isUpstreamTransientAdmissionSignal } from './infra-backoff.js'
@@ -978,7 +982,7 @@ export async function reserveRootDispatchBudgetInTx(
     hardDeadlineAt: usage.ownerHardDeadlineAt,
   })
 
-  if (input.checkRevocation === true && caps.budgetedPolicyRevokedWithoutActive === true) {
+  if (isBudgetedPolicyRevocationBlocked(caps)) {
     return {
       kind: 'policy_revoked',
       reason: '委托策略已被所有者撤销且无有效替代版本，停止自动派发并等待人工确认',
@@ -1194,12 +1198,7 @@ export async function checkRootBudgetForExplicitResumeInTx(
   const lockKey = rootWfId ?? input.workflowId ?? input.taskId ?? input.repoId
   await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`owner_budget:${lockKey}`])
 
-  const repoRow = (
-    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-      input.repoId,
-    ])
-  ).rows[0]
-  const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+  const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, input.repoId)
   const policies = await readRepoDelegationPoliciesInTx(c, input.repoId)
   const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
     ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
@@ -1210,8 +1209,8 @@ export async function checkRootBudgetForExplicitResumeInTx(
     hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
   })
   if (
-    caps.budgetedPolicyRevokedWithoutActive === true ||
-    (highAutonomy && caps.policyRevokedWithoutActive === true)
+    isBudgetedPolicyRevocationBlocked(caps) ||
+    (autonomyCaps.autoExtendAttempts && caps.policyRevokedWithoutActive === true)
   ) {
     return {
       ok: false,
@@ -1231,7 +1230,7 @@ export async function checkRootBudgetForExplicitResumeInTx(
       : Math.max(0, caps.explicitMaxAttempts - rootUsage.knownAttempts)
   return {
     ok: true,
-    highAutonomy,
+    highAutonomy: autonomyCaps.autoExtendAttempts,
     caps,
     rootUsage,
     remainingExplicitAttempts,

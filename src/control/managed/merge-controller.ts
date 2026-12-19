@@ -32,6 +32,7 @@ import {
   getRepoBinding,
   type RepoActionBinding,
 } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
@@ -434,7 +435,10 @@ function matchedDecisionRules(repo: RepoActionBinding, details: RedlineDowngrade
   const patterns = elevated
     ? [
         ...(repo.elevated_paths ?? []),
-        ...(repo.autonomy_preset === 'high_autonomy' ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : []),
+        ...(resolveAutonomyRuntimeCapabilities(repo.autonomy_preset)
+          .enforceSensitiveCodeElevatedReview
+          ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
+          : []),
       ]
     : effectiveProtectedPaths(repo.protected_paths)
   const rules = [...new Set(patterns)]

@@ -25,6 +25,7 @@ import {
   matchesProtectedPath,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
 import { isManualPauseError } from './liveness-policy.js'
 
@@ -1194,7 +1195,7 @@ export function attributeEscalation(
       }
     }
     const cooldownCount = facts.nonBusinessCooldownAttempts ?? 0
-    if (facts.repoAutonomyPreset === 'high_autonomy') {
+    if (resolveAutonomyRuntimeCapabilities(facts.repoAutonomyPreset).autoCooldownNonBusiness) {
       const canCooldown = cooldownCount < MAX_NON_BUSINESS_COOLDOWN_RETRIES
       return {
         attribution: 'transient_resource_unavailable',
@@ -1223,7 +1224,7 @@ export function attributeEscalation(
 
   if (request.action_category === 'ticket.delivery.head-drift-limit') {
     const cooldownCount = facts.nonBusinessCooldownAttempts ?? 0
-    if (facts.repoAutonomyPreset === 'high_autonomy') {
+    if (resolveAutonomyRuntimeCapabilities(facts.repoAutonomyPreset).autoCooldownNonBusiness) {
       const canCooldown = cooldownCount < MAX_NON_BUSINESS_COOLDOWN_RETRIES
       return {
         attribution: 'transient_resource_unavailable',
@@ -1254,7 +1255,7 @@ export function attributeEscalation(
     request.action_category === 'ticket.ci.rework-limit' ||
     request.decision_key.startsWith('supervisor.rescue.exhausted.')
   ) {
-    if (facts.repoAutonomyPreset === 'high_autonomy') {
+    if (resolveAutonomyRuntimeCapabilities(facts.repoAutonomyPreset).autoCooldownNonBusiness) {
       return {
         attribution: 'no_feasible_path',
         ownerOnly: false,

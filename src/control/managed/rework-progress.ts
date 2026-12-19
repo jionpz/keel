@@ -8,6 +8,10 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  isAnyPolicyRevocationBlocked,
+  isBudgetedPolicyRevocationBlocked,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
@@ -453,8 +457,8 @@ export async function checkHighAutonomyRootBudgetInTx(
   })
 
   if (
-    caps.budgetedPolicyRevokedWithoutActive === true ||
-    (input.requireActiveDelegation === true && caps.policyRevokedWithoutActive === true)
+    isBudgetedPolicyRevocationBlocked(caps) ||
+    (input.requireActiveDelegation === true && isAnyPolicyRevocationBlocked(caps))
   ) {
     return {
       allowed: false,
