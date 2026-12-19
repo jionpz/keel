@@ -50,7 +50,9 @@ describe('parseCodexStream', () => {
     expect(parsed.text).toBe('{"status":"ok"}')
     expect(parsed.usage).toEqual({
       tokens_in: 50,
+      tokens_cached_in: 10,
       tokens_out: 15,
+      tokens_reasoning_out: 4,
       cost_usd: null,
       cost_basis: 'unavailable',
     })
@@ -123,13 +125,31 @@ describe('parseCodexStream', () => {
 
     const multiTurn = parseCodexStream(
       [
-        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 3 } }),
-        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 25, output_tokens: 7 } }),
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: {
+            input_tokens: 10,
+            cached_input_tokens: 4,
+            output_tokens: 3,
+            reasoning_output_tokens: 1,
+          },
+        }),
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: {
+            input_tokens: 25,
+            cached_input_tokens: 6,
+            output_tokens: 7,
+            reasoning_output_tokens: 2,
+          },
+        }),
       ].join('\n'),
     )
     expect(multiTurn.usage).toEqual({
       tokens_in: 35,
+      tokens_cached_in: 10,
       tokens_out: 10,
+      tokens_reasoning_out: 3,
       cost_usd: null,
       cost_basis: 'unavailable',
     })

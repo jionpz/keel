@@ -23,6 +23,7 @@ import {
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
+  detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -208,6 +209,13 @@ export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
 
     if (!parsed.sawTurnCompleted) {
       return err(makeError('PROTOCOL_ERROR', 'codex 输出中没有 turn.completed 事件'))
+    }
+
+    const falseNormal = detectFalseNormalTurnTail(parsed.text)
+    if (falseNormal !== null) {
+      return err(
+        makeError('HARNESS_UNAVAILABLE', `codex 假正常收尾（模型工具调用畸形）：${falseNormal}`),
+      )
     }
 
     return ok({

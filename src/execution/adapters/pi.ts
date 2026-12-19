@@ -19,6 +19,7 @@ import {
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
+  detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -288,6 +289,13 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
           'PROTOCOL_ERROR',
           'pi 末条 assistant 消息没有文本（post_validate 需要非空 text）',
         ),
+      )
+    }
+
+    const falseNormal = detectFalseNormalTurnTail(parsed.text)
+    if (falseNormal !== null) {
+      return err(
+        makeError('HARNESS_UNAVAILABLE', `pi 假正常收尾（模型工具调用畸形）：${falseNormal}`),
       )
     }
 

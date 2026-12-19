@@ -26,6 +26,10 @@ export interface Usage {
   /** null = Harness 未上报（无 CAP-COST）。禁止用 0 冒充 —— 两者在核算里是不同的事实 */
   readonly tokens_in: number | null
   readonly tokens_out: number | null
+  /** 可选细分：上游原生上报的缓存命中输入 token 数（未上报时省略） */
+  readonly tokens_cached_in?: number | null
+  /** 可选细分：上游原生上报的推理输出 token 数（未上报时省略） */
+  readonly tokens_reasoning_out?: number | null
   readonly cost_usd: number | null
   readonly cost_basis: CostBasis
 }
@@ -66,6 +70,16 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
     a.tokens_out === null && b.tokens_out === null
       ? null
       : (a.tokens_out ?? 0) + (b.tokens_out ?? 0)
+  const hasCachedIn =
+    typeof a.tokens_cached_in === 'number' || typeof b.tokens_cached_in === 'number'
+  const tokensCachedIn = hasCachedIn
+    ? (a.tokens_cached_in ?? 0) + (b.tokens_cached_in ?? 0)
+    : undefined
+  const hasReasoningOut =
+    typeof a.tokens_reasoning_out === 'number' || typeof b.tokens_reasoning_out === 'number'
+  const tokensReasoningOut = hasReasoningOut
+    ? (a.tokens_reasoning_out ?? 0) + (b.tokens_reasoning_out ?? 0)
+    : undefined
   const costUsd =
     a.cost_usd === null && b.cost_usd === null
       ? null
@@ -81,6 +95,8 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
   return {
     tokens_in: tokensIn,
     tokens_out: tokensOut,
+    ...(tokensCachedIn === undefined ? {} : { tokens_cached_in: tokensCachedIn }),
+    ...(tokensReasoningOut === undefined ? {} : { tokens_reasoning_out: tokensReasoningOut }),
     cost_usd: costUsd,
     cost_basis: costBasis,
   }
