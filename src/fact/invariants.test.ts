@@ -109,6 +109,28 @@ describe('Contract 收缩后 Schema 与函数清单', () => {
       ),
     )
     expect(procs.rows).toEqual([])
+
+    const retiredIngressCol = await asOwner((c) =>
+      c.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'repo'
+           AND column_name = 'ingress_engine'`,
+      ),
+    )
+    expect(retiredIngressCol.rows).toEqual([])
+
+    const retiredIngressPrivs = await asOwner((c) =>
+      c.query<{ has_usage: boolean }>(
+        `SELECT CASE
+           WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keel_ingress')
+             THEN has_schema_privilege('keel_ingress', 'public', 'USAGE')
+           ELSE false
+         END AS has_usage`,
+      ),
+    )
+    expect(retiredIngressPrivs.rows).toEqual([{ has_usage: false }])
   })
 })
 

@@ -34,7 +34,6 @@ import {
   type AdaptiveRescueHistoryEntry,
   type AdaptiveRescuePolicyConfig,
   DEPENDENCY_WAIT_ERROR_PREFIX,
-  DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX,
   deriveOwnerHardBudgetCaps,
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
@@ -874,7 +873,6 @@ const PROACTIVE_HOTSPOT_REOBSERVE_MS = 15 * 60_000
 const STALLED_HOLDER_RECHECK_MS = 60_000
 const MIN_DEPENDENCY_REOBSERVE_MS = 60_000
 const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-const UUID_IN_TEXT_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i
 
 function validUuid(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -918,7 +916,6 @@ function buildUpdatedDependencyWaitRecord(input: {
   readonly holderStatus: string
   readonly holderLivenessState: string
   readonly holderAnomaly: string | null
-  readonly reconstructed: boolean
 }): Record<string, unknown> {
   return {
     target_task_id: input.targetId,
@@ -934,7 +931,6 @@ function buildUpdatedDependencyWaitRecord(input: {
     holder_status: input.holderStatus,
     holder_liveness_state: input.holderLivenessState,
     holder_anomaly: input.holderAnomaly,
-    ...(input.reconstructed ? { reconstructed_from_legacy_timeout: true } : {}),
   }
 }
 
@@ -993,132 +989,6 @@ async function checkDependencyWaiterStopGuardsInTx(
     }
   }
   return { kind: 'allow', hardDeadlineAt: caps.hardDeadlineAt ?? null }
-}
-
-type LegacyDependencyReconstructionResult =
-  | {
-      readonly ok: true
-      readonly targetId: string
-      readonly reason: string
-      readonly overlappingPaths?: readonly string[]
-      readonly sourceKind: 'hotspot_coordination' | 'ticket_event'
-    }
-  | { readonly ok: false; readonly missingEvidence: string; readonly detail: string }
-
-async function reconstructLegacyDependencyWaitInTx(
-  c: PoolClient,
-  locked: ManagedTicketTask,
-): Promise<LegacyDependencyReconstructionResult> {
-  const lockedSup = objectRecord(objectRecord(locked.handoff)?.supervision)
-  const hc = objectRecord(lockedSup?.hotspot_coordination)
-  const hcTargetId = validUuid(hc?.target_task_id)
-  const overlappingPaths = Array.isArray(hc?.overlapping_paths)
-    ? hc.overlapping_paths.filter((v): v is string => typeof v === 'string')
-    : undefined
-
-  const evRows = (
-    await c.query<{ type: string; payload: unknown }>(
-      `SELECT type, payload
-       FROM managed_ticket_event
-       WHERE task_id=$1
-         AND type IN ('ManagedSupervisorHotspotCoordinated', 'ManagedSupervisorActionExecuted')
-       ORDER BY seq DESC
-       LIMIT 10`,
-      [locked.id],
-    )
-  ).rows
-  let evTargetId: string | null = null
-  let evKind: 'ManagedSupervisorHotspotCoordinated' | 'ManagedSupervisorActionExecuted' | null =
-    null
-  for (const row of evRows) {
-    const payload = objectRecord(row.payload)
-    if (row.type === 'ManagedSupervisorHotspotCoordinated') {
-      const candidateId = validUuid(payload?.targetTaskId)
-      if (candidateId !== null) {
-        evTargetId = candidateId
-        evKind = 'ManagedSupervisorHotspotCoordinated'
-        break
-      }
-    } else if (
-      row.type === 'ManagedSupervisorActionExecuted' &&
-      payload?.action === 'coordinate_dependency'
-    ) {
-      const candidateId = validUuid(payload?.targetTaskId)
-      if (candidateId !== null) {
-        evTargetId = candidateId
-        evKind = 'ManagedSupervisorActionExecuted'
-        break
-      }
-    }
-  }
-
-  if (hcTargetId === null && evTargetId === null) {
-    return {
-      ok: false,
-      missingEvidence: 'missing_structured_dependency_source',
-      detail: '旧超时记录缺少 hotspot_coordination 或历史依赖协调事件，保守拒绝自动唤醒',
-    }
-  }
-  if (hcTargetId !== null && evTargetId !== null && hcTargetId !== evTargetId) {
-    return {
-      ok: false,
-      missingEvidence: 'conflicting_structured_sources',
-      detail: '旧超时记录中 hotspot_coordination 与历史协调事件目标不一致，需人工确认',
-    }
-  }
-  const resolvedTargetId = hcTargetId ?? evTargetId
-  if (resolvedTargetId === null) {
-    return {
-      ok: false,
-      missingEvidence: 'missing_structured_dependency_source',
-      detail: '旧超时记录缺少 hotspot_coordination 或历史依赖协调事件，保守拒绝自动唤醒',
-    }
-  }
-  const targetId = resolvedTargetId
-  const errMatch = locked.last_error?.match(UUID_IN_TEXT_RE)?.[0]?.toLowerCase() ?? null
-  if (errMatch !== null && errMatch !== targetId.toLowerCase()) {
-    return {
-      ok: false,
-      missingEvidence: 'ambiguous_target_id',
-      detail: '旧超时记录错误信息中的任务 ID 与结构化来源不一致，保守拒绝自动唤醒',
-    }
-  }
-  const targetRow = (
-    await c.query<{ id: string; repo_id: string }>(
-      'SELECT id, repo_id FROM managed_ticket_task WHERE id=$1',
-      [targetId],
-    )
-  ).rows[0]
-  if (
-    targetRow === undefined ||
-    targetRow.repo_id !== locked.repo_id ||
-    targetRow.id === locked.id
-  ) {
-    return {
-      ok: false,
-      missingEvidence: 'target_task_missing_or_cross_repo',
-      detail: `旧超时记录引用目标 ${targetId} 不存在或跨仓，保守拒绝自动唤醒`,
-    }
-  }
-  if (await detectCircularDependencyWaitInTx(c, locked.id, targetId)) {
-    return {
-      ok: false,
-      missingEvidence: 'circular_dependency',
-      detail: `旧超时记录重连目标 ${targetId} 将形成等待环，保守拒绝自动唤醒`,
-    }
-  }
-  return {
-    ok: true,
-    targetId,
-    reason:
-      hcTargetId !== null || evKind === 'ManagedSupervisorHotspotCoordinated'
-        ? 'proactive_hotspot_contention'
-        : 'reconstructed_dependency_wait',
-    ...(overlappingPaths === undefined || overlappingPaths.length === 0
-      ? {}
-      : { overlappingPaths }),
-    sourceKind: hcTargetId !== null ? 'hotspot_coordination' : 'ticket_event',
-  }
 }
 
 /**
@@ -1377,22 +1247,21 @@ async function selectDedicatedWaitCandidatesInTx(
              NULLIF(t.handoff->'supervision'->'dependency_wait'->>'wait_deadline_at', '') AS dep_deadline_at,
              NULLIF(t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at', '') AS cooldown_retry_at,
              CASE
-               WHEN t.last_error LIKE $5 THEN split_part(substr(t.last_error, length($9::text) + 1), ':', 1)
-               WHEN t.last_error LIKE $6 THEN split_part(substr(t.last_error, length($10::text) + 1), ':', 1)
+               WHEN t.last_error LIKE $5 THEN split_part(substr(t.last_error, length($8::text) + 1), ':', 1)
+               WHEN t.last_error LIKE $6 THEN split_part(substr(t.last_error, length($9::text) + 1), ':', 1)
                ELSE NULL
              END AS child_wf_id
       FROM managed_ticket_task t
       WHERE t.status='PAUSED'
-        AND (t.lease_token IS NULL OR t.lease_until IS NULL OR t.lease_until <= $11::timestamptz)
+        AND (t.lease_token IS NULL OR t.lease_until IS NULL OR t.lease_until <= $10::timestamptz)
         AND ($1::uuid IS NULL OR t.id=$1)
         AND ($2::uuid IS NULL OR t.repo_id=$2)
         AND (
           t.last_error LIKE $3
-          OR (t.last_error LIKE $4 AND NOT COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
+          OR t.last_error LIKE $4
           OR t.last_error LIKE $5
           OR t.last_error LIKE $6
           OR t.last_error LIKE $7
-          OR (t.last_error LIKE $8 AND NOT COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
         )
     ),
     eligible_waits AS (
@@ -1408,7 +1277,7 @@ async function selectDedicatedWaitCandidatesInTx(
         b.wait_category = 'owner_budget'
         OR (
           b.wait_category = 'cooldown'
-          AND (b.cooldown_retry_at IS NULL OR b.cooldown_retry_at::timestamptz <= $11::timestamptz)
+          AND (b.cooldown_retry_at IS NULL OR b.cooldown_retry_at::timestamptz <= $10::timestamptz)
         )
         OR (
           b.wait_category = 'child_workflow'
@@ -1417,17 +1286,16 @@ async function selectDedicatedWaitCandidatesInTx(
         OR (
           b.wait_category = 'dependency_wait'
           AND (
-            b.last_error LIKE $8
-            OR b.dep_target_id IS NULL
+            b.dep_target_id IS NULL
             OR NOT (b.dep_target_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
             OR dep_t.id IS NULL
             OR dep_t.status IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
             OR (
               dep_t.status IN ('PAUSED', 'WAITING_HUMAN')
-              AND (dep_t.lease_token IS NULL OR dep_t.lease_until IS NULL OR dep_t.lease_until <= $11::timestamptz)
+              AND (dep_t.lease_token IS NULL OR dep_t.lease_until IS NULL OR dep_t.lease_until <= $10::timestamptz)
             )
             OR b.dep_deadline_at IS NULL
-            OR b.dep_deadline_at::timestamptz <= $11::timestamptz
+            OR b.dep_deadline_at::timestamptz <= $10::timestamptz
           )
         )
       )
@@ -1441,7 +1309,6 @@ async function selectDedicatedWaitCandidatesInTx(
     `${REPLAN_CHILD_ERROR_PREFIX}%`,
     `${SCOPE_FOLLOWUP_ERROR_PREFIX}%`,
     `${OWNER_BUDGET_EXHAUSTED_PREFIX}%`,
-    `${DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX}%`,
     REPLAN_CHILD_ERROR_PREFIX,
     SCOPE_FOLLOWUP_ERROR_PREFIX,
     now,
@@ -1460,10 +1327,10 @@ async function selectDedicatedWaitCandidatesInTx(
              )
              SELECT * FROM fair_heads
              ORDER BY
-               CASE WHEN $12::uuid IS NOT NULL AND repo_id = $12 THEN 1 ELSE 0 END ASC,
-               CASE WHEN $13::text IS NOT NULL AND wait_category = $13 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $11::uuid IS NOT NULL AND repo_id = $11 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $12::text IS NOT NULL AND wait_category = $12 THEN 1 ELSE 0 END ASC,
                updated_at ASC, id ASC
-             LIMIT $14`,
+             LIMIT $13`,
             [...baseParams, lastServed?.repoId ?? null, lastServed?.category ?? null, probeLimit],
           )
         ).rows
@@ -1474,9 +1341,9 @@ async function selectDedicatedWaitCandidatesInTx(
     await c.query<DedicatedWaitCandidateRow>(
       `${cteSql}
        SELECT * FROM eligible_waits
-       WHERE ($12::timestamptz IS NULL OR (updated_at, id) > ($12::timestamptz, $13::uuid))
+       WHERE ($11::timestamptz IS NULL OR (updated_at, id) > ($11::timestamptz, $12::uuid))
        ORDER BY updated_at ASC, id ASC
-       LIMIT $14`,
+       LIMIT $13`,
       [...baseParams, activeCursor?.updatedAt ?? null, activeCursor?.taskId ?? null, seqLimit],
     )
   ).rows
@@ -1491,9 +1358,9 @@ async function selectDedicatedWaitCandidatesInTx(
         await c.query<DedicatedWaitCandidateRow>(
           `${cteSql}
            SELECT * FROM eligible_waits
-           WHERE (updated_at, id) <= ($12::timestamptz, $13::uuid)
+           WHERE (updated_at, id) <= ($11::timestamptz, $12::uuid)
            ORDER BY updated_at ASC, id ASC
-           LIMIT $14`,
+           LIMIT $13`,
           [...baseParams, activeCursor.updatedAt, activeCursor.taskId, remaining],
         )
       ).rows
@@ -1919,10 +1786,7 @@ export async function reconcileReplanAndAdaptiveWaits(
     }
 
     // 2. 依赖/热点等待对账与超时重观测（#377 / #557）
-    if (
-      errText.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX) ||
-      errText.startsWith(DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX)
-    ) {
+    if (errText.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)) {
       const depOutcome = await asRole('keel_control', async (c) => {
         const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
         if (!wfLock.ok) return null
@@ -1936,15 +1800,11 @@ export async function reconcileReplanAndAdaptiveWaits(
           return null
         }
         const lockedErr = locked.last_error ?? ''
-        if (
-          !lockedErr.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX) &&
-          !lockedErr.startsWith(DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX)
-        ) {
+        if (!lockedErr.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)) {
           return null
         }
         const lockedBaseHandoff = { ...(objectRecord(locked.handoff) ?? {}) }
         const lockedSup = { ...(objectRecord(lockedBaseHandoff.supervision) ?? {}) }
-        if (objectRecord(lockedSup.dependency_wait_legacy_gap) !== null) return null
 
         const stopGuard = await checkDependencyWaiterStopGuardsInTx(c, locked, now)
         if (stopGuard.kind === 'stop_silent') return null
@@ -1978,69 +1838,25 @@ export async function reconcileReplanAndAdaptiveWaits(
         }
 
         const existingDepWait = objectRecord(lockedSup.dependency_wait)
-        const existingTargetId = validUuid(existingDepWait?.target_task_id)
-        const needsReconstruct =
-          lockedErr.startsWith(DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX) || existingTargetId === null
+        const targetId = validUuid(existingDepWait?.target_task_id)
+        if (targetId === null) return null
 
-        let targetId: string
-        let waitReason: string
-        let overlappingPaths: readonly string[] | undefined
-        let reconstructed = false
-        let deadlineAt: string | null = null
-        let reconstructSource: 'hotspot_coordination' | 'ticket_event' | undefined
         const prevReobserveCount =
           typeof existingDepWait?.reobserve_count === 'number' ? existingDepWait.reobserve_count : 0
         const createdAt =
           typeof existingDepWait?.created_at === 'string' ? existingDepWait.created_at : undefined
-
-        if (needsReconstruct) {
-          const recon = await reconstructLegacyDependencyWaitInTx(c, locked)
-          if (!recon.ok) {
-            lockedSup.dependency_wait_legacy_gap = {
-              detected_at: now,
-              missing_evidence: recon.missingEvidence,
-              owner: 'human_operator',
-              next_trigger: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-            }
-            lockedBaseHandoff.supervision = lockedSup
-            await c.query(
-              `UPDATE managed_ticket_task
-               SET control_generation=$2, handoff=$3::jsonb, updated_at=$4
-               WHERE id=$1`,
-              [locked.id, nextGen, JSON.stringify(lockedBaseHandoff), now],
-            )
-            await ticketEvent(c, locked.id, 'ManagedSupervisorDependencyWaitEvidenceMissing', {
-              missingEvidence: recon.missingEvidence,
-              owner: 'human_operator',
-              nextTrigger: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-              controlGeneration: nextGen,
-            })
-            return {
-              status: 'PAUSED' as const,
-              action: 'dependency_wait_legacy_evidence_missing',
-              detail: recon.detail,
-            }
-          }
-          targetId = recon.targetId
-          waitReason = recon.reason
-          overlappingPaths = recon.overlappingPaths
-          reconstructed = true
-          reconstructSource = recon.sourceKind
-        } else {
-          targetId = existingTargetId
-          waitReason =
-            typeof existingDepWait?.reason === 'string' && existingDepWait.reason.length > 0
-              ? existingDepWait.reason
-              : 'dependency_wait'
-          overlappingPaths = Array.isArray(existingDepWait?.overlapping_paths)
-            ? existingDepWait.overlapping_paths.filter((v): v is string => typeof v === 'string')
-            : undefined
-          deadlineAt =
-            typeof existingDepWait?.wait_deadline_at === 'string' &&
-            existingDepWait.wait_deadline_at.length > 0
-              ? existingDepWait.wait_deadline_at
-              : null
-        }
+        const waitReason =
+          typeof existingDepWait?.reason === 'string' && existingDepWait.reason.length > 0
+            ? existingDepWait.reason
+            : 'dependency_wait'
+        const overlappingPaths = Array.isArray(existingDepWait?.overlapping_paths)
+          ? existingDepWait.overlapping_paths.filter((v): v is string => typeof v === 'string')
+          : undefined
+        const deadlineAt =
+          typeof existingDepWait?.wait_deadline_at === 'string' &&
+          existingDepWait.wait_deadline_at.length > 0
+            ? existingDepWait.wait_deadline_at
+            : null
 
         const hcObj = objectRecord(lockedSup.hotspot_coordination)
         const isProactiveHotspot =
@@ -2066,7 +1882,6 @@ export async function reconcileReplanAndAdaptiveWaits(
         const nowMs = Date.parse(now)
         const deadlineMs = deadlineAt === null ? Number.NaN : Date.parse(deadlineAt)
         const expired =
-          reconstructed ||
           deadlineAt === null ||
           !Number.isFinite(deadlineMs) ||
           (Number.isFinite(nowMs) && deadlineMs <= nowMs)
@@ -2151,15 +1966,6 @@ export async function reconcileReplanAndAdaptiveWaits(
             ],
           )
           await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
-          if (reconstructed) {
-            await ticketEvent(c, locked.id, 'ManagedSupervisorDependencyWaitReconstructed', {
-              dependencyTaskId: targetId,
-              sourceKind: reconstructSource ?? 'hotspot_coordination',
-              outcome: 'immediate_wakeup',
-              holderStatus: target?.status ?? null,
-              controlGeneration: nextGen,
-            })
-          }
           const anomaly = targetReady ? 'dependency_satisfied' : 'hotspot_holder_released'
           const detail = targetReady
             ? `前置依赖任务 ${targetId} 已完成，恢复当前任务 READY`
@@ -2189,15 +1995,6 @@ export async function reconcileReplanAndAdaptiveWaits(
              WHERE id=$1`,
             [locked.id, nextGen, reasonErr, now],
           )
-          if (reconstructed) {
-            await ticketEvent(c, locked.id, 'ManagedSupervisorDependencyWaitReconstructed', {
-              dependencyTaskId: targetId,
-              sourceKind: reconstructSource ?? 'ticket_event',
-              outcome: 'dependency_failed',
-              holderStatus: target?.status ?? 'MISSING',
-              controlGeneration: nextGen,
-            })
-          }
           return {
             status: 'PAUSED' as const,
             action: 'coordinate_dependency_unblocked',
@@ -2207,16 +2004,13 @@ export async function reconcileReplanAndAdaptiveWaits(
 
         if (!expired) return null
 
-        // 等待窗口已到期或旧超时待重建：先核验持有者进展、租约、控制代次与明确期限，绝不盲目销毁等待关系
+        // 等待窗口已到期：先核验持有者进展、租约、控制代次与明确期限，绝不盲目销毁等待关系
         const holderLiveness = await readTicketLivenessInTx(c, targetId, now)
         const holderHealthy =
           holderLiveness !== null &&
           (holderLiveness.liveness_state === 'active' ||
             holderLiveness.liveness_state === 'valid_wait')
-        const nextWaitErr =
-          !reconstructed && lockedErr.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)
-            ? lockedErr
-            : `${DEPENDENCY_WAIT_ERROR_PREFIX}${targetId}:${waitReason === 'proactive_hotspot_contention' ? 'proactive_hotspot_coordination' : waitReason}`
+        const nextWaitErr = lockedErr
 
         const nextDeadlineAt = holderHealthy
           ? computeNextReobserveDeadline(
@@ -2230,8 +2024,6 @@ export async function reconcileReplanAndAdaptiveWaits(
           ? holderLiveness.liveness_state
           : (holderLiveness?.liveness_state ?? 'anomalous')
         const holderAnomaly = holderHealthy ? null : (holderLiveness?.anomaly ?? 'stalled_holder')
-        const carryReconstructedFlag =
-          reconstructed || existingDepWait?.reconstructed_from_legacy_timeout === true
 
         lockedSup.dependency_wait = buildUpdatedDependencyWaitRecord({
           targetId,
@@ -2245,7 +2037,6 @@ export async function reconcileReplanAndAdaptiveWaits(
           holderStatus: target.status,
           holderLivenessState,
           holderAnomaly,
-          reconstructed: carryReconstructedFlag,
         })
         lockedBaseHandoff.supervision = lockedSup
         await c.query(
@@ -2254,17 +2045,6 @@ export async function reconcileReplanAndAdaptiveWaits(
            WHERE id=$1`,
           [locked.id, nextGen, nextWaitErr, JSON.stringify(lockedBaseHandoff), now],
         )
-        if (reconstructed) {
-          await ticketEvent(c, locked.id, 'ManagedSupervisorDependencyWaitReconstructed', {
-            dependencyTaskId: targetId,
-            sourceKind: reconstructSource ?? 'hotspot_coordination',
-            outcome: holderHealthy ? 'renewed_wait' : 'handed_off_to_holder_supervision',
-            holderStatus: target.status,
-            ...(holderHealthy ? {} : { holderAnomaly }),
-            nextDeadlineAt,
-            controlGeneration: nextGen,
-          })
-        }
         await ticketEvent(c, locked.id, 'ManagedSupervisorDependencyWaitReobserved', {
           dependencyTaskId: targetId,
           holderStatus: target.status,
@@ -2275,7 +2055,6 @@ export async function reconcileReplanAndAdaptiveWaits(
           nextDeadlineAt,
           reobserveCount: prevReobserveCount + 1,
           handedOffToHolderSupervision: !holderHealthy,
-          reconstructed,
           controlGeneration: nextGen,
         })
         if (!holderHealthy) {
@@ -2284,12 +2063,8 @@ export async function reconcileReplanAndAdaptiveWaits(
         }
         return {
           status: 'PAUSED' as const,
-          action: reconstructed
-            ? 'coordinate_dependency_reconstructed'
-            : 'coordinate_dependency_renewed',
-          detail: reconstructed
-            ? `已保守重建依赖/热点等待 ${targetId}（持有者 ${target.status} / ${holderLivenessState}），延后至 ${nextDeadlineAt} 再重观测`
-            : `持有者 ${targetId} 仍健康推进（${target.status} / ${holderLivenessState}），保留等待并延后至 ${nextDeadlineAt} 重观测`,
+          action: 'coordinate_dependency_renewed',
+          detail: `持有者 ${targetId} 仍健康推进（${target.status} / ${holderLivenessState}），保留等待并延后至 ${nextDeadlineAt} 重观测`,
         }
       })
       if (depOutcome !== null) {

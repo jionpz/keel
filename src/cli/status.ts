@@ -92,7 +92,7 @@ function printRepoQueueStatus(
   autonomy?: AutonomyEvaluationReport | null,
 ): void {
   console.log(
-    `repo ${queue.repo.id}: ${queue.repo.remote_url} [${queue.repo.ingress_engine}] label=${queue.repo.issue_label} dep_check=${queue.repo.issue_dependency_check}`,
+    `repo ${queue.repo.id}: ${queue.repo.remote_url} label=${queue.repo.issue_label} dep_check=${queue.repo.issue_dependency_check}`,
   )
   console.log(
     `  counts: running=${queue.counts.running} ready=${queue.counts.ready} paused=${queue.counts.paused} waiting_external=${queue.counts.waiting_external} waiting_human=${queue.counts.waiting_human} queued_capacity=${queue.counts.queued_capacity} blocked_dependency=${queue.counts.blocked_dependency} filtered_out=${queue.counts.filtered_out}`,

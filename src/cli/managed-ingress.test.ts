@@ -106,8 +106,8 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       c.query(
         `INSERT INTO repo(
            id, provider, remote_url, default_branch, local_path,
-           ingress_engine, route_package_path, default_scope_paths
-         ) VALUES($1, 'github', $2, 'main', $3, 'managed', $4, $5::jsonb)`,
+           route_package_path, default_scope_paths
+         ) VALUES($1, 'github', $2, 'main', $3, $4, $5::jsonb)`,
         [
           repoId,
           `file://${originBare}`,
@@ -123,7 +123,6 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       remote_url: `file://${originBare}`,
       default_branch: 'main',
       issue_label: 'keel',
-      ingress_engine: 'managed',
       local_path: localPath,
       route_package_path: repoRoutePkg,
       default_scope_paths: scopes,
@@ -395,13 +394,12 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
     })
   })
 
-  it('loadGithubRepos 选出 ingress_engine、local_path、route_package_path 与 default_scope_paths', async () => {
+  it('loadGithubRepos 选出 local_path、route_package_path 与 default_scope_paths', async () => {
     const f = await seedFixture({ defaultScopePaths: ['src', 'docs'] })
     const repos = await loadGithubRepos()
     expect(repos).toHaveLength(1)
     expect(repos[0]).toMatchObject({
       id: f.repoId,
-      ingress_engine: 'managed',
       local_path: f.localRepo,
       route_package_path: f.routePkg,
       default_scope_paths: ['src', 'docs'],

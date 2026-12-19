@@ -27,7 +27,6 @@ const REPO_A: RepoRow = {
   remote_url: 'https://github.com/acme/alpha.git',
   default_branch: 'main',
   issue_label: 'keel',
-  ingress_engine: 'managed',
 }
 
 const REPO_B: RepoRow = {
@@ -35,7 +34,6 @@ const REPO_B: RepoRow = {
   remote_url: 'git@github.com:acme/beta.git',
   default_branch: 'main',
   issue_label: 'triage',
-  ingress_engine: 'managed',
 }
 
 function listed(number: number, openBlockers?: number): ListedIssue {
@@ -233,22 +231,6 @@ describe('pollOnce · managed 仓库扫描与驱动判定', () => {
     expect(res.stats.skipped).toBe(2)
     expect(res.stats.driven).toBe(1)
     expect(h.runCalls.map((c) => c.managed.externalRef)).toEqual(['acme/alpha#3'])
-  })
-
-  it('历史遗留 legacy 仓库记录 repo_error 并跳过，不影响同轮 managed 仓库', async () => {
-    const legacyRepo: RepoRow = { ...REPO_A, id: 'repo-legacy', ingress_engine: 'legacy' }
-    const h = harness({
-      listRepos: async () => [legacyRepo, REPO_B],
-      listIssues: async (repo) => {
-        if (repo.id === 'repo-legacy') throw new Error('legacy repo should not list issues')
-        return issueList([listed(5)])
-      },
-    })
-
-    const res = await pollOnce(h.deps)
-    expect(res.stats.errors).toBe(1)
-    expect(res.stats.driven).toBe(1)
-    expect(logText(h.logs)).toContain('legacy-v01 引擎已移除')
   })
 
   it('仅登记过的中断接续可重新进入接单调度', async () => {

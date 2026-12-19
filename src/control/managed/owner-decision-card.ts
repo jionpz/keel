@@ -145,10 +145,9 @@ function stringList(value: unknown): value is string[] {
 
 function projectEscalation(item: RawOwnerEscalationInput) {
   const { request, downgrade } = item
-  // 旧版降级证据只写 request id，来自首次打开的 revision 1。
   const bound =
     downgrade?.decision_request_id === request.id &&
-    (downgrade.decision_request_revision ?? 1) === request.revision
+    downgrade.decision_request_revision === request.revision
   const rootCause =
     bound &&
     stringList(downgrade.reasons) &&

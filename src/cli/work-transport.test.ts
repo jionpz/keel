@@ -42,8 +42,8 @@ async function seedWorkflow(): Promise<string> {
   const digest = 'a'.repeat(64)
   await asOwnerTx(async (client) => {
     await client.query(
-      `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-       VALUES ($1, 'github', $2, 'main', 'managed', 'keel')`,
+      `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+       VALUES ($1, 'github', $2, 'main', 'keel')`,
       [repoId, `https://github.com/acme/transport-${repoId}.git`],
     )
     await client.query(

@@ -3,7 +3,6 @@
  *
  * 边界：本模块只做「扫描 + 调度」，是接入层，不参与状态机决策。
  *   - 仅支持 `managed` 仓库：预检通过后经 `deps.managed` 判重并由 `runIssue` 创建 managed workflow；
- *   - 历史仍标记为 `legacy` 的仓库记 `repo_error` 并跳过（不静默用旧状态机运行）；
  *   - 全部依赖可注入，可脱离数据库与 GitHub 单测。
  */
 
@@ -29,7 +28,7 @@ export const DEFAULT_DRIVE_CONCURRENCY = 3
 const LIST_WINDOW_MAX_PAGES = 10
 const MAX_TRUNCATION_CONTINUATION_WINDOWS = 10
 
-/** 扫描所需的仓库元数据；`issue_label`、`issue_dependency_check` 与接入引擎配置均为每仓库各自配置 */
+/** 扫描所需的仓库元数据；`issue_label`、`issue_dependency_check` 等均为每仓库各自配置 */
 export interface RepoRow {
   readonly id: string
   readonly remote_url: string
@@ -37,7 +36,6 @@ export interface RepoRow {
   readonly issue_label: string
   readonly issue_dependency_check?: 'on' | 'off'
   readonly issue_writeback?: 'off' | 'comment' | 'comment_and_close'
-  readonly ingress_engine?: 'legacy' | 'managed'
   readonly local_path?: string | null
   readonly route_package_path?: string | null
   readonly default_scope_paths?: readonly string[] | null
@@ -280,19 +278,6 @@ export async function scanOnce(
         stats.skipped += 1
         continue
       }
-    }
-
-    if (repo.ingress_engine === 'legacy') {
-      stats.errors += 1
-      deps.log({
-        ts: deps.now(),
-        event: 'repo_error',
-        repo: slug,
-        label: repo.issue_label,
-        kind: 'CAPABILITY_UNSUPPORTED',
-        detail: 'legacy-v01 引擎已移除，请将该仓库 ingress_engine 更新为 managed',
-      })
-      continue
     }
 
     const preflight = await deps.managed.preflight(repo)

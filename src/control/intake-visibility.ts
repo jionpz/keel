@@ -22,7 +22,6 @@ export interface QueueStatusRepoSummary {
   readonly provider: string
   readonly remote_url: string
   readonly default_branch: string
-  readonly ingress_engine: string
   readonly issue_label: string
   readonly issue_dependency_check: string
 }
@@ -208,7 +207,7 @@ function requestHeadline(raw: unknown): string {
 
 /**
  * 共享只读队列视图查询：接受任意 `QueueQueryFn`，使 Console 既可复用 `deps.query`
- * （兼容注入假查询的单元测试），也可由 CLI / Automation API 经 `keel_control` 只读查询。
+ * （兼容注入假查询的单元测试），也可由 CLI 经 `keel_control` 只读查询。
  */
 export async function queryRepoQueueStatusWithQuery(
   queryFn: QueueQueryFn,
@@ -219,12 +218,12 @@ export async function queryRepoQueueStatusWithQuery(
 
   const repoRows = UUID_RE.test(key)
     ? await queryFn(
-        `SELECT id, provider, remote_url, default_branch, ingress_engine, issue_label, issue_dependency_check
+        `SELECT id, provider, remote_url, default_branch, issue_label, issue_dependency_check
          FROM repo WHERE id = $1 LIMIT 1`,
         [key],
       )
     : await queryFn(
-        `SELECT id, provider, remote_url, default_branch, ingress_engine, issue_label, issue_dependency_check
+        `SELECT id, provider, remote_url, default_branch, issue_label, issue_dependency_check
          FROM repo
          WHERE remote_url = $1 OR regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $2
          ORDER BY created_at, id
@@ -240,7 +239,6 @@ export async function queryRepoQueueStatusWithQuery(
     provider: asString(repoRow.provider),
     remote_url: asString(repoRow.remote_url),
     default_branch: asString(repoRow.default_branch, 'main'),
-    ingress_engine: asString(repoRow.ingress_engine, 'managed'),
     issue_label: asString(repoRow.issue_label, 'keel'),
     issue_dependency_check: asString(repoRow.issue_dependency_check, 'on'),
   }

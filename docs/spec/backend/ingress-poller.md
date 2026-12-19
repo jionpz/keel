@@ -12,7 +12,7 @@
 ## 状态和接续
 
 - 缺凭据只跳过对应 host；GitHub 拒绝某仓库、分页截断或瞬态错误不抹去本地已有事实。查看 `service-status` 的 `missing_hosts`、`denied_repo_ids`、`unavailable_repo_ids`。
-- 接单前的 `blocked_dependency`、`queued_capacity`、`filtered_out` 是本地投影。`keel status --repo <repo>`、Console 和授权 Automation API 使用同一查询。入队后的正式里程碑仍按 [Issue 回写](./issue-writeback.md) 的权限可靠投递。
+- 接单前的 `blocked_dependency`、`queued_capacity`、`filtered_out` 是本地投影。`keel status --repo <repo>` 与 Console 使用同一查询。入队后的正式里程碑仍按 [Issue 回写](./issue-writeback.md) 的权限可靠投递。
 - 原单关闭且无绑定 PR 时，可按现有控制契约收口；有绑定 PR 时不靠原单列表空缺推断远端交付。暂停、已结束、人为取消或被拒绝的工作流不会因 PR 未合并关闭就被重新开一张。需要新工作时使用 `managed workflow-retry` 或显式 `managed issue-redrive`，按各自权限边界操作。
 - 已经记入台账的旧中断接续只补完已有工作：需要最新工作流的已登记自动取消事件，以及所有关联 PR 确认为未合并关闭。人工取消理由即便含相似文字也不构成接续资格。存量任务、占用、授权及证据不迁移或删除。
 - 来源台账继续记录原始资格、已绑定工作流、可信的补接及不可确认范围。原单去重和补接不可绕开有效标签、仓库授权、依赖与现有保留结果。

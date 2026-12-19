@@ -9,7 +9,7 @@
 | 规范 | 约束与适用场景 |
 |---|---|
 | [Directory Structure](./directory-structure.md) | 三平面结构、边界规则、生成物纪律、import 写法 |
-| [Database Guidelines](./database-guidelines.md) | 角色身份写入（含 `keel_ingress`）、SECURITY DEFINER、乐观版本号、错误映射、测试隔离 |
+| [Database Guidelines](./database-guidelines.md) | 角色身份写入（`keel_control` / `keel_execution`）、SECURITY DEFINER、乐观版本号、错误映射、测试隔离 |
 | [Error Handling](./error-handling.md) | `Result<T>`、`ErrorKind` 注册表、`retryable` 语义、防假绿 |
 | [Quality Guidelines](./quality-guidelines.md) | 质量门槛、测试分层、mock 纪律、验收凭据、禁用模式、review 清单 |
 | [Harness Adapter](./harness-adapter.md) | 子进程环境隔离（宿主运行时变量）、同 Run 多轮 state 定位、argv 以当前 CLI 版本为准 |

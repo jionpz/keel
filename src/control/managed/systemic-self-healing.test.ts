@@ -1737,7 +1737,6 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
           remote_url: ghKeelRemote,
           default_branch: 'main',
           issue_label: 'keel-fix',
-          ingress_engine: 'managed',
           local_path: keelRepo.root,
           route_package_path: pkgPathKeel,
           default_scope_paths: ['*'],

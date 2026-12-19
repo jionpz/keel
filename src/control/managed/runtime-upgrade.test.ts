@@ -280,9 +280,9 @@ async function seedIncidentAndTicket(opts: {
 
   await asOwner(async (c) => {
     await c.query(
-      `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-       VALUES ($1, 'github', $3, 'main', 'managed', 'keel'),
-              ($2, 'github', $4, 'main', 'managed', 'keel')`,
+      `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+       VALUES ($1, 'github', $3, 'main', 'keel'),
+              ($2, 'github', $4, 'main', 'keel')`,
       [originRepoId, targetRepoId, originUrl, targetRemoteUrl],
     )
     await c.query(

@@ -32,7 +32,8 @@ await asRole('keel_control', async (c) => { /* ... */ })
 |---|---|
 | `keel_control` | Control Plane 唯一运行写入角色；可按状态机与并发锁序读写 workflow/ticket/decision/action/outbox/check 及来源对账台账 `managed_source_issue_ledger`（受不可变触发器约束）与只增表 `managed_source_scan_record`，不可修改只增事件/证据日志，不可写 `repo` 表 |
 | `keel_execution` | **对全部核心业务表零 INSERT/UPDATE/DELETE 权限**，且不可读取敏感控制/决策表 |
-| `keel_ingress` | 仅保留作数据库不变量负例验证，无现行生产消费入口 |
+
+已退役的历史角色 `keel_ingress` 与 `repo.ingress_engine` 列已由 Contract 迁移 `057` 撤销本库权限并收缩移除，`asRole` 运行入口仅保留 `keel_control` 与 `keel_execution`。
 
 ---
 

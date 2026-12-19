@@ -12,8 +12,8 @@ async function seedRepo(): Promise<string> {
   const repoId = randomUUID()
   await asOwner((c) =>
     c.query(
-      `INSERT INTO repo(id,provider,remote_url,default_branch,ingress_engine)
-       VALUES($1,'github','https://github.com/acme/widget','main','managed')`,
+      `INSERT INTO repo(id,provider,remote_url,default_branch)
+       VALUES($1,'github','https://github.com/acme/widget','main')`,
       [repoId],
     ),
   )

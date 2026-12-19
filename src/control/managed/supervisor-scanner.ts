@@ -556,10 +556,6 @@ export async function selectAnomalyCandidates(
         AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT:%')
         AND NOT (
-          COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT_TIMEOUT:%'
-          AND COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false)
-        )
-        AND NOT (
           t.status = 'PAUSED'
           AND COALESCE(t.last_error, '') LIKE 'ADAPTIVE_RESCUE_COOLDOWN:%'
           AND NULLIF(t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at', '') IS NOT NULL

@@ -1172,8 +1172,8 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
     const remoteUrl = 'https://github.com/acme/cli-549.git'
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-         VALUES ($1, 'github', $2, 'main', 'managed', 'keel', 'high_autonomy')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+         VALUES ($1, 'github', $2, 'main', 'keel', 'high_autonomy')`,
         [repoId, remoteUrl],
       )
       await c.query(

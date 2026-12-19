@@ -575,15 +575,11 @@ function managedEventSummary(
   meta: ConsoleMeta | null | undefined,
   message?: string | null,
 ): string {
-  if (
-    message &&
-    message !== type &&
-    !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(message)
-  ) {
+  if (message && message !== type && !/^(Managed|SideEffect|Workflow)[A-Za-z]/.test(message)) {
     return humanizeStatusPrefix(message)
   }
   const label = meta?.managedEventLabels?.[type] ?? EVENT_LABELS[type]
-  if (label && label !== type && !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(label)) {
+  if (label && label !== type && !/^(Managed|SideEffect|Workflow)[A-Za-z]/.test(label)) {
     return label
   }
   const stageName = stageDisplayName(stage ?? 'execute')
@@ -732,18 +728,14 @@ function resolvePrDecisionBinding(
   if (bound) return isFullSha(bound.head_sha) ? bound : null
   if (!handoff) return null
 
-  let legacyBinding: Pick<CheckTargetRecord, 'head_sha' | 'pr_number'> | null = null
-  for (const [category, key] of Object.entries(PR_DOWNGRADE_HANDOFF_KEYS)) {
+  for (const key of Object.values(PR_DOWNGRADE_HANDOFF_KEYS)) {
     const entry = handoff[key]
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
     const { head_sha, pr_number, decision_request_id } = entry as Record<string, unknown>
     if (!isFullSha(head_sha) || typeof pr_number !== 'number') continue
     if (decision_request_id === decision.id) return { head_sha, pr_number }
-    if (decision_request_id == null && category === decision.action_category) {
-      legacyBinding = { head_sha, pr_number }
-    }
   }
-  return legacyBinding
+  return null
 }
 
 function extractRedlineEvidence(

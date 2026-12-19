@@ -765,8 +765,8 @@ describe('serveMain', () => {
       c.query(
         `INSERT INTO repo(
            id, provider, remote_url, default_branch, local_path,
-           issue_label, ingress_engine, route_package_path, default_scope_paths, issue_writeback
-         ) VALUES ($1,'github','https://github.com/acme/widget.git','main',$2,'keel-ready','managed',$3,$4::jsonb,'comment')`,
+           issue_label, route_package_path, default_scope_paths, issue_writeback
+         ) VALUES ($1,'github','https://github.com/acme/widget.git','main',$2,'keel-ready',$3,$4::jsonb,'comment')`,
         [repoId, localRepo, routePackagePath, JSON.stringify(['src'])],
       ),
     )
@@ -1151,8 +1151,8 @@ describe('serveMain', () => {
       c.query(
         `INSERT INTO repo(
            id, provider, remote_url, default_branch, local_path,
-           issue_label, ingress_engine, route_package_path, default_scope_paths, issue_writeback
-         ) VALUES ($1,'github','https://github.com/acme/widget.git','main',$2,'keel-ready','managed',$3,$4::jsonb,'comment')`,
+           issue_label, route_package_path, default_scope_paths, issue_writeback
+         ) VALUES ($1,'github','https://github.com/acme/widget.git','main',$2,'keel-ready',$3,$4::jsonb,'comment')`,
         [repoId, localRepo, routePackagePath, JSON.stringify(['src'])],
       ),
     )

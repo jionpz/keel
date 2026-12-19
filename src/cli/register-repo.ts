@@ -1,10 +1,9 @@
 /**
  * keel register-repo —— 按 remote_url 幂等注册 repo，可绑定本地项目目录。
  *
- * repo 是只读实体：docs/03-domain-model.md §4 里 control / execution / ingress
- * 三个角色对它都只有 SELECT，仓库注册是管理操作。所以本命令刻意以属主身份写入 ——
- * 这不是绕过 asRole 纪律，而是矩阵里没有对应角色。
- * 反面做法是给 keel_ingress 授 repo INSERT，那等于让外部输入自选目标仓库。
+ * repo 是只读实体：`keel_control` 与 `keel_execution` 对它均无写权限，
+ * 仓库注册属于管理员操作。所以本命令刻意以属主身份写入 ——
+ * 这不是绕过 asRole 纪律，而是矩阵里没有对应运行角色。
  *
  * 绑定语义（design.md §9.1）：
  *   - 不带 --local-path：保留已有绑定，不写库；
@@ -182,7 +181,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     console.log(`用法: keel register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>]
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
-                          [--ingress-engine managed] [--route-package FILE]
+                          [--route-package FILE]
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
                           [--delete-branch-on-merge true|false]
@@ -215,9 +214,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            重复执行时不传该参数会保留原值。
   --issue-dependency-check on|off
                            接单前检查 GitHub 原生 blocked_by 依赖（默认 on）。
-                           重复执行时不传该参数会保留原值。
-  --ingress-engine managed
-                           poller 接入引擎（默认且仅支持 managed，需同时绑定 --local-path）。
                            重复执行时不传该参数会保留原值。
   --route-package FILE     managed ingress 用的 jstack route 包 JSON 文件（≤ 2MiB）；
                            未设置时运行期回退全局 KEEL_JSTACK_ROUTE_PACKAGE。重复执行不传保留原值。
@@ -298,16 +294,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       return
     }
     issueDependencyCheck = rawDependencyCheck
-  }
-  const rawIngressEngine = flags['ingress-engine']
-  let ingressEngine: 'managed' | undefined
-  if (rawIngressEngine !== undefined) {
-    if (rawIngressEngine !== 'managed') {
-      console.error('register-repo: legacy-v01 引擎已移除，--ingress-engine 只接受 managed')
-      process.exitCode = 1
-      return
-    }
-    ingressEngine = 'managed'
   }
   let routePackagePath: string | undefined
   if (flags['route-package'] !== undefined) {
@@ -571,7 +557,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           local_path: string | null
           issue_label: string
           issue_dependency_check: 'on' | 'off'
-          ingress_engine: 'legacy' | 'managed'
           route_package_path: string | null
           default_scope_paths: readonly string[] | null
           autonomy_preset: AutonomyPreset
@@ -587,7 +572,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         } & Record<string, unknown>
       >(
         `SELECT id, local_path, issue_label, issue_dependency_check,
-           ingress_engine, route_package_path, default_scope_paths, autonomy_preset,
+           route_package_path, default_scope_paths, autonomy_preset,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
            trusted_spec_authors, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
@@ -635,22 +620,21 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
 
       if (row === undefined) {
         const id = randomUUID()
-        const finalEngine = ingressEngine ?? 'managed'
         const trustedAuthorsJson = JSON.stringify(trustedSpecAuthors ?? [])
         const insertMaxAutoMergeFiles =
           maxAutoMergeFiles ??
           (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${22 + index}`,
+          (_, index) => `$${21 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
-             issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
+             issue_dependency_check, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
              autonomy_preset,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20::jsonb, $21, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -659,7 +643,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             issueLabel ?? 'keel',
             issueWriteback ?? 'off',
             issueDependencyCheck ?? 'on',
-            finalEngine,
             routePackagePath ?? null,
             defaultScopeJson ?? null,
             verificationJson ?? null,
@@ -678,7 +661,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         )
         return {
           id,
-          ingressEngine: finalEngine,
           localPath: canonicalPath ?? null,
           elevatedMode: elevatedPolicy.mode,
           elevatedProfile: elevatedPolicy.profile,
@@ -697,12 +679,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
-      const autoUpgradeManagedEngine =
-        ingressEngine === undefined && row.ingress_engine === 'legacy'
-      const resolvedUpdateEngine =
-        ingressEngine ?? (autoUpgradeManagedEngine ? 'managed' : undefined)
-      const nextEngine =
-        resolvedUpdateEngine !== undefined && row.ingress_engine !== resolvedUpdateEngine
       const nextRoutePackage =
         routePackagePath !== undefined && row.route_package_path !== routePackagePath
       const nextDefaultScope =
@@ -729,13 +705,11 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         trustedSpecAuthors !== undefined &&
         JSON.stringify(row.trusted_spec_authors ?? []) !== JSON.stringify(trustedSpecAuthors)
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
-      const finalEngine = resolvedUpdateEngine ?? row.ingress_engine
       const finalLocalPath = canonicalPath ?? row.local_path
       if (
         !nextPath &&
         !nextLabel &&
         !nextDependencyCheck &&
-        !nextEngine &&
         !nextRoutePackage &&
         !nextDefaultScope &&
         !nextAutonomyPreset &&
@@ -754,11 +728,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       )
         return {
           id: row.id,
-          ingressEngine: finalEngine,
           localPath: finalLocalPath,
           elevatedMode: elevatedPolicy.mode,
           elevatedProfile: elevatedPolicy.profile,
-          autoUpgradedEngine: false,
           governanceWarning: resolvedGovernance.value.warning,
         }
 
@@ -772,12 +744,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (nextDependencyCheck) {
         await c.query('UPDATE repo SET issue_dependency_check=$1 WHERE id=$2', [
           issueDependencyCheck,
-          row.id,
-        ])
-      }
-      if (nextEngine) {
-        await c.query('UPDATE repo SET ingress_engine=$1 WHERE id=$2', [
-          resolvedUpdateEngine,
           row.id,
         ])
       }
@@ -857,11 +823,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       return {
         id: row.id,
-        ingressEngine: finalEngine,
         localPath: finalLocalPath,
         elevatedMode: elevatedPolicy.mode,
         elevatedProfile: elevatedPolicy.profile,
-        autoUpgradedEngine: autoUpgradeManagedEngine,
         governanceWarning: resolvedGovernance.value.warning,
       }
     })
@@ -872,12 +836,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     if (issueLabel !== undefined) console.log(`issueLabel: ${issueLabel}`)
     if (issueDependencyCheck !== undefined) {
       console.log(`issueDependencyCheck: ${issueDependencyCheck}`)
-    }
-    if (
-      ingressEngine !== undefined ||
-      ('autoUpgradedEngine' in outcome && outcome.autoUpgradedEngine)
-    ) {
-      console.log(`ingressEngine: ${outcome.ingressEngine}`)
     }
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
     if (autonomyPreset !== undefined) console.log(`autonomyPreset: ${autonomyPreset}`)
@@ -907,9 +865,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     if (outcome.governanceWarning !== null) {
       console.warn(`register-repo: 警告：${outcome.governanceWarning}`)
     }
-    if (outcome.ingressEngine === 'managed' && outcome.localPath === null) {
+    if (outcome.localPath === null) {
       console.warn(
-        'register-repo: 警告：--ingress-engine managed 依赖已绑定的 --local-path，未绑定时 poller 将跳过该仓库并记录 repo_error',
+        'register-repo: 警告：managed 接入依赖已绑定的 --local-path，未绑定时 poller 将跳过该仓库并记录 repo_error',
       )
     }
     if (

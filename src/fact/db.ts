@@ -3,7 +3,7 @@
  *
  * 角色模型：
  *   应用以连接用户建池，并在每个 `asRole` 事务内通过 `SET LOCAL ROLE` 降权到
- *   `keel_control` 或 `keel_execution`（`keel_ingress` 仅保留作不变量负例测试）。
+ *   `keel_control` 或 `keel_execution`（均已移除历史 `keel_ingress` 角色入口）。
  *   这些数据库角色均为 NOLOGIN，无需为它们单独管理口令。
  *
  * ⚠️ SET LOCAL ROLE 会实际切换权限（即便连接用户为 superuser），权限校验基于
@@ -18,7 +18,7 @@ import {
   resolveKeelDatabaseUrl,
 } from './db-identity.js'
 
-export type KeelRole = 'keel_control' | 'keel_execution' | 'keel_ingress'
+export type KeelRole = 'keel_control' | 'keel_execution'
 
 const PG_INFRA_SQLSTATES = new Set([
   '08000',

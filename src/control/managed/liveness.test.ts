@@ -3582,40 +3582,5 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       owner: 'human_operator',
       next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
     })
-
-    const legacyPending = evaluateTicketLiveness(
-      baseFacts({
-        lastError: `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${targetId} 超时`,
-        handoff: {},
-      }),
-      nowIso,
-    )
-    expect(legacyPending).toMatchObject({
-      liveness_state: 'expired_wait',
-      owner: 'tianwen_supervisor',
-      next_eligible_action: 'reconstruct_legacy_dependency_wait',
-    })
-
-    const legacyGap = evaluateTicketLiveness(
-      baseFacts({
-        lastError: `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${targetId} 超时`,
-        handoff: {
-          supervision: {
-            dependency_wait_legacy_gap: {
-              detected_at: nowIso,
-              missing_evidence: 'missing_structured_dependency_source',
-              owner: 'human_operator',
-              next_trigger: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-            },
-          },
-        },
-      }),
-      nowIso,
-    )
-    expect(legacyGap).toMatchObject({
-      liveness_state: 'anomalous',
-      owner: 'human_operator',
-      next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-    })
   })
 })

@@ -1305,7 +1305,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         id: repo.repoId,
         provider: 'github',
         remote_url: 'https://github.com/acme/high-autonomy-repo.git',
-        ingress_engine: 'managed',
         local_path: repo.root,
         route_package_path: v1RoutePath,
         autonomy_preset: 'high_autonomy',

@@ -1139,41 +1139,6 @@ export function evaluateTicketLiveness(
       }
       if (
         typeof facts.lastError === 'string' &&
-        facts.lastError.startsWith('DEPENDENCY_WAIT_TIMEOUT:')
-      ) {
-        const legacyGap = asObject(supObj?.dependency_wait_legacy_gap)
-        if (legacyGap !== null) {
-          return {
-            status: facts.status,
-            liveness_state: 'anomalous',
-            owner: 'human_operator',
-            waiting_reason: `旧 DEPENDENCY_WAIT_TIMEOUT 缺少可靠结构化依赖证据（${String(legacyGap.missing_evidence ?? 'unknown')}），保守拒绝自动唤醒`,
-            last_meaningful_progress_at: lastMeaningful,
-            last_heartbeat_at: facts.lastHeartbeatAt,
-            deadline_at: null,
-            next_eligible_action: String(
-              legacyGap.next_trigger ??
-                'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-            ),
-            next_eligible_at: null,
-            anomaly: 'stalled_paused',
-          }
-        }
-        return {
-          status: facts.status,
-          liveness_state: 'expired_wait',
-          owner: 'tianwen_supervisor',
-          waiting_reason: '旧 DEPENDENCY_WAIT_TIMEOUT 等待记录，待保守核验来源后重建或安全移交',
-          last_meaningful_progress_at: lastMeaningful,
-          last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: null,
-          next_eligible_action: 'reconstruct_legacy_dependency_wait',
-          next_eligible_at: nowIso,
-          anomaly: 'stalled_paused',
-        }
-      }
-      if (
-        typeof facts.lastError === 'string' &&
         facts.lastError.startsWith('ADAPTIVE_RESCUE_COOLDOWN:')
       ) {
         const cool = asObject(supObj?.adaptive_cooldown)

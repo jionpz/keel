@@ -2760,7 +2760,7 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
        AND ($2::uuid IS NULL OR w.repo_id=$2)
        AND (
          starts_with(COALESCE(w.last_error, ''), $3)
-         OR COALESCE(w.last_error, '') LIKE '%ROOT_DELTA_REPAIR_LIMIT%'
+         OR starts_with(COALESCE(w.last_error, ''), $4)
        )
        AND EXISTS (
          SELECT 1 FROM managed_workflow_node n
@@ -2773,21 +2773,23 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
        )
      ORDER BY w.updated_at ASC
      LIMIT 16`,
-    [options.workflowId ?? null, options.repoId ?? null, ROOT_VERIFY_TRANSIENT_PREFIX],
+    [
+      options.workflowId ?? null,
+      options.repoId ?? null,
+      ROOT_VERIFY_TRANSIENT_PREFIX,
+      ROOT_DELTA_REPAIR_LIMIT_PREFIX,
+    ],
   )
 
   for (const wf of candidates.rows) {
     if (wf.last_error === null || isManualPauseError(wf.last_error)) continue
 
     const isTransient = wf.last_error.startsWith(ROOT_VERIFY_TRANSIENT_PREFIX)
-    const isLegacyBudgetMisclassified =
-      wf.last_error.includes('ROOT_DELTA_REPAIR_LIMIT') &&
-      wf.last_error.startsWith('BUDGET_EXCEEDED:')
     const isHighAutonomyLimit =
       wf.autonomy_preset === 'high_autonomy' &&
       wf.last_error.startsWith(ROOT_DELTA_REPAIR_LIMIT_PREFIX)
 
-    if (!isTransient && !isLegacyBudgetMisclassified && !isHighAutonomyLimit) continue
+    if (!isTransient && !isHighAutonomyLimit) continue
 
     const lockedWf = (
       await c.query<ManagedWorkflow>(
