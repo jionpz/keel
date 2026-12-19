@@ -21,13 +21,6 @@ import {
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import {
-  isRepoAuthorizationRevoked,
-  markSourceLedgerWorkflowLinked,
-  reconcileRepoSourceIssues,
-  recordSourceLedgerFromVisibility,
-  upsertSourceIssueLedgerRow,
-} from '../control/source-intake-reconciliation.js'
-import {
   loadKnownBotCommentIds,
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
@@ -422,29 +415,6 @@ export async function runManagedIssue(
   const trimmedLabel = input.label.trim()
   if (issue.value.state === 'closed') return ok({ created: false })
   if (!m.operatorRedrive && trimmedLabel !== '' && !issue.value.labels.includes(trimmedLabel)) {
-    if (UUID_RE.test(input.repoId)) {
-      await upsertSourceIssueLedgerRow({
-        repoId: input.repoId,
-        remoteUrl: m.remoteUrl,
-        issueNumber: m.issueNumber,
-        issueTitle: issue.value.title,
-        remoteState: 'open',
-        hasTargetLabel: false,
-        openBlockers: issue.value.openBlockers,
-        openedAt: issue.value.createdAt ?? null,
-        closedAt: null,
-        firstSeenAt: issue.value.createdAt ?? now,
-        firstEligibleAt: null,
-        originalDueDeadlineAt: null,
-        disposition: 'filtered_out',
-        dispositionReason: `接单前目标标签 ${trimmedLabel} 已移除，跳过建单`,
-        wasMissed: false,
-        missedDetectedAt: null,
-        historyReconstructible: true,
-        evidence: { exclusion_basis: `标签 ${trimmedLabel} 已移除`, exclusion_observed_at: now },
-        now,
-      }).catch(() => undefined)
-    }
     return ok({ created: false })
   }
 
@@ -475,27 +445,6 @@ export async function runManagedIssue(
       )
     }
     if (authRevoked.revoked) {
-      await upsertSourceIssueLedgerRow({
-        repoId: input.repoId,
-        remoteUrl: m.remoteUrl,
-        issueNumber: m.issueNumber,
-        issueTitle: issue.value.title,
-        remoteState: 'open',
-        hasTargetLabel: trimmedLabel === '' || issue.value.labels.includes(trimmedLabel),
-        openBlockers: issue.value.openBlockers,
-        openedAt: issue.value.createdAt ?? null,
-        closedAt: null,
-        firstSeenAt: issue.value.createdAt ?? now,
-        firstEligibleAt: null,
-        originalDueDeadlineAt: null,
-        disposition: 'revoked_or_unauthorized',
-        dispositionReason: authRevoked.reason,
-        wasMissed: false,
-        missedDetectedAt: null,
-        historyReconstructible: true,
-        evidence: { exclusion_basis: authRevoked.reason, exclusion_observed_at: now },
-        now,
-      }).catch(() => undefined)
       return err(makeError('PERMISSION_DENIED', authRevoked.reason))
     }
   }
@@ -562,46 +511,9 @@ export async function runManagedIssue(
   })
   if (!created.ok) {
     if (created.error.kind === 'CONFLICT') {
-      if (UUID_RE.test(input.repoId)) {
-        const existingWf = await asRole('keel_control', async (c) => {
-          const r = await c.query<{ id: string }>(
-            `SELECT id FROM managed_workflow
-             WHERE repo_id = $1 AND external_issue = $2
-             ORDER BY created_at DESC, id DESC LIMIT 1`,
-            [input.repoId, m.externalRef],
-          )
-          return r.rows[0]?.id ?? null
-        }).catch(() => null)
-        if (existingWf !== null) {
-          await markSourceLedgerWorkflowLinked({
-            repoId: input.repoId,
-            remoteUrl: m.remoteUrl,
-            issueNumber: m.issueNumber,
-            issueTitle: issue.value.title,
-            openedAt: issue.value.createdAt ?? null,
-            workflowId: existingWf,
-            ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
-            ...(m.backfill === true ? { isBackfill: true } : {}),
-            now,
-          }).catch(() => undefined)
-        }
-      }
       return ok({ created: false })
     }
     return created
-  }
-  if (UUID_RE.test(input.repoId)) {
-    await markSourceLedgerWorkflowLinked({
-      repoId: input.repoId,
-      remoteUrl: m.remoteUrl,
-      issueNumber: m.issueNumber,
-      issueTitle: issue.value.title,
-      openedAt: issue.value.createdAt ?? null,
-      workflowId: created.value,
-      ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
-      ...(m.backfill === true ? { isBackfill: true } : {}),
-      now,
-    }).catch(() => undefined)
   }
   await recordIntakeSpecSupplements({
     repoId: input.repoId,
@@ -714,58 +626,75 @@ export function createIntakeDeps(options: {
       log,
     },
     intakeVisibility: deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now),
-    ...(deps.reconcileSources !== undefined
-      ? { reconcileSources: deps.reconcileSources }
-      : deps.listIssues === undefined &&
-          deps.managedWorkflowStatus === undefined &&
-          deps.runManagedIssue === undefined
-        ? {
-            reconcileSources: async (recInput: PollerSourceReconcileInput) => {
-              const allBackfills: PollerSourceReconcileResult['backfillDrives'][number][] = []
-              const blockedUrls = new Set<string>()
-              const enrichMap = new Map<
-                string,
-                { readonly firstEligibleAt: string; readonly backfill: boolean }
-              >()
-              for (const repo of recInput.repos) {
-                if (recInput.shouldStop()) break
-                if (!UUID_RE.test(repo.id)) continue
-                if (
-                  recInput.canAccessRemote !== undefined &&
-                  !recInput.canAccessRemote(repo.remote_url)
-                ) {
-                  continue
-                }
-                const pf = await (deps.managedPreflight ?? ((r) => managedIngressPreflight(r)))(
-                  repo,
-                )
-                const res = await reconcileRepoSourceIssues({
-                  repo,
-                  managedConfig: pf.ok ? pf.value : null,
-                  listIssuesForReconciliation: (remoteUrl, opts) =>
-                    provider.listIssuesForReconciliation(remoteUrl, opts),
-                  listIssueLifecycleEvents: (remoteUrl, issueNumber) =>
-                    provider.listIssueLifecycleEvents(remoteUrl, issueNumber),
-                  plannedDriveUrls: recInput.plannedDriveUrls,
-                  scannedOpenRefs: recInput.scannedOpenRefs,
-                  ...(deps.maxBackfillPerRound === undefined
-                    ? {}
-                    : { maxBackfillPerRound: deps.maxBackfillPerRound }),
-                  shouldStop: recInput.shouldStop,
-                  now,
-                })
-                allBackfills.push(...res.backfillDrives)
-                for (const u of res.blockedDriveUrls) blockedUrls.add(u)
-                for (const [k, v] of res.enrichByIssueUrl) enrichMap.set(k, v)
-              }
-              return {
-                backfillDrives: allBackfills,
-                blockedDriveUrls: blockedUrls,
-                enrichByIssueUrl: enrichMap,
-              }
-            },
-          }
-        : {}),
+    ...(deps.reconcileSources === undefined ? {} : { reconcileSources: deps.reconcileSources }),
+  }
+}
+
+/** 校验指定仓库当前是否因委托策略被撤销而禁止自动接单。 */
+async function isRepoAuthorizationRevoked(
+  repoId: string,
+  nowIso: string,
+): Promise<{ readonly revoked: boolean; readonly reason: string }> {
+  const { autonomyPreset, policies } = await asRole('keel_control', async (c) => {
+    const r = await c.query<{ autonomy_preset: string }>(
+      'SELECT autonomy_preset FROM repo WHERE id = $1 LIMIT 1',
+      [repoId],
+    )
+    const p = await c.query<{
+      id: string
+      valid_from: Date | string
+      valid_until: Date | string | null
+      revoked_at: Date | string | null
+      superseded_by: string | null
+    }>(
+      `SELECT id, greatest(valid_from, approved_at, created_at) AS valid_from,
+              valid_until, revoked_at, superseded_by
+       FROM managed_delegation_policy
+       WHERE project_id = $1
+       ORDER BY version DESC`,
+      [repoId],
+    )
+    return {
+      autonomyPreset: r.rows[0]?.autonomy_preset ?? 'conservative',
+      policies: p.rows,
+    }
+  })
+  const atMs = Date.parse(nowIso)
+  const supersededAtMap = new Map<string, number>()
+  for (const p of policies) {
+    const ms = p.valid_from instanceof Date ? p.valid_from.getTime() : Date.parse(p.valid_from)
+    if (Number.isFinite(ms)) supersededAtMap.set(p.id, ms)
+  }
+  const activeCount = Number.isFinite(atMs)
+    ? policies.filter((p) => {
+        const fromMs =
+          p.valid_from instanceof Date ? p.valid_from.getTime() : Date.parse(p.valid_from)
+        if (!Number.isFinite(fromMs) || atMs < fromMs) return false
+        if (p.valid_until !== null) {
+          const untilMs =
+            p.valid_until instanceof Date ? p.valid_until.getTime() : Date.parse(p.valid_until)
+          if (Number.isFinite(untilMs) && atMs >= untilMs) return false
+        }
+        if (p.revoked_at !== null) {
+          const revMs =
+            p.revoked_at instanceof Date ? p.revoked_at.getTime() : Date.parse(p.revoked_at)
+          if (Number.isFinite(revMs) && atMs >= revMs) return false
+        }
+        if (p.superseded_by !== null) {
+          const supMs = supersededAtMap.get(p.superseded_by)
+          if (supMs !== undefined && atMs >= supMs) return false
+        }
+        return true
+      }).length
+    : 0
+  const hasRevokedHistory = policies.some((p) => p.revoked_at !== null)
+  const revoked =
+    policies.length > 0 &&
+    activeCount === 0 &&
+    (hasRevokedHistory || autonomyPreset === 'high_autonomy')
+  return {
+    revoked,
+    reason: revoked ? '仓库委托授权策略已撤销，当前禁止自动补接与执行' : '允许接单',
   }
 }
 
@@ -786,14 +715,6 @@ function createDefaultIntakeVisibilityHooks(
   ) => {
     const observedAt = now()
     await recordIssueIntakeStatus({ ...ctx, status, reason, ...details, now: observedAt })
-    await recordSourceLedgerFromVisibility({
-      ...ctx,
-      status,
-      reason,
-      hasTargetLabel: status !== 'filtered_out',
-      ...(details.openBlockers === undefined ? {} : { openBlockers: details.openBlockers }),
-      now: observedAt,
-    }).catch(() => undefined)
   }
 
   return {

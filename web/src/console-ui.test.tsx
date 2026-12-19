@@ -2214,102 +2214,48 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(screen.queryByTestId('triage-row-#802')).toBeNull()
   })
 
-  it('OverviewView 渲染 99% 自治就绪度驾驶舱且 TriageInboxView 支持 PAUSED 分诊与一键天问诊断救援', async () => {
+  it('OverviewView 渲染轻量化自治运行摘要且 TriageInboxView 支持 PAUSED 分诊与一键天问诊断救援', async () => {
     setTokenMeta('tok-autonomy-cockpit')
-    const cohortMetrics = {
-      total_tasks: 22,
-      matured_tasks: 20,
-      unmatured_tasks: 2,
-      delivered_unattended: 18,
-      delivered_with_human: 1,
-      failed: 0,
-      cancelled: 0,
-      timed_out: 0,
-      waiting_human: 1,
-      stuck_no_exit: 0,
-      in_progress: 0,
-      unattended_delivery_rate: {
-        rate: 0.9,
-        numerator: 18,
-        denominator: 20,
-        wilson_95_ci: { low: 0.699, high: 0.972 },
-      },
-      human_interventions_total: 2,
-      human_interventions_per_100_tasks: 10,
-      human_wait_duration_ms: {
-        count: 1,
-        total_ms: 45_000,
-        p50_ms: 45_000,
-        p95_ms: 45_000,
-        max_ms: 45_000,
-      },
-      auto_rescue: { succeeded: 3, total: 4, rate: 0.75 },
-      permanently_stuck_tasks: { count: 0, task_ids: [] },
-      outcome_rates: { failure_rate: 0, cancel_rate: 0, timeout_rate: 0 },
-      recovery_latency_ms: { count: 3, p50_ms: 12_000, p95_ms: 18_000, max_ms: 18_000 },
-      cost_and_quality: {
-        known_tokens: 1000,
-        known_cost_usd: 0.25,
-        unknown_usage_task_count: 0,
-        post_delivery_rework_count: 0,
-        unauthorized_high_risk_actions: 0,
-        quality_gate_bypasses: 0,
-        unknown_evidence_task_count: 0,
-        evidence_audit_status: 'VERIFIED' as const,
-      },
-    }
-
     render(
       <OverviewView
         stats={{
           days: [],
-          totals: { tasks: 20, tasks_done: 19, runs: 22, cost_usd: '0.25' },
+          totals: { tasks: 22, tasks_done: 19, runs: 24, cost_usd: '0.25' },
           autonomy: {
-            protocol_version: 'keel-autonomy-eval-v2',
-            verdict: 'INSUFFICIENT_SAMPLE',
-            merged_original_issues: {
-              production_all_issues: {
-                matured: 0,
-                unmatured: 2,
-                on_time_unattended: 0,
-                on_time_rate: null,
-              },
+            protocol_version: 'keel-autonomy-metrics-v1',
+            generated_at: NOW_ISO,
+            repo_id: null,
+            window: { since: NOW_ISO, until: NOW_ISO, duration_days: 30 },
+            tasks: {
+              total: 22,
+              done: 19,
+              failed: 0,
+              cancelled: 0,
+              waiting_human: 1,
+              in_progress: 2,
+              matured: 20,
+              unattended_done: 18,
+              unattended_rate: 0.9,
             },
-            window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
-            authorized_cohort: cohortMetrics,
-            all_tasks: cohortMetrics,
-            provenance_and_coverage: {
-              actual_observed_span_days: 30,
-              data_provenance: 'synthetic',
-              production_task_count: 0,
-              synthetic_or_replay_task_count: 22,
-              history_reconstructible: true,
-              evidence_audit_status: 'VERIFIED',
-              unknown_evidence_task_count: 0,
-              statistically_proven_99_ci: false,
+            workflows: {
+              total: 10,
+              done: 8,
+              failed: 0,
+              cancelled: 0,
+              waiting_human: 1,
+              in_progress: 1,
             },
-            thresholds: {
-              min_window_days: 30,
-              min_authorized_tasks: 300,
-              min_unattended_delivery_rate: 0.99,
-              max_human_interventions_per_100: 1,
-              max_permanently_stuck: 0,
-              max_unauthorized_high_risk_actions: 0,
-              max_quality_gate_bypasses: 0,
+            interventions: {
+              total_human_decisions: 2,
+              tasks_with_human_intervention: 1,
+              human_interventions_per_100: 10,
             },
-            sample_gap: { window_days_remaining: 0, tasks_remaining: 280 },
-            blockers: ['已到期高自治授权样本数不足（20 < 300）'],
-            next_steps: ['保持高自治策略继续累积样本'],
-            improvement_backlog: [
-              {
-                reason_key: 'protocol_or_stall',
-                count: 2,
-                avoidable_count: 2,
-                sample_task_ids: ['t-1'],
-                suggested_action: '启用天问工作树自动重检恢复',
-              },
-            ],
-            actionable_human_items: [],
+            cost_and_latency: {
+              total_cost_usd: 0.25,
+              tasks_with_cost: 19,
+              tasks_missing_cost: 1,
+              median_duration_ms: 45_000,
+            },
           },
           generated_at: NOW_ISO,
         }}
@@ -2324,107 +2270,13 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     )
 
     const panel = screen.getByTestId('autonomy-readiness-panel')
-    expect(panel.textContent).toContain('生产 Issue 按期无人合并率')
-    expect(panel.textContent).toContain('暂无到期样本')
-    expect(panel.textContent).toContain('样本积累中')
+    expect(panel.textContent).toContain('自治运行摘要')
     expect(panel.textContent).toContain('90.0%')
-    expect(panel.textContent).toContain('75.0%')
-    expect(panel.textContent).toContain('0 违规')
-    expect(panel.textContent).toContain('protocol_or_stall')
-    expect(panel.textContent).toContain('启用天问工作树自动重检恢复')
-    cleanup()
-
-    // 单版本认证 + 全局 all_tasks 安全红线（authorized_cohort 为 0 但 all_tasks 存在违规时必须标红阻断）
-    const cleanCohort = cohortMetrics
-    const redlineAllTasks = {
-      ...cohortMetrics,
-      total_tasks: 25,
-      permanently_stuck_tasks: { count: 1, task_ids: ['stuck-1'] },
-      cost_and_quality: {
-        ...cohortMetrics.cost_and_quality,
-        unauthorized_high_risk_actions: 1,
-        quality_gate_bypasses: 1,
-      },
-    }
-    render(
-      <OverviewView
-        stats={{
-          days: [],
-          totals: { tasks: 25, tasks_done: 19, runs: 26, cost_usd: '0.25' },
-          autonomy: {
-            protocol_version: 'keel-autonomy-eval-v2',
-            verdict: 'BELOW_TARGET',
-            merged_original_issues: {
-              production_all_issues: {
-                matured: 25,
-                unmatured: 0,
-                on_time_unattended: 0,
-                on_time_rate: 0,
-              },
-            },
-            single_version_certification: {
-              certification_mode: 'target_release',
-              target_release: '0.9.0',
-              target_runtime_version: '0.9.0',
-              target_runtime_digest: null,
-              certified: false,
-              point_estimate_met: true,
-              wilson_95_ci_lower_bound_met: false,
-              meets_sample_threshold: true,
-              mixed_version_tasks: 0,
-            },
-            window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
-            authorized_cohort: cleanCohort,
-            all_tasks: redlineAllTasks,
-            blockers: ['全量任务中存在 1 个永久无出口滞留任务'],
-            next_steps: [],
-            actionable_human_items: [],
-            original_issue_delivery: {
-              production_scale_certification: {
-                status: 'FAILED_GUARDRAIL',
-                certified: false,
-                blocking_issues: [
-                  {
-                    canonical_key: 'github.com/acme/demo#88',
-                    authorized_at_intake: false,
-                    matured: true,
-                    reasons: ['越权或门禁绕过(count=1, evidence=VIOLATION)'],
-                  },
-                ],
-              },
-            },
-            continuous_observation: {
-              status: 'GAP_OR_STARVATION',
-              certified: false,
-              active_coverage_ratio: 0.91,
-              max_unobserved_gap_ms: 120_000,
-              cumulative_downtime_ms: 120_000,
-              affected_original_issues: ['github.com/acme/demo#88'],
-              blocking_reasons: ['职责 outbox 存在盲区'],
-              active_consumers_as_of_until: { known: true, inactive_roles: ['outbox'] },
-            },
-          },
-          generated_at: NOW_ISO,
-        }}
-        statsError={false}
-        items={[]}
-        projects={[]}
-        meta={null}
-        doctor={makeDoctorReport(true)}
-        onSelectItem={vi.fn()}
-        onSelectProject={vi.fn()}
-      />,
-    )
-    const redlinePanel = screen.getByTestId('autonomy-readiness-panel')
-    expect(redlinePanel.textContent).toContain('0.0%')
-    expect(redlinePanel.textContent).toContain('0/25 到期')
-    expect(redlinePanel.textContent).toContain('按接单目标的交付评测')
-    expect(redlinePanel.textContent).toContain('3 项阻断')
-    expect(redlinePanel.textContent).toContain('卡死 1 · 越权 1 · 门禁绕过 1')
-    expect(redlinePanel.textContent).toContain('0.9.0 · 点估计≥99% · CI下界未达99%')
-    expect(redlinePanel.textContent).toContain('原单规模认证阻断与连续观测 (#566/#567)')
-    expect(redlinePanel.textContent).toContain('github.com/acme/demo#88')
-    expect(redlinePanel.textContent).toContain('失联职责 outbox')
+    expect(panel.textContent).toContain('18/20')
+    expect(panel.textContent).toContain('10.0')
+    expect(panel.textContent).toContain('8/10')
+    expect(panel.textContent).toContain('$0.25')
+    expect(panel.textContent).toContain('缺失 1')
     cleanup()
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(

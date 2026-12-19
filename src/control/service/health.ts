@@ -218,18 +218,6 @@ export async function assertServiceSchema(): Promise<void> {
       `SELECT status,reason_code,detail,checkpoint,instance_id,pid,started_at,last_success_at
        FROM worker_health LIMIT 0`,
     )
-    await c.query(
-      `SELECT observation_key,role,instance_id,observation_kind,status,scan_completed,consume_completed
-       FROM managed_service_observation LIMIT 0`,
-    )
-    await c.query(
-      `SELECT repo_id,issue_number,canonical_key,disposition,first_eligible_at,original_due_deadline_at,was_missed
-       FROM managed_source_issue_ledger LIMIT 0`,
-    )
-    await c.query(
-      `SELECT seq,repo_id,scan_kind,completed_at,pages_scanned,truncated,coverage_complete,manifest_digest
-       FROM managed_source_scan_record LIMIT 0`,
-    )
   })
 }
 

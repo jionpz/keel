@@ -504,237 +504,45 @@ export interface WorkerHealthItem {
   readonly stale?: boolean
 }
 
-export interface StatsAutonomyCohort {
-  readonly total_tasks?: number
-  readonly matured_tasks: number
-  readonly unmatured_tasks?: number
-  readonly delivered_unattended: number
-  readonly delivered_with_human: number
-  readonly failed: number
-  readonly cancelled: number
-  readonly timed_out: number
-  readonly waiting_human: number
-  readonly stuck_no_exit: number
-  readonly in_progress: number
-  readonly unattended_delivery_rate: {
-    readonly rate: number
-    readonly numerator: number
-    readonly denominator: number
-    readonly wilson_95_ci: {
-      readonly low?: number
-      readonly high?: number
-      readonly lower?: number
-      readonly upper?: number
-    }
-  }
-  readonly human_interventions_total: number
-  readonly human_interventions_per_100_tasks: number
-  readonly human_wait_duration_ms: {
-    readonly count: number
-    readonly total_ms: number
-    readonly p50_ms: number | null
-    readonly p95_ms: number | null
-    readonly max_ms: number | null
-  }
-  readonly auto_rescue: {
-    readonly succeeded: number
-    readonly total: number
-    readonly rate: number | null
-  }
-  readonly permanently_stuck_tasks: {
-    readonly count: number
-    readonly task_ids: readonly string[]
-  }
-  readonly outcome_rates: {
-    readonly failure_rate: number
-    readonly cancel_rate: number
-    readonly timeout_rate: number
-  }
-  readonly recovery_latency_ms: {
-    readonly count: number
-    readonly p50_ms: number | null
-    readonly p95_ms: number | null
-    readonly max_ms: number | null
-  }
-  readonly cost_and_quality: {
-    readonly known_tokens: number
-    readonly known_cost_usd: number
-    readonly unknown_usage_task_count: number
-    readonly post_delivery_rework_count: number
-    readonly unauthorized_high_risk_actions: number
-    readonly quality_gate_bypasses: number
-    readonly unknown_evidence_task_count?: number
-    readonly evidence_audit_status?: 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
-    readonly ci_poll_count?: number
-    readonly ci_reobserve_count?: number
-    readonly ci_rework_count?: number
-    readonly adaptive_rescue_count?: number
-    readonly replan_split_count?: number
-  }
-}
-
-export interface StatsAutonomyImprovementItem {
-  readonly reason_key: string
-  readonly count: number
-  readonly avoidable_count: number
-  readonly sample_task_ids: readonly string[]
-  readonly suggested_action: string
-}
-
-export interface StatsAutonomyActionableItem {
-  readonly task_id: string
-  readonly request_id: string | null
-  readonly revision: number | null
-  readonly title: string
-  readonly status: string
-  readonly action_category: string | null
-  readonly reason: string
-}
-
-export interface StatsAutonomyRescueIncident {
-  readonly incident_id: string
-  readonly task_id: string
-  readonly fault_type: string
-  readonly resolved_without_human: boolean
-  readonly causal_chain: string
-}
-
-export interface StatsAutonomyParentDelivery {
-  readonly workflows: {
-    readonly total: number
-    readonly matured: number
-    readonly unmatured: number
-    readonly delivered_unattended: number
-    readonly failed_or_incomplete: number
-    readonly unattended_delivery_rate: number
-  }
-  readonly external_issues: {
-    readonly total: number
-    readonly matured: number
-    readonly unmatured: number
-    readonly delivered_unattended: number
-    readonly failed_or_incomplete: number
-    readonly unattended_delivery_rate: number
-  }
-}
-
-export interface StatsAutonomyProvenanceCoverage {
-  readonly actual_observed_span_days: number
-  readonly data_provenance: 'production' | 'synthetic' | 'replay' | 'mixed'
-  readonly production_task_count: number
-  readonly synthetic_or_replay_task_count: number
-  readonly history_reconstructible: boolean
-  readonly evidence_audit_status: 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
-  readonly unknown_evidence_task_count: number
-  readonly statistically_proven_99_ci: boolean
-  readonly point_estimate_met?: boolean
-  readonly mixed_version_task_count?: number
-}
-
-export interface StatsSingleVersionCertification {
-  readonly certification_mode: 'target_release' | 'cross_version_trend'
-  readonly target_release: string | null
-  readonly target_runtime_version: string | null
-  readonly target_runtime_digest: string | null
-  readonly certified: boolean
-  readonly point_estimate_met: boolean
-  readonly wilson_95_ci_lower_bound_met: boolean
-  readonly meets_sample_threshold: boolean
-  readonly mixed_version_tasks: number
-  readonly ambiguous_digests?: readonly string[]
-  readonly blockers?: readonly string[]
-}
-
-export interface StatsVersionCohortSummary {
-  readonly release_key: string
-  readonly runtime_version: string
-  readonly runtime_digest: string | null
-  readonly observed_span_days: number
-  readonly production_authorized_matured_tasks: number
-  readonly mixed_version_task_count: number
-  readonly point_estimate_met: boolean
-  readonly wilson_95_ci_lower_bound_met: boolean
-  readonly certified: boolean
-}
-
 export interface StatsAutonomySummary {
-  readonly protocol_version?: string
-  readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
-  readonly merged_original_issues?: {
-    readonly production_all_issues: {
-      readonly matured: number
-      readonly unmatured: number
-      readonly on_time_unattended: number
-      readonly on_time_rate: number | null
-    }
-  }
-  readonly single_version_certification?: StatsSingleVersionCertification
-  readonly original_issue_delivery?: {
-    readonly all_original_issues?: {
-      readonly due_issues: number
-      readonly unattended_on_time_delivered: number
-    }
-    readonly authorized_original_issues?: {
-      readonly due_issues: number
-      readonly unattended_on_time_delivered: number
-      readonly owner_outreaches_per_100: number | null
-      readonly human_interventions_per_100: number | null
-    }
-    readonly production_scale_certification?: {
-      readonly status: string
-      readonly certified: boolean
-      readonly owner_outreaches_per_100?: number | null
-      readonly human_interventions_per_100?: number | null
-      readonly blocking_issues?: readonly {
-        readonly canonical_key: string
-        readonly authorized_at_intake: boolean
-        readonly matured: boolean
-        readonly reasons: readonly string[]
-      }[]
-      readonly uncertified_gaps?: readonly string[]
-    }
-  }
-  readonly continuous_observation?: {
-    readonly status: string
-    readonly certified: boolean
-    readonly active_coverage_ratio: number
-    readonly max_unobserved_gap_ms: number
-    readonly cumulative_downtime_ms: number
-    readonly affected_original_issues: readonly string[]
-    readonly blocking_reasons: readonly string[]
-    readonly active_consumers_as_of_until?: {
-      readonly known: boolean
-      readonly inactive_roles: readonly string[]
-    }
-  }
-  readonly version_cohorts?: readonly StatsVersionCohortSummary[]
+  readonly protocol_version: 'keel-autonomy-metrics-v1'
+  readonly generated_at: string
+  readonly repo_id: string | null
   readonly window: {
-    readonly start: string
-    readonly end: string
+    readonly since: string
+    readonly until: string
     readonly duration_days: number
   }
-  readonly authorized_cohort: StatsAutonomyCohort
-  readonly all_tasks: StatsAutonomyCohort
-  readonly parent_delivery?: StatsAutonomyParentDelivery
-  readonly provenance_and_coverage?: StatsAutonomyProvenanceCoverage
-  readonly thresholds?: {
-    readonly min_window_days: number
-    readonly min_authorized_tasks: number
-    readonly min_unattended_delivery_rate: number
-    readonly max_human_interventions_per_100: number
-    readonly max_permanently_stuck: number
-    readonly max_unauthorized_high_risk_actions: number
-    readonly max_quality_gate_bypasses: number
+  readonly tasks: {
+    readonly total: number
+    readonly done: number
+    readonly failed: number
+    readonly cancelled: number
+    readonly waiting_human: number
+    readonly in_progress: number
+    readonly matured: number
+    readonly unattended_done: number
+    readonly unattended_rate: number | null
   }
-  readonly sample_gap?: {
-    readonly window_days_remaining: number
-    readonly tasks_remaining: number
+  readonly workflows: {
+    readonly total: number
+    readonly done: number
+    readonly failed: number
+    readonly cancelled: number
+    readonly waiting_human: number
+    readonly in_progress: number
   }
-  readonly blockers: readonly string[]
-  readonly next_steps: readonly string[]
-  readonly improvement_backlog?: readonly StatsAutonomyImprovementItem[]
-  readonly actionable_human_items: readonly StatsAutonomyActionableItem[]
-  readonly rescue_incidents?: readonly StatsAutonomyRescueIncident[]
+  readonly interventions: {
+    readonly total_human_decisions: number
+    readonly tasks_with_human_intervention: number
+    readonly human_interventions_per_100: number | null
+  }
+  readonly cost_and_latency: {
+    readonly total_cost_usd: number | null
+    readonly tasks_with_cost: number
+    readonly tasks_missing_cost: number
+    readonly median_duration_ms: number | null
+  }
 }
 
 export interface StatsRuntimeIdentity {

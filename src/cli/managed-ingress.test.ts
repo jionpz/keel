@@ -779,7 +779,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       ).toBeUndefined()
     })
 
-    it('#565 runManagedIssue 补接参数在 ManagedWorkflowBound 与来源台账永久保留 firstEligibleAt 与 backfilled 事实', async () => {
+    it('#565 runManagedIssue 补接参数在 ManagedWorkflowBound 保留 backfilled 事实，并拦截已撤销委托策略的仓库', async () => {
       const f = await seedFixture({ completionTarget: 'pr_ready', attachLocalPath: true })
       const firstElig = '2026-10-01T00:00:00.000Z'
       const nowBackfill = '2026-10-02T10:00:00.000Z'
@@ -834,30 +834,54 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
           [wfId],
         ),
       )
-      const cohort = boundEv.rows[0]?.payload?.intakeAutonomyCohort as Record<string, unknown>
-      expect(cohort?.first_eligible_at).toBe(firstElig)
       expect(boundEv.rows[0]?.payload?.backfillOfMissedIntake).toBe(true)
 
-      const ledger = await asRole('keel_control', (c) =>
-        c.query<{
-          disposition: string
-          was_missed: boolean
-          first_eligible_at: Date
-          original_due_deadline_at: Date
-          disposed_workflow_id: string
-        }>(
-          `SELECT disposition, was_missed, first_eligible_at, original_due_deadline_at, disposed_workflow_id
-           FROM managed_source_issue_ledger WHERE repo_id = $1 AND issue_number = 565`,
-          [f.repoId],
+      // 撤销仓库委托授权策略后，runManagedIssue 必须安全拦截（PERMISSION_DENIED）
+      await asOwner((c) =>
+        c.query(
+          `INSERT INTO managed_delegation_policy (
+             id, policy_id, version, project_id, approved_by_owner, approved_at,
+             valid_from, rules, revoked_at, revoked_by, revocation_reason
+           ) VALUES (
+             $1, 'revoked-policy', 1, $2, 'owner', $3, $3, '[{"id":"r1"}]'::jsonb,
+             $3, 'owner', 'security revoke'
+           )`,
+          [randomUUID(), f.repoId, '2026-10-01T00:00:00.000Z'],
         ),
       )
-      expect(ledger.rows[0]?.disposition).toBe('backfilled')
-      expect(ledger.rows[0]?.was_missed).toBe(true)
-      expect(ledger.rows[0]?.first_eligible_at.toISOString()).toBe(firstElig)
-      expect(ledger.rows[0]?.original_due_deadline_at.toISOString()).toBe(
-        '2026-10-02T00:00:00.000Z',
+      const denied = await runManagedIssue(
+        {
+          issueUrl: 'https://github.com/acme/demo/issues/566',
+          repoId: f.repoId,
+          label: 'keel',
+          managed: {
+            externalRef: 'acme/demo#566',
+            issueNumber: 566,
+            remoteUrl: f.row.remote_url,
+            routePackagePath: f.routePkg,
+            scopePaths: ['*'],
+            worktreeRoot: join(f.keelHome, 'workflows', f.repoId),
+          },
+        },
+        {
+          getIssue: async () =>
+            ok({
+              number: 566,
+              title: 'Revoked repo should be blocked',
+              body: 'should be blocked',
+              labels: ['keel'],
+              state: 'open',
+              isPullRequest: false,
+              closedAt: null,
+              openBlockers: 0,
+            }),
+          now: () => nowBackfill,
+        },
       )
-      expect(ledger.rows[0]?.disposed_workflow_id).toBe(wfId)
+      expect(denied.ok).toBe(false)
+      if (!denied.ok) {
+        expect(denied.error.kind).toBe('PERMISSION_DENIED')
+      }
     })
   })
 })

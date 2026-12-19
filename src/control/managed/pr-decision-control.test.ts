@@ -38,7 +38,7 @@ import {
   fixtureRoutePlan,
 } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
-import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
+import { evaluateAutonomyMetrics } from './autonomy-metrics.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
@@ -1515,17 +1515,17 @@ describe('#538 PR reject 后父工作流按现有聚合规则收敛与中断对�
     })
     expect(closeCalls).toBe(1)
 
-    // 统计分母验证：evaluateAutonomyProductionReadiness 计入 cancelled，不计入 delivered_unattended / waiting_human / stuck_no_exit
+    // 统计分母验证：evaluateAutonomyMetrics 计入 cancelled，不计入 matured / unattended_done / waiting_human
     const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId: ctx.repoId,
       windowDays: 2,
       until: afterSloIso,
       now: () => afterSloIso,
     })
-    expect(report.cohorts.all_tasks.cancelled).toBeGreaterThanOrEqual(1)
-    expect(report.cohorts.all_tasks.delivered_unattended).toBe(0)
-    expect(report.cohorts.all_tasks.waiting_human).toBe(0)
-    expect(report.cohorts.all_tasks.stuck_no_exit).toBe(0)
+    expect(report.tasks.cancelled).toBeGreaterThanOrEqual(1)
+    expect(report.tasks.unattended_done).toBe(0)
+    expect(report.tasks.waiting_human).toBe(0)
+    expect(report.tasks.matured).toBe(0)
   })
 })

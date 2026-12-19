@@ -16,7 +16,7 @@ const KEEL_MIGRATION_NAME_RE = /^1000000000\d{3}_[a-z0-9_-]+$/i
 /** Keel 历史与现行迁移创建过的全部合法业务表及 node-pg-migrate 元数据表。 */
 const KNOWN_KEEL_TABLES = new Set<string>([
   'pgmigrations',
-  // 现行 31 张核心表
+  // 现行 28 张核心表
   'issue_delivery',
   'managed_action_intent',
   'managed_action_outbox',
@@ -32,9 +32,6 @@ const KNOWN_KEEL_TABLES = new Set<string>([
   'managed_package',
   'managed_pr_review_revision',
   'managed_project_decision',
-  'managed_service_observation',
-  'managed_source_issue_ledger',
-  'managed_source_scan_record',
   'managed_spec_supplement',
   'managed_tianwen_proposal',
   'managed_ticket_event',
@@ -48,9 +45,12 @@ const KNOWN_KEEL_TABLES = new Set<string>([
   'repo',
   'repo_issue_intake_status',
   'worker_health',
-  // 058 Contract 收缩退役的跨项目系统自愈与运行时自升级表（兼容尚未执行 058 的旧库身份校验）
+  // 058/059 Contract 收缩退役的跨项目系统自愈、运行时自升级与重型认证台账表（兼容旧库身份校验）
   'managed_runtime_upgrade',
   'managed_runtime_upgrade_event',
+  'managed_service_observation',
+  'managed_source_issue_ledger',
+  'managed_source_scan_record',
   'managed_systemic_incident',
   // 早期迁移 000..042 曾创建、后续可能尚未跑完 043 清理的旧版合法 Keel 表
   'artifact',

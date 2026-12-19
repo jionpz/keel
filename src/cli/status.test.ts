@@ -57,9 +57,7 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         'governance_samples: completed_workflows=0 delegated=0 human_confirmed=0 uncertain_or_failed=0',
       )
       expect(lines.join('\n')).toContain('ready:')
-      expect(lines.join('\n')).toContain('production_issue_merges: on_time_unattended=')
-      expect(lines.join('\n')).toContain('original_issues: all_due=')
-      expect(lines.join('\n')).toContain('scope=per_completion_target')
+      expect(lines.join('\n')).toContain('autonomy (30d): unattended=0/0')
       expect(lines.join('\n')).toContain('#11 blocked issue [等待前置关闭 blockers=#9]')
 
       lines.length = 0
@@ -80,10 +78,9 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
           uncertain_or_failed_actions: number
         }
         autonomy?: {
-          original_issue_delivery?: {
-            intake_reconciliation: { blocked_dependency_observed: number }
-            all_original_issues: { due_issues: number }
-          }
+          protocol_version: string
+          tasks: { total: number; matured: number; in_progress: number }
+          workflows: { total: number; in_progress: number }
         }
       }
       expect(parsed.repo.id).toBe(repoId)
@@ -100,10 +97,9 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         human_confirmed_decisions: 0,
         uncertain_or_failed_actions: 0,
       })
-      expect(parsed.autonomy?.original_issue_delivery?.all_original_issues.due_issues).toBe(1)
-      expect(
-        parsed.autonomy?.original_issue_delivery?.intake_reconciliation.blocked_dependency_observed,
-      ).toBe(1)
+      expect(parsed.autonomy?.protocol_version).toBe('keel-autonomy-metrics-v1')
+      expect(parsed.autonomy?.workflows.total).toBe(1)
+      expect(parsed.autonomy?.tasks.total).toBe(0)
     } finally {
       spy.mockRestore()
     }

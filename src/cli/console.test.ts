@@ -187,6 +187,7 @@ function fakeQuery(rows: {
     if (sql.includes('SELECT to_jsonb(nodes) AS node')) {
       return (rows.workflowNodes ?? []).map((node) => ({ node }))
     }
+    if (sql.includes('WITH windowed_tasks AS')) return []
     if (sql.includes('FROM managed_workflow WHERE id = $1')) return rows.workflow ?? []
     if (sql.includes('FROM managed_ticket_task t')) return rows.ticket ?? []
     if (sql.includes('FROM managed_workflow_node n')) return rows.ticketNode ?? []
@@ -714,26 +715,28 @@ describe('keel console 读写 API', () => {
         service_health?: unknown[]
         runtime?: { version: string; manifest_status: string }
         autonomy?: {
-          verdict: string
-          thresholds?: { min_authorized_tasks: number }
-          sample_gap?: { tasks_remaining: number; window_days_remaining: number }
-          improvement_backlog?: unknown[]
+          protocol_version: string
+          tasks?: {
+            total: number
+            matured: number
+            unattended_done: number
+            unattended_rate: number | null
+          }
+          workflows?: { total: number }
+          interventions?: { total_human_decisions: number }
+          cost_and_latency?: { total_cost_usd: number | null; tasks_missing_cost: number }
         }
       }
       expect(statsBody.funnel).toBeDefined()
       expect(Array.isArray(statsBody.service_health)).toBe(true)
       expect(statsBody.runtime?.version).toBeTruthy()
-      expect(statsBody.autonomy?.verdict).toBe('INSUFFICIENT_SAMPLE')
       expect(statsBody.autonomy).toMatchObject({
-        verdict_scope: 'per_completion_target',
-        merged_original_issues: {
-          production_all_issues: { matured: 0, on_time_unattended: 0, on_time_rate: null },
-        },
+        protocol_version: 'keel-autonomy-metrics-v1',
+        tasks: { total: 0, matured: 0, unattended_done: 0, unattended_rate: null },
+        workflows: { total: 0 },
+        interventions: { total_human_decisions: 0 },
+        cost_and_latency: { total_cost_usd: null, tasks_missing_cost: 0 },
       })
-      expect(statsBody.autonomy?.thresholds?.min_authorized_tasks).toBe(300)
-      expect(statsBody.autonomy?.sample_gap?.window_days_remaining).toBe(0)
-      expect(statsBody.autonomy?.sample_gap?.tasks_remaining).toBe(300)
-      expect(Array.isArray(statsBody.autonomy?.improvement_backlog)).toBe(true)
       expect((await api('/api/tasks')).status).toBe(404)
       expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(404)
     })

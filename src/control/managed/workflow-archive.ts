@@ -556,11 +556,9 @@ export async function materializeOneNode(
         await c.query<{
           snapshot: RepoElevatedReviewPolicy | null
           inheritance: Record<string, unknown> | null
-          cohort: Record<string, unknown> | null
         }>(
           `SELECT payload->'elevatedReviewSnapshot' AS snapshot,
-                  payload->'replanBudgetInheritance' AS inheritance,
-                  payload->'intakeAutonomyCohort' AS cohort
+                  payload->'replanBudgetInheritance' AS inheritance
            FROM managed_workflow_event
            WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
            ORDER BY seq ASC LIMIT 1`,
@@ -570,16 +568,6 @@ export async function materializeOneNode(
       const elevatedReviewSnapshot =
         boundRow?.snapshot !== null && boundRow?.snapshot !== undefined
           ? boundRow.snapshot
-          : undefined
-      const inheritedCohort =
-        boundRow?.cohort !== null && boundRow?.cohort !== undefined
-          ? (boundRow.cohort as unknown as Parameters<
-              typeof createManagedTicketTaskFromPackage
-            >[3] extends infer O
-              ? O extends { readonly inheritedCohort?: infer C }
-                ? C
-                : never
-              : never)
           : undefined
       const created = await createManagedTicketTaskFromPackage(
         claim.workflow.repo_id,
@@ -591,7 +579,6 @@ export async function materializeOneNode(
           verificationBaselineCommit: claim.workflow.baseline_commit,
           verificationContract: verification.value,
           ...(elevatedReviewSnapshot === undefined ? {} : { elevatedReviewSnapshot }),
-          ...(inheritedCohort === undefined ? {} : { inheritedCohort }),
         },
       )
       if (!created.ok) throw created.error

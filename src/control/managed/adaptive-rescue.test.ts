@@ -23,10 +23,7 @@ import {
   reconcileReplanAndAdaptiveWaits,
   spawnControlledReplanWorkflowInTx,
 } from './adaptive-rescue-store.js'
-import {
-  evaluateAutonomyProductionReadiness,
-  formatAutonomyReportText,
-} from './autonomy-evaluation.js'
+import { evaluateAutonomyMetrics, formatAutonomyMetricsText } from './autonomy-metrics.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
@@ -1474,24 +1471,19 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     ).toBe(true)
     expect(capturedFactsJson).not.toContain('DO_NOT_COPY_RAW_MODEL_TEXT')
 
-    // 4d. 评测报告覆盖无人交付率、人工介入、恢复时延、模型/CI 成本与质量指标
+    // 4d. 只读运行指标覆盖无人交付率、人工介入、成本与时延
     const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId: repo.repoId,
       windowDays: 2,
       until: afterSloIso,
       now: () => afterSloIso,
     })
-    const auth = report.cohorts.authorized_cohort
-    expect(auth.delivered_unattended).toBeGreaterThanOrEqual(2)
-    expect(auth.auto_rescue.total).toBeGreaterThanOrEqual(2)
-    expect(auth.cost_and_quality.known_cost_usd).toBeGreaterThan(0)
-    expect(auth.cost_and_quality.adaptive_rescue_count ?? 0).toBeGreaterThanOrEqual(4)
-    expect(auth.cost_and_quality.unauthorized_high_risk_actions).toBe(0)
-    expect(auth.cost_and_quality.quality_gate_bypasses).toBe(0)
-    const reportText = formatAutonomyReportText(report)
-    expect(reportText).toContain('自适应救援=')
-    expect(reportText).toContain('CI轮询=')
+    expect(report.tasks.unattended_done).toBeGreaterThanOrEqual(2)
+    expect(report.cost_and_latency.total_cost_usd ?? 0).toBeGreaterThan(0)
+    const reportText = formatAutonomyMetricsText(report)
+    expect(reportText).toContain('unattended=')
+    expect(reportText).toContain('total_usd=')
   })
 
   it('5. (#485) 第2次同指纹失败生成 ready_repeated_failure：下一次调度前天问换策略并交付，终结故障票不阻塞同工作流兄弟票', async () => {
@@ -1705,14 +1697,15 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     expect(wfProjRes.rows[0]?.status).toBe('FAILED')
 
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId: repo.repoId,
       windowDays: 2,
       now: () => new Date().toISOString(),
     })
-    const reportText = formatAutonomyReportText(report)
-    expect(reportText).toContain('天问救援轨迹')
-    expect(reportText).toContain('→')
+    expect(report.tasks.failed).toBeGreaterThanOrEqual(1)
+    expect(report.tasks.done).toBeGreaterThanOrEqual(1)
+    const reportText = formatAutonomyMetricsText(report)
+    expect(reportText).toContain('failed=')
   })
 
   it('#543 专属等待饥饿治理：32 个长等待 DEPENDENCY_WAIT 不饿死第 33 个就绪任务，并发唤醒幂等且守卫人工暂停/撤销/超预算', async () => {
