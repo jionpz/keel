@@ -14,6 +14,7 @@ import type {
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
+import { getRepoBinding } from './action-store.js'
 import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
@@ -40,6 +41,14 @@ import {
   type ProjectDecisionRetrieval,
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
+import {
+  buildRepoGuardrailsSnapshot,
+  compactDiagnosticSnapshotJson,
+  extractTaskCooldownSnapshot,
+  readTaskExternalDiagnosticStateInTx,
+  sanitizeSupervisionText,
+  selectActiveDelegationPoliciesForPrompt,
+} from './task-diagnostic-snapshot.js'
 import {
   buildHighAutonomyTianwenFailoverPolicy,
   buildTianwenProposal,
@@ -142,7 +151,7 @@ function tianwenInstruction(): string {
     '当 delegation_policies 中存在覆盖当前请求 kind、action_category、environment、reversibility 与资源范围的 delegated 规则时，' +
     '若建议继续（recommendation="answer"），必须在 basis_refs 中引用该策略的 id 与 version、保持 missing_authority 为空，' +
     '并在无默认选项时填写可验证的 validation_plan 与可逆 rollback_plan；' +
-    '没有可验证依据时把缺口写入 missing_authority，交由真实人工答复。' +
+    '没有可验证依据或触及 `repo_guardrails.protected_paths` / 策略已撤销（`policy_summary.revoked_without_active=true`）时把缺口写入 missing_authority，交由真实人工答复。' +
     '必须填写 operator_summary：用 1–3 句简明中文人话（不超过 200 字）直接告诉人工操作者' +
     '卡点原因、为何需要人工拍板以及建议选哪项或下一步怎么做；' +
     'operator_summary 禁止堆砌内部表名、状态枚举值或协议字段名（如 workflow_scope_expansion、MUST_STOP、delegation_policies、missing_authority）。' +
@@ -156,9 +165,13 @@ async function buildTianwenContext(
   task: ManagedTicketTask,
   ticketPackage: JstackTicketPackage,
   request: DecisionRequest,
+  now: string,
 ): Promise<{ readonly context: Context; readonly memory: ProjectDecisionRetrieval }> {
   const stages = await listManagedTicketStagesInTx(c, task.id)
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
+  const policyView = selectActiveDelegationPoliciesForPrompt(policies, now)
+  const repoBinding = await getRepoBinding(task.repo_id, c)
+  const externalState = await readTaskExternalDiagnosticStateInTx(c, task.id)
   const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
   const githubObservations = await readTaskGitHubObservationSummaryInTx(c, task.id)
   const memory = await retrieveActiveProjectDecisionsInTx(c, {
@@ -178,27 +191,41 @@ async function buildTianwenContext(
     budget_tokens: 4000,
   })
   if (!memory.ok) throw memory.error
-  const snapshot = JSON.stringify({
+  const snapshot = compactDiagnosticSnapshotJson({
     ticket: ticketPackage.ticket,
     package_digest: task.package_digest,
     completion_target: ticketPackage.completion_target,
     stage: task.current_stage,
     worktree: task.worktree_path,
+    repo_guardrails: buildRepoGuardrailsSnapshot(repoBinding),
+    external_state: externalState,
+    cooldown_state: extractTaskCooldownSnapshot(task.handoff),
     request,
     project_memory: memory.value,
-    delegation_policies: policies,
+    delegation_policies: policyView.active_policies,
+    policy_summary: {
+      total_policies_count: policyView.total_policies_count,
+      active_policies_count: policyView.active_policies.length,
+      revoked_without_active: policyView.revoked_without_active,
+    },
     observed_facts: observedFacts,
     ...(githubObservations === null ? {} : { github_observations: githubObservations }),
-    stage_history: stages.map((stage) => ({
-      stage: stage.stage,
-      attempt: stage.attempt,
-      status: stage.status,
-      summary:
+    stage_history: stages.map((stage) => {
+      const rawSummary =
         stage.result !== null && typeof stage.result === 'object' && 'summary' in stage.result
           ? (stage.result as { summary?: unknown }).summary
-          : null,
-      error: stage.error,
-    })),
+          : null
+      return {
+        stage: stage.stage,
+        attempt: stage.attempt,
+        status: stage.status,
+        summary:
+          typeof rawSummary === 'string'
+            ? sanitizeSupervisionText(rawSummary, 600)
+            : (rawSummary ?? null),
+        error: stage.error === null ? null : sanitizeSupervisionText(stage.error, 400),
+      }
+    }),
     blocked_result: lastBlockedResult(stages),
   })
   const sections = [
@@ -389,7 +416,7 @@ async function claimTianwenInput(
       throw makeError('CONFLICT', '天问决策已由其他执行者认领')
     }
     const ticketPackage = await loadTicketPackage(c, task)
-    const built = await buildTianwenContext(c, task, ticketPackage, request)
+    const built = await buildTianwenContext(c, task, ticketPackage, request, now)
     if (built.context.total_tokens > 60000) {
       throw makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 天问上下文超预算')
     }

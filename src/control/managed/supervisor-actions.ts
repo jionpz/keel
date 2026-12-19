@@ -29,7 +29,7 @@ import {
 } from '../../shared/redline-policy.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { blockPendingActionsInTx } from './action-control.js'
-import { getRepoBinding } from './action-store.js'
+import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import {
   ADAPTIVE_COOLDOWN_ERROR_PREFIX,
   type AdaptiveBudgetDecision,
@@ -84,6 +84,13 @@ import {
   type SupervisorFailoverSummary,
   sanitizeSupervisionText,
 } from './supervisor-scanner.js'
+import {
+  buildRepoGuardrailsSnapshot,
+  compactDiagnosticSnapshotJson,
+  extractTaskCooldownSnapshot,
+  selectActiveDelegationPoliciesForPrompt,
+  type TaskExternalDiagnosticState,
+} from './task-diagnostic-snapshot.js'
 import { buildTianwenProposal } from './tianwen-failover-policy.js'
 import {
   adoptManagedTicketCommitInTx,
@@ -119,7 +126,8 @@ function supervisorInstruction(): string {
     '- 若 `github_observations` 显示远端排队等待检查或暂时限流（含 `retry_not_before`），优先选 `cooldown_reschedule` 等待真实事件，不误判为缺少授权；若明确为 `check_gate.failed_checks` 或 `merge_queue_observation` 检查失败，可结合事实选 `rework` 并指出精确失败检查；\n' +
     '- 若为代码/环境问题可逆修复请选 `rework` 并给出明确 `guidance` 与 `rollback_method`；\n' +
     '- 若为模型/Harness 故障且 `allowed_diagnostic_profiles` 非空可切换为授权名单内 `diagnostic_profile`（`switch_diagnostic_profile`）；\n' +
-    '- 若扩展 scope 且在 `workflow_scope_paths` 内非红线，选 `expand_scope` 并写 `expand_scope_paths`；\n' +
+    '- 若扩展 scope 且在 `workflow_scope_paths` 内非红线（绝不可命中 `repo_guardrails.protected_paths` 或敏感代码路径），选 `expand_scope` 并写 `expand_scope_paths`；\n' +
+    '- 结合 `external_state` 避免盲目重试：仅在 `external_state.latest_check_target.reobserve_available === true` 时提议 `reobserve_checks`；若存在 `uncertain_outbox_count > 0` 或 `policy_summary.revoked_without_active === true`，不得绕过对账或引用失效策略；\n' +
     '- 若属于真实业务取舍、权限越界或缺乏授权，必须将缺口写入 `missing_authority` 并推荐 `escalate_human`（由人工决定），绝不可越权代答；\n' +
     '- `operator_summary` 必须用 1–3 句简明中文直接告诉人工操作者故障原因与建议动作。\n' +
     '只输出一个符合给定 JSON Schema 的 `TianwenDecision` JSON 对象。'
@@ -135,6 +143,9 @@ export function buildSanitizedDiagnosisContext(input: {
   readonly workflowScopePaths: readonly string[] | null
   readonly parentAcceptance?: readonly string[] | null
   readonly policies: readonly DelegationPolicyVersion[]
+  readonly now?: string
+  readonly repoBinding?: RepoActionBinding | null
+  readonly externalState?: TaskExternalDiagnosticState | null
   readonly observedFacts: Awaited<ReturnType<typeof readTaskObservedFacts>>
   readonly githubObservations?: TaskGitHubObservationSummary | null
   readonly memory: unknown
@@ -161,7 +172,8 @@ export function buildSanitizedDiagnosisContext(input: {
     input.githubObservations === undefined
       ? extractTaskGitHubObservationFromHandoff(input.task.handoff)
       : input.githubObservations
-  const snapshot = JSON.stringify({
+  const policyView = selectActiveDelegationPoliciesForPrompt(input.policies, input.now)
+  const snapshot = compactDiagnosticSnapshotJson({
     anomaly: input.anomaly,
     ticket: {
       id: input.task.id,
@@ -190,6 +202,11 @@ export function buildSanitizedDiagnosisContext(input: {
       : null,
     workflow_scope_paths: input.workflowScopePaths,
     ...(input.parentAcceptance === undefined ? {} : { parent_acceptance: input.parentAcceptance }),
+    ...(input.repoBinding === undefined
+      ? {}
+      : { repo_guardrails: buildRepoGuardrailsSnapshot(input.repoBinding) }),
+    ...(input.externalState === undefined ? {} : { external_state: input.externalState }),
+    cooldown_state: extractTaskCooldownSnapshot(input.task.handoff),
     allowed_diagnostic_profiles: input.allowedProfiles,
     rescue_history: input.rescueHistory.slice(-8).map((entry) => ({
       request_id: entry.request_id,
@@ -241,7 +258,12 @@ export function buildSanitizedDiagnosisContext(input: {
       error: s.error === null ? null : sanitizeSupervisionText(s.error, 400),
       output_commit: s.output_commit,
     })),
-    delegation_policies: input.policies,
+    delegation_policies: policyView.active_policies,
+    policy_summary: {
+      total_policies_count: policyView.total_policies_count,
+      active_policies_count: policyView.active_policies.length,
+      revoked_without_active: policyView.revoked_without_active,
+    },
     observed_facts: input.observedFacts,
     ...(resolvedGithubObservations === null
       ? {}

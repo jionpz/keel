@@ -62,7 +62,7 @@ import {
   findQualifyingReviewStage,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
-import { pauseTaskNonBusinessInTx } from './recovery-primitives.js'
+import { pauseTaskNonBusinessInTx, settleExpiredRunningLeaseInTx } from './recovery-primitives.js'
 import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
@@ -200,6 +200,10 @@ export async function prepareCleanOwnerEscalationRequestInTx(
       now: input.now,
     })
   }
+  if (targetReq.status === 'WAITING_HUMAN') {
+    const latest = (await getDecisionRequest(targetReq.id, targetReq.revision, c)) ?? targetReq
+    return { request: latest, escalated: true }
+  }
   const escalated = await escalateDecisionRequestInTx(
     c,
     targetReq.id,
@@ -244,6 +248,12 @@ export async function escalateTaskForHumanInTx(
   })
   const cleanRequest = cleaned.request
   const errSummary = `${input.operatorSummary}`.slice(0, 2000)
+  if (task.status === 'RUNNING') {
+    await settleExpiredRunningLeaseInTx(c, task, input.now, {
+      stageError: `escalated to human: ${input.reason}`.slice(0, 500),
+      emitLeaseExpiredEvent: false,
+    })
+  }
   if (task.status === 'PAUSED') {
     assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', 'SupervisorNeedDecision')
   } else if (task.status === 'PR_CHECKS_FAILED') {
