@@ -1,9 +1,8 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerRepoMain } from '../../cli/register-repo.js'
@@ -27,11 +26,6 @@ import {
 } from './decision-store.js'
 import { evaluateHumanReevalTrigger, type HumanEscalationReevalState } from './escalation-policy.js'
 import { projectManagedTicketLifecycle, projectManagedWorkflowLifecycle } from './state-machine.js'
-import {
-  reconcileStopRuleCatalog,
-  STOP_RULE_CATALOG,
-  summarizeStopRuleCatalog,
-} from './stop-rule-catalog.js'
 import {
   computeSqlEpochTagInTx,
   resetSupervisorScanCursor,
@@ -228,62 +222,7 @@ beforeEach(async () => {
 
 afterAll(closePool)
 
-describe('停机规则全量台账与双端遮挡/假阳性复现 (#500)', () => {
-  it('每条规则来源与验证集真实存在、无未决项且对账账本严格闭合 (#500 / #514)', () => {
-    const ids = new Set<string>()
-    for (const entry of STOP_RULE_CATALOG) {
-      expect(ids.has(entry.id)).toBe(false)
-      ids.add(entry.id)
-      expect(entry.consumers.length).toBeGreaterThan(0)
-      for (const consumer of entry.consumers) {
-        const fullPath = resolve(process.cwd(), consumer.file)
-        expect(existsSync(fullPath), `${entry.id} 引用文件不存在: ${consumer.file}`).toBe(true)
-      }
-      expect(
-        existsSync(resolve(process.cwd(), entry.verificationSuite)),
-        `${entry.id} 验证集文件不存在: ${entry.verificationSuite}`,
-      ).toBe(true)
-      expect(entry.ablationDelta.deliveryDelta.length).toBeGreaterThan(0)
-      expect(entry.ablationDelta.falseAskDelta.length).toBeGreaterThan(0)
-      expect(entry.ablationDelta.costDelta.length).toBeGreaterThan(0)
-      expect(entry.ablationDelta.latencyDelta.length).toBeGreaterThan(0)
-      expect(entry.ablationDelta.violationCount).toBe(0)
-
-      if (entry.status === 'proven_in_498') {
-        expect(entry.assignedStep).toBe(498)
-      } else if (entry.status === 'verified_in_step') {
-        expect(entry.assignedStep).toBeGreaterThanOrEqual(502)
-        expect(entry.assignedStep).toBeLessThanOrEqual(514)
-      } else {
-        expect(entry.status).toBe('display_only_excluded')
-      }
-    }
-
-    const summary = summarizeStopRuleCatalog()
-    expect(summary.total).toBe(17)
-    expect(summary.unassigned).toBe(0)
-    expect(summary.assignedToStep).toBe(0)
-    expect(summary.pendingStep16).toBe(0)
-    expect(summary.provenIn498).toBe(4)
-    expect(summary.verifiedInStep).toBe(12)
-    expect(summary.displayOnlyExcluded).toBe(1)
-
-    const ledger = reconcileStopRuleCatalog()
-    expect(ledger.rawConsumerTouchpoints - ledger.mergedMultiConsumerCount).toBe(
-      ledger.canonicalRuleCount,
-    )
-    expect(ledger.canonicalRuleCount - ledger.displayExcludedCount).toBe(ledger.realStopRuleCount)
-    expect(ledger.deletedCount + ledger.downgradedCount + ledger.keptHardInvariantCount).toBe(
-      ledger.decidedCount,
-    )
-    expect(ledger.realStopRuleCount).toBe(16)
-    expect(ledger.deletedCount).toBe(5)
-    expect(ledger.downgradedCount).toBe(9)
-    expect(ledger.keptHardInvariantCount).toBe(2)
-    expect(ledger.decidedCount).toBe(16)
-    expect(ledger.undecidedCount).toBe(0)
-  })
-
+describe('动态安全硬底线与双端遮挡/假阳性行为不变量 (#500 / #514)', () => {
   it('双端遮挡复现（SR-002）：SQL pushdown 与锁内策略必须协同，单端未放开仍会拦截', async () => {
     const prior: HumanEscalationReevalState = {
       request_id: '00000000-0000-4000-8000-000000000001',

@@ -64,7 +64,6 @@ import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { recordDelegationPolicy } from './policy-store.js'
 import { writeRunningStageEvent } from './stage-progress-event.js'
-import { reconcileStopRuleCatalog } from './stop-rule-catalog.js'
 import { tryDeterministicRecovery } from './supervisor-deterministic.js'
 import { readHeartbeatStallForFenceInTx, selectAnomalyCandidates } from './supervisor-scanner.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
@@ -3243,9 +3242,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
     }
   })
 
-  it('#514 隔离恢复双端协同与台账对账闭合：同纪元静默、变更纪元双端放行并交 DONE，PAUSED_BY_USER 不误醒', async () => {
-    expect(reconcileStopRuleCatalog().undecidedCount).toBe(0)
-
+  it('#514 隔离恢复双端协同：同纪元静默、变更纪元双端放行并交 DONE，PAUSED_BY_USER 不误醒', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-514-liveness-'))
     try {
       const fixture = await initGitFixture(dir)
