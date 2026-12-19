@@ -1,0 +1,7 @@
+{"type":"step_start","sessionID":"oc-fixture-001","part":{"messageID":"msg-1"}}
+{"type":"tool_use","sessionID":"oc-fixture-001","part":{"messageID":"msg-1","tool":"read"}}
+{"type":"text","sessionID":"oc-fixture-001","part":{"messageID":"msg-1","text":"inspecting..."}}
+{"type":"step_finish","sessionID":"oc-fixture-001","part":{"messageID":"msg-1","reason":"tool-calls","tokens":{"input":210,"output":30}}}
+{"type":"step_start","sessionID":"oc-fixture-001","part":{"messageID":"msg-2"}}
+{"type":"text","sessionID":"oc-fixture-001","part":{"messageID":"msg-2","text":"{\"done\":true}"}}
+{"type":"step_finish","sessionID":"oc-fixture-001","part":{"messageID":"msg-2","reason":"stop","tokens":{"input":140,"output":18}}}
