@@ -1,17 +1,20 @@
 import {
   CheckCircleFilled,
+  CheckOutlined,
   CloseCircleFilled,
   CodeOutlined,
   ControlOutlined,
+  CopyOutlined,
   ExperimentOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   ToolOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Collapse, Descriptions, Space, Tag } from 'antd'
+import { Button, Collapse, Descriptions, Space, Tag } from 'antd'
 import type { TimelineEntry } from '../utils/detailViewModel.js'
-import { fmtClock } from '../utils/format.js'
+import { fmtClock, fmtDurationMs } from '../utils/format.js'
+import { useCopyFeedback } from '../utils/uiHelpers.js'
 
 export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
   switch (kind) {
@@ -35,6 +38,23 @@ export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] 
 function preview(text: string, max = 110): string {
   const oneLine = text.replace(/\s+/g, ' ').trim()
   return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine
+}
+
+function withUniqueKeys<T>(
+  items: readonly T[],
+  baseKeyOf: (item: T) => string,
+): Array<{ readonly item: T; readonly key: string; readonly order: number }> {
+  const counts = new Map<string, number>()
+  return items.map((item, idx) => {
+    const base = baseKeyOf(item)
+    const count = (counts.get(base) ?? 0) + 1
+    counts.set(base, count)
+    return {
+      item,
+      key: count === 1 ? base : `${base}#${count}`,
+      order: idx + 1,
+    }
+  })
 }
 
 function CheckRow({ check }: { readonly check: NonNullable<TimelineEntry['checks']>[number] }) {
@@ -78,9 +98,33 @@ export function TimelineEventCard({
   showProgress,
   highlighted = false,
 }: TimelineEventCardProps) {
+  const { copiedKey, failedKey, copy } = useCopyFeedback()
   const run = entry.run
   const failedChecks = entry.checks?.filter((check) => !check.passed) ?? []
   const passedChecks = entry.checks?.filter((check) => check.passed) ?? []
+  const runDurationMs = run ? Date.parse(run.lastIso) - Date.parse(run.firstIso) : Number.NaN
+  const runDurationText =
+    Number.isFinite(runDurationMs) && runDurationMs >= 1000 ? fmtDurationMs(runDurationMs) : null
+  const rawPayload = entry.techRaw ?? entry.payload
+  const hasTechDetails = Boolean((entry.techFields && entry.techFields.length > 0) || rawPayload)
+
+  const factItems = withUniqueKeys(entry.facts ?? [], (fact) => `${fact.label}-${fact.value}`)
+  const failedCheckItems = withUniqueKeys(
+    failedChecks,
+    (check) => `fail-${check.command}-${check.detail ?? ''}`,
+  )
+  const passedCheckItems = withUniqueKeys(
+    passedChecks,
+    (check) => `pass-${check.command}-${check.detail ?? ''}`,
+  )
+  const findingItems = withUniqueKeys(
+    entry.findings ?? [],
+    (finding) => `${finding.length}-${finding.slice(0, 48)}`,
+  )
+  const techFieldItems = withUniqueKeys(
+    entry.techFields ?? [],
+    (field) => `${field.label}-${field.value}`,
+  )
 
   return (
     <div
@@ -100,9 +144,9 @@ export function TimelineEventCard({
       <div className="keel-feed-bubble">
         <div style={{ fontWeight: 500 }}>{entry.summary}</div>
 
-        {entry.facts && entry.facts.length > 0 ? (
+        {factItems.length > 0 ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5 }}>
-            {entry.facts.map((fact) => {
+            {factItems.map(({ item: fact, key }) => {
               const toneCls =
                 fact.tone === 'success'
                   ? 'done'
@@ -113,7 +157,7 @@ export function TimelineEventCard({
                       : ''
               return (
                 <span
-                  key={`${fact.label}-${fact.value}`}
+                  key={key}
                   className={
                     toneCls
                       ? `keel-signal-pill ${toneCls}${fact.mono ? ' mono' : ''}`
@@ -141,14 +185,14 @@ export function TimelineEventCard({
                 {passedChecks.length}/{entry.checks.length} 通过
               </Tag>
             </Space>
-            {failedChecks.length > 0 ? (
+            {failedCheckItems.length > 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                {failedChecks.map((check) => (
-                  <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
+                {failedCheckItems.map(({ item: check, key }) => (
+                  <CheckRow check={check} key={key} />
                 ))}
               </div>
             ) : null}
-            {passedChecks.length > 0 ? (
+            {passedCheckItems.length > 0 ? (
               <Collapse
                 ghost
                 size="small"
@@ -157,13 +201,13 @@ export function TimelineEventCard({
                     key: 'passed',
                     label: (
                       <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
-                        查看 {passedChecks.length} 项通过检查
+                        查看 {passedCheckItems.length} 项通过检查
                       </span>
                     ),
                     children: (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                        {passedChecks.map((check) => (
-                          <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
+                        {passedCheckItems.map(({ item: check, key }) => (
+                          <CheckRow check={check} key={key} />
                         ))}
                       </div>
                     ),
@@ -174,24 +218,48 @@ export function TimelineEventCard({
           </div>
         ) : null}
 
-        {entry.findings && entry.findings.length > 0 ? (
-          <Collapse
-            ghost
-            size="small"
-            style={{ marginTop: 4 }}
-            items={entry.findings.map((finding, index) => ({
-              key: `${index}-${finding.slice(0, 32)}`,
-              label: (
-                <Space size={5} style={{ fontSize: 11.5 }}>
-                  <Tag color="warning" className="keel-compact-tag">
-                    评审意见 {index + 1}
-                  </Tag>
-                  <span style={{ color: 'var(--keel-ink-2)' }}>{preview(finding)}</span>
-                </Space>
-              ),
-              children: <div style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{finding}</div>,
-            }))}
-          />
+        {findingItems.length > 0 ? (
+          <div style={{ marginTop: 5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {findingItems.map(({ item: finding, key, order }) => {
+              const isShort = !finding.includes('\n') && finding.trim().length <= 110
+              if (isShort) {
+                return (
+                  <div
+                    key={key}
+                    style={{ display: 'flex', alignItems: 'baseline', gap: 6, fontSize: 12 }}
+                  >
+                    <Tag color="warning" className="keel-compact-tag" style={{ flexShrink: 0 }}>
+                      评审意见 {order}
+                    </Tag>
+                    <span style={{ color: 'var(--keel-ink-2)' }}>{finding.trim()}</span>
+                  </div>
+                )
+              }
+              return (
+                <Collapse
+                  key={key}
+                  ghost
+                  size="small"
+                  items={[
+                    {
+                      key: `finding-${key}`,
+                      label: (
+                        <Space size={5} style={{ fontSize: 11.5 }}>
+                          <Tag color="warning" className="keel-compact-tag">
+                            评审意见 {order}
+                          </Tag>
+                          <span style={{ color: 'var(--keel-ink-2)' }}>{preview(finding)}</span>
+                        </Space>
+                      ),
+                      children: (
+                        <div style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{finding}</div>
+                      ),
+                    },
+                  ]}
+                />
+              )
+            })}
+          </div>
         ) : null}
 
         {entry.files && entry.files.length > 0 ? (
@@ -227,6 +295,7 @@ export function TimelineEventCard({
             className="tabular"
           >
             运行 {fmtClock(run.firstIso)} – {fmtClock(run.lastIso)}
+            {runDurationText ? `（耗时 ${runDurationText}）` : ''}
             {run.attempt !== null ? ` · 第 ${run.attempt} 次尝试` : ''}
             {` · ${run.count} 条进展`}
           </div>
@@ -264,69 +333,89 @@ export function TimelineEventCard({
           </div>
         ) : null}
 
-        <Collapse
-          ghost
-          size="small"
-          style={{ marginTop: 4 }}
-          items={[
-            {
-              key: 'tech',
-              label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>技术详情</span>,
-              children: (
-                <div>
-                  <Descriptions
-                    size="small"
-                    column={2}
-                    items={
-                      entry.techFields && entry.techFields.length > 0
-                        ? entry.techFields.map((field) => ({
-                            key: `${field.label}-${field.value}`,
-                            label: field.label,
-                            children: (
-                              <span
-                                className={field.mono ? 'mono' : undefined}
-                                title={field.title ?? field.value}
-                              >
-                                {field.value}
-                              </span>
-                            ),
-                          }))
-                        : [
-                            {
-                              key: 'rawType',
-                              label: '事件类型',
-                              children: <span className="mono">{entry.rawType}</span>,
-                            },
-                          ]
-                    }
-                  />
-                  {(entry.techRaw ?? entry.payload) ? (
-                    <Collapse
-                      ghost
-                      size="small"
-                      style={{ marginTop: 4 }}
-                      items={[
-                        {
-                          key: 'raw',
-                          label: (
-                            <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
-                              查看原始 JSON
+        {hasTechDetails ? (
+          <Collapse
+            ghost
+            size="small"
+            style={{ marginTop: 4 }}
+            items={[
+              {
+                key: 'tech',
+                label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>技术详情</span>,
+                children: (
+                  <div>
+                    {techFieldItems.length > 0 ? (
+                      <Descriptions
+                        size="small"
+                        column={1}
+                        className="keel-kv-descriptions"
+                        style={{ marginBottom: 4 }}
+                        items={techFieldItems.map(({ item: field, key }) => ({
+                          key,
+                          label: field.label,
+                          children: (
+                            <span
+                              className={field.mono ? 'mono' : undefined}
+                              title={field.title ?? field.value}
+                            >
+                              {field.value}
                             </span>
                           ),
-                          children: (
-                            <pre className="keel-tech-raw">
-                              {JSON.stringify(entry.techRaw ?? entry.payload, null, 2)}
-                            </pre>
-                          ),
-                        },
-                      ]}
-                    />
-                  ) : null}
-                </div>
-              ),
-            },
-          ]}
-        />
+                        }))}
+                      />
+                    ) : null}
+                    {rawPayload ? (
+                      <Collapse
+                        ghost
+                        size="small"
+                        style={{ marginTop: 4 }}
+                        items={[
+                          {
+                            key: 'raw',
+                            label: (
+                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                                查看原始 JSON
+                              </span>
+                            ),
+                            children: (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                <div>
+                                  <Button
+                                    size="small"
+                                    type="text"
+                                    icon={
+                                      copiedKey === entry.id ? (
+                                        <CheckOutlined className="keel-check-pop" />
+                                      ) : (
+                                        <CopyOutlined />
+                                      )
+                                    }
+                                    onClick={() =>
+                                      void copy(entry.id, JSON.stringify(rawPayload, null, 2))
+                                    }
+                                  >
+                                    {copiedKey === entry.id
+                                      ? '已复制 JSON'
+                                      : failedKey === entry.id
+                                        ? '复制失败'
+                                        : '复制 JSON'}
+                                  </Button>
+                                </div>
+                                <pre className="keel-tech-raw">
+                                  {JSON.stringify(rawPayload, null, 2)}
+                                </pre>
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    ) : null}
+                  </div>
+                ),
+              },
+            ]}
+          />
+        ) : null}
       </div>
     </div>
   )

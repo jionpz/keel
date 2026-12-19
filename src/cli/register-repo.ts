@@ -16,6 +16,7 @@
  *   - 空白值在写库前拒绝 —— 不让空 label 退化成「列出全部 open issue」。
  */
 
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -158,8 +159,118 @@ function parseElevatedPathsFlag(raw: unknown): Result<readonly string[]> {
   return validateElevatedPaths(items)
 }
 
-function resolveDefaultBranch(raw: string | number | boolean | undefined): Result<string> {
-  if (raw === undefined) return ok('main')
+const REGISTER_REPO_ALLOWED_FLAGS = new Set([
+  'help',
+  'default-branch',
+  'local-path',
+  'issue-label',
+  'issue-writeback',
+  'issue-dependency-check',
+  'route-package',
+  'default-scope',
+  'merge-method',
+  'delete-branch-on-merge',
+  'autonomy-preset',
+  'owner',
+  'confirm',
+  'max-cost-usd',
+  'max-tokens',
+  'protected-paths',
+  'max-auto-merge-files',
+  'elevated-review',
+  'elevated-paths',
+  'elevated-review-profile',
+  'elevated-review-passes',
+  'trusted-spec-authors',
+  'verification-contract',
+  ...COMMIT_POLICY_COLUMNS.map((c) => c.replace(/_/g, '-')),
+])
+
+export interface RegisterRepoDeps {
+  readonly detectLocalGitRepo?: (dir?: string) => {
+    readonly remoteUrl: string
+    readonly localPath: string
+    readonly defaultBranch: string | null
+  } | null
+}
+
+const SENSITIVE_URL_PARAM_RE = /(?:token|pass|password|secret|auth|key|credential)/i
+
+/** 拒绝含 HTTP(S) 内嵌用户名/密码或凭据查询参数的远端地址，防止凭据落库并暴露给控制台。 */
+export function validateRemoteUrlNoCredentials(remoteUrl: string): Result<string> {
+  const trimmed = remoteUrl.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return ok(trimmed)
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return err(makeError('CONFIG_INVALID', 'remoteUrl 不是合法的 HTTP(S) URL，请检查仓库地址格式'))
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return err(
+      makeError(
+        'CONFIG_INVALID',
+        'remoteUrl 不能包含内嵌用户名、密码或个人访问令牌（请改用 gh auth / Git 凭据管理器或 SSH 地址）',
+      ),
+    )
+  }
+  for (const [k] of parsed.searchParams.entries()) {
+    if (SENSITIVE_URL_PARAM_RE.test(k)) {
+      return err(
+        makeError(
+          'CONFIG_INVALID',
+          'remoteUrl 查询参数不能携带凭据或令牌（请改用 gh auth / Git 凭据管理器）',
+        ),
+      )
+    }
+  }
+  if (parsed.hash && SENSITIVE_URL_PARAM_RE.test(parsed.hash)) {
+    return err(
+      makeError('CONFIG_INVALID', 'remoteUrl 不能包含凭据片段（请使用不含凭据的仓库地址）'),
+    )
+  }
+  return ok(trimmed)
+}
+
+function defaultDetectLocalGitRepo(targetDir?: string): {
+  readonly remoteUrl: string
+  readonly localPath: string
+  readonly defaultBranch: string | null
+} | null {
+  try {
+    const dirArgs = targetDir ? ['-C', targetDir] : []
+    const localPath = execFileSync('git', [...dirArgs, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    if (!localPath) return null
+    const remoteUrl = execFileSync('git', ['-C', localPath, 'remote', 'get-url', 'origin'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    if (!remoteUrl) return null
+    let defaultBranch: string | null = null
+    try {
+      const ref = execFileSync(
+        'git',
+        ['-C', localPath, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim()
+      if (ref.startsWith('origin/')) defaultBranch = ref.slice('origin/'.length)
+    } catch {
+      // 未配置 origin/HEAD 时回退 main
+    }
+    return { remoteUrl, localPath, defaultBranch }
+  } catch {
+    return null
+  }
+}
+
+function resolveDefaultBranch(
+  raw: string | number | boolean | undefined,
+  fallback = 'main',
+): Result<string> {
+  if (raw === undefined) return ok(fallback)
   if (typeof raw !== 'string' && typeof raw !== 'number') {
     return err(
       makeError(
@@ -175,10 +286,21 @@ function resolveDefaultBranch(raw: string | number | boolean | undefined): Resul
   return ok(trimmed)
 }
 
-export async function registerRepoMain(argv: readonly string[]): Promise<void> {
-  const { positionals, flags } = parseArgs(argv)
+export async function registerRepoMain(
+  argv: readonly string[],
+  deps: RegisterRepoDeps = {},
+): Promise<void> {
+  let parsedArgs: ReturnType<typeof parseArgs>
+  try {
+    parsedArgs = parseArgs(argv, { booleanFlags: ['confirm'] })
+  } catch (error) {
+    console.error(`register-repo: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+    return
+  }
+  const { positionals, flags, rawFlags } = parsedArgs
   if (flags.help === true) {
-    console.log(`用法: keel register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>]
+    console.log(`用法: keel register-repo [<remoteUrl>] [--default-branch <name>] [--local-path <dir>]
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
                           [--route-package FILE]
@@ -192,6 +314,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--elevated-paths GLOB[,GLOB]|none]
                           [--elevated-review-profile <name>]
                           [--elevated-review-passes <1..5>]
+                          [--trusted-spec-authors LOGIN[,LOGIN]|none]
                           [--commit-author 'Name <email>']
                           [--commit-message-template '{type}({scope}): {summary}']
                           [--commit-types feat,fix] [--commit-scopes control,fact]
@@ -201,59 +324,93 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--merge-commit-body-template 'Closes #{issue_number}\n\nPR #{pr_number}']
                           [--verification-contract FILE]
 
-按 remote_url 幂等注册 repo。remoteUrl 示例:
-  https://github.com/owner/repo.git
+按 remote_url 幂等注册或更新仓库配置。在本地 Git 仓库目录内可直接运行 keel register-repo，
+系统会自动推断 origin 远端地址、本地目录与默认分支。
 
-选项:
-  --default-branch <name>  基线分支(默认 main;空白值拒绝)
-  --local-path <dir>       绑定已存在的本地 git 工作树；不传则保持 Keel 托管模式。
-                           重复执行时不传该参数会保留原有绑定。
-  --issue-label <name>     poller 扫描用的 Issue label(默认 keel)。
-                           重复执行时不传该参数会保留原值。
-  --issue-writeback <mode> Issue 回写：off / comment / comment_and_close（默认 off）。
-                           重复执行时不传该参数会保留原值。
+基础选项:
+  --default-branch <name>  基线分支（默认自动推断 origin/HEAD，否则 main；重复执行传值会更新）
+  --local-path <dir>       绑定已存在的本地 Git 目录（managed 接单必需；重复执行不传保留原值）
+  --issue-label <name>     自动接单扫描用的 Issue label（默认 keel；重复执行不传保留原值）
+  --issue-writeback <mode> Issue 进度回写：off / comment / comment_and_close（默认 off）
   --issue-dependency-check on|off
-                           接单前检查 GitHub 原生 blocked_by 依赖（默认 on）。
-                           重复执行时不传该参数会保留原值。
-  --route-package FILE     managed ingress 用的 jstack route 包 JSON 文件（≤ 2MiB）；
-                           未设置时运行期回退全局 KEEL_JSTACK_ROUTE_PACKAGE。重复执行不传保留原值。
+                           接单前检查 GitHub 原生 blocked_by 依赖（默认 on）
+  --route-package FILE     jstack 路线包 JSON 文件（≤ 2MiB）；未设置时使用全局 KEEL_JSTACK_ROUTE_PACKAGE
   --default-scope PATH[,PATH]|*
-                           managed ingress 的默认 scope_paths（逗号分隔相对路径或 *）；
-                           未设置时默认全仓。重复执行时不传该参数会保留原值。
+                           默认允许修改路径（逗号分隔相对路径或 *，未设置时默认全仓）
+  --verification-contract FILE  管理员审核的项目验证 JSON（省略保留原值）
+
+合并与安全策略（进阶）:
   --merge-method squash|merge|rebase
-                           Zero-Touch Merge 的合并方式（默认 squash）。重复执行不传保留原值。
+                           自动合并方式（默认 squash）
   --delete-branch-on-merge true|false
-                           合并后是否删除远端 ai/* 分支（默认 true）。重复执行不传保留原值。
+                           合并后是否删除远端 ai/* 分支（默认 true）
   --autonomy-preset conservative|high-autonomy
-                           仓库风险自治预设（默认 conservative）；设为 high-autonomy 需同时传 --owner 与 --confirm，并将自动清空默认静态路径红线（除非显式传 --protected-paths）、设文件上限为 0，以及为已配 profile 开启敏感代码加强评审并发布高自治 DelegationPolicy。
-  --max-cost-usd <usd>     高自治预算硬上限（美元，>=0）；未传时不设默认美元封顶。需配合 --autonomy-preset high-autonomy。
-  --max-tokens <count>     高自治预算硬上限（token 总数，>=0 整数）；未传时不设默认 token 封顶。订阅席位可仅配此项。需配合 --autonomy-preset high-autonomy。
+                           仓库风险自治预设（默认 conservative）；high-autonomy 需同时传 --owner 与 --confirm，
+                           会自动发布高自治委托策略、清空默认静态红线路径（除非显式传 --protected-paths）、
+                           将自动合并文件上限放宽为 0（不限），并为已配加审 profile 开启敏感代码加强评审
+  --max-cost-usd <usd>     高自治单任务美元上限（>=0，需配合 high-autonomy）
+  --max-tokens <count>     高自治单任务 token 上限（>=0 整数，需配合 high-autonomy）
   --protected-paths GLOB[,GLOB]|none
-                           自动合并红线路径（默认系统基线，none 表示显式清空路径红线）。重复执行不传保留原值。
+                           命中后需人工拍板的受保护路径（none 表示清空路径红线）
   --max-auto-merge-files <0..1000>
-                           自动合并文件数上限（默认 30，0 表示不限）。重复执行不传保留原值。
-  --elevated-review off|on
-                           仓库级「加审」档开关（默认 off）。重复执行不传保留原值。
+                           自动合并文件数上限（保守模式默认 30，高自治模式默认 0 即不限）
+  --elevated-review off|on 高危路径加强评审开关（默认 off）
   --elevated-paths GLOB[,GLOB]|none
-                           加审触发路径（none 表示清空）。开启加审时须非空。重复执行不传保留原值。
+                           触发加强评审的路径规则（开启加审时须非空）
   --elevated-review-profile <name>
-                           加审使用的模型 profile 名。开启加审时必填。重复执行不传保留原值。
+                           加强评审使用的模型配置名（开启加审时必填）
   --elevated-review-passes <1..5>
-                           同一提交上的独立加审遍数（默认 1）。重复执行不传保留原值。
+                           同一提交的独立加审轮数（默认 1）
   --trusted-spec-authors LOGIN[,LOGIN]|none
-                           允许在 Issue 评论区补充/变更需求的受信任 GitHub 用户名名单（none 清空，默认信任 OWNER/MEMBER/COLLABORATOR）。重复执行不传保留原值。
-  --merge-commit-title-max-length <20..200>
-                           合并提交标题字符数上限（默认 100，支持 20–200）。重复执行不传保留原值。
-  --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
+                           允许在 Issue 评论区补充需求的受信任用户名单（none 清空）
+
+提交规范与合并模板（进阶）:
+  --commit-author 'Name <email>'              提交作者身份
+  --commit-message-template <template>        提交标题模板
+  --commit-types <list> / --commit-scopes <list>  允许的提交类型 / 作用域（逗号分隔）
+  --commit-message-check '<regex>|hook'       提交标题正则校验或 hook
+  --merge-commit-title-template <template>    合并提交标题模板
+  --merge-commit-title-max-length <20..200>   合并提交标题字符数上限（默认 100）
+  --merge-commit-body-template <template>     合并提交正文模板`)
     return
   }
-  const remoteUrl = positionals[0]
-  if (remoteUrl === undefined) {
-    console.error('register-repo: 缺少 remoteUrl')
+  for (const key of Object.keys(flags)) {
+    if (!REGISTER_REPO_ALLOWED_FLAGS.has(key)) {
+      console.error(`register-repo: 未知选项 --${key}；运行 keel register-repo --help 查看可用选项`)
+      process.exitCode = 1
+      return
+    }
+  }
+  const explicitLocalPathPassed = flags['local-path'] !== undefined
+  const explicitLocalPath =
+    typeof rawFlags['local-path'] === 'string' ? rawFlags['local-path'] : undefined
+  const detectRepo = deps.detectLocalGitRepo ?? defaultDetectLocalGitRepo
+  const detectedLocal =
+    positionals[0] === undefined
+      ? detectRepo(explicitLocalPath)
+      : explicitLocalPath !== undefined && rawFlags['default-branch'] === undefined
+        ? detectRepo(explicitLocalPath)
+        : null
+  const rawRemoteUrl = positionals[0] ?? detectedLocal?.remoteUrl
+  if (rawRemoteUrl === undefined) {
+    console.error(
+      'register-repo: 缺少 remoteUrl（目标目录不是带 origin 的 Git 仓库，请传入仓库地址或在仓库目录内运行）',
+    )
     process.exitCode = 1
     return
   }
-  const defaultBranchFlag = resolveDefaultBranch(flags['default-branch'])
+  const safeRemote = validateRemoteUrlNoCredentials(rawRemoteUrl)
+  if (!safeRemote.ok) {
+    console.error(`register-repo: ${safeRemote.error.detail}`)
+    process.exitCode = 1
+    return
+  }
+  const remoteUrl = safeRemote.value
+  const explicitDefaultBranch = rawFlags['default-branch'] !== undefined
+  const defaultBranchFlag = resolveDefaultBranch(
+    rawFlags['default-branch'],
+    detectedLocal?.defaultBranch ?? 'main',
+  )
   if (!defaultBranchFlag.ok) {
     console.error(`register-repo: ${defaultBranchFlag.error.detail}`)
     process.exitCode = 1
@@ -447,12 +604,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     elevatedPaths = validated.value
   }
   let elevatedReviewProfile: string | undefined
-  if (flags['elevated-review-profile'] !== undefined) {
-    const rawProfile =
-      typeof flags['elevated-review-profile'] === 'number'
-        ? argv[argv.lastIndexOf('--elevated-review-profile') + 1]
-        : flags['elevated-review-profile']
-    const validated = validateElevatedReviewProfile(rawProfile)
+  if (rawFlags['elevated-review-profile'] !== undefined) {
+    const validated = validateElevatedReviewProfile(rawFlags['elevated-review-profile'])
     if (!validated.ok) {
       console.error(`register-repo: ${validated.error.detail}`)
       process.exitCode = 1
@@ -471,8 +624,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     elevatedReviewPasses = validated.value
   }
   let trustedSpecAuthors: readonly string[] | undefined
-  if (flags['trusted-spec-authors'] !== undefined) {
-    const validated = parseTrustedSpecAuthorsFlag(flags['trusted-spec-authors'])
+  if (rawFlags['trusted-spec-authors'] !== undefined) {
+    const validated = parseTrustedSpecAuthorsFlag(rawFlags['trusted-spec-authors'])
     if (!validated.ok) {
       console.error(`register-repo: ${validated.error.detail}`)
       process.exitCode = 1
@@ -483,9 +636,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   const commitFlags: Record<string, unknown> = {}
   for (const column of COMMIT_POLICY_COLUMNS) {
     const flag = column.replace(/_/g, '-')
-    // 通用解析器会把 001 / 1e3 等正则转成数字；文本配置必须保留原始 argv。
-    const raw =
-      typeof flags[flag] === 'number' ? argv[argv.lastIndexOf(`--${flag}`) + 1] : flags[flag]
+    const raw = rawFlags[flag]
     if (raw === undefined) continue
     if (column === 'merge_commit_title_max_length') {
       if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
@@ -512,20 +663,23 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         ? raw.split(',').map((value) => value.trim())
         : raw
   }
-  const localPathFlag = typeof flags['local-path'] === 'string' ? flags['local-path'] : undefined
+  const localPathFlag = explicitLocalPathPassed
+    ? explicitLocalPath
+    : positionals[0] === undefined
+      ? detectedLocal?.localPath
+      : undefined
 
   // 空白 label 会让 poller 列出该仓库全部 open issue，跨过 label 闸门。
   // 在写库前拒绝，不依赖数据库约束报错（那里的错误信息对用户不可操作）。
   let issueLabel: string | undefined
-  const rawIssueLabel = flags['issue-label']
+  const rawIssueLabel = rawFlags['issue-label']
   if (rawIssueLabel !== undefined) {
-    // 纯数字 label（如 2024）会被 argv 解析成 number，仍是合法名称
-    if (typeof rawIssueLabel !== 'string' && typeof rawIssueLabel !== 'number') {
+    if (typeof rawIssueLabel !== 'string') {
       console.error('register-repo: --issue-label 需要一个非空 label 名称')
       process.exitCode = 1
       return
     }
-    issueLabel = String(rawIssueLabel).trim()
+    issueLabel = rawIssueLabel.trim()
     if (issueLabel === '') {
       console.error('register-repo: --issue-label 不能为空白')
       process.exitCode = 1
@@ -554,6 +708,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const existing = await c.query<
         {
           id: string
+          default_branch: string
           local_path: string | null
           issue_label: string
           issue_dependency_check: 'on' | 'off'
@@ -571,7 +726,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           trusted_spec_authors: readonly string[]
         } & Record<string, unknown>
       >(
-        `SELECT id, local_path, issue_label, issue_dependency_check,
+        `SELECT id, default_branch, local_path, issue_label, issue_dependency_check,
            route_package_path, default_scope_paths, autonomy_preset,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
@@ -661,6 +816,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         )
         return {
           id,
+          changeStatus: 'created' as const,
+          defaultBranch,
           localPath: canonicalPath ?? null,
           elevatedMode: elevatedPolicy.mode,
           elevatedProfile: elevatedPolicy.profile,
@@ -675,7 +832,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         (autonomyPreset === 'high_autonomy' && row.autonomy_preset !== 'high_autonomy'
           ? 0
           : undefined)
-      const nextPath = canonicalPath !== undefined && row.local_path !== canonicalPath
+      const nextDefaultBranch = explicitDefaultBranch && row.default_branch !== defaultBranch
+      // 更新已有仓库时，仅在用户显式传 --local-path 时更新本地绑定，避免在第二份 clone 里误覆盖原有绑定
+      const nextPath =
+        explicitLocalPathPassed && canonicalPath !== undefined && row.local_path !== canonicalPath
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
@@ -705,8 +865,11 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         trustedSpecAuthors !== undefined &&
         JSON.stringify(row.trusted_spec_authors ?? []) !== JSON.stringify(trustedSpecAuthors)
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
-      const finalLocalPath = canonicalPath ?? row.local_path
+      const finalLocalPath = explicitLocalPathPassed
+        ? (canonicalPath ?? row.local_path)
+        : row.local_path
       if (
+        !nextDefaultBranch &&
         !nextPath &&
         !nextLabel &&
         !nextDependencyCheck &&
@@ -728,6 +891,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       )
         return {
           id: row.id,
+          changeStatus: 'unchanged' as const,
+          defaultBranch: row.default_branch,
           localPath: finalLocalPath,
           elevatedMode: elevatedPolicy.mode,
           elevatedProfile: elevatedPolicy.profile,
@@ -735,6 +900,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         }
 
       updatingRepoId = row.id
+      if (nextDefaultBranch) {
+        await c.query(`UPDATE repo SET default_branch = $1 WHERE id = $2`, [defaultBranch, row.id])
+      }
       if (nextPath) {
         await c.query(`UPDATE repo SET local_path = $1 WHERE id = $2`, [canonicalPath, row.id])
       }
@@ -823,6 +991,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       return {
         id: row.id,
+        changeStatus: 'updated' as const,
+        defaultBranch: nextDefaultBranch ? defaultBranch : row.default_branch,
         localPath: finalLocalPath,
         elevatedMode: elevatedPolicy.mode,
         elevatedProfile: elevatedPolicy.profile,
@@ -832,6 +1002,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
 
     if (outcome === null) return
     console.log(`repoId: ${outcome.id}`)
+    console.log(`status: ${outcome.changeStatus}`)
+    console.log(`defaultBranch: ${outcome.defaultBranch}`)
     if (canonicalPath !== undefined) console.log(`localPath: ${canonicalPath}`)
     if (issueLabel !== undefined) console.log(`issueLabel: ${issueLabel}`)
     if (issueDependencyCheck !== undefined) {

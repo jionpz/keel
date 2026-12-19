@@ -6,6 +6,7 @@ import {
   Collapse,
   Descriptions,
   Empty,
+  message,
   Select,
   Skeleton,
   Space,
@@ -376,6 +377,7 @@ export function WorkflowView({
   onOpenTicket,
   onActionSuccess,
 }: WorkflowViewProps) {
+  const [messageApi, contextHolder] = message.useMessage()
   const [retryingState, setRetryingState] = useState<{
     workflowId: string
     key: string
@@ -396,26 +398,35 @@ export function WorkflowView({
   const activeRetryingKey = wf && retryingState?.workflowId === wf.id ? retryingState.key : null
   const activeRetryFeedback = wf && retryFeedback?.workflowId === wf.id ? retryFeedback : null
 
-  const handleRetry = async (workflowId: string, nodeKey?: string) => {
+  const handleRetry = async (workflowId: string, nodeKey?: string, nodeLabel?: string) => {
     const key = nodeKey ? `node:${nodeKey}` : 'workflow'
     setRetryingState({ workflowId, key })
     setRetryFeedback((prev) => (prev?.workflowId === workflowId ? null : prev))
     try {
-      await postAction(`/api/workflows/${encodeURIComponent(workflowId)}/retry`, {
-        ...(nodeKey ? { node_key: nodeKey } : {}),
-      })
+      const res = await postAction<{ summary?: string }>(
+        `/api/workflows/${encodeURIComponent(workflowId)}/retry`,
+        {
+          ...(nodeKey ? { node_key: nodeKey } : {}),
+        },
+      )
+      const text =
+        res.summary?.trim() ||
+        (nodeKey ? `子任务 ${nodeLabel ?? nodeKey} 已加入重试队列` : '工作流已重新调度')
       setRetryFeedback({
         workflowId,
         kind: 'success',
-        text: nodeKey ? `子任务 ${nodeKey} 已加入重试队列` : '工作流已重新调度',
+        text,
       })
+      void messageApi.success(text)
       onActionSuccess?.(workflowId)
     } catch (err) {
+      const text = err instanceof Error ? err.message : '重试失败，请稍后重试'
       setRetryFeedback({
         workflowId,
         kind: 'error',
-        text: err instanceof Error ? err.message : '重试失败',
+        text,
       })
+      void messageApi.error(text)
     } finally {
       setRetryingState((prev) =>
         prev?.workflowId === workflowId && prev.key === key ? null : prev,
@@ -425,6 +436,7 @@ export function WorkflowView({
 
   return (
     <main className="keel-page-scroll keel-view-enter" aria-label="工作流编排">
+      {contextHolder}
       <div className="keel-page-container">
         <div className="keel-page-head">
           <div>
@@ -435,23 +447,28 @@ export function WorkflowView({
             <div className="keel-page-sub">子任务依赖、阶段进展与验收记录</div>
           </div>
 
-          <Select
-            size="small"
-            style={{ width: 'min(480px, 100%)' }}
-            value={selectedWorkflowId ?? undefined}
-            placeholder="选择工作流"
-            onChange={(val) => {
-              if (val) onSelectWorkflow(val)
-            }}
-            options={workflows.map((w) => ({
-              value: w.id,
-              label: (
-                <span title={workflowDisplayTitle(w.request, '未命名工作流')}>
-                  {workflowOptionLabel(w)}
-                </span>
-              ),
-            }))}
-          />
+          {workflows.length > 0 && (
+            <Select
+              size="small"
+              showSearch
+              optionFilterProp="searchText"
+              style={{ width: 'min(480px, 100%)' }}
+              value={selectedWorkflowId ?? undefined}
+              placeholder="选择或搜索工作流"
+              onChange={(val) => {
+                if (val) onSelectWorkflow(val)
+              }}
+              options={workflows.map((w) => {
+                const fullTitle = workflowDisplayTitle(w.request, '未命名工作流')
+                const optLabel = workflowOptionLabel(w)
+                return {
+                  value: w.id,
+                  searchText: `${optLabel} ${fullTitle}`,
+                  label: <span title={fullTitle}>{optLabel}</span>,
+                }
+              })}
+            />
+          )}
         </div>
 
         {error && <Alert type="error" showIcon title={error} />}
@@ -473,7 +490,11 @@ export function WorkflowView({
           ) : (
             <Card size="small">
               <Empty
-                description="请选择或创建一个工作流"
+                description={
+                  workflows.length === 0
+                    ? '暂无工作流；给仓库 Issue 打上接单标签后会自动创建'
+                    : '请选择一个工作流查看详情'
+                }
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
                 styles={{ image: { height: 34, marginBottom: 6 } }}
               />
@@ -599,8 +620,16 @@ export function WorkflowView({
               ) : null}
             </Card>
 
-            {nodes.length > 0 && (
-              <Card size="small" title={`子任务依赖图 (${nodes.length} 个子任务)`}>
+            {nodes.length > 1 && (
+              <Card
+                size="small"
+                title={`子任务依赖图 (${nodes.length} 个子任务)`}
+                extra={
+                  <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+                    点击子任务卡片可进入工作台
+                  </span>
+                }
+              >
                 <WorkflowDagGraph
                   nodes={nodes}
                   workflowCompletionTarget={wf.completion_target}
@@ -619,7 +648,7 @@ export function WorkflowView({
                 size="small"
                 pagination={false}
                 scroll={{ x: 880 }}
-                rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? Math.random().toString()}
+                rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? r.ticket_task_id ?? 'node'}
                 dataSource={[...nodes]}
                 onRow={(record) =>
                   record.ticket_task_id
@@ -785,7 +814,7 @@ export function WorkflowView({
                               disabled={activeRetryingKey !== null}
                               onClick={(e) => {
                                 e.stopPropagation()
-                                if (r.node_key) void handleRetry(wf.id, r.node_key)
+                                if (r.node_key) void handleRetry(wf.id, r.node_key, nodeRef(r))
                               }}
                             >
                               重试子任务
@@ -878,6 +907,12 @@ export function WorkflowView({
                             ),
                           },
                           {
+                            title: '结果摘要',
+                            key: 'receipt',
+                            width: 240,
+                            render: (_v, item) => <ReceiptCell receipt={item.receipt} />,
+                          },
+                          {
                             title: '技术详情',
                             key: 'tech',
                             render: (_v, item) => (
@@ -949,14 +984,13 @@ export function WorkflowView({
                       column={{ xs: 1, sm: 2 }}
                       items={[
                         {
-                          key: 'projection',
-                          label: '运行引擎',
-                          children: <span className="mono">{detail.projection}</span>,
-                        },
-                        {
                           key: 'wfid',
                           label: '工作流 ID',
-                          children: <span className="mono">{wf.id}</span>,
+                          children: (
+                            <Typography.Text code copyable={{ text: wf.id }} className="mono">
+                              {wf.id}
+                            </Typography.Text>
+                          ),
                         },
                         {
                           key: 'gstatus',
@@ -965,26 +999,28 @@ export function WorkflowView({
                             <span>
                               {detail.graph?.status === 'COMMITTED'
                                 ? '已确认生效'
-                                : (detail.graph?.status ?? '—')}
+                                : detail.graph?.status === 'SUPERSEDED'
+                                  ? '已被新版本替代'
+                                  : detail.graph?.status === 'DRAFT'
+                                    ? '规划草稿'
+                                    : (detail.graph?.status ?? '—')}
                             </span>
                           ),
                         },
                         {
                           key: 'digest',
                           label: '计划摘要指纹',
-                          children: (
-                            <span className="mono">{detail.graph?.plan_digest ?? '—'}</span>
+                          children: detail.graph?.plan_digest ? (
+                            <Typography.Text
+                              code
+                              copyable={{ text: detail.graph.plan_digest }}
+                              className="mono"
+                            >
+                              {shortSha(detail.graph.plan_digest)}
+                            </Typography.Text>
+                          ) : (
+                            '—'
                           ),
-                        },
-                        {
-                          key: 'ct',
-                          label: '交付目标',
-                          children: <span>{completionTargetLabel(wf.completion_target)}</span>,
-                        },
-                        {
-                          key: 'base',
-                          label: '基准提交',
-                          children: <span className="mono">{wf.baseline_commit ?? '—'}</span>,
                         },
                       ]}
                     />

@@ -352,7 +352,7 @@ export async function assertKeelDatabaseIdentity(
   if (report.kind === 'empty_db') {
     if (options.mode === 'runtime') {
       throw new Error(
-        `目标数据库 ${report.databaseName} 尚未初始化 Keel schema；请先使用 KEEL_DATABASE_URL=... keel-migrate up --allow-empty-init 完成首次初始化`,
+        `目标数据库 ${report.databaseName} 尚未初始化 Keel schema；请先使用 KEEL_DATABASE_URL=... keel db-migrate up --allow-empty-init 完成首次初始化`,
       )
     }
     const cmd = options.migrationCommand?.trim().toLowerCase() ?? 'up'
@@ -378,7 +378,7 @@ export async function assertKeelDatabaseIdentity(
     const row = requiredRuntimeTables.rows[0]
     if (row?.has_task !== true || row?.has_health !== true) {
       throw new Error(
-        `目标数据库 ${report.databaseName} 缺少现行运行时核心表，请先执行 KEEL_DATABASE_URL=... keel-migrate up`,
+        `目标数据库 ${report.databaseName} 缺少现行运行时核心表，请先执行 KEEL_DATABASE_URL=... keel db-migrate up`,
       )
     }
   }

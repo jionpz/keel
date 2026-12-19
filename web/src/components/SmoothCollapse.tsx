@@ -63,7 +63,7 @@ export function SmoothCollapse({ open, children, className, id }: SmoothCollapse
     const el = innerRef.current
     if (!el) return
     el.inert = !open
-  })
+  }, [open])
 
   useEffect(() => {
     const el = innerRef.current

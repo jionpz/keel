@@ -47,6 +47,17 @@ describe('parseArgs(零依赖 argv 解析)', () => {
     expect(p.positionals).toEqual(['managed', 'abc'])
     expect(p.flags.events).toBe(true)
   })
+
+  it('布尔开关拒绝 --flag=value 赋值且 rawFlags 保留文本原始格式', () => {
+    expect(() => parseArgs(['--no-ingress=true'], { booleanFlags: ['no-ingress'] })).toThrow(
+      /布尔开关/,
+    )
+    expect(() => parseArgs(['--help=true'])).toThrow(/布尔开关/)
+    expect(() => parseArgs(['--json=false'], { booleanFlags: ['json'] })).toThrow(/布尔开关/)
+    const parsed = parseArgs(['--default-branch=001', '--issue-label=1e3'])
+    expect(parsed.rawFlags['default-branch']).toBe('001')
+    expect(parsed.rawFlags['issue-label']).toBe('1e3')
+  })
 })
 
 describe('命令分发 · switch 分支与 HELP 清单不得漂移', () => {

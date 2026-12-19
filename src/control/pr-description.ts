@@ -262,6 +262,39 @@ export function pullRequestTitle(input: {
   return title
 }
 
+/** 安全截断 Markdown 正文：按完整 Unicode 字符截断、追踪实际围栏类型与长度自动闭合代码块。 */
+function truncateMarkdownBody(text: string, maxLength: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxLength) return text
+  const notice = '\n\n…（正文过长已截断）'
+  // 预留截断提示和最长可能闭合围栏（如 4~6 个反引号/波浪线）空间
+  const reserve = Array.from(notice).length + 8
+  const cutAt = Math.max(0, maxLength - reserve)
+  let sliced = chars.slice(0, cutAt).join('').trimEnd()
+  let openFenceChar: '`' | '~' | null = null
+  let openFenceLen = 0
+  for (const line of sliced.split('\n')) {
+    const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (!match?.[1]) continue
+    const ch = match[1][0] as '`' | '~'
+    const len = match[1].length
+    const rest = match[2] ?? ''
+    if (openFenceChar === null) {
+      // 反引号围栏信息串中不能包含反引号（CommonMark 规范）
+      if (ch === '`' && rest.includes('`')) continue
+      openFenceChar = ch
+      openFenceLen = len
+    } else if (ch === openFenceChar && len >= openFenceLen && rest.trim() === '') {
+      openFenceChar = null
+      openFenceLen = 0
+    }
+  }
+  if (openFenceChar !== null) {
+    sliced = `${sliced}\n${openFenceChar.repeat(openFenceLen)}`
+  }
+  return `${sliced}${notice}`
+}
+
 /** 一次完成正文渲染与兼容引用追加。 */
 export function pullRequestBody(input: {
   readonly taskId: string
@@ -274,7 +307,10 @@ export function pullRequestBody(input: {
 }): string {
   const rendered = renderPullRequestBody({ taskId: input.taskId, sections: input.sections })
   return prBodyWithIssueReferences({
-    body: input.maxBodyLength === undefined ? rendered : rendered.slice(0, input.maxBodyLength),
+    body:
+      input.maxBodyLength === undefined
+        ? rendered
+        : truncateMarkdownBody(rendered, input.maxBodyLength),
     taskId: input.taskId,
     remoteUrl: input.remoteUrl,
     externalRefs: input.externalRefs,

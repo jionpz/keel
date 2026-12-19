@@ -266,4 +266,62 @@ describe('PR 正文来源 issue 引用', () => {
       }),
     ).toBe(`${BASE}\n\nRefs #545\n<!-- keel:v1 task=task-545 -->`)
   })
+
+  it('正文触发 maxBodyLength 截断时闭合未结束代码块且保留尾部 Closes 与标记', () => {
+    const result = pullRequestBody({
+      taskId: 'task-trunc',
+      sections: [
+        {
+          heading: '改动',
+          content: `\`\`\`ts\n${'const x = 1\n'.repeat(40)}\`\`\``,
+          source: 'managed-ticket:task-trunc',
+        },
+      ],
+      remoteUrl: REMOTE,
+      externalRefs: ['acme/keel#129'],
+      maxBodyLength: 120,
+    })
+    expect(result.endsWith('Closes #129\n<!-- keel:v1 task=task-trunc -->')).toBe(true)
+    const fenceCount = (result.match(/```/g) ?? []).length
+    expect(fenceCount % 2).toBe(0)
+    expect(result).toContain('正文过长已截断')
+  })
+
+  it('截断支持 4 反引号、波浪线围栏及 Emoji 代理对安全切分', () => {
+    const fourTick = pullRequestBody({
+      taskId: 'task-fence4',
+      sections: [
+        {
+          heading: '嵌套代码',
+          content: `\`\`\`\`md\n🚀🔥${'line\n'.repeat(40)}\`\`\`\``,
+          source: 'managed-ticket:task-fence4',
+        },
+      ],
+      remoteUrl: REMOTE,
+      externalRefs: ['acme/keel#200'],
+      maxBodyLength: 110,
+    })
+    expect(fourTick).toContain('\n````\n\n…（正文过长已截断）')
+    expect(fourTick.endsWith('Closes #200\n<!-- keel:v1 task=task-fence4 -->')).toBe(true)
+    // 不得产生孤立 UTF-16 代理码元
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(fourTick),
+    ).toBe(false)
+
+    const tildeFence = pullRequestBody({
+      taskId: 'task-tilde',
+      sections: [
+        {
+          heading: '波浪线块',
+          content: `~~~\n${'abc\n'.repeat(40)}~~~`,
+          source: 'managed-ticket:task-tilde',
+        },
+      ],
+      remoteUrl: REMOTE,
+      externalRefs: ['acme/keel#201'],
+      maxBodyLength: 100,
+    })
+    expect(tildeFence).toContain('\n~~~\n\n…（正文过长已截断）')
+    expect(tildeFence.endsWith('Closes #201\n<!-- keel:v1 task=task-tilde -->')).toBe(true)
+  })
 })

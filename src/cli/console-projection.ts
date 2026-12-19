@@ -25,6 +25,17 @@ import {
   isInternalSupervisoryMenuOptions,
 } from '../control/managed/supervisor-handoff.js'
 import {
+  actionCategoryLabel,
+  decisionKindLabel,
+  environmentLabel,
+  humanizeErrorText,
+  humanizeLivenessAction,
+  humanizeLivenessOwner,
+  humanizeLivenessReason,
+  isRedlineCategory,
+  reversibilityLabel,
+} from '../shared/human-labels.js'
+import {
   ownerRecommendedChoiceLabel,
   ownerRecoveryChoiceCopy,
 } from '../shared/rescue-causality-labels.js'
@@ -113,16 +124,6 @@ function ticketShortRef(node: WorkflowNodeSummary, fallbackId: string): string {
   return shortId(fallbackId)
 }
 
-function isRedlineCategory(category: string | null | undefined): boolean {
-  if (!category) return false
-  return (
-    category.startsWith('merge_pr.') ||
-    category === 'scope_expansion' ||
-    category.includes('redline') ||
-    category.includes('must_stop')
-  )
-}
-
 function deriveExternalIssueUrl(
   repoRemote: string | null | undefined,
   externalIssue: string | null | undefined,
@@ -166,9 +167,13 @@ function buildGateImpactView(impact: Record<string, unknown> | undefined): Decis
   const affectedResources = Array.isArray(resourcesRaw)
     ? resourcesRaw.filter((item): item is string => typeof item === 'string')
     : []
+  const env = textOf(impact?.environment)
+  const rev = textOf(impact?.reversibility)
   return {
-    environment: textOf(impact?.environment),
-    reversibility: textOf(impact?.reversibility),
+    environment: env,
+    environmentLabel: env ? environmentLabel(env) : null,
+    reversibility: rev,
+    reversibilityLabel: rev ? reversibilityLabel(rev) : null,
     affectedResources,
   }
 }
@@ -318,16 +323,18 @@ function buildLatestResolutionSummary(
               ? '已采纳本人决定并自动续跑'
               : '已由项目决定自动兑现'
       const downstreamStatusText =
-        data.ticket.status === 'DONE'
+        data.ticket.status === 'DONE' || data.ticket.status === 'MERGED'
           ? '已完成交付'
           : data.ticket.status === 'PR_READY'
-            ? 'PR 检查已通过，待合并'
+            ? data.ticket.completion_target === 'pr_ready'
+              ? '已完成交付（PR 检查已通过）'
+              : 'PR 检查已通过，待自动合并'
             : data.ticket.status === 'WAITING_GATEWAY'
-              ? 'PR 等待网关检查中'
+              ? '正在推送并创建 PR'
               : data.ticket.status === 'CANCELLED'
                 ? '已按决定终止任务，未续跑'
                 : data.ticket.status === 'FAILED'
-                  ? `执行失败（${data.ticket.last_error ?? '详见日志'}）`
+                  ? `执行失败（${data.ticket.last_error ? humanizeErrorText(data.ticket.last_error) : '详见日志'}）`
                   : `当前状态：${ticketStatusLabel}`
       return {
         requestId: latestSolvedReq.id,
@@ -442,11 +449,51 @@ export function projectWorkItems(
             )
           : null
       const liveness = running === null ? 'none' : running.anomaly === null ? 'active' : 'stuck'
+      const livenessReason =
+        running !== null && running.anomaly !== null
+          ? humanizeLivenessReason(running.waiting_reason)
+          : null
+      const manualPause = isManualPauseError(node.ticket_error ?? node.last_error ?? null)
+      const hasBoundPr = node.has_bound_pr === true || Boolean(safeHttpUrl(node.pr_url))
+      const uncertainOutbox = node.outbox_status === 'UNCERTAIN'
       const waitingHuman =
         node.decision_status === 'WAITING_HUMAN' ||
         (effectiveStatus === 'WAITING_HUMAN' &&
           node.decision_status !== 'PROCESSING' &&
           node.decision_status !== 'OPEN')
+      const canReconcilePr =
+        Boolean(node.ticket_task_id) &&
+        hasBoundPr &&
+        (uncertainOutbox ||
+          effectiveStatus === 'PAUSED' ||
+          (effectiveStatus === 'WAITING_HUMAN' && !node.pending_decision_id))
+      const canReobserveChecks =
+        Boolean(node.ticket_task_id) &&
+        effectiveStatus === 'PR_CHECKS_FAILED' &&
+        !waitingHuman &&
+        node.check_reobserve_settled !== true &&
+        !node.check_reobserve_deadline_at &&
+        (node.check_target_id !== undefined
+          ? Boolean(node.check_target_id) &&
+            Boolean(node.check_head_sha) &&
+            (node.check_failure_kind
+              ? node.check_failure_kind === 'CHECK_RED' ||
+                node.check_failure_kind === 'CHECK_TIMEOUT' ||
+                node.check_failure_kind === 'CHECK_NOT_TRIGGERED'
+              : !node.check_last_error ||
+                node.check_last_error.startsWith('CHECK_TIMEOUT:') ||
+                node.check_last_error.startsWith('CHECK_NOT_TRIGGERED:') ||
+                node.check_last_error.startsWith('required check 未成功：'))
+          : true)
+      const canSupervise =
+        Boolean(node.ticket_task_id) &&
+        (liveness === 'stuck' ||
+          uncertainOutbox ||
+          effectiveStatus === 'PR_CHECKS_FAILED' ||
+          (effectiveStatus === 'PAUSED' && !manualPause))
+      const lastEventLabel = node.last_status_event
+        ? (EVENT_LABELS[node.last_status_event] ?? null)
+        : null
       const redline =
         waitingHuman &&
         (isRedlineCategory(node.decision_category) ||
@@ -503,10 +550,17 @@ export function projectWorkItems(
         is_redline: redline,
         pr_number: typeof node.pr_number === 'number' ? node.pr_number : null,
         pr_url: safeHttpUrl(node.pr_url),
+        check_target_id: node.check_target_id ?? null,
+        check_head_sha: node.check_head_sha ?? null,
         check_status: node.check_status ?? null,
         outbox_status: node.outbox_status ?? null,
         outbox_action: node.outbox_action ?? null,
         liveness_tone: liveness,
+        liveness_reason: livenessReason,
+        is_manual_pause: manualPause,
+        can_reconcile_pr: canReconcilePr,
+        can_reobserve_checks: canReobserveChecks,
+        can_supervise: canSupervise,
         model_call_summary:
           effectiveStatus === 'RUNNING' ? modelCallSummary(node.control_model_event, nowMs) : null,
         ticket_error: resolvedTicketError,
@@ -520,6 +574,7 @@ export function projectWorkItems(
             wf.updated_at,
           ) ?? isoText(wf.created_at),
         last_status_event: node.last_status_event ?? null,
+        last_status_event_label: lastEventLabel,
         last_progress_at: progressIso,
         ...(ticketLifecycle === null
           ? {}
@@ -549,11 +604,14 @@ const DISPOSITION_LABELS: Readonly<Record<string, string>> = {
 }
 
 const DECISION_KIND_LABELS: Readonly<Record<string, string>> = {
+  clarification: '需求澄清',
+  design: '设计方案',
+  budget: '预算确认',
   blocker: '阻塞裁决',
-  preference: '偏好确认',
+  preference: '方案偏好',
   must_stop: '安全门禁',
-  recovery: '恢复确认',
-  approval: '合并审批',
+  recovery: '异常恢复',
+  approval: '风险审批',
 }
 
 const PR_DOWNGRADE_HANDOFF_KEYS = {
@@ -1042,7 +1100,9 @@ function buildPrGovernanceModel(
           ? '远端必检未通过'
           : checkStatus === 'CHECKING'
             ? '正在轮询远端 CI'
-            : '等待远端 CI 结果'
+            : ticket.status === 'MERGED'
+              ? '已随 PR 合并完成'
+              : '等待远端 CI 结果'
 
   const failureKindLabel = latestCt?.failure_kind
     ? humanizeStatusPrefix(latestCt.failure_kind)
@@ -1103,7 +1163,9 @@ function buildPrGovernanceModel(
   }))
 
   // 交付后四步子流水线：PR 创建 → CI 必检 → 门禁拍板 → 合并入库
-  const prCreated = Boolean(prNumber || prUrl || checkStatus !== 'NONE')
+  const prCreated = Boolean(
+    prNumber || prUrl || checkStatus !== 'NONE' || ticket.status === 'MERGED',
+  )
   const ciDone = checkStatus === 'READY' || ticket.status === 'MERGED' || isCompleted
   const ciFailed = checkStatus === 'FAILED' || ticket.status === 'PR_CHECKS_FAILED'
   const waitingGate =
@@ -1907,13 +1969,19 @@ export function projectTicketViewModel(
     new Date(nowMs).toISOString(),
   )
   // 投影器只翻译控制面结论；没有观测不是「模型无响应」。
+  const ticketLivenessWithLabels = {
+    ...ticketLiveness,
+    owner_label: humanizeLivenessOwner(ticketLiveness.owner),
+    waiting_reason_label: humanizeLivenessReason(ticketLiveness.waiting_reason),
+    next_action_label: humanizeLivenessAction(ticketLiveness.next_eligible_action),
+  }
   const liveness = {
     tone:
       ticketLiveness.anomaly === 'heartbeat_only_stall' ||
       ticketLiveness.anomaly === 'expired_lease_stall'
         ? 'stuck'
         : 'none',
-    label: ticketLiveness.waiting_reason,
+    label: ticketLivenessWithLabels.waiting_reason_label || ticketLiveness.waiting_reason,
   }
   const statusLabel = humanStatusLabel(ticket.status, meta, {
     completionTarget: effectiveTarget,
@@ -1953,7 +2021,9 @@ export function projectTicketViewModel(
 
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
   const latestBusinessEv =
-    [...groupedTimeline].reverse().find((t) => !t.run) ?? [...groupedTimeline].reverse()[0] ?? null
+    [...groupedTimeline].reverse().find((t) => !t.run) ??
+    [...groupedTimeline].reverse().find((t) => !t.run || t.run.readableMessages.length > 0) ??
+    null
   const latestSucceededOutput = [...stages]
     .reverse()
     .find(
@@ -1983,13 +2053,21 @@ export function projectTicketViewModel(
           href: prUrl,
           linkLabel: '打开 PR',
         }
-      : {
-          kind: 'done_no_pr',
-          title: '已完成，尚未创建 PR',
-          detail: '代码已保存在本地分支，暂未创建 PR；如需提审，可在命令行创建 PR。',
-          href: null,
-          linkLabel: null,
-        }
+      : ticket.status === 'MERGED'
+        ? {
+            kind: 'done_with_pr',
+            title: '已完成，PR 已合并',
+            detail: prStatusDetail ?? 'PR 已合并，正在完成后续归档与收尾。',
+            href: null,
+            linkLabel: null,
+          }
+        : {
+            kind: 'done_no_pr',
+            title: '已完成，尚未创建 PR',
+            detail: '代码已保存在本地分支，暂未创建 PR；如需提审，可在命令行创建 PR。',
+            href: null,
+            linkLabel: null,
+          }
   } else if (hasUncertainOutbox && hasBoundPr) {
     nextStep = {
       kind: 'paused',
@@ -2026,10 +2104,13 @@ export function projectTicketViewModel(
       detail:
         conflictTarget !== null
           ? '如果 GitHub 上的冲突已修好，可以重读当前提交的必需检查。不必重跑开发，也不会批准合并。'
-          : (activeDecision?.question ??
-            (hasBoundPr
+          : activeDecision
+            ? redlineEvidence
+              ? '命中受保护路径或高风险合并条件，请在下方核对改动并拍板。'
+              : '请查看下方选项并确认下一步处理方案。'
+            : hasBoundPr
               ? '没有可作答的请求。先核对 GitHub 上的 PR 状态，避免重复操作。'
-              : '当前没有有效的待办选项。请查看工单详情中的阻塞原因。')),
+              : '当前没有有效的待办选项。请查看任务详情中的阻塞原因。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
       ...(conflictTarget !== null
@@ -2042,7 +2123,7 @@ export function projectTicketViewModel(
               headSha: conflictTarget.head_sha,
             },
           }
-        : hasBoundPr
+        : hasBoundPr && (!activeDecision || hasUncertainOutbox)
           ? {
               inlineAction: {
                 kind: 'reconcile_pr',
@@ -2402,7 +2483,9 @@ export function projectTicketViewModel(
         revision: sanitizedDecision.revision,
         decisionKey: sanitizedDecision.decision_key,
         decisionKind: sanitizedDecision.kind,
+        decisionKindLabel: decisionKindLabel(sanitizedDecision.kind),
         actionCategory: sanitizedDecision.action_category,
+        actionCategoryLabel: actionCategoryLabel(sanitizedDecision.action_category),
         impact: impactView,
         promotable: reqEligibility.promotable,
         unpromotableReason: reqEligibility.reason,
@@ -2458,14 +2541,21 @@ export function projectTicketViewModel(
       overrideMustStop,
       ticket.protected_paths ?? null,
     )
+    const willInterruptRunning = ticket.status === 'RUNNING' || hasInflightOutbox
     gate = {
       kind: 'managed_override',
       requestId: activeDecision.id,
       revision: activeDecision.revision,
       decisionKey: activeDecision.decision_key,
       decisionKind: activeDecision.kind,
+      decisionKindLabel: decisionKindLabel(activeDecision.kind),
       actionCategory: activeDecision.action_category,
+      actionCategoryLabel: actionCategoryLabel(activeDecision.action_category),
       impact: overrideImpactView,
+      isDestructive: willInterruptRunning,
+      impactWarning: willInterruptRunning
+        ? '当前任务正在运行中，覆盖决定将中止本轮执行并按你的新方案重新推进。'
+        : null,
       promotable: overrideEligibility.promotable,
       unpromotableReason: overrideEligibility.reason,
       question: activeDecision.question,
@@ -2583,7 +2673,7 @@ export function projectTicketViewModel(
       bannerTitle,
       currentActionText,
       nextStep,
-      liveness: ticketLiveness,
+      liveness: ticketLivenessWithLabels,
       summaryText,
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,
@@ -2613,8 +2703,8 @@ export function projectTicketViewModel(
                 ? '天问正在分析当前请求；如需主动接管，可点击「人工覆盖」并说明理由。'
                 : '可手动修改已提交的决定，并记录修改理由。'
               : isTerminal
-                ? '当前工作项已结束，仅展示历史决策与协作记录。'
-                : '当前无需人工介入；任务自动执行期间不支持直接发消息，如需调整可先暂停。',
+                ? '当前任务已结束，仅展示历史决策与协作记录。'
+                : '当前无需人工介入；系统正在后台自动推进。',
       dialogueMessages,
       gate,
       latestResolutionSummary,

@@ -8,6 +8,7 @@ const STAGE_TITLES: Readonly<Record<string, string>> = {
   verify: '验证',
   review: '评审',
   land: '交付',
+  archive: '归档',
   other: '其他事件',
 }
 
@@ -18,6 +19,7 @@ const STAGE_ORDERS: Readonly<Record<string, number>> = {
   verify: 3,
   review: 4,
   land: 5,
+  archive: 6,
   other: 99,
 }
 

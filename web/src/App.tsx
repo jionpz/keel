@@ -41,6 +41,7 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
+import type { OverviewPeriod } from './utils/overviewStats.js'
 import {
   buildRecentStatusUpdates,
   loadStatusTrackerState,
@@ -48,6 +49,7 @@ import {
   reconcileRepoStatusTransitions,
   type StatusTrackerState,
 } from './utils/statusTransitions.js'
+import { buildTriageEntries, type TriageLane } from './utils/triage.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
 import {
   groupByRepo,
@@ -60,6 +62,7 @@ import {
 
 interface InitialHashState {
   mode: ViewMode
+  hasExplicitMode: boolean
   repo: string | null
   itemId: string | null
   workflowId: string | null
@@ -175,15 +178,15 @@ function parseInitialHash(): InitialHashState {
   const raw = window.location.hash.replace(/^#/, '')
   const params = new URLSearchParams(raw)
   const modeRaw = params.get('mode')
-  const mode: ViewMode =
+  const hasExplicitMode =
     modeRaw === 'overview' ||
     modeRaw === 'workflow' ||
     modeRaw === 'triage' ||
     modeRaw === 'workspace'
-      ? modeRaw
-      : 'triage'
+  const mode: ViewMode = hasExplicitMode ? modeRaw : 'triage'
   return {
     mode,
+    hasExplicitMode,
     repo: params.get('repo'),
     itemId: params.get('item') ?? params.get('task'),
     workflowId: params.get('workflow'),
@@ -359,6 +362,10 @@ function ConsoleWorkspace({
 }) {
   const initial = useMemo(() => parseInitialHash(), [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
+  const [triageLane, setTriageLane] = useState<TriageLane>('all')
+  const [overviewPeriod, setOverviewPeriod] = useState<OverviewPeriod>('14d')
+  const userChangedViewRef = useRef(false)
+  const autoLandedRef = useRef(false)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
   const [decisionsDrawerOpen, setDecisionsDrawerOpen] = useState(false)
@@ -678,11 +685,7 @@ function ConsoleWorkspace({
         )
         setItems(mergedItems)
         for (const it of mergedItems) {
-          if (
-            it.status === 'WAITING_HUMAN' ||
-            it.decision_status === 'WAITING_HUMAN' ||
-            it.is_redline === true
-          ) {
+          if (recordNeedsHuman(it) || it.is_redline === true) {
             seenWaitingKeysRef.current.add(workItemKey(it))
           }
         }
@@ -691,7 +694,7 @@ function ConsoleWorkspace({
             (it) =>
               seenWaitingKeysRef.current.has(workItemKey(it)) &&
               it.status !== 'WAITING_HUMAN' &&
-              it.decision_status !== 'WAITING_HUMAN' &&
+              !recordNeedsHuman(it) &&
               it.is_redline !== true,
           ),
         )
@@ -726,7 +729,7 @@ function ConsoleWorkspace({
     }
   }, [])
 
-  const loadDoctor = useCallback(async (refresh = false) => {
+  const loadDoctor = useCallback(async (refresh = false): Promise<boolean> => {
     if (refresh) setDoctorLoading(true)
     try {
       const report = await fetchJSON<DoctorReportResponse>(
@@ -734,9 +737,12 @@ function ConsoleWorkspace({
       )
       if (report && report.format === 'keel-doctor/v1' && Array.isArray(report.harnesses)) {
         setDoctor(report)
+        return true
       }
+      return false
     } catch {
       // 宿主机 doctor 探测失败不阻断控制台主视图渲染
+      return false
     } finally {
       if (refresh) setDoctorLoading(false)
     }
@@ -987,11 +993,30 @@ function ConsoleWorkspace({
       : ''
 
   const handleChangeViewMode = useCallback((mode: ViewMode) => {
+    userChangedViewRef.current = true
     if (mode === 'workflow' && activeItemRef.current?.workflow_id) {
       setSelectedWorkflowId(activeItemRef.current.workflow_id)
     }
     setViewMode(mode)
   }, [])
+
+  // 系统能判断的不留给用户：未指定视图打开控制台时，若当前无需拍板且已有任务，自动进入工作台
+  useEffect(() => {
+    if (
+      autoLandedRef.current ||
+      !recordsComplete ||
+      initial.hasExplicitMode ||
+      userChangedViewRef.current ||
+      viewMode !== 'triage'
+    ) {
+      return
+    }
+    autoLandedRef.current = true
+    const entries = buildTriageEntries(items, meta)
+    if (entries.length === 0 && items.length > 0) {
+      setViewMode('workspace')
+    }
+  }, [recordsComplete, initial.hasExplicitMode, viewMode, items, meta])
 
   const handleSelectProject = useCallback(
     (repo: string) => {
@@ -1048,6 +1073,7 @@ function ConsoleWorkspace({
       setFocusRequest(null)
       setSelectedRepo(item.repo)
       setSelectedItemId(item.id)
+      userChangedViewRef.current = true
       setViewMode('workspace')
     },
     [invalidateAdvance, loadActiveDetail],
@@ -1056,9 +1082,26 @@ function ConsoleWorkspace({
   const handleJumpToTaskId = useCallback(
     (taskId: string) => {
       const found = items.find((i) => i.id === taskId || i.ticket_task_id === taskId)
-      if (found) handleSelectItem(found)
+      if (found) {
+        handleSelectItem(found)
+        return
+      }
+      // 历史来源任务可能超出默认前 200 条列表窗口：按任务 ID 直接补读详情并切入工作台
+      const fallbackItem: WorkItem = {
+        id: taskId,
+        item_type: 'ticket',
+        title: `任务 ${taskId.slice(0, 8)}`,
+        shortRef: taskId.slice(0, 8),
+        status: 'RUNNING',
+        repo: selectedRepo ?? repos[0]?.repo ?? '',
+        repo_id: repos.find((r) => r.repo === selectedRepo)?.id ?? repos[0]?.id ?? null,
+        ticket_task_id: taskId,
+        updated_at: null,
+        raw: { ticket_task_id: taskId },
+      }
+      handleSelectItem(fallbackItem)
     },
-    [items, handleSelectItem],
+    [items, handleSelectItem, selectedRepo, repos],
   )
 
   const orderedWaitingItems = useMemo(() => {
@@ -1117,7 +1160,7 @@ function ConsoleWorkspace({
             handleJumpNextNeedsHuman(current.id)
           } else void loadActiveDetail(current, false)
         },
-        reduceMotion ? 300 : 600,
+        reduceMotion ? 300 : 900,
       )
       pendingAdvanceRef.current = { submittedKey, timer }
     },
@@ -1379,12 +1422,19 @@ function ConsoleWorkspace({
           doctor={doctor}
           serviceHealth={stats?.service_health ?? []}
           resolvedInSession={resolvedTriageItems}
+          lane={triageLane}
+          onChangeLane={setTriageLane}
+          onClearResolvedInSession={() => {
+            seenWaitingKeysRef.current.clear()
+            setResolvedTriageItems([])
+          }}
           onOpenDecisionsDrawer={(repoIdArg) => {
             setDecisionsDrawerRepoId(repoIdArg ?? activeRepoId ?? repos[0]?.id ?? null)
             setDecisionsDrawerOpen(true)
           }}
           onSelectItem={handleSelectItem}
-          onOpenOverview={() => setViewMode('overview')}
+          onOpenWorkspace={() => handleChangeViewMode('workspace')}
+          onOpenOverview={() => handleChangeViewMode('overview')}
           onActionSuccess={() => {
             watermarkRef.current = null
             void loadRecords(false)
@@ -1401,11 +1451,18 @@ function ConsoleWorkspace({
           meta={meta}
           doctor={doctor}
           doctorLoading={doctorLoading}
-          onRefreshDoctor={() => void loadDoctor(true)}
+          period={overviewPeriod}
+          onChangePeriod={setOverviewPeriod}
+          onRetryStats={() => void loadStats()}
+          onOpenTriageLane={(targetLane) => {
+            setTriageLane(targetLane)
+            handleChangeViewMode('triage')
+          }}
+          onRefreshDoctor={() => loadDoctor(true)}
           onSelectItem={handleSelectItem}
           onSelectProject={(repo) => {
             handleSelectProject(repo)
-            setViewMode('workspace')
+            handleChangeViewMode('workspace')
           }}
         />
       )}
@@ -1437,6 +1494,7 @@ function ConsoleWorkspace({
           aria-busy={detailIsStale ? 'true' : undefined}
         >
           <ProjectSidebar
+            key={activeProject?.repo ?? 'none'}
             project={activeProject}
             items={projectItems}
             workflows={workflows}
@@ -1557,7 +1615,7 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${shownDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
+                key={shownDetail.itemKey}
                 itemId={shownDetail.targetId}
                 model={detailModel}
                 repoId={

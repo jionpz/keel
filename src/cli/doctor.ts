@@ -168,7 +168,7 @@ const SPECS: readonly HarnessSpec[] = [
     bin: 'omp',
     capabilities: OMP_CAPABILITIES,
     verification: 'native-live',
-    evidence: 'JT-01 原生 OMP 真实模型烟测、SIGKILL 恢复与工具负例；宿主直连保留用户 ~/.omp 配置。',
+    evidence: '原生 OMP 真实模型烟测、SIGKILL 恢复与工具负例；宿主直连保留用户 ~/.omp 配置。',
     limits: [
       'managed 受控读取基于 Git 对象快照；调查绑定源必须是本地 Git 仓库。',
       '模型凭据只能由适配器能力与本地配置间接判断，doctor 不读取 token。',
@@ -179,8 +179,7 @@ const SPECS: readonly HarnessSpec[] = [
     bin: 'pi',
     capabilities: PI_CAPABILITIES,
     verification: 'compat-live',
-    evidence:
-      'JT-01 Pi 兼容 runner 真实烟测已通过；宿主直连保留用户 ~/.pi/agent 扩展、skills 与 MCP。',
+    evidence: 'Pi 兼容 runner 真实烟测已通过；宿主直连保留用户 ~/.pi/agent 扩展、skills 与 MCP。',
     limits: [
       '不声明 CAP-RESUME 与 CAP-STRUCTURED_OUTPUT。',
       'headless 没有逐次审批通道；manual 模式明确拒绝。',
@@ -843,10 +842,20 @@ export async function collectDoctorReport(
 
   if (database.status !== 'ready')
     blockers.push(
-      `数据库 schema 未就绪：${database.detail ?? database.status}（请先设置显式 KEEL_DATABASE_URL，初始化：createdb keel_dev && KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate up --allow-empty-init，或开发环境 KEEL_DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate -- --allow-empty-init）`,
+      `数据库 schema 未就绪：${database.detail ?? database.status}（请先设置显式 KEEL_DATABASE_URL，初始化：createdb keel_dev && KEEL_DATABASE_URL=postgres://localhost/keel_dev keel db-migrate up --allow-empty-init，安装包亦可运行 keel-migrate up --allow-empty-init）`,
     )
-  if (!selected.available)
-    blockers.push(`选定 Harness（${HARNESS_LABEL[selected.id]}）不可用：${selected.binary}`)
+  if (!selected.available) {
+    const installedOthers = harnesses
+      .filter((h) => h.available && h.id !== selected.id)
+      .map((h) => h.id)
+    const switchHint =
+      installedOthers.length > 0
+        ? `（检测到本机已安装 ${installedOthers.join(' / ')}，可改用 --harness ${installedOthers[0]}）`
+        : ''
+    blockers.push(
+      `选定 Harness（${HARNESS_LABEL[selected.id]}）不可用：${selected.binary}${switchHint}`,
+    )
+  }
   const gateSpec = HARNESS_GATE_SUPPORT_MATRIX[selected.id]
   if (gateSpec === undefined || !gateSpec.supportsUntrustedWorkspace) {
     blockers.push(
@@ -1049,12 +1058,12 @@ function printHuman(report: DoctorReport): void {
 export async function doctorMain(argv: readonly string[], deps: DoctorDeps = {}): Promise<void> {
   const harnessList = HARNESS_IDS.join('|')
   try {
-    const { positionals, flags } = parseArgs(argv)
+    const { positionals, flags } = parseArgs(argv, { booleanFlags: ['json'] })
     if (positionals.length > 0) throw new Error(`不接受位置参数：${positionals.join(' ')}`)
     if (flags.help === true) {
       console.log(`用法: keel doctor [--harness ${harnessList}] [--scope full|ticket] [--json]
 
-只读探测数据库 schema、四类宿主 Harness 二进制/凭据与用户配置（skills/MCP/hooks/extensions）、
+只读探测数据库 schema、五类宿主 Harness（${harnessList}）二进制/凭据与用户配置（skills/MCP/hooks/extensions）、
 GitHub 凭据、备份工具与 managed 宿主执行能力。--scope full（默认）同时要求调查读取与
 ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访问 GitHub、认领队列或输出任何秘钥。`)
       return

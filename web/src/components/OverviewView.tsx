@@ -4,9 +4,10 @@ import {
   CloseCircleFilled,
   HeartOutlined,
   QuestionCircleOutlined,
+  ReloadOutlined,
   WarningOutlined,
 } from '@ant-design/icons'
-import { Alert, Card, Col, Empty, Row, Segmented, Space, Table, Tag, Tooltip } from 'antd'
+import { Alert, Button, Card, Col, Empty, Row, Segmented, Space, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
 import type {
   ConsoleMeta,
@@ -17,7 +18,7 @@ import type {
   StatsResponse,
   WorkItem,
 } from '../types.js'
-import { fmtCost, fmtListTime } from '../utils/format.js'
+import { fmtCost, fmtDurationMs, fmtListTime } from '../utils/format.js'
 import {
   OVERVIEW_PERIOD_OPTIONS,
   type OverviewPeriod,
@@ -28,11 +29,13 @@ import {
 } from '../utils/overviewStats.js'
 import {
   antdTagColor,
+  humanizeStatusPrefix,
   statusToneOf,
   workerComponentLabel,
   workerHealthStatusLabel,
 } from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
+import type { TriageLane } from '../utils/triage.js'
 import {
   isTerminalWorkItem,
   isWorkItemCompleted,
@@ -50,7 +53,11 @@ interface OverviewViewProps {
   readonly meta: ConsoleMeta | null
   readonly doctor?: DoctorReportResponse | null
   readonly doctorLoading?: boolean
-  readonly onRefreshDoctor?: () => void
+  readonly period?: OverviewPeriod
+  readonly onChangePeriod?: (period: OverviewPeriod) => void
+  readonly onRetryStats?: () => void
+  readonly onOpenTriageLane?: (lane: TriageLane) => void
+  readonly onRefreshDoctor?: () => unknown
   readonly onSelectItem: (item: WorkItem) => void
   readonly onSelectProject: (repo: string) => void
 }
@@ -71,7 +78,8 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
     } else if (
       it.status === 'FAILED' ||
       it.status === 'PR_CHECKS_FAILED' ||
-      it.status === 'CANCELLED'
+      it.status === 'CANCELLED' ||
+      it.status === 'PAUSED'
     ) {
       failed += 1
     } else if (
@@ -81,7 +89,12 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
       (it.status === 'PR_READY' && it.completion_target === 'merged')
     ) {
       prChecking += 1
-    } else if (it.status === 'RUNNING' || it.status === 'WAITING_GATEWAY') {
+    } else if (
+      it.status === 'RUNNING' ||
+      it.status === 'WAITING_GATEWAY' ||
+      (it.status === 'WAITING_HUMAN' &&
+        (it.decision_status === 'PROCESSING' || it.decision_status === 'OPEN'))
+    ) {
       running += 1
     } else {
       queued += 1
@@ -101,14 +114,10 @@ function fmtPct(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`
 }
 
-function fmtDurationMs(ms: number | null): string {
+function fmtStatDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '—'
   if (ms < 1000) return `${Math.round(ms)}ms`
-  const sec = ms / 1000
-  if (sec < 60) return `${sec.toFixed(1)}s`
-  const min = sec / 60
-  if (min < 60) return `${min.toFixed(1)}m`
-  return `${(min / 60).toFixed(1)}h`
+  return fmtDurationMs(ms) ?? '—'
 }
 
 function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomySummary }) {
@@ -134,7 +143,7 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           </Tag>
         </Space>
         <span className="mono tabular keel-autonomy-sample">
-          近 {windowDays} 天 · 共 {tasks.total} 任务（在途 {tasks.in_progress}）
+          近 {windowDays} 天 · 共 {tasks.total} 任务（进行中 {tasks.in_progress}）
         </span>
       </div>
 
@@ -143,7 +152,7 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           <span className="keel-kpi-title">无人介入完成率</span>
           <strong className="keel-kpi-value tabular">{unattendedRateText}</strong>
           <span className="keel-autonomy-sub tabular">
-            {tasks.unattended_done}/{tasks.matured} · 失败 {tasks.failed} · 等人工{' '}
+            {tasks.unattended_done}/{tasks.matured} · 失败 {tasks.failed} · 待你处理{' '}
             {tasks.waiting_human}
           </span>
         </div>
@@ -158,12 +167,12 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
         </div>
 
         <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">工作流收敛</span>
+          <span className="keel-kpi-title">多任务工作流</span>
           <strong className="keel-kpi-value tabular">
             {workflows.done}/{workflows.total}
           </strong>
           <span className="keel-autonomy-sub tabular">
-            失败 {workflows.failed} · 等人工 {workflows.waiting_human} · 在途{' '}
+            失败 {workflows.failed} · 待你处理 {workflows.waiting_human} · 进行中{' '}
             {workflows.in_progress}
           </span>
         </div>
@@ -172,7 +181,7 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           <span className="keel-kpi-title">已观测成本与中位耗时</span>
           <strong className="keel-kpi-value tabular">{costText}</strong>
           <span className="keel-autonomy-sub tabular">
-            P50 {fmtDurationMs(cost.median_duration_ms)} · 观测 {cost.tasks_with_cost}
+            中位耗时 {fmtStatDuration(cost.median_duration_ms)} · 观测 {cost.tasks_with_cost}
             {cost.tasks_missing_cost > 0 ? ` / 缺失 ${cost.tasks_missing_cost}` : ''}
           </span>
         </div>
@@ -189,11 +198,20 @@ export function OverviewView({
   meta,
   doctor = null,
   doctorLoading = false,
+  period: controlledPeriod,
+  onChangePeriod,
+  onRetryStats,
+  onOpenTriageLane,
   onRefreshDoctor,
   onSelectItem,
   onSelectProject,
 }: OverviewViewProps) {
-  const [period, setPeriod] = useState<OverviewPeriod>('14d')
+  const [localPeriod, setLocalPeriod] = useState<OverviewPeriod>('14d')
+  const period = controlledPeriod ?? localPeriod
+  const setPeriod = (next: OverviewPeriod) => {
+    if (onChangePeriod) onChangePeriod(next)
+    else setLocalPeriod(next)
+  }
 
   const activeItems = useMemo(() => {
     const list = items.filter((it) => !isTerminalWorkItem(it))
@@ -239,48 +257,55 @@ export function OverviewView({
   )
 
   return (
-    <main className="keel-page-scroll keel-view-enter" aria-label="运行总览">
+    <main className="keel-page-scroll keel-view-enter" aria-label="总览">
       <div className="keel-page-container">
         <div className="keel-page-head">
           <div>
             <Space size={8} wrap>
-              <h1 className="keel-page-title">运行总览</h1>
+              <h1 className="keel-page-title">总览</h1>
               {runtimeIdentity && (
-                <Tag
-                  color={
-                    runtimeIdentity.manifest_status === 'verified'
-                      ? 'green'
-                      : runtimeIdentity.manifest_status === 'tampered'
-                        ? 'error'
-                        : 'warning'
+                <Tooltip
+                  title={
+                    runtimeIdentity.runtime_digest
+                      ? `版本 v${runtimeIdentity.version} · 摘要 ${runtimeIdentity.runtime_digest.slice(0, 12)}`
+                      : `版本 v${runtimeIdentity.version}`
                   }
-                  className="keel-compact-tag mono"
-                  data-testid="overview-runtime-identity"
                 >
-                  v{runtimeIdentity.version}
-                  {runtimeIdentity.runtime_digest
-                    ? ` · ${runtimeIdentity.runtime_digest.slice(0, 12)}`
-                    : ''}
-                  {runtimeIdentity.manifest_status === 'verified'
-                    ? ' · 清单已验签'
-                    : runtimeIdentity.manifest_status === 'tampered'
-                      ? ' · 清单篡改'
+                  <Tag
+                    color={
+                      runtimeIdentity.manifest_status === 'verified'
+                        ? 'green'
+                        : runtimeIdentity.manifest_status === 'tampered'
+                          ? 'error'
+                          : 'warning'
+                    }
+                    className="keel-compact-tag mono"
+                    data-testid="overview-runtime-identity"
+                  >
+                    v{runtimeIdentity.version}
+                    {runtimeIdentity.manifest_status === 'tampered'
+                      ? ' · 清单异常'
                       : runtimeIdentity.manifest_status === 'dev_source'
                         ? ' · 源码运行'
-                        : ' · 缺少清单'}
-                </Tag>
+                        : runtimeIdentity.manifest_status === 'missing'
+                          ? ' · 缺少清单'
+                          : ''}
+                  </Tag>
+                </Tooltip>
               )}
             </Space>
             <div className="keel-page-sub">
               全项目任务实时进展与{overviewPeriodLabel(period)}执行统计
             </div>
           </div>
-          <Segmented
-            size="small"
-            value={period}
-            onChange={(v) => setPeriod(v as OverviewPeriod)}
-            options={[...OVERVIEW_PERIOD_OPTIONS]}
-          />
+          <Tooltip title="筛选下方执行次数、完成任务、AI 花费与每日趋势的统计周期">
+            <Segmented
+              size="small"
+              value={period}
+              onChange={(v) => setPeriod(v as OverviewPeriod)}
+              options={[...OVERVIEW_PERIOD_OPTIONS]}
+            />
+          </Tooltip>
         </div>
 
         {statsError && (
@@ -288,7 +313,14 @@ export function OverviewView({
             type="warning"
             showIcon
             icon={<WarningOutlined />}
-            title="历史统计加载失败，以下进行中工作项与项目列表仍为实时数据。"
+            title="历史统计加载失败，以下进行中任务与项目列表仍为实时数据。"
+            action={
+              onRetryStats ? (
+                <Button size="small" icon={<ReloadOutlined />} onClick={onRetryStats}>
+                  重试
+                </Button>
+              ) : undefined
+            }
           />
         )}
 
@@ -320,25 +352,86 @@ export function OverviewView({
                 ))}
             </div>
             <div className="keel-funnel-grid">
-              {[
-                { label: '排队等待', count: funnel.queued, tone: 'neutral' },
-                { label: 'AI 执行中', count: funnel.running, tone: 'running' },
-                { label: '待人工拍板', count: funnel.waiting_human, tone: 'waiting' },
-                { label: 'PR 检查中', count: funnel.pr_checking, tone: 'pr' },
-                { label: '已完成', count: funnel.completed, tone: 'done' },
-                { label: '失败 / 取消', count: funnel.failed, tone: 'failed' },
-              ].map((cell) => (
-                <div
-                  key={cell.label}
-                  className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
-                >
-                  <span className="keel-funnel-label">
-                    <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
-                    <span>{cell.label}</span>
-                  </span>
-                  <strong className="keel-funnel-val tabular">{cell.count}</strong>
-                </div>
-              ))}
+              {(
+                [
+                  { label: '排队等待', count: funnel.queued, tone: 'neutral', triageLane: null },
+                  { label: '进行中', count: funnel.running, tone: 'running', triageLane: null },
+                  {
+                    label: '待你处理',
+                    count: funnel.waiting_human,
+                    tone: 'waiting',
+                    // 计入红线待批与普通待确认：若只剩红线则直达红线泳道，混合则进「全部待处理」，避免跳到空泳道
+                    triageLane: (() => {
+                      const waitingItems = items.filter(recordNeedsHuman)
+                      if (waitingItems.length === 0) return 'all' as TriageLane
+                      const hasRedline = waitingItems.some((it) => it.is_redline === true)
+                      const hasNonRedline = waitingItems.some((it) => it.is_redline !== true)
+                      if (hasRedline && !hasNonRedline) return 'redline' as TriageLane
+                      if (!hasRedline && hasNonRedline) return 'human' as TriageLane
+                      return 'all' as TriageLane
+                    })(),
+                  },
+                  { label: 'PR 检查中', count: funnel.pr_checking, tone: 'pr', triageLane: null },
+                  { label: '已完成', count: funnel.completed, tone: 'done', triageLane: null },
+                  {
+                    label: '暂停 / 失败',
+                    count: funnel.failed,
+                    tone: 'failed',
+                    // 计入失败/CI 失败与异常/人工暂停：仅当全都在 failed 泳道时直达 failed，否则进「全部待处理」
+                    triageLane: (() => {
+                      const hasPaused = items.some((it) => it.status === 'PAUSED')
+                      const hasFailed = items.some(
+                        (it) =>
+                          it.status === 'FAILED' ||
+                          it.status === 'PR_CHECKS_FAILED' ||
+                          it.status === 'PR_CONFLICT',
+                      )
+                      return hasFailed && !hasPaused
+                        ? ('failed' as TriageLane)
+                        : ('all' as TriageLane)
+                    })(),
+                  },
+                ] as const
+              ).map((cell) => {
+                const interactive = Boolean(cell.triageLane && cell.count > 0 && onOpenTriageLane)
+                const content = (
+                  <>
+                    <span className="keel-funnel-label">
+                      <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
+                      <span>{cell.label}</span>
+                    </span>
+                    <strong className="keel-funnel-val tabular">{cell.count}</strong>
+                  </>
+                )
+                if (interactive && cell.triageLane && onOpenTriageLane) {
+                  const targetLane = cell.triageLane
+                  return (
+                    <button
+                      key={cell.label}
+                      type="button"
+                      className={`keel-funnel-cell ${cell.tone} has-value`}
+                      style={{
+                        cursor: 'pointer',
+                        background: 'transparent',
+                        border: 0,
+                        textAlign: 'left',
+                      }}
+                      title={`点击前往拍板中心查看「${cell.label}」`}
+                      onClick={() => onOpenTriageLane(targetLane)}
+                    >
+                      {content}
+                    </button>
+                  )
+                }
+                return (
+                  <div
+                    key={cell.label}
+                    className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
+                  >
+                    {content}
+                  </div>
+                )
+              })}
             </div>
           </div>
 
@@ -358,7 +451,12 @@ export function OverviewView({
               </span>
             </div>
             <div className="keel-kpi-cell">
-              <span className="keel-kpi-title">{periodCardTitle('success', period)}</span>
+              <span className="keel-kpi-title">
+                <span>{periodCardTitle('success', period)}</span>
+                <Tooltip title="所选周期内各阶段执行成功次数与失败次数对比。">
+                  <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                </Tooltip>
+              </span>
               <span
                 key={`${period}-succ-${periodStats.ok}-${periodStats.failed}`}
                 className="keel-kpi-value keel-num-tick tabular"
@@ -367,7 +465,12 @@ export function OverviewView({
               </span>
             </div>
             <div className="keel-kpi-cell">
-              <span className="keel-kpi-title">{periodCardTitle('done', period)}</span>
+              <span className="keel-kpi-title">
+                <span>{periodCardTitle('done', period)}</span>
+                <Tooltip title="所选周期内首次完成交付的原始任务数（拆分出的子任务不重复计单）。">
+                  <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                </Tooltip>
+              </span>
               <span
                 key={`${period}-done-${String(periodStats.done)}`}
                 className="keel-kpi-value keel-num-tick tabular"
@@ -376,12 +479,27 @@ export function OverviewView({
               </span>
             </div>
             <div className="keel-kpi-cell">
-              <span className="keel-kpi-title">{periodCardTitle('cost', period)}</span>
+              <span className="keel-kpi-title">
+                <span>{periodCardTitle('cost', period)}</span>
+                <Tooltip
+                  title={
+                    periodStats.hasPartialUnknownCost
+                      ? '部分执行轮次使用订阅席位或未回报美元费用，当前金额仅为已统计部分。'
+                      : '所选周期内已回报的模型 API 累计花费（美元）。'
+                  }
+                >
+                  <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                </Tooltip>
+              </span>
               <span
                 key={`${period}-cost-${String(periodStats.cost)}`}
                 className="keel-kpi-value keel-num-tick tabular"
               >
-                {periodStats.costUnknown ? '成本未知' : fmtCost(periodStats.cost)}
+                {periodStats.costUnknown
+                  ? '成本未知'
+                  : periodStats.hasPartialUnknownCost
+                    ? `${fmtCost(periodStats.cost)}+`
+                    : fmtCost(periodStats.cost)}
               </span>
             </div>
           </div>
@@ -407,24 +525,13 @@ export function OverviewView({
                 const seen = fmtCompactRelative(w.last_seen_at)
                 const compLabel = workerComponentLabel(w.name)
                 return (
-                  <div key={w.name} className={`keel-worker-card${bad ? ' bad' : ''}`}>
+                  <div
+                    key={w.name}
+                    className={`keel-worker-card${bad ? ' bad' : ''}`}
+                    title={w.pid ? `${w.name} · PID ${w.pid}` : w.name}
+                  >
                     <div className="keel-worker-head">
-                      <span style={{ fontWeight: 600, fontSize: 12 }}>
-                        {compLabel}
-                        {compLabel !== w.name ? (
-                          <span
-                            className="mono"
-                            style={{
-                              marginLeft: 5,
-                              fontSize: 10.5,
-                              fontWeight: 400,
-                              color: 'var(--keel-ink-3)',
-                            }}
-                          >
-                            {w.name}
-                          </span>
-                        ) : null}
-                      </span>
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>{compLabel}</span>
                       <Tag
                         color={bad ? 'error' : healthy ? 'success' : 'default'}
                         className="keel-compact-tag"
@@ -438,12 +545,12 @@ export function OverviewView({
                       </Tag>
                     </div>
                     <div className="keel-worker-sub">
-                      {seen ? <span>最近心跳 {seen}</span> : <span>暂无心跳时间</span>}
-                      {w.pid ? <span className="mono">PID {w.pid}</span> : null}
+                      {seen ? <span>最近心跳 {seen}</span> : <span>暂无心跳记录</span>}
+                      {bad && w.pid ? <span className="mono">PID {w.pid}</span> : null}
                     </div>
                     {w.last_error ? (
                       <div style={{ fontSize: 11, color: 'var(--keel-red-ink)' }}>
-                        {w.last_error}
+                        {humanizeStatusPrefix(w.last_error)}
                       </div>
                     ) : null}
                   </div>
@@ -461,15 +568,17 @@ export function OverviewView({
           />
         )}
 
-        {periodStats.days.length > 0 && (
+        {periodStats.days.length > 1 && (
           <Card
             size="small"
             title={periodTrendTitle(period)}
             extra={<span>共完成 {periodStats.done} 单</span>}
           >
             <p className="keel-trend-caption">
-              每个原始任务只计一单，拆分的子任务不单算。按首次交付日统计（
-              {periodStats.days[0]?.time_zone}）。
+              每个原始任务只计一单，拆分的子任务不单算。
+              {periodStats.days[0]?.time_zone
+                ? `按首次交付日统计（${periodStats.days[0].time_zone}）。`
+                : '按首次交付日统计。'}
             </p>
             <div className="keel-trend-wrap">
               <div className="keel-trend-guides" aria-hidden="true">
@@ -523,12 +632,12 @@ export function OverviewView({
           <Col xs={24} lg={14}>
             <Card
               size="small"
-              title={`活跃任务 (${activeItems.length})`}
+              title={`活跃任务（${activeItems.length}）`}
               styles={{ body: { padding: activeItems.length > 0 ? 0 : '16px 12px' } }}
             >
               {activeItems.length === 0 ? (
                 <Empty
-                  description="当前没有进行中任务"
+                  description="当前没有进行中的任务"
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
                   styles={{ image: { height: 32, marginBottom: 6 } }}
                 />
@@ -545,11 +654,18 @@ export function OverviewView({
                   dataSource={activeItems}
                   onRow={(record) => ({
                     className: 'keel-table-row-link',
+                    tabIndex: 0,
                     onClick: () => onSelectItem(record),
+                    onKeyDown: (e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onSelectItem(record)
+                      }
+                    },
                   })}
                   columns={[
                     {
-                      title: '工作项',
+                      title: '任务',
                       key: 'title',
                       ellipsis: true,
                       render: (_v, r) => (
@@ -632,7 +748,7 @@ export function OverviewView({
           <Col xs={24} lg={10}>
             <Card
               size="small"
-              title={`项目 (${projects.length})`}
+              title={`项目（${projects.length}）`}
               styles={{ body: { padding: projects.length > 0 ? 0 : '16px 12px' } }}
             >
               {projects.length === 0 ? (
@@ -649,7 +765,14 @@ export function OverviewView({
                   dataSource={[...projects]}
                   onRow={(record) => ({
                     className: 'keel-table-row-link',
+                    tabIndex: 0,
                     onClick: () => onSelectProject(record.repo),
+                    onKeyDown: (e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onSelectProject(record.repo)
+                      }
+                    },
                   })}
                   columns={[
                     {
@@ -671,14 +794,14 @@ export function OverviewView({
                       ),
                     },
                     {
-                      title: '待处理',
+                      title: '待你处理',
                       key: 'needs',
                       width: 82,
                       align: 'right',
                       render: (_v, p) =>
                         p.needsYou > 0 ? (
                           <Tag color="warning" className="keel-compact-tag tabular">
-                            {p.needsYou} 待处理
+                            {p.needsYou}
                           </Tag>
                         ) : (
                           <span className="tabular" style={{ color: 'var(--keel-ink-3)' }}>

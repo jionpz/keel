@@ -1,5 +1,5 @@
 import type { ConsoleMeta, WorkItem } from '../types.js'
-import { humanizeStatusPrefix } from './statusText.js'
+import { humanizeStatusPrefix, isManualPauseError } from './statusText.js'
 import {
   recordHasUncertainGateway,
   recordIsRedline,
@@ -31,6 +31,20 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
     }
   }
 
+  if (item.item_type === 'workflow' && item.status === 'PAUSED') {
+    const manualPause = item.is_manual_pause ?? isManualPauseError(item.ticket_error)
+    return {
+      item,
+      lane: manualPause ? 'human' : 'anomaly',
+      priority: manualPause ? 22 : 28,
+      badgeLabel: manualPause ? '已手动暂停' : '工作流已暂停',
+      badgeColor: manualPause ? 'warning' : 'error',
+      reasonText: humanizeStatusPrefix(
+        item.ticket_error || '工作流已暂停，可查看详情并决定是否重新调度。',
+      ),
+    }
+  }
+
   if (recordIsRedline(item)) {
     return {
       item,
@@ -40,7 +54,7 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       badgeColor: 'error',
       reasonText:
         item.decision_question ||
-        '命中保护路径、大范围改动或高危合并红线，已暂停自动合并等待人工拍板。',
+        '命中保护路径、大范围改动或高危合并红线，已暂停自动合并等待你拍板。',
     }
   }
 
@@ -52,7 +66,7 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'human',
       priority: 20,
-      badgeLabel: '待人工确认',
+      badgeLabel: '待你确认',
       badgeColor: 'warning',
       reasonText: item.decision_question || '等待你确认下一步方案。',
     }
@@ -76,22 +90,40 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'anomaly',
       priority: 30,
-      badgeLabel: '控制面已判定待恢复',
+      badgeLabel: '长时间无进展',
       badgeColor: 'warning',
       reasonText: humanizeStatusPrefix(
-        item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展`,
+        item.liveness_reason ||
+          item.ticket_error ||
+          `${statusDisplayLabel(item, meta)} 长时间未检测到新进展`,
       ),
     }
   }
 
-  if (item.status === 'PR_CHECKS_FAILED') {
+  if (item.status === 'PR_CHECKS_FAILED' || item.status === 'CHECK_NOT_TRIGGERED') {
     return {
       item,
       lane: 'failed',
       priority: 35,
-      badgeLabel: 'CI 未通过',
+      badgeLabel: item.status === 'CHECK_NOT_TRIGGERED' ? 'CI 未触发' : 'CI 未通过',
       badgeColor: 'error',
-      reasonText: humanizeStatusPrefix(item.ticket_error || '远端必检 CI 用例未通过'),
+      reasonText: humanizeStatusPrefix(
+        item.ticket_error ||
+          (item.status === 'CHECK_NOT_TRIGGERED'
+            ? '远端必需 CI 检查尚未触发'
+            : '远端必检 CI 用例未通过'),
+      ),
+    }
+  }
+
+  if (item.status === 'PR_CONFLICT') {
+    return {
+      item,
+      lane: 'failed',
+      priority: 34,
+      badgeLabel: 'PR 合并冲突',
+      badgeColor: 'error',
+      reasonText: humanizeStatusPrefix(item.ticket_error || '远端 PR 存在合并冲突，需解决后继续。'),
     }
   }
 
@@ -107,27 +139,25 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
   }
 
   if (item.status === 'PAUSED') {
-    const errText = (item.ticket_error ?? '').trim()
-    if (errText.startsWith('PAUSED:')) {
+    const manualPause = item.is_manual_pause ?? isManualPauseError(item.ticket_error)
+    if (manualPause) {
       return {
         item,
         lane: 'human',
         priority: 22,
         badgeLabel: '人工已暂停',
         badgeColor: 'warning',
-        reasonText: humanizeStatusPrefix(
-          item.ticket_error || '任务已由操作者显式暂停，等待人工恢复或诊断。',
-        ),
+        reasonText: humanizeStatusPrefix(item.ticket_error || '任务已手动暂停，可随时恢复执行。'),
       }
     }
     return {
       item,
       lane: 'anomaly',
       priority: 28,
-      badgeLabel: '系统暂停待救援',
+      badgeLabel: '异常暂停待处理',
       badgeColor: 'error',
       reasonText: humanizeStatusPrefix(
-        item.ticket_error || '任务处于暂停且缺少自动出口，可触发天问诊断救援。',
+        item.ticket_error || '任务已暂停且暂未自动恢复，可触发天问诊断或打开详情排查。',
       ),
     }
   }
@@ -161,12 +191,13 @@ export function buildTriageEntries(
     const first = members[0]
     if (!first) continue
     const card = first.item.owner_decision_card
+    const joinedReasons = card?.root_cause?.reasons?.filter(Boolean).join('；') ?? ''
     rows.push(
       card && members.length > 1
         ? {
             ...first,
             children: members,
-            reasonText: card.root_cause?.reasons.join('；') ?? card.fact,
+            reasonText: joinedReasons || card.fact || first.reasonText,
           }
         : first,
     )
