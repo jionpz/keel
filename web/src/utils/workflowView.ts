@@ -16,7 +16,7 @@ const STAGE_LABELS: Readonly<Record<string, string>> = {
 const STAGE_ORDER = ['plan', 'execute', 'verify', 'review', 'land', 'archive']
 
 export function workflowStageLabel(stage: string | null | undefined): string {
-  if (!stage) return '—'
+  if (!stage || stage === 'unknown') return '—'
   return STAGE_LABELS[stage] ?? stage
 }
 
@@ -36,8 +36,8 @@ export function workflowShortTitle(request: string | null | undefined, max = 18)
 export function workflowOptionLabel(workflow: WorkflowRecord): string {
   return [
     workflowIssueRef(workflow),
-    workflowShortTitle(workflow.request),
-    humanStatusLabel(workflow.status),
+    workflowShortTitle(workflow.request, 32),
+    humanStatusLabel(workflow.status, null, { completionTarget: workflow.completion_target }),
     fmtListTime(workflow.updated_at ?? workflow.activity_at ?? workflow.created_at),
   ].join(' · ')
 }
@@ -98,6 +98,16 @@ export function evaluateWorkflowNodeRetry(
   return { canRetry: true, blockReason: null }
 }
 
+const NON_RECOVERABLE_ROOT_PREFIXES = [
+  'UNAUTHORIZED_ROLLBACK:',
+  'TEST_WEAKENING_DETECTED:',
+  'FAKE_OR_MISSING_EVIDENCE:',
+  'INVALID_VERIFICATION_CONTRACT:',
+  'PERMISSION_DENIED:',
+  'SCOPE_VIOLATION:',
+  'AUTH_BLOCKED:',
+] as const
+
 export function evaluateWorkflowRetry(
   workflow: WorkflowRecord | null | undefined,
   nodes: readonly WorkflowNodeSummary[],
@@ -111,11 +121,21 @@ export function evaluateWorkflowRetry(
   const failedNodes = nodes.filter((n) => n.status === 'FAILED')
   if (failedNodes.length === 0) {
     const errText = workflow.last_error?.trim() ?? ''
-    const recoverablePause =
+    if (
       errText !== '' &&
-      !errText.startsWith('PAUSED_BY_USER') &&
-      !errText.startsWith('MANUALLY_PAUSED')
-    if (recoverablePause) {
+      (errText.startsWith('PAUSED:') ||
+        errText.startsWith('PAUSED_BY_USER') ||
+        errText.startsWith('MANUALLY_PAUSED'))
+    ) {
+      return { canRetry: false, blockReason: '工作流为人工暂停，请先解除暂停后再恢复' }
+    }
+    if (NON_RECOVERABLE_ROOT_PREFIXES.some((prefix) => errText.startsWith(prefix))) {
+      return {
+        canRetry: false,
+        blockReason: '根验收触发安全或授权阻断，不可直接重试，需修订范围、重新授权或重建工作流',
+      }
+    }
+    if (errText !== '') {
       const byKey = new Map(nodes.map((n) => [n.node_key, n]))
       const hasPendingMaterializable = nodes.some(
         (n) =>
@@ -123,7 +143,8 @@ export function evaluateWorkflowRetry(
           !n.ticket_task_id &&
           (n.depends_on ?? []).every((dep) => byKey.get(dep)?.status === 'ARCHIVED'),
       )
-      if (hasPendingMaterializable) {
+      const allArchived = nodes.length > 0 && nodes.every((n) => n.status === 'ARCHIVED')
+      if (hasPendingMaterializable || allArchived) {
         return { canRetry: true, blockReason: null }
       }
     }
@@ -153,7 +174,7 @@ export function dependencyLabels(
     return (
       extractIssueRefNumber(node.external_issue ?? null) ??
       node.ticket_title ??
-      (node.ticket_id ? `Ticket ${node.ticket_id}` : `上游 ${shortId(dep)}`)
+      (node.ticket_id ? `子任务 ${node.ticket_id}` : `上游 ${shortId(dep)}`)
     )
   })
 }

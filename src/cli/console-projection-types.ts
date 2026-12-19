@@ -63,7 +63,13 @@ export interface WorkflowNodeSummary {
   readonly has_bound_pr?: boolean | null
   readonly pr_number?: number | null
   readonly pr_url?: string | null
+  readonly check_target_id?: string | null
+  readonly check_head_sha?: string | null
   readonly check_status?: string | null
+  readonly check_failure_kind?: string | null
+  readonly check_reobserve_deadline_at?: string | null
+  readonly check_last_error?: string | null
+  readonly check_reobserve_settled?: boolean | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
   readonly current_stage?: string | null
@@ -148,11 +154,22 @@ export interface WorkItem {
   readonly is_redline?: boolean
   readonly pr_number?: number | null
   readonly pr_url?: string | null
+  readonly check_target_id?: string | null
+  readonly check_head_sha?: string | null
   readonly check_status?: string | null
+  readonly check_failure_kind?: string | null
+  readonly check_reobserve_deadline_at?: string | null
+  readonly check_last_error?: string | null
+  readonly check_reobserve_settled?: boolean | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
   readonly model_call_summary?: string | null
   readonly liveness_tone?: LivenessTone
+  readonly liveness_reason?: string | null
+  readonly is_manual_pause?: boolean
+  readonly can_reconcile_pr?: boolean
+  readonly can_reobserve_checks?: boolean
+  readonly can_supervise?: boolean
   readonly ticket_error?: string | null
   readonly work_branch?: string | null
   readonly control_mode?: string | null
@@ -161,6 +178,7 @@ export interface WorkItem {
   readonly updated_at: string | null
   readonly status_updated_at?: string | null
   readonly last_status_event?: string | null
+  readonly last_status_event_label?: string | null
   readonly last_progress_at?: string | null
   readonly lifecycle_state?: string | null
   readonly responsible_party?: string | null
@@ -637,7 +655,9 @@ export interface DecisionGateOutreach {
 
 export interface DecisionGateImpactView {
   readonly environment?: string | null
+  readonly environmentLabel?: string | null
   readonly reversibility?: string | null
+  readonly reversibilityLabel?: string | null
   readonly affectedResources: readonly string[]
 }
 
@@ -647,8 +667,12 @@ export interface ActiveDecisionGate {
   readonly revision?: number
   readonly decisionKey?: string | null
   readonly decisionKind?: string | null
+  readonly decisionKindLabel?: string | null
   readonly actionCategory?: string | null
+  readonly actionCategoryLabel?: string | null
   readonly impact?: DecisionGateImpactView | null
+  readonly isDestructive?: boolean
+  readonly impactWarning?: string | null
   readonly promotable?: boolean
   readonly unpromotableReason?: string | null
   readonly outreach?: DecisionGateOutreach | null
@@ -707,11 +731,14 @@ export interface TicketLivenessView {
   readonly status: string
   readonly liveness_state: 'active' | 'valid_wait' | 'expired_wait' | 'anomalous' | 'terminal'
   readonly owner: string
+  readonly owner_label?: string
   readonly waiting_reason: string
+  readonly waiting_reason_label?: string
   readonly last_meaningful_progress_at: string | null
   readonly last_heartbeat_at: string | null
   readonly deadline_at: string | null
   readonly next_eligible_action: string
+  readonly next_action_label?: string
   readonly next_eligible_at: string | null
   readonly anomaly: string | null
 }

@@ -42,8 +42,9 @@ import {
 } from 'antd'
 import type { TextAreaRef } from 'antd/es/input/TextArea'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { postAction } from '../api.js'
+import { isConflictApiError, isStaleEvidenceApiError, postAction } from '../api.js'
 import {
+  DuplicateDecisionSubmissionError,
   decisionSubmissionKey,
   getGateReasonError,
   reconcileDecisionSubmissions,
@@ -59,6 +60,15 @@ import type {
   WorkspaceDetailModel,
 } from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
+import {
+  actionCategoryLabel,
+  decisionKindLabel,
+  environmentLabel,
+  humanizeLivenessAction,
+  humanizeLivenessOwner,
+  humanizeLivenessReason,
+  reversibilityLabel,
+} from '../utils/statusText.js'
 import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
 
 export interface PartialPromotionState {
@@ -110,7 +120,7 @@ function RedlineSpotlightBlock({
 }: {
   readonly evidence: RedlineEvidenceModel
   readonly hasDiff: boolean
-  readonly onOpenDiff: () => void
+  readonly onOpenDiff: (filePath?: string) => void
 }) {
   return (
     <section
@@ -155,19 +165,37 @@ function RedlineSpotlightBlock({
             命中受保护 / 高危路径（{evidence.matchedFiles.length}）
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-            {evidence.matchedFiles.map((fp) => (
-              <span
-                key={fp}
-                className="keel-mono-chip"
-                style={{
-                  borderColor: 'var(--keel-red-border)',
-                  background: 'var(--keel-surface)',
-                  color: 'var(--keel-red-ink)',
-                }}
-              >
-                {fp}
-              </span>
-            ))}
+            {evidence.matchedFiles.map((fp) =>
+              hasDiff ? (
+                <button
+                  key={fp}
+                  type="button"
+                  className="keel-mono-chip"
+                  title="点击在变更 Diff 中定位并展开该文件"
+                  onClick={() => onOpenDiff(fp)}
+                  style={{
+                    borderColor: 'var(--keel-red-border)',
+                    background: 'var(--keel-surface)',
+                    color: 'var(--keel-red-ink)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {fp}
+                </button>
+              ) : (
+                <span
+                  key={fp}
+                  className="keel-mono-chip"
+                  style={{
+                    borderColor: 'var(--keel-red-border)',
+                    background: 'var(--keel-surface)',
+                    color: 'var(--keel-red-ink)',
+                  }}
+                >
+                  {fp}
+                </span>
+              ),
+            )}
           </div>
         </div>
       )}
@@ -178,7 +206,7 @@ function RedlineSpotlightBlock({
             size="small"
             type="link"
             style={{ padding: 0, height: 'auto', fontSize: 12 }}
-            onClick={onOpenDiff}
+            onClick={() => onOpenDiff()}
           >
             审阅完整代码 Diff 变更
           </Button>
@@ -423,7 +451,13 @@ export function RightInspector({
     if (onPartialPromoteChange) onPartialPromoteChange(next)
     if (controlledPartialPromote === undefined) setLocalPartialPromote(next)
   }
-  const [autoAdvance, setAutoAdvance] = useState(true)
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('keel-auto-advance') !== '0'
+    } catch {
+      return true
+    }
+  })
   const [expandedDiffFiles, setExpandedDiffFiles] = useState<ReadonlySet<string>>(new Set())
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [actionMsg, setActionMsg] = useState<{
@@ -435,6 +469,7 @@ export function RightInspector({
   const [showTianwenDetail, setShowTianwenDetail] = useState(false)
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false)
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
+  const [submitConfirmOpen, setSubmitConfirmOpen] = useState(false)
   const noteInputRef = useRef<TextAreaRef | null>(null)
   const { copiedKey, failedKey, copy } = useCopyFeedback()
   const isMac = isMacPlatform()
@@ -451,14 +486,59 @@ export function RightInspector({
   const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
     gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
   }`
+  const [prevItemId, setPrevItemId] = useState(itemId)
+  const [prevRequestId, setPrevRequestId] = useState<string | undefined>(gate?.requestId)
   const [prevGateKey, setPrevGateKey] = useState(gateKey)
-  if (prevGateKey !== gateKey) {
+  const [awaitingReconfirm, setAwaitingReconfirm] = useState(false)
+  const [focusedDiffFile, setFocusedDiffFile] = useState<string | null>(null)
+  if (prevItemId !== itemId) {
+    setPrevItemId(itemId)
+    setPrevRequestId(gate?.requestId)
     setPrevGateKey(gateKey)
-    setSelectedOption(resolveDefaultGateOption(gate))
+    setAwaitingReconfirm(false)
+    setFocusedDiffFile(null)
+    setTab('summary')
+    setNote('')
+    setActionMsg(null)
+    setShowOverride(false)
     setShowTianwenDetail(false)
+    setSubmitConfirmOpen(false)
+    setSelectedOption(resolveDefaultGateOption(gate))
     setReplyScope('this_time_only')
     setRulePolarity('select')
     setExcludedOptionId('')
+    if (controlledPartialPromote === undefined && partialPromote !== null) {
+      setLocalPartialPromote(null)
+    }
+  } else if (prevGateKey !== gateKey) {
+    const isSameRequest =
+      prevRequestId !== undefined &&
+      gate?.requestId !== undefined &&
+      prevRequestId === gate.requestId
+    setPrevGateKey(gateKey)
+    setPrevRequestId(gate?.requestId)
+    setShowTianwenDetail(false)
+    setSubmitConfirmOpen(false)
+    setReplyScope('this_time_only')
+    setRulePolarity('select')
+    setExcludedOptionId('')
+    if (isSameRequest && gate !== null) {
+      // 同一请求换版或 PR head 变化：绝不自动选中新推荐，清空选择并强制人工重新确认，同时保留说明草稿
+      setSelectedOption('')
+      setAwaitingReconfirm(true)
+      if (note.trim().length > 0) {
+        setActionMsg({
+          kind: 'info',
+          text: '当前决策版本或代码提交已更新，已为你保留输入的说明并清空旧选择，请重新点击确认方案后再提交。',
+          area: 'gate',
+        })
+      }
+    } else {
+      // 切换到了全新的决策请求：隔离旧问题草稿，防止把上一个问题的理由误提交给新问题
+      setNote('')
+      setAwaitingReconfirm(false)
+      setSelectedOption(resolveDefaultGateOption(gate))
+    }
     if (
       controlledPartialPromote === undefined &&
       partialPromote !== null &&
@@ -471,16 +551,34 @@ export function RightInspector({
 
   useEffect(() => {
     if (!gate || gate.options.length === 0) return
-    if (!gate.suggestedOptionId) {
-      if (selectedOption && !gate.options.some((opt) => opt.id === selectedOption)) {
-        setSelectedOption('')
-      }
-      return
-    }
-    if (!gate.options.some((opt) => opt.id === selectedOption)) {
-      setSelectedOption(resolveDefaultGateOption(gate))
+    if (selectedOption && !gate.options.some((opt) => opt.id === selectedOption)) {
+      setSelectedOption('')
     }
   }, [gate, selectedOption])
+
+  useEffect(() => {
+    if (tab !== 'diff' || !focusedDiffFile) return undefined
+    const raf = window.requestAnimationFrame(() => {
+      const targetEl = document.querySelector<HTMLElement>(
+        `[data-diff-file="${CSS.escape(focusedDiffFile)}"]`,
+      )
+      targetEl?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [tab, focusedDiffFile])
+
+  const openDiffAtFile = (filePath?: string) => {
+    setTab('diff')
+    if (!filePath) return
+    setFocusedDiffFile(filePath)
+    setExpandedDiffFiles((prev) => {
+      const next = new Set(prev)
+      for (const patch of model.diffPatches) {
+        next.add(`${patch.label}:${filePath}`)
+      }
+      return next
+    })
+  }
 
   const focusNoteInput = () => {
     window.requestAnimationFrame(() => {
@@ -510,14 +608,26 @@ export function RightInspector({
           text: res.summary ?? '已核对远端 PR，未改变 Keel 的工单状态。',
         })
       } else if (action.kind === 'reobserve_checks') {
-        await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {
-          ...(action.checkTargetId ? { target_id: action.checkTargetId } : {}),
-          ...(action.headSha ? { head_sha: action.headSha } : {}),
+        const res = await postAction<{ summary?: string }>(
+          `/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`,
+          {
+            ...(action.checkTargetId ? { target_id: action.checkTargetId } : {}),
+            ...(action.headSha ? { head_sha: action.headSha } : {}),
+          },
+        )
+        setActionMsg({
+          kind: 'success',
+          text: res.summary ?? '已开始重新读取当前提交的检查结果，正在同步…',
         })
-        setActionMsg({ kind: 'success', text: '已开始重新读取当前提交的检查结果，正在同步…' })
       } else if (action.kind === 'retry_workflow') {
-        await postAction(`/api/workflows/${encodeURIComponent(action.targetId)}/retry`, {})
-        setActionMsg({ kind: 'success', text: '已重新调度工作流，正在同步最新状态…' })
+        const res = await postAction<{ summary?: string }>(
+          `/api/workflows/${encodeURIComponent(action.targetId)}/retry`,
+          {},
+        )
+        setActionMsg({
+          kind: 'success',
+          text: res.summary ?? '已重新调度工作流，正在同步最新状态…',
+        })
       }
       onActionSuccess()
     } catch (err) {
@@ -534,15 +644,20 @@ export function RightInspector({
     setPendingAction(action === 'takeover' ? 'resume' : action)
     setActionMsg(null)
     try {
+      let summaryText = '控制命令已提交，正在刷新…'
       if (model.kind === 'ticket') {
         const reason =
           action === 'pause' ? '控制台人工暂停' : action === 'cancel' ? '控制台人工取消' : undefined
-        await postAction(`/api/tickets/${encodeURIComponent(itemId)}/control`, {
-          action,
-          ...(reason ? { reason } : {}),
-        })
+        const res = await postAction<{ summary?: string }>(
+          `/api/tickets/${encodeURIComponent(itemId)}/control`,
+          {
+            action,
+            ...(reason ? { reason } : {}),
+          },
+        )
+        if (res.summary?.trim()) summaryText = res.summary.trim()
       }
-      setActionMsg({ kind: 'success', text: '控制命令已提交，正在刷新…' })
+      setActionMsg({ kind: 'success', text: summaryText })
       onActionSuccess()
     } catch (err) {
       setActionMsg({
@@ -688,12 +803,23 @@ export function RightInspector({
       }
       onActionSuccess({ advanceNext: true, navToken })
     } catch (err) {
+      if (err instanceof DuplicateDecisionSubmissionError) {
+        setActionMsg({
+          kind: 'info',
+          text: '该决定正在提交或已提交，请勿重复操作。',
+          area: 'gate',
+        })
+        return
+      }
       const errText = err instanceof Error ? err.message : '提交失败'
-      if (
-        errText.includes('HTTP 409') ||
-        errText.includes('不可人工答复') ||
-        errText.includes('已被替代')
-      ) {
+      if (isStaleEvidenceApiError(err)) {
+        setActionMsg({
+          kind: 'info',
+          text: `${errText}，正在同步最新代码与检查状态…`,
+          area: 'gate',
+        })
+        onActionSuccess()
+      } else if (isConflictApiError(err)) {
         setActionMsg({
           kind: 'info',
           text: '该待决已被其他终端处理或版本已更新，正在同步最新结论…',
@@ -789,7 +915,53 @@ export function RightInspector({
     (gate.kind === 'managed_decision' && !selectedOption) ||
     (gate.kind === 'managed_pr_decision' && (!selectedOption || !gate.headSha))
 
-  const isDestructiveGate = gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
+  const isDestructiveGate =
+    (gate?.kind === 'managed_pr_decision' && selectedOption === 'reject') ||
+    gate?.kind === 'managed_override' ||
+    gate?.isDestructive === true
+
+  const destructiveConfirmCopy =
+    gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
+      ? {
+          title: `确认否决并关闭 PR「${model.title}」？`,
+          description: '否决后将关闭对应 PR 并彻底取消任务，无法恢复。',
+          okText: '确认否决',
+        }
+      : gate?.kind === 'managed_override'
+        ? {
+            title: `确认人工覆盖「${model.title}」？`,
+            description: '人工覆盖会绕过当前流程状态，请确认已完成必要核验。',
+            okText: '确认覆盖',
+          }
+        : {
+            title: `确认提交高影响操作「${model.title}」？`,
+            description: gate?.impactWarning ?? '该操作涉及不可逆或高影响范围，提交前请再次确认。',
+            okText: '确认提交',
+          }
+
+  const disabledHintText = useMemo(() => {
+    if (!isActionableGate || gateAlreadySubmitted || busy) return null
+    if (reasonCheck.error) return reasonCheck.error
+    if (gate.kind === 'managed_pr_decision' && !gate.headSha) {
+      return 'PR 最新提交尚未同步完成，请先核对远端 PR 状态后再裁决。'
+    }
+    if (!selectedOption && gate.options.length > 0) {
+      return awaitingReconfirm
+        ? '决策版本或提交已更新，请重新点击上方方案以确认本次执行意图。'
+        : '请先在上方选择一个处理方案。'
+    }
+    return null
+  }, [
+    isActionableGate,
+    gateAlreadySubmitted,
+    busy,
+    reasonCheck.error,
+    gate,
+    selectedOption,
+    awaitingReconfirm,
+  ])
+
+  const hasBranchDisplay = Boolean(inspector.workBranch && !inspector.workBranch.startsWith('/'))
 
   const overviewDescItems = [
     ...(inspector.candidateCommit && inspector.candidateCommit !== '—'
@@ -815,24 +987,20 @@ export function RightInspector({
           },
         ]
       : []),
-    ...(inspector.workBranch
+    ...(hasBranchDisplay && inspector.workBranch
       ? [
           {
             key: 'branch',
             label: (
               <Space size={4}>
                 <BranchesOutlined />
-                <span>
-                  {inspector.workBranch.includes('→') || !inspector.workBranch.startsWith('/')
-                    ? '代码分支'
-                    : '本地目录'}
-                </span>
+                <span>代码分支</span>
               </Space>
             ),
             children: (
               <Typography.Text
-                ellipsis={{ tooltip: inspector.worktreePath ?? inspector.workBranch }}
-                copyable={{ text: inspector.worktreePath ?? inspector.workBranch }}
+                ellipsis={{ tooltip: inspector.workBranch }}
+                copyable={{ text: inspector.workBranch }}
                 className="mono"
                 style={{ fontSize: 11, maxWidth: 196 }}
               >
@@ -942,7 +1110,12 @@ export function RightInspector({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
           <div>失败原因：{partialPromote.error}</div>
           {partialPromote.recoveryCommand ? (
-            <Typography.Text code className="mono" style={{ fontSize: 11 }}>
+            <Typography.Text
+              code
+              copyable={{ text: partialPromote.recoveryCommand }}
+              className="mono"
+              style={{ fontSize: 11 }}
+            >
               {partialPromote.recoveryCommand}
             </Typography.Text>
           ) : null}
@@ -971,6 +1144,34 @@ export function RightInspector({
   const showDistinctNextTitle = Boolean(
     inspector.nextStep.title && normalizedNext !== normalizedBanner,
   )
+
+  const dialogueThread =
+    inspector.dialogueMessages.length > 0 ? (
+      <div
+        className="keel-chat-thread"
+        style={effectiveTab === 'dialogue' ? { maxHeight: 'none' } : undefined}
+      >
+        {inspector.dialogueMessages.map((msg) => (
+          <div
+            key={msg.id}
+            className={`keel-chat-msg ${msg.sender === 'human' ? 'human' : ''}`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 3 }}
+          >
+            <Space size={5} style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+              {msg.sender === 'human' ? (
+                <UserOutlined />
+              ) : (
+                <RobotOutlined style={{ color: 'var(--keel-emerald)' }} />
+              )}
+              <strong style={{ color: 'var(--keel-ink)' }}>{msg.senderLabel}</strong>
+              <span className="mono tabular">{fmtClock(msg.timeIso)}</span>
+              {msg.badge && <span className="keel-meta-pill">{msg.badge}</span>}
+            </Space>
+            <div className="keel-chat-bubble">{msg.text}</div>
+          </div>
+        ))}
+      </div>
+    ) : null
 
   const dialogueContent = (
     <>
@@ -1005,33 +1206,8 @@ export function RightInspector({
         </div>
       ) : null}
 
-      {inspector.dialogueMessages.length > 0 &&
-        (effectiveTab === 'dialogue' || !isActionableGate) && (
-          <div
-            className="keel-chat-thread"
-            style={effectiveTab === 'dialogue' ? { maxHeight: 380 } : undefined}
-          >
-            {inspector.dialogueMessages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`keel-chat-msg ${msg.sender === 'human' ? 'human' : ''}`}
-                style={{ display: 'flex', flexDirection: 'column', gap: 3 }}
-              >
-                <Space size={5} style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
-                  {msg.sender === 'human' ? (
-                    <UserOutlined />
-                  ) : (
-                    <RobotOutlined style={{ color: 'var(--keel-emerald)' }} />
-                  )}
-                  <strong style={{ color: 'var(--keel-ink)' }}>{msg.senderLabel}</strong>
-                  <span className="mono tabular">{fmtClock(msg.timeIso)}</span>
-                  {msg.badge && <span className="keel-meta-pill">{msg.badge}</span>}
-                </Space>
-                <div className="keel-chat-bubble">{msg.text}</div>
-              </div>
-            ))}
-          </div>
-        )}
+      {/* 当切到「完整对话」Tab 时，完整聊天记录已在上方主滚动区展示，底部裁决台不再重复挤占空间 */}
+      {effectiveTab !== 'dialogue' && !isActionableGate && dialogueThread}
 
       {isActionableGate &&
         (gate.options.length > 0 || Boolean(gate.tianwenNote) || Boolean(gate.scopeGuidance)) && (
@@ -1088,6 +1264,7 @@ export function RightInspector({
                           <Typography.Text
                             key={cmd}
                             code
+                            copyable={{ text: cmd }}
                             className="mono"
                             style={{ fontSize: 11, wordBreak: 'break-all' }}
                           >
@@ -1111,6 +1288,7 @@ export function RightInspector({
                   aria-pressed={isSel}
                   onClick={() => {
                     setSelectedOption(opt.id)
+                    setAwaitingReconfirm(false)
                     if (opt.promotable === false) {
                       setReplyScope('this_time_only')
                     }
@@ -1188,30 +1366,32 @@ export function RightInspector({
             background: 'var(--keel-surface)',
           }}
         >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-              flexWrap: 'wrap',
-            }}
-          >
-            <span style={{ fontSize: 11.5, fontWeight: 600 }}>回答适用范围</span>
-            <Segmented
-              size="small"
-              value={effectiveReplyScope}
-              onChange={(v) => setReplyScope(v as 'this_time_only' | 'promote_same_scope')}
-              options={[
-                { label: '仅本次（默认）', value: 'this_time_only' },
-                {
-                  label: '同范围以后沿用',
-                  value: 'promote_same_scope',
-                  disabled: !canPromoteSelected,
-                },
-              ]}
-            />
-          </div>
+          {canPromoteRequest ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 11.5, fontWeight: 600 }}>回答适用范围</span>
+              <Segmented
+                size="small"
+                value={effectiveReplyScope}
+                onChange={(v) => setReplyScope(v as 'this_time_only' | 'promote_same_scope')}
+                options={[
+                  { label: '仅本次（默认）', value: 'this_time_only' },
+                  {
+                    label: '同范围以后沿用',
+                    value: 'promote_same_scope',
+                    disabled: !canPromoteSelected,
+                  },
+                ]}
+              />
+            </div>
+          ) : null}
           {!canPromoteSelected ? (
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
               {gate.unpromotableReason ??
@@ -1219,23 +1399,21 @@ export function RightInspector({
             </Typography.Text>
           ) : effectiveReplyScope === 'promote_same_scope' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <Radio.Group
-                size="small"
-                value={rulePolarity}
-                onChange={(e) => setRulePolarity(e.target.value as 'select' | 'exclude')}
-              >
-                <Radio value="select" style={{ fontSize: 11.5 }}>
-                  正向沿用所选项
-                </Radio>
-                <Radio
-                  value="exclude"
-                  disabled={excludeCandidateOptions.length === 0}
-                  style={{ fontSize: 11.5 }}
+              {excludeCandidateOptions.length > 0 ? (
+                <Radio.Group
+                  size="small"
+                  value={rulePolarity}
+                  onChange={(e) => setRulePolarity(e.target.value as 'select' | 'exclude')}
                 >
-                  记录为排除规则
-                </Radio>
-              </Radio.Group>
-              {rulePolarity === 'exclude' && (
+                  <Radio value="select" style={{ fontSize: 11.5 }}>
+                    正向沿用所选项
+                  </Radio>
+                  <Radio value="exclude" style={{ fontSize: 11.5 }}>
+                    记录为排除规则
+                  </Radio>
+                </Radio.Group>
+              ) : null}
+              {rulePolarity === 'exclude' && excludeCandidateOptions.length > 0 && (
                 <Select
                   size="small"
                   data-testid="decision-exclude-option-select"
@@ -1244,7 +1422,7 @@ export function RightInspector({
                   onChange={(val) => setExcludedOptionId(val ?? '')}
                   options={excludeCandidateOptions.map((opt) => ({
                     value: opt.id,
-                    label: `[${opt.id}] ${opt.label ?? opt.text ?? opt.id}`,
+                    label: opt.label ?? opt.text ?? opt.id,
                   }))}
                 />
               )}
@@ -1259,25 +1437,47 @@ export function RightInspector({
                   borderRadius: 5,
                 }}
               >
-                <div>
-                  <strong>生效预览（确认前核对）：</strong>
-                  {rulePolarity === 'exclude'
-                    ? `同范围以后禁止选用 [${resolvedExcludedOptionId || '未选'}]（剩余 ${Math.max(0, gate.options.filter((o) => o.promotable !== false).length - (resolvedExcludedOptionId ? 1 : 0))} 个业务选项${
-                        gate.options.filter((o) => o.promotable !== false).length > 2
-                          ? '，存在多个剩余选项时不会擅自推定唯一答案'
-                          : ''
-                      }）`
-                    : `同范围以后自动采用 [${selectedOption || '未选'}]${selectedOptionObj ? `（${selectedOptionObj.label ?? selectedOptionObj.text ?? selectedOptionObj.id}）` : ''}`}
-                </div>
-                <div>
-                  键：{gate.decisionKey ?? '—'} · 类型：{gate.decisionKind ?? '—'} · 动作：
-                  {gate.actionCategory ?? '—'}
-                </div>
-                <div>
-                  环境：{gate.impact?.environment ?? '—'} · 可逆性：
-                  {gate.impact?.reversibility ?? '—'} · 资源：
-                  {gate.impact?.affectedResources.join(', ') || '—'}
-                </div>
+                {(() => {
+                  const excludedOptObj = excludeCandidateOptions.find(
+                    (o) => o.id === resolvedExcludedOptionId,
+                  )
+                  const excludedLabel =
+                    excludedOptObj?.label ??
+                    excludedOptObj?.text ??
+                    (resolvedExcludedOptionId || '未选')
+                  const selectedLabel =
+                    selectedOptionObj?.label ??
+                    selectedOptionObj?.text ??
+                    (selectedOption || '未选')
+                  return (
+                    <>
+                      <div>
+                        <strong>生效预览（确认前核对）：</strong>
+                        {rulePolarity === 'exclude'
+                          ? `同范围以后禁止选用「${excludedLabel}」（剩余 ${Math.max(0, gate.options.filter((o) => o.promotable !== false).length - (resolvedExcludedOptionId ? 1 : 0))} 个业务选项${
+                              gate.options.filter((o) => o.promotable !== false).length > 2
+                                ? '，存在多个剩余选项时不会擅自推定唯一答案'
+                                : ''
+                            }）`
+                          : `同范围以后自动采用「${selectedLabel}」`}
+                      </div>
+                      <div>
+                        范围：{gate.decisionKey ?? '—'} · 类型：
+                        {gate.decisionKindLabel ?? decisionKindLabel(gate.decisionKind)} · 动作：
+                        {gate.actionCategoryLabel ?? actionCategoryLabel(gate.actionCategory)}
+                      </div>
+                      <div>
+                        环境：
+                        {gate.impact?.environmentLabel ??
+                          environmentLabel(gate.impact?.environment)}{' '}
+                        · 可逆性：
+                        {gate.impact?.reversibilityLabel ??
+                          reversibilityLabel(gate.impact?.reversibility)}{' '}
+                        · 涉及资源：{gate.impact?.affectedResources.join(', ') || '无'}
+                      </div>
+                    </>
+                  )
+                })()}
               </div>
             </div>
           ) : null}
@@ -1298,7 +1498,8 @@ export function RightInspector({
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
                   e.preventDefault()
-                  if (!isDestructiveGate) void handleSubmitGate()
+                  if (isDestructiveGate) setSubmitConfirmOpen(true)
+                  else void handleSubmitGate()
                 }
               }}
               disabled={busy}
@@ -1306,19 +1507,26 @@ export function RightInspector({
                 gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
                   ? `输入修改意见（必填，${submitShortcut} 发送）…`
                   : reasonRequired
-                    ? `填写理由（必填，${submitShortcut} 发送）…`
-                    : `填写补充说明（可选，${submitShortcut} 发送）…`
+                    ? `填写理由（必填，${submitShortcut} ${isDestructiveGate ? '确认' : '发送'}）…`
+                    : effectiveReplyScope === 'promote_same_scope'
+                      ? `填写规则说明（将记入项目决定，可选，${submitShortcut} ${isDestructiveGate ? '确认' : '发送'}）…`
+                      : `填写补充说明（可选，${submitShortcut} ${isDestructiveGate ? '确认' : '发送'}）…`
               }
             />
             {isDestructiveGate ? (
               <Popconfirm
-                title={`确认否决并关闭 PR「${model.title}」？`}
-                description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
-                okText="确认否决"
+                open={submitConfirmOpen}
+                onOpenChange={setSubmitConfirmOpen}
+                title={destructiveConfirmCopy.title}
+                description={destructiveConfirmCopy.description}
+                okText={destructiveConfirmCopy.okText}
                 cancelText="取消"
                 okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
                 placement="topRight"
-                onConfirm={() => handleSubmitGate()}
+                onConfirm={() => {
+                  setSubmitConfirmOpen(false)
+                  void handleSubmitGate()
+                }}
               >
                 {sendButton}
               </Popconfirm>
@@ -1326,15 +1534,28 @@ export function RightInspector({
               sendButton
             )}
           </div>
-          {missingRequiredReason && (
-            <div style={{ fontSize: 11.5, color: 'var(--keel-red-ink)' }}>
-              当前操作必须填写理由后才可发送。
+          {disabledHintText && (
+            <div
+              style={{
+                fontSize: 11.5,
+                color: missingRequiredReason ? 'var(--keel-red-ink)' : 'var(--keel-ink-3)',
+              }}
+            >
+              {disabledHintText}
             </div>
           )}
           {remainingNeedsCount > 0 && (
             <Checkbox
               checked={autoAdvance}
-              onChange={(e) => setAutoAdvance(e.target.checked)}
+              onChange={(e) => {
+                const next = e.target.checked
+                setAutoAdvance(next)
+                try {
+                  window.localStorage.setItem('keel-auto-advance', next ? '1' : '0')
+                } catch {
+                  // 忽略隐私模式存储限制
+                }
+              }}
               style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}
             >
               拍板后自动跳至下一待处理项（剩余 {remainingNeedsCount} 项）
@@ -1348,7 +1569,7 @@ export function RightInspector({
           type={actionMsg.kind}
           title={actionMsg.text}
           showIcon
-          closable={actionMsg.kind === 'error'}
+          closable={actionMsg.kind !== 'success'}
           onClose={() => setActionMsg(null)}
         />
       ) : null}
@@ -1461,7 +1682,9 @@ export function RightInspector({
                       loading={pendingAction === 'cancel'}
                       disabled={busy}
                       aria-label="取消此任务"
-                    />
+                    >
+                      取消
+                    </Button>
                   </Tooltip>
                 </Popconfirm>
               </>
@@ -1482,26 +1705,35 @@ export function RightInspector({
           {inspector.nextStep.detail && (
             <div className="keel-pulse-detail">{inspector.nextStep.detail}</div>
           )}
-          {inspector.liveness && inspector.liveness.liveness_state !== 'terminal' && (
-            <div
-              className="keel-pulse-detail"
-              style={{ fontSize: 11, color: 'var(--keel-muted)', marginTop: 2 }}
-            >
-              {[
-                `责任方：${inspector.liveness.owner}`,
-                inspector.liveness.waiting_reason,
-                inspector.liveness.last_meaningful_progress_at
-                  ? `有效进展：${fmtClock(inspector.liveness.last_meaningful_progress_at)}`
-                  : null,
-                inspector.liveness.deadline_at
-                  ? `期限：${fmtClock(inspector.liveness.deadline_at)}`
-                  : null,
-                `下一步：${inspector.liveness.next_eligible_action}${inspector.liveness.next_eligible_at ? ` @ ${fmtClock(inspector.liveness.next_eligible_at)}` : ''}`,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </div>
-          )}
+          {inspector.liveness &&
+            (inspector.liveness.liveness_state === 'anomalous' ||
+              inspector.liveness.liveness_state === 'expired_wait') && (
+              <div
+                className="keel-pulse-detail"
+                style={{ fontSize: 11, color: 'var(--keel-muted)', marginTop: 2 }}
+              >
+                {[
+                  `当前负责：${inspector.liveness.owner_label ?? humanizeLivenessOwner(inspector.liveness.owner)}`,
+                  inspector.liveness.waiting_reason_label ??
+                    humanizeLivenessReason(inspector.liveness.waiting_reason),
+                  inspector.liveness.last_meaningful_progress_at
+                    ? `最近进展：${fmtClock(inspector.liveness.last_meaningful_progress_at)}`
+                    : null,
+                  inspector.liveness.deadline_at
+                    ? `期限：${fmtClock(inspector.liveness.deadline_at)}`
+                    : null,
+                  (() => {
+                    const actionLabel =
+                      inspector.liveness.next_action_label ??
+                      humanizeLivenessAction(inspector.liveness.next_eligible_action)
+                    if (!actionLabel || actionLabel === '无需操作') return null
+                    return `建议动作：${actionLabel}${inspector.liveness.next_eligible_at ? ` (${fmtClock(inspector.liveness.next_eligible_at)})` : ''}`
+                  })(),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            )}
           {hasNextStepActions && (
             <Space size={6} wrap style={{ marginTop: 2 }}>
               {inspector.nextStep.inlineAction && (
@@ -1557,7 +1789,7 @@ export function RightInspector({
             type={actionMsg.kind}
             title={actionMsg.text}
             showIcon
-            closable={actionMsg.kind === 'error'}
+            closable={actionMsg.kind !== 'success'}
             onClose={() => setActionMsg(null)}
           />
         ) : null}
@@ -1577,7 +1809,7 @@ export function RightInspector({
                   {inspector.latestResolutionSummary.conclusionLabel}
                 </Tag>
                 <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                  r{inspector.latestResolutionSummary.revision}
+                  第 {inspector.latestResolutionSummary.revision} 版
                 </Typography.Text>
               </Space>
             }
@@ -1623,7 +1855,7 @@ export function RightInspector({
           <RedlineSpotlightBlock
             evidence={redlineEvidence}
             hasDiff={hasDiffOrArtifacts}
-            onOpenDiff={() => setTab('diff')}
+            onOpenDiff={openDiffAtFile}
           />
         )}
 
@@ -1677,12 +1909,42 @@ export function RightInspector({
           </div>
         )}
 
+        {effectiveTab === 'dialogue' && (
+          <div key="tab-dialogue" className="keel-panel-enter keel-inspector-panel">
+            {dialogueThread ?? (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                暂无历史沟通记录，可在下方直接答复或提交裁决。
+              </Typography.Text>
+            )}
+          </div>
+        )}
+
         {effectiveTab === 'diff' && (
           <div
             key="tab-diff"
             className="keel-panel-enter"
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
           >
+            {gate !== null && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '6px 10px',
+                  borderRadius: 6,
+                  background: 'var(--keel-surface-well)',
+                  border: '1px solid var(--keel-border-soft)',
+                  fontSize: 12,
+                }}
+              >
+                <span>审阅完成后可返回拍板台提交决定</span>
+                <Button size="small" type="primary" onClick={() => setTab('summary')}>
+                  返回拍板
+                </Button>
+              </div>
+            )}
             {model.diffPatches.map((d) => {
               const parsed = parseUnifiedDiff(d.patch)
               return (
@@ -1702,6 +1964,10 @@ export function RightInspector({
                       return (
                         <div
                           key={file.file}
+                          data-diff-file={file.file}
+                          className={
+                            focusedDiffFile === file.file ? 'keel-highlight-pulse' : undefined
+                          }
                           style={{ borderTop: '1px solid var(--keel-border-soft)' }}
                         >
                           <div className="keel-diff-file-head">
@@ -1767,7 +2033,7 @@ export function RightInspector({
           </div>
         )}
 
-        {!dockGate && effectiveTab !== 'diff' && hasDialogue && (
+        {!dockGate && effectiveTab === 'summary' && hasDialogue && (
           <section className="keel-pr-gov-block" aria-label={inspector.dialogueTitle}>
             {dialogueContent}
           </section>
@@ -1779,7 +2045,7 @@ export function RightInspector({
           items={[
             {
               key: 'logs',
-              label: <span style={{ fontWeight: 600, fontSize: 12 }}>排查日志与命令行</span>,
+              label: <span style={{ fontWeight: 600, fontSize: 12 }}>技术详情与命令行</span>,
               children: (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <Space size={6} wrap>
@@ -1799,6 +2065,25 @@ export function RightInspector({
                         : failedKey === 'cli-status'
                           ? '复制失败'
                           : '复制状态命令'}
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={
+                        copiedKey === 'logs-json' ? (
+                          <CheckOutlined className="keel-check-pop" />
+                        ) : (
+                          <CopyOutlined />
+                        )
+                      }
+                      onClick={() =>
+                        void copy('logs-json', JSON.stringify(inspector.logsPayload, null, 2))
+                      }
+                    >
+                      {copiedKey === 'logs-json'
+                        ? '已复制技术 JSON'
+                        : failedKey === 'logs-json'
+                          ? '复制失败'
+                          : '复制技术 JSON'}
                     </Button>
                   </Space>
                   <div

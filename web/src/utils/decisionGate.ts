@@ -135,8 +135,14 @@ export async function submitDecisionGateOnce(
     return res
   } catch (err) {
     submissions.delete(key)
+    const status = (err as { readonly status?: number } | null)?.status
     const msg = err instanceof Error ? err.message : ''
-    if (msg.includes('HTTP 409') || msg.includes('不可人工答复') || msg.includes('已被替代')) {
+    if (
+      status === 409 ||
+      msg.includes('HTTP 409') ||
+      msg.includes('不可人工答复') ||
+      msg.includes('已被替代')
+    ) {
       pendingClientRequestIds.delete(attemptKey)
     }
     throw err
@@ -163,7 +169,9 @@ export function getGateReasonError(
         ? null
         : selectedOption === 'rework'
           ? '退回返工必须填写修改意见'
-          : '否决并关闭 PR 必须填写理由',
+          : selectedOption === 'reject'
+            ? '否决并关闭 PR 必须填写理由'
+            : '当前操作必须填写理由',
     }
   }
   return { required: false, error: null }
@@ -191,7 +199,7 @@ export async function submitDecisionGate(
 
   if (gate.kind === 'managed_pr_decision') {
     if (!selectedOption || !gate.headSha) {
-      throw new Error('缺少 PR 决策选项或当前 head_sha')
+      throw new Error('缺少 PR 处理选项或最新提交信息，请刷新后重试')
     }
     return postAction<DecisionSubmitResponse>(
       `/api/tickets/${encodeURIComponent(itemId)}/pr-decision`,

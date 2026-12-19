@@ -839,7 +839,7 @@ async function applySingleSpecSupplement(input: {
                 ...(prNumber > 0
                   ? {
                       writeback_governance: {
-                        tier: 'pr_review_limit' as const,
+                        tier: 'spec_supplement_limit' as const,
                         prNumber,
                         prUrl,
                         headSha,

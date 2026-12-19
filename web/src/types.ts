@@ -107,6 +107,8 @@ export interface WorkflowNodeSummary {
   readonly has_bound_pr?: boolean | null
   readonly pr_number?: number | null
   readonly pr_url?: string | null
+  readonly check_target_id?: string | null
+  readonly check_head_sha?: string | null
   readonly check_status?: string | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
@@ -191,11 +193,18 @@ export interface WorkItem {
   readonly is_redline?: boolean
   readonly pr_number?: number | null
   readonly pr_url?: string | null
+  readonly check_target_id?: string | null
+  readonly check_head_sha?: string | null
   readonly check_status?: string | null
   readonly outbox_status?: string | null
   readonly outbox_action?: string | null
   readonly model_call_summary?: string | null
   readonly liveness_tone?: LivenessTone
+  readonly liveness_reason?: string | null
+  readonly is_manual_pause?: boolean
+  readonly can_reconcile_pr?: boolean
+  readonly can_reobserve_checks?: boolean
+  readonly can_supervise?: boolean
   readonly ticket_error?: string | null
   readonly work_branch?: string | null
   readonly control_mode?: string | null
@@ -204,6 +213,7 @@ export interface WorkItem {
   readonly updated_at: string | null
   readonly status_updated_at?: string | null
   readonly last_status_event?: string | null
+  readonly last_status_event_label?: string | null
   readonly last_progress_at?: string | null
   readonly raw: WorkflowNodeSummary | WorkflowRecord
 }

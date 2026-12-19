@@ -12,6 +12,7 @@ import type {
   WorkflowDetailInput,
 } from '../../src/cli/console-projection-types.js'
 import { App } from './App.js'
+import { ConsoleApiError, isConflictApiError, resolveSafeNextPath } from './api.js'
 import { CenterTimeline } from './components/CenterTimeline.js'
 import { CommandPalette } from './components/CommandPalette.js'
 import { HarnessStatusPanel } from './components/HarnessStatusPanel.js'
@@ -520,7 +521,7 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
       )
 
     render(<LoginView isDark={false} onToggleTheme={onToggle} onLoginSuccess={onSuccess} />)
-    fireEvent.click(screen.getByRole('button', { name: '切换到暗色主题' }))
+    fireEvent.click(screen.getByRole('button', { name: '切换为深色外观' }))
     expect(onToggle).toHaveBeenCalledTimes(1)
 
     fireEvent.change(must(document.querySelector('#password')), { target: { value: 'bad-pass' } })
@@ -1463,7 +1464,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
 
     render(<RightInspector itemId="t-1" model={prDetail} onActionSuccess={onSuccess} />)
     fireEvent.click(screen.getByRole('button', { name: /退回返工/ }))
-    expect(screen.getByText(/必须填写理由/)).toBeTruthy()
+    expect(screen.getByText(/必须填写修改意见/)).toBeTruthy()
 
     fireEvent.change(screen.getByPlaceholderText(/输入修改意见/), {
       target: { value: '请补充单测' },
@@ -1638,8 +1639,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(height('2026-12-17：完成 2 单')).toBe('100%')
     expect(height('2026-12-18：完成 0 单')).toBe('0%')
     fireEvent.click(screen.getByText('今天'))
-    expect(screen.getByText('今日没有完成的任务')).toBeTruthy()
-    expect(screen.getByText('共完成 0 单')).toBeTruthy()
+    expect(screen.getByText('今日完成任务')).toBeTruthy()
+    expect(screen.queryByText('近 14 天任务完成趋势')).toBeNull()
   })
 
   it('OverviewView / HarnessStatusPanel / WorkflowView / TopBar / CommandPalette 与全局 ⌘K 交互一致', async () => {
@@ -1713,7 +1714,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onSelectProject={vi.fn()}
       />,
     )
-    expect(screen.getByRole('heading', { name: '运行总览' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: '总览' })).toBeTruthy()
 
     render(
       <WorkflowView
@@ -2093,7 +2094,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onActionSuccess={vi.fn()}
       />,
     )
-    expect(screen.getByText('当前无待拍板或异常工作项')).toBeTruthy()
+    expect(screen.getByText('当前无待拍板或异常任务')).toBeTruthy()
     expect(screen.queryByText(/零异常阻断/)).toBeNull()
     cleanup()
 
@@ -2121,7 +2122,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
   it('龙骨全链路轨、itemId 稳定防折叠重置、非对称登录架构页与五联安灯分诊切换一致', () => {
     setTokenMeta('tok-bridge')
     const { unmount } = render(<LoginView isDark={false} onToggleTheme={vi.fn()} />)
-    expect(screen.getByText(/龙骨运行层/)).toBeTruthy()
+    expect(screen.getByText(/只需在关键节点拍板/)).toBeTruthy()
+    expect(screen.queryByText(/Fact Plane/)).toBeNull()
     expect(screen.getByRole('heading', { name: '进入 Keel 控制台' })).toBeTruthy()
     unmount()
 
@@ -2323,7 +2325,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
 
-    expect(screen.getByText('系统暂停待救援')).toBeTruthy()
+    expect(screen.getByText('异常暂停待处理')).toBeTruthy()
     expect(screen.getByText('人工已暂停')).toBeTruthy()
     const sysRow = screen.getByTestId('triage-row-#901')
     const sysSuperviseBtn = within(sysRow).getByRole('button', { name: /天问诊断救援/ })
@@ -2390,14 +2392,17 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     }
     render(<HarnessStatusPanel doctor={report} />)
     expect(screen.getByTestId('git-capability-tag').textContent).toContain('Git 2.34.1 就绪')
-    expect(screen.getByTestId('git-capability-tag').textContent).toContain('isolated_ort_worktree')
-    expect(screen.getByText('octocorp.ghe.com: 凭据就绪')).toBeTruthy()
+    expect(screen.getByTestId('git-capability-tag').textContent).not.toContain(
+      'isolated_ort_worktree',
+    )
+    expect(screen.getByText('octocorp.ghe.com：凭据就绪')).toBeTruthy()
     const repoRow = screen.getByTestId('repo-readiness-repo-ghe-1')
-    expect(repoRow.textContent).toContain('https://octocorp.ghe.com/acme/widget.git')
-    expect(repoRow.textContent).toContain('可降级')
+    expect(repoRow.textContent).toContain('acme/widget')
+    expect(repoRow.textContent).toContain('部分降级')
+    expect(repoRow.textContent).toContain('保守模式')
     expect(repoRow.textContent).toContain('仓库当前仍处于 conservative 保守预设')
-    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('处置 45s')
-    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('等待 120s')
+    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('处置 45.0s')
+    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('等待 2m')
   })
 
   it('OverviewView 渲染运行指纹与清单验签状态', () => {
@@ -2425,8 +2430,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
     const runtimeBadge = screen.getByTestId('overview-runtime-identity')
-    expect(runtimeBadge.textContent).toContain('v0.9.0-rc.2')
-    expect(runtimeBadge.textContent).toContain('清单已验签')
+    expect(runtimeBadge.textContent).toBe('v0.9.0-rc.2')
+    expect(runtimeBadge.className).toContain('ant-tag-green')
   })
 
   it('无 hash 默认首屏进入异常裁决收件箱，避免少数问题掩盖全局可见性', async () => {
@@ -2963,13 +2968,13 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(divGroup.textContent).toContain('JSONL 支持流式写入')
     expect(divGroup.textContent).toContain('不同模块提案建议冲突')
     fireEvent.click(within(divGroup).getByRole('button', { name: '展开待决请求' }))
-    expect(screen.getByTestId('triage-row-T-1').textContent).toContain('天问提案')
+    expect(screen.getByTestId('triage-row-T-1').textContent).toContain('天问推荐')
     expect(screen.getByTestId('triage-row-T-1').textContent).toContain('需要所有者确认业务优先级')
 
     const partialGroup = must(groups.find((g) => g.textContent?.includes('部分有建议')))
     expect(partialGroup.textContent).toContain('部分依据 A')
 
-    expect(screen.getByTestId('triage-row-T-3').textContent).toContain('当前请求暂无推荐选项')
+    expect(screen.getByTestId('triage-row-T-3').textContent).toContain('暂无默认建议')
     expect(screen.getByTestId('triage-row-T-3').textContent).toContain('无授权项目决定')
   })
 
@@ -3475,6 +3480,12 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       target: { value: '不再限制 CSV 格式' },
     })
     fireEvent.click(within(drawerCard).getByRole('button', { name: /撤销决定/ }))
+    // 二次确认前绝不直接发撤销请求，防止误碰丢失长期规则
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes('/api/repos/r1/decisions/pd-1/revoke')),
+    ).toBe(false)
+    const confirmRevokeBtn = await screen.findByRole('button', { name: '确认撤销' })
+    fireEvent.click(confirmRevokeBtn)
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.some(([u]) =>
@@ -3483,5 +3494,129 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       ).toBe(true),
     )
     expect(onMutated).toHaveBeenCalled()
+  })
+
+  it('不打断用户草稿且防换版误提交：换版保留说明但清空新推荐选择，Ctrl+Enter 不误发', async () => {
+    setTokenMeta('tok-p0-reconfirm')
+    const postSpy = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(postSpy)
+
+    const gateV1 = makeTicketRes({
+      ticket: {
+        id: 't-draft',
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'draft.key',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'WAITING_HUMAN',
+          question: '方案选择 v1？',
+          options: [
+            { id: 'opt-a', label: '方案 A' },
+            { id: 'opt-b', label: '方案 B' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const gateV2 = makeTicketRes({
+      ticket: {
+        id: 't-draft',
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 2,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 2,
+          decision_key: 'draft.key',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'WAITING_HUMAN',
+          question: '方案选择 v2？',
+          options: [
+            { id: 'opt-a', label: '方案 A' },
+            { id: 'opt-b', label: '方案 B' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const v2Model = must(gateV2.view_model)
+    // 模拟 v2 带有服务端新推荐 opt-b：换版后绝不可静默切到 opt-b 并允许 Ctrl+Enter 直接提交
+    const v2WithNewSuggestion: WorkspaceDetailModel = {
+      ...v2Model,
+      inspector: {
+        ...v2Model.inspector,
+        gate: v2Model.inspector.gate
+          ? { ...v2Model.inspector.gate, suggestedOptionId: 'opt-b' }
+          : null,
+      },
+    }
+    const { rerender } = render(
+      <RightInspector itemId="t-draft" model={must(gateV1.view_model)} onActionSuccess={vi.fn()} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /方案 A/ }))
+    const noteBox = screen.getByPlaceholderText(/填写补充说明/) as HTMLTextAreaElement
+    fireEvent.change(noteBox, { target: { value: '请优先保证向下兼容' } })
+    rerender(
+      <RightInspector itemId="t-draft" model={v2WithNewSuggestion} onActionSuccess={vi.fn()} />,
+    )
+    const updatedNoteBox = screen.getByPlaceholderText(/填写补充说明/) as HTMLTextAreaElement
+    expect(updatedNoteBox.value).toBe('请优先保证向下兼容')
+    expect(screen.getByText(/已为你保留输入的说明并清空旧选择/)).toBeTruthy()
+    // 未重新点击确认选项时，Ctrl+Enter 绝不能发出误提交
+    fireEvent.keyDown(updatedNoteBox, { key: 'Enter', ctrlKey: true })
+    expect(postSpy).not.toHaveBeenCalled()
+    expect((screen.getByRole('button', { name: /提交决定/ }) as HTMLButtonElement).disabled).toBe(
+      true,
+    )
+    cleanup()
+
+    // P0-1 & P1-4：resolveSafeNextPath 拒绝反斜杠/控制字符 Open Redirect，isConflictApiError 不吞 WORKSPACE_ERROR
+    expect(resolveSafeNextPath('?next=%2F%23mode%3Dworkspace%26item%3Dt-1')).toBe(
+      '/#mode=workspace&item=t-1',
+    )
+    expect(resolveSafeNextPath('?next=%2F%5Cother.invalid')).toBe('/')
+    expect(resolveSafeNextPath('?next=%2F%09%2Fother.invalid')).toBe('/')
+    expect(resolveSafeNextPath('?next=%2F%2Fother.invalid')).toBe('/')
+    expect(resolveSafeNextPath('?next=%2Flogin')).toBe('/')
+    expect(
+      isConflictApiError(
+        new ConsoleApiError('本地工作区存在未提交改动', { status: 409, kind: 'WORKSPACE_ERROR' }),
+      ),
+    ).toBe(false)
+    expect(
+      isConflictApiError(
+        new ConsoleApiError('返工次数已达上限', { status: 409, kind: 'BUDGET_EXHAUSTED' }),
+      ),
+    ).toBe(false)
+    expect(
+      isConflictApiError(new ConsoleApiError('决策已被替代', { status: 409, kind: 'CONFLICT' })),
+    ).toBe(true)
+
+    // CenterTimeline：切换「群聊」↔「排查日志」不卸载 TeamChatBox，保留未发送回复草稿
+    render(
+      <CenterTimeline itemId="t-draft" model={must(gateV1.view_model)} onActionSuccess={vi.fn()} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '在群聊中回复' }))
+    const chatInput = screen.getByPlaceholderText(/补充回复说明/) as HTMLTextAreaElement
+    fireEvent.change(chatInput, { target: { value: '群聊草稿不应丢失' } })
+    fireEvent.click(screen.getByText('排查日志'))
+    fireEvent.click(screen.getByText('群聊'))
+    expect((screen.getByPlaceholderText(/补充回复说明/) as HTMLTextAreaElement).value).toBe(
+      '群聊草稿不应丢失',
+    )
   })
 })

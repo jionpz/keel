@@ -327,7 +327,7 @@ export async function serveMain(
   let managedBy: 'systemd' | 'cli' =
     process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
   try {
-    const { positionals, flags } = parseArgs(argv)
+    const { positionals, flags } = parseArgs(argv, { booleanFlags: ['ingress', 'no-ingress'] })
     if (flags.help === true) {
       console.log(SERVICE_HELP)
       return
@@ -576,7 +576,7 @@ export async function serviceStatusMain(argv: readonly string[]): Promise<void> 
 
 export async function serviceHealthMain(argv: readonly string[]): Promise<void> {
   try {
-    const { positionals, flags } = parseArgs(argv)
+    const { positionals, flags } = parseArgs(argv, { booleanFlags: ['json'] })
     if (flags.help === true) {
       console.log(`用法: keel service-health [--stale-ms <ms>] [--json]
 
@@ -596,6 +596,17 @@ export async function serviceHealthMain(argv: readonly string[]): Promise<void> 
           `tickets=${status.pending.tickets} workflows=${status.pending.workflows} ` +
           `decisions=${status.pending.decisions} outbox=${status.pending.outbox}`,
       )
+      if (!status.ok) {
+        const unhealthy = status.components
+          .filter((c) => c.stale || c.status !== 'RUNNING')
+          .map((c) => `${c.name}(${c.stale ? '心跳超时' : c.status})`)
+        const missing = status.missing_components.map((name) => `${name}(未启动)`)
+        const issues = [...unhealthy, ...missing]
+        if (issues.length > 0) {
+          console.log(`异常组件: ${issues.join('、')}`)
+        }
+        console.log('排查建议: 运行 keel service-status 查看明细，或运行 keel doctor 检查环境')
+      }
     }
     if (!status.ok) process.exitCode = 1
   } catch (error) {

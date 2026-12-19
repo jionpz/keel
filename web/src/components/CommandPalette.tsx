@@ -132,28 +132,28 @@ export function CommandPalette({
     const all = [
       {
         id: 'act-workspace',
-        label: '切换到任务工作台',
-        keywords: '工作台 workspace 三栏 issue',
+        label: '前往工作台',
+        keywords: '工作台 workspace 三栏 issue 任务',
         icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('workspace'),
       },
       {
         id: 'act-triage',
-        label: '打开待拍板与异常处理',
+        label: '前往拍板中心',
         keywords: '拍板 红线 分诊 待处理 triage redline',
         icon: <FireOutlined style={{ marginRight: 6, color: 'var(--keel-red)' }} />,
         run: () => onChangeViewMode('triage'),
       },
       {
         id: 'act-overview',
-        label: '打开运行总览与统计',
+        label: '前往总览',
         keywords: '总览 统计 overview stats',
         icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('overview'),
       },
       {
         id: 'act-workflow',
-        label: '打开工作流编排',
+        label: '前往工作流',
         keywords: '工作流 编排 图谱 workflow dag',
         icon: <BranchesOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('workflow'),
@@ -177,7 +177,7 @@ export function CommandPalette({
         run: () => onManualRefresh(),
       },
     ]
-    if (!q) return []
+    if (!q) return all
     return all.filter((a) => `${a.label} ${a.keywords}`.toLowerCase().includes(q))
   }, [q, isDark, onChangeViewMode, onToggleTheme, onManualRefresh])
 

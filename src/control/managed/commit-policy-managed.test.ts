@@ -1043,7 +1043,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
         [repoId],
       ),
     )
-    expect(writeback.rows[0]?.body).toContain('commit_policy')
+    expect(writeback.rows[0]?.body).toContain('提交规范检查未通过')
     expect(writeback.rows[0]?.body).toContain('commit_message_check')
 
     // 若人工显式 approve 覆写，可以放行完成合并。

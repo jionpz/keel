@@ -78,6 +78,7 @@ import { GitCliPushGateway } from '../fact/git-push.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
+import { MANAGED_STAGE_LABELS, MANAGED_STATUS_LABELS } from '../shared/human-labels.js'
 import {
   createRawLogStore,
   type RawLogStore,
@@ -86,6 +87,7 @@ import {
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeIdentity, readRuntimeVersion } from '../shared/runtime-version.js'
+import { parseArgs } from './argv.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { readConsoleAsset, renderConsoleIndexHtml, resolveConsoleWebDir } from './console-page.js'
 import {
@@ -122,7 +124,21 @@ const WORKFLOW_NODE_SELECT = `
          t.completion_target AS ticket_completion_target,
          t.attempts AS ticket_attempts, t.max_attempts AS ticket_max_attempts,
          (ct.id IS NOT NULL) AS has_bound_pr,
+         ct.id AS check_target_id, ct.head_sha AS check_head_sha,
          ct.pr_number, ct.pr_url, ct.status AS check_status,
+         ct.failure_kind AS check_failure_kind,
+         ct.reobserve_deadline_at AS check_reobserve_deadline_at,
+         ct.last_error AS check_last_error,
+         EXISTS (
+           SELECT 1 FROM managed_decision_request dr
+           WHERE dr.task_id = t.id
+             AND dr.action_category = 'check_reobservation'
+             AND dr.status IN ('RESOLVED', 'SUPERSEDED', 'CANCELLED')
+             AND (
+               NOT (dr.impact ? 'affected_resources')
+               OR COALESCE(dr.impact->'affected_resources', '[]'::jsonb) @> to_jsonb(ARRAY['check-target:' || ct.id::text])
+             )
+         ) AS check_reobserve_settled,
          ao.outbox_status, ao.outbox_action,
          t.last_error AS ticket_error, d.status AS decision_status,
          t.pending_decision_id, t.pending_decision_revision,
@@ -148,7 +164,7 @@ const WORKFLOW_NODE_SELECT = `
   LEFT JOIN managed_decision_request d
     ON d.id = t.pending_decision_id AND d.revision = t.pending_decision_revision
   LEFT JOIN LATERAL (
-    SELECT id, pr_number, pr_url, status, updated_at
+    SELECT id, head_sha, pr_number, pr_url, status, failure_kind, reobserve_deadline_at, last_error, updated_at
     FROM managed_check_target
     WHERE task_id = t.id
     ORDER BY updated_at DESC
@@ -188,98 +204,11 @@ const WORKFLOW_NODE_SELECT = `
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
- * 术语的人话层：托管状态、阶段与事件的短中文名。
- *
- * 只用于 console 呈现 —— 状态集合与转移表由 `src/control/managed/state-machine.ts`
- * 定义，这里不新增语义，只给每个机器码配一个可读标签。UI 通过 `/api/meta` 消费。
+ * 术语的人话层：托管状态、阶段与事件的短中文名（来自 src/shared/human-labels.ts 单一事实源）。
+ * UI 通过 `/api/meta` 消费。
  */
-const MANAGED_STATUS_LABELS: Record<string, string> = {
-  ROUTING: '规划中',
-  PENDING: '等待前置',
-  READY: '排队就绪',
-  RUNNING: '执行中',
-  WAITING_HUMAN: '待你处理',
-  WAITING_GATEWAY: '推送交付中',
-  PAUSED: '已暂停',
-  PR_OPENED: 'PR 已创建',
-  CHECKING: 'CI 检查中',
-  PR_READY: '检查已通过',
-  PR_CHECKS_FAILED: 'CI 未通过',
-  MERGING: '正在合并',
-  MERGED: '已合并',
-  ARCHIVED: '已完成',
-  DONE: '已完成',
-  FAILED: '已失败',
-  CANCELLED: '已取消',
-}
-
-const MANAGED_STAGE_LABELS: Record<string, string> = {
-  execute: '开发',
-  verify: '验证',
-  review: '评审',
-  land: '交付',
-  archive: '归档',
-}
-
 const MANAGED_EVENT_LABELS: Record<string, string> = {
   ...EVENT_LABELS,
-  ManagedTicketAttemptStarted: '启动执行轮次',
-  ManagedTicketProgress: '执行进展',
-  ManagedTicketStageCompleted: '阶段完成',
-  ManagedTicketReworkRequested: '评审要求返工',
-  ManagedPrReworkRequested: 'PR 阶段退回返工',
-  ManagedPrDecisionResolved: 'PR 人工决定已记录',
-  ManagedPrReviewReworkLimitReached: '外部评审返工已达上限',
-  ManagedTicketCompleted: '任务已完成',
-  ManagedTicketPaused: '人工暂停',
-  ManagedTicketResumed: '人工恢复',
-  ManagedTicketCancelled: '人工取消',
-  ManagedTicketLeaseExpired: '执行超时（等待重试）',
-  ManagedTicketBudgetExhausted: '已达重试上限',
-  ManagedTicketTianwenStarted: '天问分析开始',
-  ManagedTicketTianwenUnavailable: '天问不可用',
-  ManagedTicketTianwenMemoryEscalated: '天问记忆升级',
-  ManagedTicketDecisionDelegated: '天问委托裁决',
-  ManagedTicketDecisionEscalated: '升级至人工决策',
-  ManagedTicketDecisionAnswered: '人工已答复决策',
-  ManagedTicketDecisionOverridden: '人工已覆盖决策',
-  ManagedTicketActionQueued: '远端操作已排队',
-  ManagedActionBlockedByControl: '已暂停待执行的远端操作',
-  ManagedActionControlBoundary: '远端操作触发安全确认',
-  ManagedActionBlocked: '远端操作已暂停',
-  ManagedActionSucceeded: 'PR 动作成功',
-  ManagedActionSucceededWhileControlled: '暂停期间的远端操作已完成',
-  ManagedChecksStarted: '开始检测 CI 状态',
-  ManagedChecksPending: 'CI 检查进行中',
-  ManagedChecksPassed: 'CI 检查全部通过',
-  ManagedChecksFailed: 'CI 检查失败',
-  ManagedCheckAutoReobserved: 'CI 自动重新观测',
-  ManagedHeadDriftAdopted: '分支头变更已重验采纳',
-  ManagedHeadDriftRejected: '分支头变更升级人工确认',
-  ManagedSupervisorStarted: '天问主动监督诊断开始',
-  ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
-  ManagedSupervisorDependencySyncFailed: '依赖唤醒基线同步失败',
-  ManagedSupervisorDiagnosed: '天问监督根因诊断',
-  ManagedSupervisorStrategySelected: '自适应救援策略选择',
-  ManagedSupervisorActionExecuted: '受控监督救援已执行',
-  ManagedSupervisorOutcomeTracked: '监督救援成效跟踪',
-  ManagedSupervisorReplanCompleted: '受控重规划子工作流交付完成',
-  ManagedSupervisorReplanFailed: '受控重规划子工作流失败退出',
-  ManagedWorkflowReplanSpawned: '已生成受控重规划拆分子工作流',
-  ManagedSupervisorFailoverScheduled: '天问模型故障冷却重排',
-  ManagedSupervisorFailoverIsolated: '天问模型不可用已隔离',
-  ManagedTicketTianwenFailoverScheduled: '天问决策故障冷却重排',
-  ManagedSupervisorProposalRejected: '监督提案被拒绝并升级',
-  ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
-  ManagedSupervisorSystemicInvestigating: '系统故障根因侦察与归因中',
-  ManagedSupervisorSystemicRouteRejected: '系统自愈跨仓路由未授权',
-  ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
-  ManagedSupervisorSystemicDeploymentPending: '系统修复已合并等待部署升级',
-  ManagedSupervisorSystemicUpgradeAttempted: '受控运行时升级尝试已记录',
-  ManagedSupervisorSystemicIssueReconciled: '系统性修复关闭已对账恢复',
-  ManagedSupervisorSystemicRecoveryBlocked: '系统故障自愈验证未通过',
-  ManagedSupervisorSystemicRescheduled: '系统故障恢复已退避重排',
-  ManagedSupervisorSystemicIsolated: '系统故障已隔离并退出无限循环',
   RuntimeUpgradeRequested: '运行时升级已入队',
   RuntimeUpgradePreflightPassed: '运行时升级预检通过',
   RuntimeUpgradePreflightFailed: '运行时升级预检失败',
@@ -435,19 +364,27 @@ const STATS_TOTALS_SQL = `
 
 /** 全量任务实时状态漏斗：支撑千级任务驾驶舱一眼掌握在途分布。 */
 const STATS_FUNNEL_SQL = `
-  SELECT count(*) FILTER (WHERE status IN ('PENDING', 'READY', 'PAUSED'))::int AS queued,
-         count(*) FILTER (WHERE status IN ('RUNNING', 'WAITING_GATEWAY'))::int AS running,
-         count(*) FILTER (WHERE status = 'WAITING_HUMAN')::int AS waiting_human,
+  SELECT count(*) FILTER (WHERE t.status IN ('PENDING', 'READY'))::int AS queued,
          count(*) FILTER (
-           WHERE status IN ('PR_OPENED', 'CHECKING', 'MERGING')
-              OR (status = 'PR_READY' AND completion_target <> 'pr_ready')
+           WHERE t.status IN ('RUNNING', 'WAITING_GATEWAY')
+              OR (t.status = 'WAITING_HUMAN' AND d.status IN ('PROCESSING', 'OPEN'))
+         )::int AS running,
+         count(*) FILTER (
+           WHERE t.status = 'WAITING_HUMAN'
+             AND COALESCE(d.status, '') NOT IN ('PROCESSING', 'OPEN')
+         )::int AS waiting_human,
+         count(*) FILTER (
+           WHERE t.status IN ('PR_OPENED', 'CHECKING', 'MERGING')
+              OR (t.status = 'PR_READY' AND t.completion_target <> 'pr_ready')
          )::int AS pr_checking,
          count(*) FILTER (
-           WHERE status IN ('DONE', 'MERGED')
-              OR (status = 'PR_READY' AND completion_target = 'pr_ready')
+           WHERE t.status IN ('DONE', 'MERGED')
+              OR (t.status = 'PR_READY' AND t.completion_target = 'pr_ready')
          )::int AS completed,
-         count(*) FILTER (WHERE status IN ('FAILED', 'PR_CHECKS_FAILED', 'CANCELLED'))::int AS failed
-  FROM public.managed_ticket_task`
+         count(*) FILTER (WHERE t.status IN ('FAILED', 'PR_CHECKS_FAILED', 'CANCELLED', 'PAUSED'))::int AS failed
+  FROM public.managed_ticket_task t
+  LEFT JOIN public.managed_decision_request d
+    ON d.id = t.pending_decision_id AND d.revision = t.pending_decision_revision`
 
 /** 7×24 守护进程心跳快照（超过 30 秒未刷新记为 stale）。 */
 const WORKER_HEALTH_SQL = `
@@ -457,13 +394,13 @@ const WORKER_HEALTH_SQL = `
   FROM public.worker_health
   ORDER BY name`
 
-/** 轻量全局水位探针：用于 GET /api/workflows?since=<watermark> O(1) 增量短路。 */
+/** 轻量全局水位探针：用于 GET /api/workflows?since=<watermark> O(1) 增量短路（过滤纯心跳避免频繁失效）。 */
 const WORKFLOWS_WATERMARK_SQL = `
   SELECT concat_ws(
     '|',
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_workflow),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_ticket_task),
-    (SELECT count(*)::text || ':' || COALESCE(max(seq)::text, '0') || ':' || COALESCE(max(occurred_at)::text, '') FROM public.managed_ticket_event),
+    (SELECT count(*)::text || ':' || COALESCE(max(seq)::text, '0') || ':' || COALESCE(max(occurred_at)::text, '') FROM public.managed_ticket_event WHERE NOT (type = 'ManagedTicketProgress' AND lower(COALESCE(payload->>'kind', '')) IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn', 'model_stream_meta'))),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_decision_request),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_action_outbox),
@@ -514,6 +451,9 @@ export interface ConsoleActions {
     ticketTaskId: string,
     action: 'pause' | 'resume' | 'cancel',
     reason: string | undefined,
+    options?: {
+      readonly resumeMode?: 'default' | 'adopt-commit' | 'reset-worktree' | 'reverify'
+    },
   ): Promise<ActionReply>
   prDecision?(
     ticketTaskId: string,
@@ -571,6 +511,8 @@ const controlQuery: QueryFn = async (sql, params) =>
 const ACTION_STATUS: Record<string, number> = {
   NOT_FOUND: 404,
   CONFLICT: 409,
+  STALE_EVIDENCE: 409,
+  WORKSPACE_ERROR: 409,
   PERMISSION_DENIED: 403,
   SCHEMA_VIOLATION: 400,
   CAPABILITY_UNSUPPORTED: 400,
@@ -778,21 +720,39 @@ const defaultActions: ConsoleActions = {
       },
     }
   },
-  async ticketControl(ticketTaskId, action, reason) {
+  async ticketControl(ticketTaskId, action, reason, options) {
     const now = new Date().toISOString()
     const res =
       action === 'pause'
         ? await pauseManagedTicket(ticketTaskId, reason ?? '控制台人工暂停', now)
         : action === 'cancel'
           ? await cancelManagedTicket(ticketTaskId, reason ?? '控制台人工取消', now)
-          : await resumeManagedTicket(ticketTaskId, now)
+          : await resumeManagedTicket(
+              ticketTaskId,
+              now,
+              options?.resumeMode ? { mode: options.resumeMode } : {},
+            )
     if (!res.ok) {
       return {
         status: ACTION_STATUS[res.error.kind] ?? 400,
         body: { ok: false, kind: res.error.kind, error: res.error.detail },
       }
     }
-    return { status: 200, body: { ok: true, ...res.value } }
+    const executingCount =
+      'executingOutboxIds' in res.value && Array.isArray(res.value.executingOutboxIds)
+        ? res.value.executingOutboxIds.length
+        : 0
+    const inflightNote =
+      executingCount > 0
+        ? `（注意：有 ${executingCount} 个远端推送或合并操作已在执行中，无法中途撤回）`
+        : ''
+    const summary =
+      action === 'pause'
+        ? `已暂停任务${inflightNote}`
+        : action === 'cancel'
+          ? `已取消任务${inflightNote}`
+          : '已恢复任务，将自动继续执行'
+    return { status: 200, body: { ok: true, summary, ...res.value } }
   },
   async prDecision(ticketTaskId, input) {
     const reviewRework = parseReviewReworkConfig(process.env)
@@ -904,7 +864,15 @@ const defaultActions: ConsoleActions = {
         { targetId: targetCtx.id, headSha: targetCtx.headSha },
       )
       return reobserving
-        ? { status: 200, body: { ok: true, status: 'CHECKING', targetId: targetCtx.id } }
+        ? {
+            status: 200,
+            body: {
+              ok: true,
+              status: 'CHECKING',
+              targetId: targetCtx.id,
+              summary: '已开始重新读取当前提交的 CI 检查结果',
+            },
+          }
         : {
             status: 409,
             body: {
@@ -937,7 +905,14 @@ const defaultActions: ConsoleActions = {
         body: { ok: false, kind: answered.error.kind, error: answered.error.detail },
       }
     }
-    return { status: 200, body: { ok: true, ...answered.value } }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        summary: '已发起重新读取远端 CI 检查状态，请稍候查看最新结果',
+        ...answered.value,
+      },
+    }
   },
   async ticketRecover(ticketTaskId, input) {
     const res = await applyManagedRecovery({
@@ -961,7 +936,14 @@ const defaultActions: ConsoleActions = {
         body: { ok: false, kind: res.error.kind, error: res.error.detail },
       }
     }
-    return { status: 200, body: { ok: true, ...res.value } }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        summary: nodeKey ? '已将子任务重新加入调度队列' : '已重新调度工作流',
+        ...res.value,
+      },
+    }
   },
   async superviseTicket(ticketTaskId) {
     const remoteUrl = await resolveTicketRemoteUrl(ticketTaskId)
@@ -1035,7 +1017,32 @@ const defaultActions: ConsoleActions = {
         },
       }
     }
-    return { status: 200, body: { ok: true, worked: true, result: res.value } }
+    const kind = res.value.kind
+    const outcomeTone: 'success' | 'info' | 'warning' =
+      kind === 'deterministic_recovery' || kind === 'rescued'
+        ? 'success'
+        : kind === 'cooldown'
+          ? 'info'
+          : 'warning'
+    const summaryByKind: Record<string, string> = {
+      deterministic_recovery: '天问已完成诊断并触发确定性恢复，正在同步最新状态',
+      rescued: '天问已完成诊断并触发自动救援，正在同步最新状态',
+      cooldown: '天问已完成检查，当前处于冷却等待期，暂无需人工干预',
+      escalated: '天问已完成诊断，已升级为待你拍板处理',
+      isolated: '天问已隔离异常任务，需打开详情进一步排查',
+      budget_exhausted: '自动救援预算已耗尽，请打开详情或人工恢复',
+      rejected: '天问评估暂不适合自动恢复，请打开详情确认下一步',
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        worked: true,
+        outcome_tone: outcomeTone,
+        summary: summaryByKind[kind] ?? '天问已完成诊断，正在同步最新状态',
+        result: res.value,
+      },
+    }
   },
 }
 
@@ -1355,6 +1362,7 @@ export function createConsoleHandler(
       await handleLogout(
         auth,
         session.valid ? session.csrfToken : loginToken,
+        session.valid,
         boundHost,
         secureCookie,
         req,
@@ -1476,7 +1484,7 @@ export function createConsoleHandler(
       }
       const revokeReason = optionalText(bodyPayload.reason, 2000)
       if (revokeReason === undefined || revokeReason === '') {
-        sendJson(res, 400, { ok: false, error: '撤销项目决定必须填写 reason' })
+        sendJson(res, 400, { ok: false, error: '请填写撤销该项目决定的原因' })
         return
       }
       const owner = optionalText(bodyPayload.owner, 200) || 'console-owner'
@@ -1996,11 +2004,11 @@ async function handleLogin(
     return
   }
   if (typeof payload.password !== 'string' || payload.password === '') {
-    sendJson(res, 400, { ok: false, error: 'password 不能为空' })
+    sendJson(res, 400, { ok: false, error: '请输入访问口令' })
     return
   }
   if (payload.remember !== undefined && typeof payload.remember !== 'boolean') {
-    sendJson(res, 400, { ok: false, error: 'remember 必须是布尔值' })
+    sendJson(res, 400, { ok: false, error: '保持登录选项格式不正确' })
     return
   }
 
@@ -2009,7 +2017,11 @@ async function handleLogin(
   if (!outcome.ok) {
     if (outcome.reason === 'rate-limited') {
       res.setHeader('retry-after', String(outcome.retryAfterSec))
-      sendJson(res, 429, { ok: false, error: '尝试过于频繁，请稍后再试' })
+      sendJson(res, 429, {
+        ok: false,
+        error: `尝试过于频繁，请 ${outcome.retryAfterSec} 秒后再试`,
+        retry_after_sec: outcome.retryAfterSec,
+      })
       return
     }
     sendJson(res, 401, { ok: false, error: '口令不正确' })
@@ -2025,6 +2037,7 @@ async function handleLogin(
 async function handleLogout(
   auth: ConsoleAuth,
   token: string,
+  sessionValid: boolean,
   boundHost: string,
   secureCookie: boolean,
   req: IncomingMessage,
@@ -2038,8 +2051,17 @@ async function handleLogout(
 
   const rejected = writeRejection(req, token, boundHost)
   if (rejected !== undefined) {
-    sendJson(res, rejected.status, { ok: false, error: rejected.error })
-    return
+    // 会话已过期时浏览器仍可能持有上一轮会话的 CSRF 令牌：只放行令牌不匹配的情况以清空旧 Cookie，
+    // 仍严格拒绝非法 Host / 跨源 Origin / 非 JSON 请求。
+    const canClearExpired =
+      !sessionValid &&
+      rejected.status === 403 &&
+      headerValue(req, 'x-keel-console') !== undefined &&
+      headerValue(req, 'x-keel-console') !== ''
+    if (!canClearExpired) {
+      sendJson(res, rejected.status, { ok: false, error: rejected.error })
+      return
+    }
   }
 
   auth.logout(headerValue(req, 'cookie'))
@@ -2169,12 +2191,28 @@ async function handleTicketAction(
         return
       }
       const reason = optionalText(payload.reason, 2000)
+      const rawResumeMode = payload.resume_mode
+      const validResumeModes = ['default', 'adopt-commit', 'reset-worktree', 'reverify'] as const
+      if (
+        rawResumeMode !== undefined &&
+        (typeof rawResumeMode !== 'string' ||
+          !(validResumeModes as readonly string[]).includes(rawResumeMode))
+      ) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `恢复模式不受支持，可选值：${validResumeModes.join(' / ')}`,
+        })
+        return
+      }
       const fn = act.ticketControl ?? defaultActions.ticketControl
       if (fn === undefined) throw new Error('ticketControl 未配置')
       const reply = await fn(
         id,
         action as 'pause' | 'resume' | 'cancel',
         reason === '' ? undefined : reason,
+        typeof rawResumeMode === 'string'
+          ? { resumeMode: rawResumeMode as (typeof validResumeModes)[number] }
+          : undefined,
       )
       sendJson(res, reply.status, reply.body)
       return
@@ -2497,11 +2535,17 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     query(
       `SELECT seq, task_id, type, payload, occurred_at
        FROM (
-         SELECT seq, task_id, type, payload, occurred_at
-         FROM managed_ticket_event
-         WHERE task_id = $1
-         ORDER BY seq DESC
-         LIMIT 200
+         (SELECT seq, task_id, type, payload, occurred_at
+          FROM managed_ticket_event
+          WHERE task_id = $1 AND type <> 'ManagedTicketProgress'
+          ORDER BY seq DESC
+          LIMIT 200)
+         UNION ALL
+         (SELECT seq, task_id, type, payload, occurred_at
+          FROM managed_ticket_event
+          WHERE task_id = $1 AND type = 'ManagedTicketProgress'
+          ORDER BY seq DESC
+          LIMIT 100)
        ) recent_events
        ORDER BY seq ASC`,
       [id],
@@ -2976,27 +3020,52 @@ export function startConsole(opts: StartConsoleOptions = {}): Promise<Server> {
 }
 
 export async function consoleMain(argv: readonly string[]): Promise<void> {
-  if (argv.includes('--help') || argv.includes('-h')) {
-    console.log(`用法: keel console
+  const { positionals, flags, rawFlags } = parseArgs(argv)
+  if (flags.help === true) {
+    console.log(`用法: keel console [--port <port>] [--host <host>]
 
 Web 控制台，默认 http://${DEFAULT_HOST}:${DEFAULT_PORT}
-  KEEL_CONSOLE_PORT           端口（默认 ${DEFAULT_PORT}）
-  KEEL_CONSOLE_HOST           监听地址（默认 ${DEFAULT_HOST}；0.0.0.0 对外）
+  --port <port>               监听端口（等价 KEEL_CONSOLE_PORT，默认 ${DEFAULT_PORT}）
+  --host <host>               监听地址（等价 KEEL_CONSOLE_HOST，默认 ${DEFAULT_HOST}；0.0.0.0 对外）
   KEEL_CONSOLE_PASSWORD       访问口令；未设置时每次启动随机生成并打印
   KEEL_CONSOLE_SECURE_COOKIE  设为 1 时会话 Cookie 加 Secure（反代 HTTPS）
   KEEL_DATABASE_URL           数据库连接串（与 CLI 共用）
 
 读：全部事实只走 SELECT。
-写：POST /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks，
-    POST /api/workflows/:id/retry，与 CLI 共用决策与托管控制事务。
+写：POST /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise|recover，
+    POST /api/workflows/:id/retry，POST /api/repos/:id/decisions/:decisionId/revoke。
 鉴权：除 /login、POST /api/login、POST /api/logout、/healthz 外都需要登录。`)
     return
   }
-
-  const host = parseHost(process.env.KEEL_CONSOLE_HOST)
+  if (positionals.length > 0) {
+    throw new Error(`不接受位置参数：${positionals.join(' ')}；运行 keel console --help 查看用法`)
+  }
+  for (const key of Object.keys(flags)) {
+    if (!['port', 'host', 'help'].includes(key)) {
+      throw new Error(`未知选项：--${key}；运行 keel console --help 查看可用选项`)
+    }
+  }
+  const rawHost =
+    typeof rawFlags.host === 'string'
+      ? rawFlags.host
+      : rawFlags.host === true
+        ? ''
+        : process.env.KEEL_CONSOLE_HOST
+  const rawPort =
+    typeof rawFlags.port === 'string'
+      ? rawFlags.port
+      : rawFlags.port === true
+        ? ''
+        : process.env.KEEL_CONSOLE_PORT
+  const host = parseHost(rawHost)
+  const requestedPort = parsePort(rawPort)
   await verifyConfiguredKeelDatabase()
   const resolved = resolveConsoleAuth(process.env)
-  const server = await startConsole({ host, auth: { password: resolved.password } })
+  const server = await startConsole({
+    host,
+    port: requestedPort,
+    auth: { password: resolved.password },
+  })
   const address = server.address()
   const port = typeof address === 'object' && address !== null ? address.port : DEFAULT_PORT
 

@@ -641,7 +641,7 @@ describe('managed check recovery', () => {
 
     expect(await resumeManagedTicket(seeded.taskId, LATER)).toMatchObject({
       ok: false,
-      error: { kind: 'CONFLICT', detail: expect.stringContaining('action-check-reconcile') },
+      error: { kind: 'CONFLICT', detail: expect.stringContaining('keel inspect ticket:') },
     })
     expect(
       await reconcileManagedPullRequest(seeded.targetId, pullRequest(seeded.head)),

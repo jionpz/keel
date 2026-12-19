@@ -15,7 +15,18 @@ import {
   SunOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
-import { Alert, Badge, Button, Divider, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
+import {
+  Alert,
+  Badge,
+  Button,
+  Divider,
+  Dropdown,
+  Popconfirm,
+  Popover,
+  Space,
+  Tag,
+  Tooltip,
+} from 'antd'
 import { useMemo } from 'react'
 import type {
   DoctorReportResponse,
@@ -92,10 +103,14 @@ export function TopBar({
   const isMac = isMacPlatform()
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
   const totalNeedsYou = projects.reduce((sum, p) => sum + p.needsYou, 0)
-  const redlineCount = allItems.filter(recordIsRedline).length
   const triageEntries = useMemo(() => buildTriageEntries(allItems, null), [allItems])
   const redlineGroups = triageEntries.filter((entry) => entry.lane === 'redline').length
+  const humanGroups = triageEntries.filter(
+    (entry) => entry.lane === 'redline' || entry.lane === 'human',
+  ).length
   const triageBadgeCount = triageEntries.length
+  const redlineCount = redlineGroups > 0 ? redlineGroups : allItems.filter(recordIsRedline).length
+  const displayNeedsCount = humanGroups > 0 ? humanGroups : totalNeedsYou
 
   const unhealthyDaemons = serviceHealth.filter(
     (w) => w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale === true,
@@ -108,25 +123,25 @@ export function TopBar({
       {
         key: 'workspace',
         icon: <CheckCircleOutlined />,
-        label: '任务工作台',
+        label: '工作台',
         onClick: () => onChangeViewMode('workspace'),
       },
       {
         key: 'triage',
         icon: <FireOutlined />,
-        label: '待拍板与异常处理',
+        label: '拍板中心',
         onClick: () => onChangeViewMode('triage'),
       },
       {
         key: 'overview',
         icon: <AppstoreOutlined />,
-        label: '运行总览',
+        label: '总览',
         onClick: () => onChangeViewMode('overview'),
       },
       {
         key: 'workflow',
         icon: <BranchesOutlined />,
-        label: '工作流编排',
+        label: '工作流',
         onClick: () => onChangeViewMode('workflow'),
       },
     ],
@@ -242,8 +257,8 @@ export function TopBar({
                     className={`keel-nav-badge ${redlineGroups > 0 ? 'red' : 'amber'}`}
                     title={
                       redlineGroups > 0
-                        ? `${redlineGroups} 组红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
-                        : `${triageBadgeCount} 项待分诊`
+                        ? `${redlineGroups} 项安全红线待拍板，共 ${triageBadgeCount} 项待处理`
+                        : `${triageBadgeCount} 项待处理`
                     }
                   >
                     {triageBadgeCount}
@@ -269,7 +284,7 @@ export function TopBar({
                     ? '工作流'
                     : viewMode === 'triage'
                       ? '拍板中心'
-                      : '项目'}
+                      : '工作台'}
               </span>
               <DownOutlined style={{ fontSize: 9 }} />
             </Button>
@@ -319,7 +334,7 @@ export function TopBar({
 
       <div className="keel-topbar-right">
         {totalNeedsYou > 0 && onJumpNextNeedsHuman && (
-          <Tooltip title="点击跳转到下一项待你处理的工作项（快捷键 N）">
+          <Tooltip title="跳转到下一项待你处理的任务（快捷键 N）">
             <Button
               size="small"
               color={redlineCount > 0 ? 'danger' : 'orange'}
@@ -329,7 +344,9 @@ export function TopBar({
             >
               <Badge status={redlineCount > 0 ? 'error' : 'warning'} />
               <span className="tabular">
-                {redlineCount > 0 ? `红线待批 · ${redlineCount}` : `待你处理 · ${totalNeedsYou}`}
+                {redlineCount > 0
+                  ? `红线待批 · ${redlineCount}`
+                  : `待你处理 · ${displayNeedsCount}`}
               </span>
             </Button>
           </Tooltip>
@@ -392,24 +409,26 @@ export function TopBar({
                               : 'default'
                         }
                       >
-                        {h.available ? (h.version ?? '可用') : '缺失'}
+                        {h.available ? (h.version ?? '已安装') : '未安装'}
                       </Tag>
-                      <Tag
-                        className="keel-compact-tag"
-                        color={
-                          h.credentials.status === 'ready'
-                            ? 'success'
+                      {(h.available || h.id === doctor.selected_harness) && (
+                        <Tag
+                          className="keel-compact-tag"
+                          color={
+                            h.credentials.status === 'ready'
+                              ? 'success'
+                              : h.credentials.status === 'missing'
+                                ? 'error'
+                                : 'warning'
+                          }
+                        >
+                          {h.credentials.status === 'ready'
+                            ? '账号就绪'
                             : h.credentials.status === 'missing'
-                              ? 'error'
-                              : 'warning'
-                        }
-                      >
-                        {h.credentials.status === 'ready'
-                          ? '账号就绪'
-                          : h.credentials.status === 'missing'
-                            ? '缺少密钥'
-                            : '待验证'}
-                      </Tag>
+                              ? '缺少密钥'
+                              : '待验证'}
+                        </Tag>
+                      )}
                     </Space>
                   </div>
                 ))}
@@ -421,18 +440,8 @@ export function TopBar({
                       const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
                       const compLabel = workerComponentLabel(w.name)
                       return (
-                        <div key={w.name} className="keel-popover-worker-row">
-                          <span>
-                            <span>{compLabel}</span>
-                            {compLabel !== w.name ? (
-                              <span
-                                className="mono"
-                                style={{ marginLeft: 5, fontSize: 10, color: 'var(--keel-ink-3)' }}
-                              >
-                                {w.name}
-                              </span>
-                            ) : null}
-                          </span>
+                        <div key={w.name} className="keel-popover-worker-row" title={w.name}>
+                          <span>{compLabel}</span>
                           <Tag
                             className="keel-compact-tag"
                             color={bad ? 'error' : healthy ? 'success' : 'default'}
@@ -498,7 +507,7 @@ export function TopBar({
           </Tooltip>
         </Space.Compact>
 
-        <Tooltip title={isDark ? '切换浅色外观' : '切换深色外观'}>
+        <Tooltip title={isDark ? '切换为浅色外观' : '切换为深色外观'}>
           <Button
             type="text"
             size="small"
@@ -514,17 +523,20 @@ export function TopBar({
 
         <Divider orientation="vertical" style={{ margin: '0 1px', height: 14 }} />
 
-        <Tooltip title="退出控制台登录">
-          <Button
-            type="text"
-            size="small"
-            icon={<LogoutOutlined />}
-            onClick={onLogout}
-            data-testid="logout-btn"
-          >
-            <span className="keel-logout-label">退出</span>
-          </Button>
-        </Tooltip>
+        <Popconfirm
+          title="确认退出控制台登录？"
+          description="退出后需要重新输入访问口令，未提交的输入内容不会保留。"
+          okText="确认退出"
+          cancelText="取消"
+          placement="bottomRight"
+          onConfirm={onLogout}
+        >
+          <Tooltip title="退出控制台登录">
+            <Button type="text" size="small" icon={<LogoutOutlined />} data-testid="logout-btn">
+              <span className="keel-logout-label">退出</span>
+            </Button>
+          </Tooltip>
+        </Popconfirm>
       </div>
     </header>
   )

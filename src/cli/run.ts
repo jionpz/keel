@@ -27,24 +27,24 @@ export const HELP = `keel — AI Engineering Runtime CLI
   keel <command> [args]
 
 当前工作流:
-  serve [--harness omp|claude|pi|codex|opencode] [--no-ingress]   统一常驻服务（JT-06）
+  serve [--harness omp|claude|pi|codex|opencode] [--no-ingress]   统一常驻服务（接单、执行、CI 巡检与合并）
   service-status [--stale-ms <ms>]             只读角色、队列与恢复状态
-  service-health [--json]                      无副作用健康检查（非健康时退出 1）
-  doctor [--harness omp|claude|pi|codex|opencode] [--scope full|ticket] [--json]    Harness/平台/数据库就绪矩阵
+  service-health [--stale-ms <ms>] [--json]    无副作用健康检查（非健康时退出 1）
+  doctor [--harness omp|claude|pi|codex|opencode] [--scope full|ticket] [--json]    环境、数据库与 AI 工具就绪检查
   db-migrate [up|down|...] [--allow-empty-init]   仅面向经确认 KEEL_DATABASE_URL 执行受控迁移
-  managed <ticket-*|policy-*|workflow-*|action-*|rule-promote>   ticket、授权生命周期、路线图、受控 PR、required checks 与规则提升
-  console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
-  register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册 managed 仓库；可配置本地目录、扫描 label 与策略
+  managed <subcommand>                         人工拍板、任务控制、策略与排障命令（keel managed --help 查看分组清单）
+  console [--port <port>] [--host <host>]      Web 控制台（默认 http://127.0.0.1:4321）
+  register-repo [<remoteUrl>] [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册仓库（目录内可省略参数自动推断）
   status [--repo <id|url>] [--json]            只读查询仓库队列、等人工与阻塞/过滤可见性（省略 --repo 自动推断当前或已注册仓库）
-  inspect <ref> [-v|--view state|checks|queue] [--json]   只读检查 managed 工作和 PR 证据（等价 work inspect）
-  work inspect <ref> [--json] [--view state|checks|queue]   只读检查 managed 工作和 PR 证据
+  inspect <ref> [-v|--view state|checks|queue] [--json]   只读检查工作项与 PR 证据
+  work inspect <ref> [--json]                  inspect 完整别名（支持 -v/--view state|checks|queue）
   mcp                                          通过 stdio 提供 keel_inspect_work
 
 keel serve 统一按 managed 工作流接单与推进；仅推进已有持久化工作可用 serve --no-ingress。
 
 选项:
-  --help, -h   显示帮助
-  --version    显示版本
+  --help, -h       显示帮助
+  --version, -v    显示版本
 `
 
 function usage(): void {
