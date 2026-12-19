@@ -50,7 +50,6 @@ import {
   readRootWorkflowBudgetUsageInTx,
   readTaskGitHubObservationSummaryInTx,
   readTaskObservedFacts,
-  settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
 import {
   getDecisionRequest,
@@ -65,6 +64,7 @@ import {
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
+import { settleExpiredRunningLeaseInTx } from './recovery-primitives.js'
 import {
   buildSanitizedDiagnosisContext,
   checkSupervisorRunnableProposalShape,
@@ -102,6 +102,7 @@ import {
   type TianwenSupervisorOptions,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
+import { readTaskExternalDiagnosticStateInTx } from './task-diagnostic-snapshot.js'
 import {
   buildHighAutonomyTianwenFailoverPolicy,
   classifyTianwenFailure,
@@ -536,20 +537,10 @@ export async function tickTianwenSupervisor(
           ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerBudgetGate.detail}`
           : `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetDecision.reason}`
         if (task.status === 'RUNNING') {
-          await c.query(
-            `UPDATE managed_ticket_stage
-             SET status='FAILED', error='owner budget exhausted', ended_at=$2
-             WHERE task_id=$1 AND status='RUNNING'`,
-            [task.id, prepTime],
-          )
-          if (task.lease_token !== null) {
-            await settleRootDispatchBudgetInTx(c, {
-              taskId: task.id,
-              leaseToken: task.lease_token,
-              outcome: 'lease_expired',
-              settledAt: prepTime,
-            })
-          }
+          await settleExpiredRunningLeaseInTx(c, task, prepTime, {
+            stageError: 'owner budget exhausted',
+            emitLeaseExpiredEvent: false,
+          })
         }
         if (task.status !== 'PAUSED') {
           assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
@@ -615,12 +606,10 @@ export async function tickTianwenSupervisor(
             { taskAlreadyLocked: true },
           )
           if (task.status === 'RUNNING') {
-            await c.query(
-              `UPDATE managed_ticket_stage
-               SET status='FAILED', error='supervisor rescue budget exhausted', ended_at=$2
-               WHERE task_id=$1 AND status='RUNNING'`,
-              [task.id, prepTime],
-            )
+            await settleExpiredRunningLeaseInTx(c, task, prepTime, {
+              stageError: 'supervisor rescue budget exhausted',
+              emitLeaseExpiredEvent: false,
+            })
             assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
           } else if (task.status === 'READY') {
             assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
@@ -742,20 +731,14 @@ export async function tickTianwenSupervisor(
       let currentStatus = task.status
       if (currentStatus === 'RUNNING') {
         assertManagedTicketStatusTransition(currentStatus, 'PAUSED', 'PauseTicket')
-        await c.query(
-          `UPDATE managed_ticket_stage
-           SET status='FAILED', error='owner lease expired', ended_at=$2
-           WHERE task_id=$1 AND status='RUNNING'`,
-          [task.id, prepTime],
-        )
+        await settleExpiredRunningLeaseInTx(c, task, prepTime, {
+          stageError: 'owner lease expired',
+          emitLeaseExpiredEvent: true,
+        })
         await c.query(
           `UPDATE managed_ticket_task SET status='PAUSED', lease_token=NULL, lease_until=NULL, updated_at=$2 WHERE id=$1`,
           [task.id, prepTime],
         )
-        await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', {
-          previousToken: task.lease_token,
-          source: 'tianwen_supervisor',
-        })
         currentStatus = 'PAUSED'
       } else if (currentStatus === 'READY') {
         assertManagedTicketStatusTransition(currentStatus, 'PAUSED', 'PauseTicket')
@@ -831,6 +814,7 @@ export async function tickTianwenSupervisor(
       const stages = await listManagedTicketStagesInTx(c, task.id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
       const githubObservations = await readTaskGitHubObservationSummaryInTx(c, task.id)
+      const externalState = await readTaskExternalDiagnosticStateInTx(c, task.id)
       const memory = await retrieveActiveProjectDecisionsInTx(c, {
         project_id: task.repo_id,
         query: [originalError ?? candidate.anomaly, task.current_stage, task.ticket_title].join(
@@ -862,6 +846,9 @@ export async function tickTianwenSupervisor(
         workflowScopePaths: workflowNode?.workflow_scope_paths ?? null,
         parentAcceptance: workflowNode?.acceptance ?? null,
         policies,
+        now: prepTime,
+        repoBinding,
+        externalState,
         observedFacts,
         githubObservations,
         memory: memory.value,

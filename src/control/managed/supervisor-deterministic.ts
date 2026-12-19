@@ -31,7 +31,6 @@ import {
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
-  settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
@@ -60,6 +59,7 @@ import {
   computeNonBusinessCooldownRetryAt,
   lockGuardedTaskForRecoveryInTx,
   resumeTaskToReadyInTx,
+  settleExpiredRunningLeaseInTx,
 } from './recovery-primitives.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import {
@@ -172,35 +172,6 @@ async function lockCurrentNonBusinessExit(
       return null
   }
   return { task, exit, now }
-}
-
-/** 统一结算过期 RUNNING 阶段与根预算预留，并记录租约过期事件。 */
-async function settleExpiredRunningLeaseInTx(
-  c: PoolClient,
-  locked: ManagedTicketTask,
-  now: string,
-  options: { readonly stageError?: string; readonly emitLeaseExpiredEvent?: boolean } = {},
-): Promise<void> {
-  await c.query(
-    `UPDATE managed_ticket_stage
-     SET status='FAILED', error=$2, ended_at=$3
-     WHERE task_id=$1 AND status='RUNNING'`,
-    [locked.id, options.stageError ?? 'owner lease expired', now],
-  )
-  if (locked.lease_token !== null) {
-    await settleRootDispatchBudgetInTx(c, {
-      taskId: locked.id,
-      leaseToken: locked.lease_token,
-      outcome: 'lease_expired',
-      settledAt: now,
-    })
-  }
-  if (options.emitLeaseExpiredEvent !== false) {
-    await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
-      previousToken: locked.lease_token,
-      source: 'tianwen_supervisor',
-    })
-  }
 }
 
 /** 判断 PAUSED 任务的错误原因与工作树评估是否允许进入确定性恢复。 */

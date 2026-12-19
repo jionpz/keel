@@ -9,6 +9,7 @@
 
 import type { PoolClient } from 'pg'
 import type { ManagedTicketStatus, ManagedTicketTask } from '../../contracts/managed.js'
+import { settleRootDispatchBudgetInTx } from './budget-evidence.js'
 import { DEFAULT_NON_BUSINESS_COOLDOWN_MS } from './escalation-policy.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
@@ -18,6 +19,40 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
+
+/**
+ * 统一结算过期或被中断的 `RUNNING` 阶段与根工作流预算预留（Step D1 共享原语）。
+ *
+ * 任何控制面路径将 `RUNNING` 任务转为 `PAUSED` / `WAITING_HUMAN` / `FAILED` 前均应调用，
+ * 确保不会遗留孤立的 `RUNNING` 阶段行或未结算的 `ManagedBudgetReserved` 预占导致同工作流兄弟票被假性饥饿。
+ */
+export async function settleExpiredRunningLeaseInTx(
+  c: PoolClient,
+  locked: ManagedTicketTask,
+  now: string,
+  options: { readonly stageError?: string; readonly emitLeaseExpiredEvent?: boolean } = {},
+): Promise<void> {
+  await c.query(
+    `UPDATE managed_ticket_stage
+     SET status='FAILED', error=$2, ended_at=$3
+     WHERE task_id=$1 AND status='RUNNING'`,
+    [locked.id, options.stageError ?? 'owner lease expired', now],
+  )
+  if (locked.lease_token !== null) {
+    await settleRootDispatchBudgetInTx(c, {
+      taskId: locked.id,
+      leaseToken: locked.lease_token,
+      outcome: 'lease_expired',
+      settledAt: now,
+    })
+  }
+  if (options.emitLeaseExpiredEvent !== false) {
+    await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
+      previousToken: locked.lease_token,
+      source: 'tianwen_supervisor',
+    })
+  }
+}
 
 /** 计算非业务冷却的下次重试 ISO 时间戳。 */
 export function computeNonBusinessCooldownRetryAt(
