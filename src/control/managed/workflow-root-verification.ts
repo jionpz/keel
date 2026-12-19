@@ -36,6 +36,7 @@ import type {
   TianwenDecision,
 } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { objectRecord } from '../../shared/json-record.js'
 import {
   applicableProjectChecks,
   coversLocalProjectChecks,
@@ -212,12 +213,6 @@ export type RootDeliveryReconcileResult =
       readonly usedRepairRounds: number
     }
   | { readonly kind: 'blocked'; readonly code: string; readonly detail: string }
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null

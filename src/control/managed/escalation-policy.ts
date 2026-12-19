@@ -16,6 +16,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { objectRecord as asObject } from '../../shared/json-record.js'
 import {
   type AutonomyPreset,
   type ElevatedReviewMode,
@@ -183,12 +184,6 @@ const SECURITY_HEAD_DRIFT_REASONS = new Set([
 ])
 
 const SCOPE_EXPANSION_CATEGORY_RE = /(?:^|[._:/-])scope[._:/-]?expan/i
-
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 function parseMs(value: string | undefined | null): number | null {
   if (typeof value !== 'string' || value.trim() === '') return null

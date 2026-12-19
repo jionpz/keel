@@ -14,6 +14,7 @@ import {
 } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
+import { objectRecord as asRecord } from '../../shared/json-record.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
 import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
@@ -29,14 +30,14 @@ import {
   defaultTechnicalDecisionExpiresAt,
   openDecisionRequestForTicket,
 } from './decision-store.js'
-import {
-  DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-  type NonBusinessExitMetadata,
-  readNonBusinessExitState,
-} from './escalation-policy.js'
+import { type NonBusinessExitMetadata, readNonBusinessExitState } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
+import {
+  computeNonBusinessCooldownRetryAt,
+  pauseTaskNonBusinessInTx,
+} from './recovery-primitives.js'
 import {
   checkHighAutonomyRootBudgetInTx,
   evaluateCiReworkProgress,
@@ -47,7 +48,6 @@ import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from '
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
-  isolateWorkflowNodeOnNonBusinessExitInTx,
   moveWorkflowNodeAndSyncInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
@@ -68,12 +68,6 @@ export interface RecoverFailedPrChecksOptions {
   readonly pullRequestStates?: PullRequestStateGateway
   readonly now?: () => string
   readonly syncBranch?: typeof syncTicketBranchWithBase
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
 }
 
 function sanitizeFailureSummary(
@@ -292,9 +286,7 @@ async function pauseCheckTargetForNonBusinessCooldownInTx(
   const prevExit = readNonBusinessExitState(input.task.handoff)
   const cooldownAttempts =
     prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
-  const nextRetryAt = new Date(
-    (Date.parse(input.checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-  ).toISOString()
+  const nextRetryAt = computeNonBusinessCooldownRetryAt(input.checkedAt)
   const reason =
     `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${input.summaryText}`.slice(
       0,
@@ -315,42 +307,32 @@ async function pauseCheckTargetForNonBusinessCooldownInTx(
     ...baseHandoff,
     supervision: { ...supObj, non_business_exit: exitMeta },
   }
-  if (input.assertTransition) {
-    assertManagedTicketStatusTransition(input.task.status, 'PAUSED', 'PauseTicket')
-  }
-  await c.query(
-    `UPDATE managed_ticket_task
-     SET status='PAUSED',
-         pending_decision_id=NULL,
-         pending_decision_revision=NULL,
-         last_error=$2,
-         handoff=$3::jsonb,
-         lease_token=NULL,
-         lease_until=NULL,
-         updated_at=$4
-     WHERE id=$1`,
-    [input.task.id, reason, JSON.stringify(nextHandoff), input.checkedAt],
-  )
-  await isolateWorkflowNodeOnNonBusinessExitInTx(c, input.task.id, reason, input.checkedAt)
-  await ticketEvent(c, input.task.id, 'ManagedTicketPaused', {
-    code: 'CHECK_REOBSERVE_EXHAUSTED',
-    detail: reason,
-    nonBusinessExit: exitMeta,
-  })
-  await ticketEvent(c, input.task.id, 'ManagedNonBusinessExit', {
-    targetId: input.target.id,
-    prNumber: input.target.pr_number,
-    prUrl: input.target.pr_url,
-    headSha: input.target.head_sha,
-    round: input.round,
-    limit: input.limit,
-    code: 'CHECK_REOBSERVE_EXHAUSTED',
-    attribution: exitMeta.attribution,
-    reason,
-    retryCondition: exitMeta.retry_condition,
-    cooldownAttempts,
-    ownerOnly: false,
-    nextRetryAt,
+  await pauseTaskNonBusinessInTx(c, input.task, {
+    lastError: reason,
+    handoff: nextHandoff,
+    now: input.checkedAt,
+    transitionTrigger: input.assertTransition ? 'PauseTicket' : null,
+    isolateReason: reason,
+    pausedEventPayload: {
+      code: 'CHECK_REOBSERVE_EXHAUSTED',
+      detail: reason,
+      nonBusinessExit: exitMeta,
+    },
+    nonBusinessExitEventPayload: {
+      targetId: input.target.id,
+      prNumber: input.target.pr_number,
+      prUrl: input.target.pr_url,
+      headSha: input.target.head_sha,
+      round: input.round,
+      limit: input.limit,
+      code: 'CHECK_REOBSERVE_EXHAUSTED',
+      attribution: exitMeta.attribution,
+      reason,
+      retryCondition: exitMeta.retry_condition,
+      cooldownAttempts,
+      ownerOnly: false,
+      nextRetryAt,
+    },
   })
   return ok({ taskId: input.task.id, status: 'PAUSED' as const, stage: 'land' as const })
 }
@@ -1519,28 +1501,18 @@ export async function recoverFailedPrChecks(
                 blocked_at: checkedAt,
               },
             }
-        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status='PAUSED',
-               pending_decision_id=NULL,
-               pending_decision_revision=NULL,
-               control_generation=control_generation+1,
-               last_error=$2,
-               handoff=$3::jsonb,
-               lease_token=NULL,
-               lease_until=NULL,
-               updated_at=$4
-           WHERE id=$1`,
-          [task.id, exitDetail, JSON.stringify(nextHandoff), checkedAt],
-        )
-        if (isTechnicalNoPath) {
-          await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, exitDetail, checkedAt)
-        }
-        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
-          code,
-          detail: exitDetail,
-          ...(isTechnicalNoPath ? { nonBusinessExit: exitMeta } : {}),
+        await pauseTaskNonBusinessInTx(c, task, {
+          lastError: exitDetail,
+          handoff: nextHandoff,
+          now: checkedAt,
+          transitionTrigger: 'PauseTicket',
+          bumpControlGeneration: true,
+          isolateReason: isTechnicalNoPath ? exitDetail : null,
+          pausedEventPayload: {
+            code,
+            detail: exitDetail,
+            ...(isTechnicalNoPath ? { nonBusinessExit: exitMeta } : {}),
+          },
         })
         await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
           targetId: target.id,

@@ -62,6 +62,7 @@ import {
   findQualifyingReviewStage,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
+import { pauseTaskNonBusinessInTx } from './recovery-primitives.js'
 import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
@@ -1130,21 +1131,14 @@ export async function tryReevaluateWaitingHuman(
         clearHumanReeval: true,
         nonBusinessExit: exitMeta,
       })
-      await c.query(
-        `UPDATE managed_ticket_task
-         SET status='PAUSED',
-             pending_decision_id=NULL,
-             pending_decision_revision=NULL,
-             control_generation=$2,
-             lease_token=NULL,
-             lease_until=NULL,
-             last_error=$3,
-             handoff=$4::jsonb,
-             updated_at=$5
-         WHERE id=$1`,
-        [locked.id, nextGen, `${code}: ${reasonDetail}`.slice(0, 2000), nextHandoff, now],
-      )
-      await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, reasonDetail, now)
+      await pauseTaskNonBusinessInTx(c, locked, {
+        lastError: `${code}: ${reasonDetail}`,
+        handoff: nextHandoff,
+        now,
+        transitionTrigger: null,
+        nextControlGeneration: nextGen,
+        isolateReason: reasonDetail,
+      })
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,
         revision: request.revision,

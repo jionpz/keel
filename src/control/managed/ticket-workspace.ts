@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
+import { objectRecord } from '../../shared/json-record.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { findWorkspaceHoldingPids, probeProcessIdentity } from '../../shared/process-reclamation.js'
 import { isRelativeScopePath } from '../../shared/scope-paths.js'
@@ -998,12 +999,6 @@ export async function readUnifiedDiff(
 }
 
 const VALID_HEX_SHA = /^[a-f0-9]{40}$/
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 /**
  * 计算基线同步后不引入上游合入噪声的局部基线（当 `merge_sync.base_sha` 已成为 `headSha` 祖先时使用它）。
