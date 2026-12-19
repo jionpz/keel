@@ -9,14 +9,9 @@ import type {
 } from '../../contracts/managed.js'
 import type { JstackTicketPackage } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { objectRecord } from '../../shared/json-record.js'
 
 const SHA256_RE = /^[a-f0-9]{64}$/
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 /**
  * 由 Keel 控制面签发的规范执行身份（Canonical Execution Identity）。

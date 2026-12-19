@@ -39,11 +39,11 @@ import {
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
+import { type NonBusinessExitMetadata, readNonBusinessExitState } from './escalation-policy.js'
 import {
-  DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-  type NonBusinessExitMetadata,
-  readNonBusinessExitState,
-} from './escalation-policy.js'
+  computeNonBusinessCooldownRetryAt,
+  pauseTaskNonBusinessInTx,
+} from './recovery-primitives.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { isAllowedManagedTicketTransition } from './state-machine.js'
 import { loadTicketPackage, recordWorkflowStageEvidence } from './ticket-gates.js'
@@ -778,13 +778,10 @@ async function rejectHeadDriftInTx(input: {
           input.detail,
           input.now,
         )
-        assertManagedTicketStatusTransition(lockedTask.status, 'PAUSED', pauseTrigger)
         const prevExit = readNonBusinessExitState(lockedTask.handoff)
         const cooldownAttempts =
           prevExit?.code === 'HEAD_DRIFT_LIMIT' ? prevExit.cooldown_attempts + 1 : 1
-        const nextRetryAt = new Date(
-          (Date.parse(input.now) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-        ).toISOString()
+        const nextRetryAt = computeNonBusinessCooldownRetryAt(input.now)
         const exitMeta: NonBusinessExitMetadata = {
           attribution: 'transient_resource_unavailable',
           code: 'HEAD_DRIFT_LIMIT',
@@ -817,25 +814,18 @@ async function rejectHeadDriftInTx(input: {
           },
         })
         const lastError = `HEAD_DRIFT_LIMIT: ${input.detail}`.slice(0, 2000)
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status='PAUSED',
-               pending_decision_id=NULL,
-               pending_decision_revision=NULL,
-               control_generation=control_generation+1,
-               handoff=$2::jsonb,
-               lease_token=NULL,
-               lease_until=NULL,
-               last_error=$3,
-               updated_at=$4
-           WHERE id=$1`,
-          [lockedTask.id, JSON.stringify(handoff), lastError, input.now],
-        )
-        await isolateWorkflowNodeOnNonBusinessExitInTx(c, lockedTask.id, lastError, input.now)
-        await ticketEvent(c, lockedTask.id, 'ManagedTicketPaused', {
-          code: 'HEAD_DRIFT_LIMIT',
-          detail: input.detail,
-          nonBusinessExit: exitMeta,
+        await pauseTaskNonBusinessInTx(c, lockedTask, {
+          lastError,
+          handoff,
+          now: input.now,
+          transitionTrigger: pauseTrigger,
+          bumpControlGeneration: true,
+          isolateReason: lastError,
+          pausedEventPayload: {
+            code: 'HEAD_DRIFT_LIMIT',
+            detail: input.detail,
+            nonBusinessExit: exitMeta,
+          },
         })
         await ticketEvent(c, lockedTask.id, 'ManagedHeadDriftRejected', {
           reason: input.reason,

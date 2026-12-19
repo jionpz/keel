@@ -5,6 +5,7 @@ import type { Usage } from '../../contracts/types.js'
 import { isControlPlaneSecretKey } from '../../execution/host-env.js'
 import { collectConfiguredGitHubSecrets } from '../../fact/github-auth.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import { objectRecord } from '../../shared/json-record.js'
 import { redactSecretsInText } from '../../shared/redact.js'
 import {
   deriveRepoOwnerBudgetCaps,
@@ -61,12 +62,6 @@ export interface RootWorkflowBudgetUsage {
 
 const SHA256 = /^[a-f0-9]{64}$/
 const GIT_SHA = /^[a-f0-9]{40}$/
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 function hasOpenFindings(result: unknown): boolean {
   const review = objectRecord(objectRecord(result)?.review)

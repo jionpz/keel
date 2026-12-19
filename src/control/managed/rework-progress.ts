@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg'
 import type { ManagedTicketStageRecord } from '../../contracts/managed.js'
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { objectRecord as asRecord } from '../../shared/json-record.js'
 import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
@@ -15,12 +16,6 @@ import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
 
 function objectDiffDigest(evidence: unknown): string | null {
   const git = asRecord(asRecord(evidence)?.git)

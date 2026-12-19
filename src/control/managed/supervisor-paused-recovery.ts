@@ -60,6 +60,7 @@ import { hasManualPauseEventInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { classifyMergedObservation } from './merge-observation.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import { lockGuardedTaskForRecoveryInTx } from './recovery-primitives.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { mergeSupervisionHandoffJson } from './supervisor-handoff.js'
 import {
@@ -321,20 +322,16 @@ async function lockPausedTechnicalTaskInTx(
 ): Promise<ManagedTicketTask | null> {
   const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
   if (!wfLock.ok) return null
-  const locked = (
-    await c.query<ManagedTicketTask>(
-      'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-      [taskId],
-    )
-  ).rows[0]
+  const locked = await lockGuardedTaskForRecoveryInTx(c, {
+    taskId,
+    expectedStatus: 'PAUSED',
+    expectedGeneration,
+    rejectManualPause: true,
+  })
   if (
-    locked === undefined ||
-    locked.status !== 'PAUSED' ||
-    Number(locked.control_generation) !== expectedGeneration ||
+    locked === null ||
     locked.lease_token !== null ||
-    locked.last_error?.startsWith(expectedPrefix) !== true ||
-    isManualPauseError(locked.last_error) ||
-    (await hasManualPauseEventInTx(c, locked.id))
+    locked.last_error?.startsWith(expectedPrefix) !== true
   ) {
     return null
   }
@@ -1160,21 +1157,13 @@ async function lockPausedCiNoPathTaskInTx(
 ): Promise<ManagedTicketTask | null> {
   const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
   if (!wfLock.ok) return null
-  const locked = (
-    await c.query<ManagedTicketTask>(
-      'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-      [taskId],
-    )
-  ).rows[0]
-  if (
-    locked === undefined ||
-    locked.status !== 'PAUSED' ||
-    Number(locked.control_generation) !== Number(expectedGeneration) ||
-    locked.lease_token !== null ||
-    locked.pending_decision_id !== null ||
-    isManualPauseError(locked.last_error) ||
-    (await hasManualPauseEventInTx(c, locked.id))
-  ) {
+  const locked = await lockGuardedTaskForRecoveryInTx(c, {
+    taskId,
+    expectedStatus: 'PAUSED',
+    expectedGeneration: Number(expectedGeneration),
+    rejectManualPause: true,
+  })
+  if (locked === null || locked.lease_token !== null || locked.pending_decision_id !== null) {
     return null
   }
   return locked

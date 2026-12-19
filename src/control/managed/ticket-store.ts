@@ -8,6 +8,7 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole, isDatabaseInfraError } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import { objectRecord, toIsoString } from '../../shared/json-record.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import {
   deriveRepoExplicitMaxAttempts,
@@ -99,18 +100,7 @@ export async function getManagedTicketTask(id: string): Promise<ManagedTicketTas
   return result.rows[0] ?? null
 }
 
-export function objectRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
-
-export function toIsoString(value: unknown): string | null {
-  if (value === null || value === undefined) return null
-  if (value instanceof Date) return value.toISOString()
-  if (typeof value === 'string') return value
-  return String(value)
-}
+export { objectRecord, toIsoString }
 
 export function eventPayload(value: unknown): Record<string, unknown> {
   return objectRecord(value) ?? {}

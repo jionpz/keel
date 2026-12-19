@@ -5,6 +5,7 @@
  * 仅依赖纯 policy / contracts / generated 类型，防止任何循环依赖。
  */
 
+import { objectRecord as asObjectRecord } from '../../shared/json-record.js'
 import type {
   AdaptiveFaultClass,
   AdaptiveRescueAction,
@@ -326,12 +327,6 @@ export function inferInitialFaultClass(
   }
   if (errorCode.includes('SCOPE') || errorCode.includes('EXPAN')) return 'scope_or_plan_adjustment'
   return 'stalled_execution'
-}
-
-function asObjectRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
 }
 
 export function readSupervisionState(handoff: unknown): SupervisionHandoffState {

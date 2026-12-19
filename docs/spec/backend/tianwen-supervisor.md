@@ -8,7 +8,7 @@
 
 - **Control Plane 发现并执行**：`tickTianwenSupervisor` 由 `keel serve`（`managed` 组件解耦为独立并发的 `decision` / `supervise` / `workflow` 三路协调循环，消除队头阻塞）或运维命令 `keel managed supervise-once` 触发，基于持久事实（状态、租约、阶段历史、check target、outbox、热点范围重叠与进展指纹）识别异常与冲突热点。
 - **Execution Plane 只读诊断提案**：天问监督与决策上下文经过 `sanitizeText` 脱敏（剥离凭据、签名与本机路径前缀），通过 `worker.decide` 运行并开放只读工作区调查工具（`resolveTianwenReadOnlyNativeTools`，严格剔除任何映射至 `edit`/`write`/`bash` 的工具），**无任何数据库写权限或 GitHub 写凭据**。
-- **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`（跨项目系统级自愈与预授权运行时自升级子系统已随 Contract 迁移 `058` 退役）。
+- **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。零 LLM 确定性恢复通过 `src/control/managed/supervisor-deterministic.ts` 的异常处理器注册表与共享恢复事务原语 `src/control/managed/recovery-primitives.ts`（`lockGuardedTaskForRecoveryInTx`、`pauseTaskNonBusinessInTx`、`resumeTaskToReadyInTx`）统一执行，确保每次状态变更严格执行同一套人工暂停守卫、状态机断言、租约/待决清空与节点同步。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`（跨项目系统级自愈与预授权运行时自升级子系统已随 Contract 迁移 `058` 退役）。
 
 ---
 

@@ -6,6 +6,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { DEFAULT_REVIEW_MAX_ROUNDS } from '../../shared/ids.js'
+import { objectRecord } from '../../shared/json-record.js'
 import {
   enqueueManagedTicketWriteback,
   enqueueManagedWorkflowWriteback,
@@ -78,12 +79,6 @@ interface BoundPrContext {
   readonly integrationTreeSha?: string | null
   readonly diffDigest: string | null
   readonly checkEvidenceDigest: string | null
-}
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
 }
 
 function validTimestamp(value: string): boolean {
