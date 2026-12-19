@@ -73,6 +73,22 @@ export interface CliProgressTracker<TEvent extends { readonly kind: string; read
 /** 通用节流毫秒窗口，避免流式 token 事件淹没控制面。 */
 export const CLI_PROGRESS_THROTTLE_MS = 250
 
+const FALSE_NORMAL_TURN_TAIL_RE =
+  /Generation failed with finish reason:\s*(MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL)\s*$/i
+
+/**
+ * 检测上游 CLI 将模型畸形工具调用异常当普通文本吐出并以正常终态收尾的假绿场景。
+ * 仅匹配输出文本尾部终止特征，避免正文或代码块中讨论该错误词时误判。
+ */
+export function detectFalseNormalTurnTail(text: string | null): string | null {
+  if (text === null) return null
+  const trimmed = text.trimEnd()
+  if (trimmed === '') return null
+  const match = FALSE_NORMAL_TURN_TAIL_RE.exec(trimmed)
+  if (match === null) return null
+  return match[0].trim()
+}
+
 /** Context → CLI 文本提示词。 */
 export function renderContextPrompt(spec: RunSpec, prefix = ''): string {
   const body = spec.context.sections.map((s) => s.content).join('\n\n')

@@ -8,6 +8,7 @@
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -20,6 +21,7 @@ import {
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
+  detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -42,7 +44,11 @@ export const OMP_CAPABILITIES: readonly CapabilityId[] = [
 
 export type OmpOptions = CliAdapterOptions
 
-export class OmpAdapter extends BaseCliHarnessAdapter {
+interface OmpRunState extends CliRunState {
+  parser: OmpStreamParser | null
+}
+
+export class OmpAdapter extends BaseCliHarnessAdapter<OmpRunState> {
   constructor(private readonly opts: OmpOptions = {}) {
     super(opts, 'omp')
   }
@@ -109,6 +115,7 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       (handle, baseSha) => ({
         handle,
         spec,
+        parser: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -119,9 +126,14 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
     )
   }
 
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    return state?.parser?.peekTelemetry() ?? null
+  }
+
   private async exec(
     spec: RunSpec,
-    state: CliRunState,
+    state: OmpRunState,
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const argv = buildArgv(spec, this.model)
@@ -133,6 +145,7 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       undefined,
       hooks?.onProgress && new NativeModelStream('omp', hooks.onProgress),
     )
+    state.parser = parser
     const progress = createCliProgressTracker<ProgressEvent>(
       hooks,
       'message_update',
@@ -185,6 +198,13 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
     }
     if (!parsed.sawAgentEnd) {
       return err(makeError('PROTOCOL_ERROR', 'omp 输出中没有 agent_end 事件'))
+    }
+
+    const falseNormal = detectFalseNormalTurnTail(parsed.text)
+    if (falseNormal !== null) {
+      return err(
+        makeError('HARNESS_UNAVAILABLE', `omp 假正常收尾（模型工具调用畸形）：${falseNormal}`),
+      )
     }
 
     return ok({

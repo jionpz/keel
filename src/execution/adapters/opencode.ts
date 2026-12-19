@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -18,6 +19,7 @@ import {
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
+  detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -171,7 +173,11 @@ export class OpenCodeStream {
   }
 }
 
-export class OpenCodeAdapter extends BaseCliHarnessAdapter {
+interface OpenCodeRunState extends CliRunState {
+  stream: OpenCodeStream | null
+}
+
+export class OpenCodeAdapter extends BaseCliHarnessAdapter<OpenCodeRunState> {
   constructor(private readonly opts: CliAdapterOptions = {}) {
     super(opts, 'opencode')
   }
@@ -259,6 +265,7 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
       (handle, baseSha) => ({
         handle,
         spec,
+        stream: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -269,13 +276,25 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
     )
   }
 
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    if (state?.stream == null) return null
+    return {
+      usage: state.stream.usage(),
+      session_ref: null,
+      session_refs_observed: [],
+      session_ref_changed: false,
+    }
+  }
+
   private async exec(
-    state: CliRunState,
+    state: OpenCodeRunState,
     argv: string[],
     env: NodeJS.ProcessEnv,
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const stream = new OpenCodeStream(state.spec.limits.max_turns)
+    state.stream = stream
     const progress = createCliProgressTracker(hooks, 'message_update', CLI_PROGRESS_THROTTLE_MS)
     const proc = await spawnCliProcess(
       this.bin,
@@ -306,6 +325,12 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
       return err(makeError('HARNESS_UNAVAILABLE', `OpenCode 退出码 ${proc.code}；未认定任务成功`))
     const result = stream.finish()
     if (!result.ok) return result
+    const falseNormal = detectFalseNormalTurnTail(result.value)
+    if (falseNormal !== null) {
+      return err(
+        makeError('HARNESS_UNAVAILABLE', `opencode 假正常收尾（模型工具调用畸形）：${falseNormal}`),
+      )
+    }
     return ok({ ...base, status: 'SUCCEEDED', text: result.value, usage: stream.usage() })
   }
 }

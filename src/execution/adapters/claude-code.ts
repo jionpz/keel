@@ -26,6 +26,7 @@ import {
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
+  detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -280,6 +281,13 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
           'PROTOCOL_ERROR',
           'claude 输出中没有 type=result 或文本为空（post_validate 需要非空 text）',
         ),
+      )
+    }
+
+    const falseNormal = detectFalseNormalTurnTail(parsed.text)
+    if (falseNormal !== null) {
+      return err(
+        makeError('HARNESS_UNAVAILABLE', `claude 假正常收尾（模型工具调用畸形）：${falseNormal}`),
       )
     }
 

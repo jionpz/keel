@@ -8,7 +8,10 @@
  * 两者分开，各测各的。
  */
 
-import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
+import type {
+  PartialRunTelemetry,
+  ProgressEvent as RunProgressEvent,
+} from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 import type { NativeModelStream } from './model-stream.js'
 
@@ -167,6 +170,17 @@ export class OmpStreamParser {
     }
 
     return events
+  }
+
+  /** 非破坏性读取当前已观测到的用量与会话引用，供错误/超时路径保留遥测 */
+  peekTelemetry(): PartialRunTelemetry {
+    const effective = this.sawAgentEnd ? this.agentEndMessages : [...this.turnMessages.values()]
+    return {
+      usage: aggregateUsage(effective),
+      session_ref: this.sessionRef,
+      session_refs_observed: [...this.sessionRefsObserved],
+      session_ref_changed: this.sessionRefChanged,
+    }
   }
 
   /** 冲刷残留行，返回与 `parseOmpStream(完整 stdout)` 等价的最终结果 */

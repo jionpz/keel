@@ -79,7 +79,9 @@ export interface ParsedCodexRun {
 
 interface CodexUsage {
   input_tokens?: unknown
+  cached_input_tokens?: unknown
   output_tokens?: unknown
+  reasoning_output_tokens?: unknown
 }
 
 interface CodexItem {
@@ -112,7 +114,9 @@ export class CodexStreamParser {
   private sessionRefChanged = false
   private text: string | null = null
   private tokensIn: number | null = null
+  private tokensCachedIn: number | null = null
   private tokensOut: number | null = null
+  private tokensReasoningOut: number | null = null
   private readonly nonJsonLines: string[] = []
   private readonly itemWarnings: string[] = []
   private sawTurnCompleted = false
@@ -136,6 +140,10 @@ export class CodexStreamParser {
       usage: {
         tokens_in: this.tokensIn,
         tokens_out: this.tokensOut,
+        ...(this.tokensCachedIn === null ? {} : { tokens_cached_in: this.tokensCachedIn }),
+        ...(this.tokensReasoningOut === null
+          ? {}
+          : { tokens_reasoning_out: this.tokensReasoningOut }),
         cost_usd: null,
         cost_basis: 'unavailable',
       },
@@ -179,6 +187,10 @@ export class CodexStreamParser {
       usage: {
         tokens_in: this.tokensIn,
         tokens_out: this.tokensOut,
+        ...(this.tokensCachedIn === null ? {} : { tokens_cached_in: this.tokensCachedIn }),
+        ...(this.tokensReasoningOut === null
+          ? {}
+          : { tokens_reasoning_out: this.tokensReasoningOut }),
         cost_usd: null,
         cost_basis: 'unavailable',
       },
@@ -286,8 +298,23 @@ export class CodexStreamParser {
         if (typeof event.usage.input_tokens === 'number') {
           this.tokensIn = (this.tokensIn ?? 0) + event.usage.input_tokens
         }
+        if (
+          typeof event.usage.cached_input_tokens === 'number' &&
+          Number.isFinite(event.usage.cached_input_tokens) &&
+          event.usage.cached_input_tokens >= 0
+        ) {
+          this.tokensCachedIn = (this.tokensCachedIn ?? 0) + event.usage.cached_input_tokens
+        }
         if (typeof event.usage.output_tokens === 'number') {
           this.tokensOut = (this.tokensOut ?? 0) + event.usage.output_tokens
+        }
+        if (
+          typeof event.usage.reasoning_output_tokens === 'number' &&
+          Number.isFinite(event.usage.reasoning_output_tokens) &&
+          event.usage.reasoning_output_tokens >= 0
+        ) {
+          this.tokensReasoningOut =
+            (this.tokensReasoningOut ?? 0) + event.usage.reasoning_output_tokens
         }
       }
       return 'turn.completed'
