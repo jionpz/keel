@@ -468,9 +468,9 @@ async function prepareAcceptanceRepo(opts: {
     c.query(
       `INSERT INTO repo(
          id, provider, remote_url, default_branch, local_path,
-         route_package_path, ingress_engine, issue_label, issue_writeback,
+         route_package_path, issue_label, issue_writeback,
          merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files
-       ) VALUES($1, 'github', $2, 'main', $3, $4, 'managed', $5, 'comment_and_close', 'squash', true, $6, 20)`,
+       ) VALUES($1, 'github', $2, 'main', $3, $4, $5, 'comment_and_close', 'squash', true, $6, 20)`,
       [
         repoId,
         opts.remoteUrl,

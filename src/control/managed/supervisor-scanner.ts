@@ -556,10 +556,6 @@ export async function selectAnomalyCandidates(
         AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT:%')
         AND NOT (
-          COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT_TIMEOUT:%'
-          AND COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false)
-        )
-        AND NOT (
           t.status = 'PAUSED'
           AND COALESCE(t.last_error, '') LIKE 'ADAPTIVE_RESCUE_COOLDOWN:%'
           AND NULLIF(t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at', '') IS NOT NULL
@@ -588,6 +584,21 @@ export async function selectAnomalyCandidates(
           t.status = 'PAUSED'
           AND NULLIF(t.handoff->'supervision'->'non_business_exit'->>'next_retry_at', '') IS NOT NULL
           AND (t.handoff->'supervision'->'non_business_exit'->>'next_retry_at')::timestamptz > p.ref_now
+        )
+        AND NOT (
+          t.status = 'PAUSED'
+          AND COALESCE(t.last_error, '') LIKE 'PR_READY_STALLED:%'
+          AND NULLIF(t.handoff->'pr_ready_stalled'->>'next_retry_at', '') IS NOT NULL
+          AND (t.handoff->'pr_ready_stalled'->>'next_retry_at')::timestamptz > p.ref_now
+        )
+        AND NOT (
+          t.status = 'PAUSED'
+          AND (
+            COALESCE(t.last_error, '') LIKE 'MERGE_SYNC_OSCILLATION:%'
+            OR COALESCE(t.last_error, '') LIKE 'MERGE_SYNC_LIMIT:%'
+          )
+          AND NULLIF(t.handoff->'merge_sync_recovery'->>'next_check_at', '') IS NOT NULL
+          AND (t.handoff->'merge_sync_recovery'->>'next_check_at')::timestamptz > p.ref_now
         )
     ),
     classified AS (

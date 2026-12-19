@@ -22,8 +22,8 @@ beforeEach(async () => {
   await asOwner(async (client) => {
     await client.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE')
     await client.query(
-      `INSERT INTO repo (id,provider,remote_url,default_branch,ingress_engine)
-       VALUES ($1,'github','https://github.example.com/acme/widget.git','main','managed')`,
+      `INSERT INTO repo (id,provider,remote_url,default_branch)
+       VALUES ($1,'github','https://github.example.com/acme/widget.git','main')`,
       [repoId],
     )
     await client.query(
@@ -74,12 +74,20 @@ async function enable(mode = 'comment') {
 }
 
 describe('managed Issue 回写投递', () => {
-  it('投递账本只向 control 授权，execution 与 ingress 无读写权限', async () => {
-    for (const role of ['keel_execution', 'keel_ingress'] as const) {
-      await expect(
-        asRole(role, (client) => client.query('SELECT * FROM issue_delivery')),
-      ).rejects.toMatchObject({ code: '42501' })
-    }
+  it('投递账本只向 control 授权，execution 无读写权限且已退役 keel_ingress 零权限', async () => {
+    await expect(
+      asRole('keel_execution', (client) => client.query('SELECT * FROM issue_delivery')),
+    ).rejects.toMatchObject({ code: '42501' })
+    const ingressPriv = await asOwner((client) =>
+      client.query<{ allowed: boolean }>(
+        `SELECT CASE
+           WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keel_ingress')
+             THEN has_table_privilege('keel_ingress', 'public.issue_delivery', 'SELECT')
+           ELSE false
+         END AS allowed`,
+      ),
+    )
+    expect(ingressPriv.rows).toEqual([{ allowed: false }])
     await expect(
       asRole('keel_control', (client) => client.query('DELETE FROM issue_delivery')),
     ).rejects.toMatchObject({ code: '42501' })
@@ -362,8 +370,8 @@ describe('managed Issue 回写投递', () => {
     await enable()
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id,provider,remote_url,default_branch,ingress_engine,issue_writeback)
-         VALUES ($1,'github','https://github.example.com/acme/other.git','main','managed','comment')`,
+        `INSERT INTO repo (id,provider,remote_url,default_branch,issue_writeback)
+         VALUES ($1,'github','https://github.example.com/acme/other.git','main','comment')`,
         [repoB],
       )
       await c.query(

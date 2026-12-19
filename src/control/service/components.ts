@@ -120,9 +120,20 @@ async function attemptManagedPhase(
       const result = await evaluateAndQueueMergeForReadyTicket({ ...options.delivery, shouldStop })
       if (!result.ok) return result
       const processed = result.value.filter((item) => item.outcome !== 'SKIPPED').length
+      const failedTasks = result.value.filter((item) => item.error !== undefined).length
       return {
         ok: true,
-        value: processed === 0 ? null : { worked: true, checkpoint: { phase, processed } },
+        value:
+          processed === 0
+            ? null
+            : {
+                worked: true,
+                checkpoint: {
+                  phase,
+                  processed,
+                  ...(failedTasks === 0 ? {} : { failed_tasks: failedTasks }),
+                },
+              },
       }
     }
     case 'workflow': {

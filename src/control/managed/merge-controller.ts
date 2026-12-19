@@ -1,5 +1,12 @@
 import type { PoolClient } from 'pg'
-import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
+import {
+  err,
+  errorFrom,
+  type KeelError,
+  makeError,
+  ok,
+  type Result,
+} from '../../contracts/errors.js'
 import type {
   ManagedActionOutboxClaim,
   ManagedTicketStageRecord,
@@ -652,6 +659,7 @@ export interface MergeQueueDecision {
   readonly intentId?: string
   readonly decisionRequestId?: string
   readonly reasons?: readonly string[]
+  readonly error?: KeelError
 }
 
 export interface EvaluateMergeOptions {
@@ -798,410 +806,70 @@ export async function evaluateAndQueueMergeForReadyTicket(
     )
     const decisions: MergeQueueDecision[] = []
     const busyRepoBranches = new Map<string, 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY'>()
+    const batchScan = options.taskId === undefined
+    let firstCandidateError: KeelError | null = null
+    const recordCandidateFailure = (taskId: string, failure: KeelError): void => {
+      firstCandidateError ??= failure
+      decisions.push({
+        taskId,
+        outcome: 'SKIPPED',
+        reasons: [failure.kind],
+        error: failure,
+      })
+    }
     for (const candidate of candidates) {
       if (options.shouldStop?.()) break
-      const previewBlock = await asRole('keel_control', async (c) => {
-        const row = await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1',
-          [candidate.task_id],
-        )
-        const task = row.rows[0] ?? null
-        if (task === null || task.status !== 'PR_READY') {
-          return {
-            task: null,
-            blocked: { taskId: candidate.task_id, outcome: 'SKIPPED' as const },
-          }
-        }
-        const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
-        if (staleTarget !== null) {
-          return { task, blocked: staleTarget }
-        }
-        const blocked = await checkExternalPrReviewGateInTx(
-          c,
-          task,
-          candidate,
-          options.reviewRework,
-        )
-        return { task, blocked }
-      })
-      if (previewBlock.blocked !== null) {
-        decisions.push(previewBlock.blocked)
-        continue
-      }
-      const taskPreview = previewBlock.task
-      if (taskPreview === null) continue
-      const repo = await getRepoBinding(taskPreview.repo_id)
-      if (repo === null) {
-        return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
-      }
-      const repoBranchKey = `${taskPreview.repo_id}::${repo.default_branch}`
-      const cachedBusyReason = busyRepoBranches.get(repoBranchKey)
-      if (cachedBusyReason !== undefined) {
-        decisions.push({
-          taskId: candidate.task_id,
-          outcome: 'SKIPPED',
-          reasons: [cachedBusyReason],
-        })
-        continue
-      }
-      const precheckNow = nowFn()
-      const precheckBusyReason = await asRole('keel_control', async (c) => {
-        const sibling = await c.query(
-          `SELECT 1
-           FROM managed_ticket_task s
-           WHERE s.id <> $1
-             AND s.repo_id = $2
-             AND s.status IN ('READY','RUNNING','WAITING_GATEWAY','PR_OPENED','CHECKING')
-             AND (s.handoff->'merge_sync'->>'conflict') = 'false'
-             AND COALESCE(s.handoff->'merge_sync'->>'synced_head_sha', '') <> ''
-             AND s.updated_at > ($4::timestamptz - interval '15 minutes')
-             AND COALESCE(
-               (
-                 SELECT ct2.base_branch
-                 FROM managed_check_target ct2
-                 WHERE ct2.task_id = s.id
-                 ORDER BY ct2.created_at DESC
-                 LIMIT 1
-               ),
-               $3
-             ) = $3
-           LIMIT 1`,
-          [taskPreview.id, taskPreview.repo_id, repo.default_branch, precheckNow],
-        )
-        if (sibling.rowCount !== 0) return 'MERGE_SYNC_PIPELINE_BUSY' as const
-        const slotBusy = await c.query(
-          `SELECT 1
-           FROM managed_merge_queue_slot m
-           WHERE m.repo_id = $1
-             AND m.base_branch = $2
-             AND m.holder_task_id <> $3
-             AND (
-               m.lease_until > $4::timestamptz
-               OR EXISTS (
-                 SELECT 1 FROM managed_action_outbox o
-                 WHERE m.holder_intent_id IS NOT NULL
-                   AND o.action_intent_id = m.holder_intent_id
-                   AND o.status IN ('EXECUTING', 'UNCERTAIN')
-               )
-             )
-           LIMIT 1`,
-          [taskPreview.repo_id, repo.default_branch, taskPreview.id, precheckNow],
-        )
-        if (slotBusy.rowCount !== 0) return 'MERGE_QUEUE_BUSY' as const
-        return null
-      })
-      if (precheckBusyReason !== null) {
-        busyRepoBranches.set(repoBranchKey, precheckBusyReason)
-        decisions.push({
-          taskId: candidate.task_id,
-          outcome: 'SKIPPED',
-          reasons: [precheckBusyReason],
-        })
-        continue
-      }
-      let livePrBaseSha: string | null = null
-      let integrationAssurance: Record<string, unknown> | null = null
-      if (options.pullRequestStates !== undefined) {
-        const livePr = await options.pullRequestStates.getPullRequest({
-          repoId: taskPreview.repo_id,
-          remoteUrl: candidate.remote_url,
-          number: candidate.pr_number,
-        })
-        if (livePr.ok && livePr.value.baseSha !== undefined && livePr.value.baseSha !== null) {
-          livePrBaseSha = livePr.value.baseSha
-        }
-        if (
-          livePr.ok &&
-          livePr.value.state === 'open' &&
-          !livePr.value.merged &&
-          livePr.value.headSha !== null &&
-          livePr.value.headSha !== candidate.head_sha
-        ) {
-          const reconciled = await reconcileTicketHeadDrift({
-            taskId: taskPreview.id,
-            remoteUrl: candidate.remote_url,
-            baseBranch: candidate.base_branch,
-            headBranch: candidate.head_branch,
-            prNumber: candidate.pr_number,
-            trigger: 'merge_controller',
-            pullRequestStates: options.pullRequestStates,
-            ...(options.headDriftLimit === undefined
-              ? {}
-              : { headDriftLimit: options.headDriftLimit }),
-            now: nowFn(),
-          })
-          if (!reconciled.ok) return reconciled
-          if (reconciled.value.outcome === 'rejected_waiting_human') {
-            decisions.push({
-              taskId: taskPreview.id,
-              outcome: 'WAITING_HUMAN',
-              decisionRequestId: reconciled.value.decisionRequestId,
-              reasons: [reconciled.value.detail],
-            })
-            continue
-          }
-          if (reconciled.value.outcome !== 'unchanged') {
-            decisions.push({ taskId: taskPreview.id, outcome: 'SKIPPED' })
-            continue
-          }
-        }
-        if (options.pullRequestStates.probeMergeIntegrationCapability !== undefined) {
-          const cap = await options.pullRequestStates.probeMergeIntegrationCapability({
-            repoId: taskPreview.repo_id,
-            remoteUrl: candidate.remote_url,
-            baseBranch: repo.default_branch,
-          })
-          if (cap.ok) {
-            integrationAssurance = {
-              mode: cap.value.mode,
-              atomic_base_binding: cap.value.atomicBaseBinding,
-              native_merge_queue_enabled: cap.value.nativeMergeQueueEnabled,
-              strict_required_status_checks: cap.value.strictRequiredStatusChecks,
-              residual_risk: cap.value.residualRisk,
-              reason: cap.value.reason,
-            }
-          } else {
-            integrationAssurance = {
-              mode: 'rest_expected_head_unverified',
-              atomic_base_binding: false,
-              native_merge_queue_enabled: false,
-              strict_required_status_checks: null,
-              residual_risk: 'external_base_advance_between_precheck_and_put',
-              reason: `能力探测失败降级：${cap.error.detail}`,
-            }
-          }
-        }
-      }
-      const worktree = await inspectTicketWorktree(taskPreview.worktree_path)
-      if (!worktree.ok) {
-        return worktree
-      }
-      if (!worktree.value.clean) {
-        return err(makeError('WORKSPACE_ERROR', 'ticket worktree 不干净，不能评估自动合并'))
-      }
-      if (
-        worktree.value.head !== candidate.head_sha ||
-        worktree.value.branch !== candidate.head_branch
-      ) {
-        return err(makeError('CONFLICT', 'worktree HEAD 或分支与已就绪 check target 不一致'))
-      }
-      const diff = await diffDigest(
-        taskPreview.worktree_path,
-        taskPreview.baseline_commit,
-        candidate.head_sha,
-      )
-      if (!diff.ok) return diff
-      if (diff.value !== candidate.diff_digest) {
-        return err(makeError('CONFLICT', 'baseline..HEAD diff_digest 与 check target 不一致'))
-      }
-      const prFilesResult =
-        options.pullRequestStates?.listPullRequestFiles === undefined
-          ? undefined
-          : await options.pullRequestStates.listPullRequestFiles({
-              repoId: taskPreview.repo_id,
-              remoteUrl: candidate.remote_url,
-              number: candidate.pr_number,
-            })
-      if (prFilesResult !== undefined && !prFilesResult.ok) return prFilesResult
-      const governance = await evaluateTaskGovernanceForHead(
-        taskPreview,
-        repo,
-        candidate.head_sha,
-        prFilesResult?.value,
-      )
-      if (!governance.ok) return governance
-
-      const verifiedLocalBaseSha = await resolveEffectiveDiffBase(
-        taskPreview.worktree_path,
-        taskPreview,
-        candidate.head_sha,
-      )
-      const candidateBaseIntegrated =
-        candidate.base_sha !== null &&
-        /^[a-f0-9]{40}$/.test(candidate.base_sha) &&
-        (await isAncestor(taskPreview.worktree_path, candidate.base_sha, candidate.head_sha))
-      const liveBaseIntegrated =
-        livePrBaseSha !== null &&
-        /^[a-f0-9]{40}$/.test(livePrBaseSha) &&
-        (await isAncestor(taskPreview.worktree_path, livePrBaseSha, candidate.head_sha))
-      const resolvedEffectiveBaseSha = candidateBaseIntegrated
-        ? candidate.base_sha
-        : liveBaseIntegrated
-          ? livePrBaseSha
-          : /^[a-f0-9]{40}$/.test(verifiedLocalBaseSha)
-            ? verifiedLocalBaseSha
-            : (candidate.base_sha ?? livePrBaseSha)
-
-      const now = nowFn()
-      const settled = await asRole(
-        'keel_control',
-        async (c): Promise<Result<MergeQueueDecision>> => {
-          const task = (
-            await c.query<ManagedTicketTask>(
-              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
-              [candidate.task_id],
-            )
-          ).rows[0]
-          if (
-            task === undefined ||
-            task.status !== 'PR_READY' ||
-            task.completion_target !== 'merged' ||
-            task.pending_decision_id !== null ||
-            task.lease_token !== null
-          ) {
-            return ok({ taskId: candidate.task_id, outcome: 'SKIPPED' })
-          }
-          const existingIntent = await c.query(
-            `SELECT 1 FROM managed_action_intent i
-           JOIN managed_action_outbox o ON o.action_intent_id=i.id
-           WHERE i.task_id=$1 AND i.action='merge_pr' AND i.head_sha=$2
-             AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN','SUCCEEDED')
-           LIMIT 1`,
-            [task.id, candidate.head_sha],
+      try {
+        const previewBlock = await asRole('keel_control', async (c) => {
+          const row = await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1',
+            [candidate.task_id],
           )
-          if (existingIntent.rowCount !== 0) {
-            return ok({ taskId: task.id, outcome: 'SKIPPED' })
+          const task = row.rows[0] ?? null
+          if (task === null || task.status !== 'PR_READY') {
+            return {
+              task: null,
+              blocked: { taskId: candidate.task_id, outcome: 'SKIPPED' as const },
+            }
           }
-
           const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
           if (staleTarget !== null) {
-            return ok(staleTarget)
+            return { task, blocked: staleTarget }
           }
-          const extBlocked = await checkExternalPrReviewGateInTx(
+          const blocked = await checkExternalPrReviewGateInTx(
             c,
             task,
             candidate,
             options.reviewRework,
           )
-          if (extBlocked !== null) {
-            return ok(extBlocked)
-          }
-          const approval = objectRecord(objectRecord(task.handoff)?.pr_decision_approval)
-          const matchingApproval =
-            approval !== null &&
-            approval.head_sha === candidate.head_sha &&
-            approval.pr_number === candidate.pr_number &&
-            typeof approval.resolution_id === 'string'
-              ? approval
-              : null
-          const approvedDecision =
-            matchingApproval !== null &&
-            typeof matchingApproval.request_id === 'string' &&
-            typeof matchingApproval.request_revision === 'number' &&
-            typeof matchingApproval.resolution_id === 'string' &&
-            typeof matchingApproval.digest === 'string'
-              ? {
-                  request_id: matchingApproval.request_id,
-                  request_revision: matchingApproval.request_revision,
-                  resolution_id: matchingApproval.resolution_id,
-                  digest: matchingApproval.digest,
-                }
-              : undefined
-
-          const review = await findQualifyingReviewStage(
-            c,
-            task.id,
-            candidate.head_sha,
-            candidate.diff_digest,
-          )
-          const approvedReviewDigest =
-            matchingApproval !== null && typeof matchingApproval.review_evidence_digest === 'string'
-              ? matchingApproval.review_evidence_digest
-              : null
-          const effectiveReviewDigest = review.ok
-            ? review.value.evidenceDigest
-            : approvedReviewDigest
-          if (
-            (governance.value.tier === 'redline' && matchingApproval === null) ||
-            effectiveReviewDigest === null
-          ) {
-            const downgradeReasons =
-              governance.value.tier === 'redline' ? [...governance.value.redline.reasons] : []
-            if (!review.ok) {
-              downgradeReasons.push(review.error.detail)
-            }
-            const decisionId = await downgradeTaskOnRedlineInTx(
-              c,
-              task,
-              {
-                prNumber: candidate.pr_number,
-                prUrl: candidate.pr_url,
-                headSha: candidate.head_sha,
-                headBranch: candidate.head_branch,
-                baseBranch: candidate.base_branch,
-                remoteUrl: candidate.remote_url,
-                reasons: downgradeReasons,
-                matchedFiles:
-                  governance.value.tier === 'redline' ? governance.value.redline.matchedFiles : [],
-                fileCount: governance.value.fileCount,
-                actionCategory: 'merge_pr.redline',
-              },
-              now,
-              repo,
-            )
-            if (!decisionId.ok) return decisionId
-            return ok({
-              taskId: task.id,
-              outcome: 'WAITING_HUMAN',
-              decisionRequestId: decisionId.value,
-              reasons: downgradeReasons,
-            })
-          }
-
-          if (governance.value.tier === 'elevated' && matchingApproval === null) {
-            if (!review.ok) {
-              return ok({
-                taskId: task.id,
-                outcome: 'SKIPPED',
-                reasons: [review.error.detail],
-              })
-            }
-            const elevatedCheck = verifyElevatedReviewGate(
-              review.value.elevatedReviewGate,
-              candidate.head_sha,
-              candidate.diff_digest,
-              repo,
-              task.handoff,
-            )
-            if (!elevatedCheck.ok) {
-              const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
-              const suffix =
-                governance.value.matchedFiles.length > 5
-                  ? ` 等 ${governance.value.matchedFiles.length} 个文件`
-                  : ''
-              const elevatedReasons = [
-                `命中加审路径（${preview}${suffix}）`,
-                elevatedCheck.error.detail,
-              ]
-              const decisionId = await downgradeTaskOnRedlineInTx(
-                c,
-                task,
-                {
-                  prNumber: candidate.pr_number,
-                  prUrl: candidate.pr_url,
-                  headSha: candidate.head_sha,
-                  headBranch: candidate.head_branch,
-                  baseBranch: candidate.base_branch,
-                  remoteUrl: candidate.remote_url,
-                  reasons: elevatedReasons,
-                  matchedFiles: governance.value.matchedFiles,
-                  fileCount: governance.value.fileCount,
-                  actionCategory: 'merge_pr.elevated_review',
-                },
-                now,
-                repo,
-              )
-              if (!decisionId.ok) return decisionId
-              return ok({
-                taskId: task.id,
-                outcome: 'WAITING_HUMAN',
-                decisionRequestId: decisionId.value,
-                reasons: elevatedReasons,
-              })
-            }
-          }
-
-          const activeSiblingSync = await c.query(
+          return { task, blocked }
+        })
+        if (previewBlock.blocked !== null) {
+          decisions.push(previewBlock.blocked)
+          continue
+        }
+        const taskPreview = previewBlock.task
+        if (taskPreview === null) continue
+        const repo = await getRepoBinding(taskPreview.repo_id)
+        if (repo === null) {
+          const missingRepo = makeError('NOT_FOUND', '找不到 repo 绑定')
+          if (!batchScan) return err(missingRepo)
+          recordCandidateFailure(candidate.task_id, missingRepo)
+          continue
+        }
+        const repoBranchKey = `${taskPreview.repo_id}::${repo.default_branch}`
+        const cachedBusyReason = busyRepoBranches.get(repoBranchKey)
+        if (cachedBusyReason !== undefined) {
+          decisions.push({
+            taskId: candidate.task_id,
+            outcome: 'SKIPPED',
+            reasons: [cachedBusyReason],
+          })
+          continue
+        }
+        const precheckNow = nowFn()
+        const precheckBusyReason = await asRole('keel_control', async (c) => {
+          const sibling = await c.query(
             `SELECT 1
              FROM managed_ticket_task s
              WHERE s.id <> $1
@@ -1221,97 +889,508 @@ export async function evaluateAndQueueMergeForReadyTicket(
                  $3
                ) = $3
              LIMIT 1`,
-            [task.id, task.repo_id, repo.default_branch, now],
+            [taskPreview.id, taskPreview.repo_id, repo.default_branch, precheckNow],
           )
-          if (activeSiblingSync.rowCount !== 0) {
-            return ok({
-              taskId: task.id,
-              outcome: 'SKIPPED',
-              reasons: ['MERGE_SYNC_PIPELINE_BUSY'],
-            })
-          }
-
-          const effectiveBaseSha = resolvedEffectiveBaseSha
-          const slot = await acquireMergeQueueSlotInTx(c, {
-            repoId: task.repo_id,
-            baseBranch: repo.default_branch,
-            holderTaskId: task.id,
-            holderHeadSha: candidate.head_sha,
-            baseSha: effectiveBaseSha,
-            integrationTreeSha: candidate.integration_tree_sha,
-            now,
+          if (sibling.rowCount !== 0) return 'MERGE_SYNC_PIPELINE_BUSY' as const
+          const slotBusy = await c.query(
+            `SELECT 1
+             FROM managed_merge_queue_slot m
+             WHERE m.repo_id = $1
+               AND m.base_branch = $2
+               AND m.holder_task_id <> $3
+               AND (
+                 m.lease_until > $4::timestamptz
+                 OR EXISTS (
+                   SELECT 1 FROM managed_action_outbox o
+                   WHERE m.holder_intent_id IS NOT NULL
+                     AND o.action_intent_id = m.holder_intent_id
+                     AND o.status IN ('EXECUTING', 'UNCERTAIN')
+                 )
+               )
+             LIMIT 1`,
+            [taskPreview.repo_id, repo.default_branch, taskPreview.id, precheckNow],
+          )
+          if (slotBusy.rowCount !== 0) return 'MERGE_QUEUE_BUSY' as const
+          return null
+        })
+        if (precheckBusyReason !== null) {
+          busyRepoBranches.set(repoBranchKey, precheckBusyReason)
+          decisions.push({
+            taskId: candidate.task_id,
+            outcome: 'SKIPPED',
+            reasons: [precheckBusyReason],
           })
-          if (!slot.acquired) {
-            return ok({
-              taskId: task.id,
-              outcome: 'SKIPPED',
-              reasons: ['MERGE_QUEUE_BUSY'],
-            })
+          continue
+        }
+        let livePrBaseSha: string | null = null
+        let integrationAssurance: Record<string, unknown> | null = null
+        if (options.pullRequestStates !== undefined) {
+          const livePr = await options.pullRequestStates.getPullRequest({
+            repoId: taskPreview.repo_id,
+            remoteUrl: candidate.remote_url,
+            number: candidate.pr_number,
+          })
+          if (livePr.ok && livePr.value.baseSha !== undefined && livePr.value.baseSha !== null) {
+            livePrBaseSha = livePr.value.baseSha
           }
+          if (
+            livePr.ok &&
+            livePr.value.state === 'open' &&
+            !livePr.value.merged &&
+            livePr.value.headSha !== null &&
+            livePr.value.headSha !== candidate.head_sha
+          ) {
+            const reconciled = await reconcileTicketHeadDrift({
+              taskId: taskPreview.id,
+              remoteUrl: candidate.remote_url,
+              baseBranch: candidate.base_branch,
+              headBranch: candidate.head_branch,
+              prNumber: candidate.pr_number,
+              trigger: 'merge_controller',
+              pullRequestStates: options.pullRequestStates,
+              ...(options.headDriftLimit === undefined
+                ? {}
+                : { headDriftLimit: options.headDriftLimit }),
+              now: nowFn(),
+            })
+            if (!reconciled.ok) {
+              if (!batchScan) return reconciled
+              recordCandidateFailure(candidate.task_id, reconciled.error)
+              continue
+            }
+            if (reconciled.value.outcome === 'rejected_waiting_human') {
+              decisions.push({
+                taskId: taskPreview.id,
+                outcome: 'WAITING_HUMAN',
+                decisionRequestId: reconciled.value.decisionRequestId,
+                reasons: [reconciled.value.detail],
+              })
+              continue
+            }
+            if (reconciled.value.outcome !== 'unchanged') {
+              decisions.push({ taskId: taskPreview.id, outcome: 'SKIPPED' })
+              continue
+            }
+          }
+          if (options.pullRequestStates.probeMergeIntegrationCapability !== undefined) {
+            const cap = await options.pullRequestStates.probeMergeIntegrationCapability({
+              repoId: taskPreview.repo_id,
+              remoteUrl: candidate.remote_url,
+              baseBranch: repo.default_branch,
+            })
+            if (cap.ok) {
+              integrationAssurance = {
+                mode: cap.value.mode,
+                atomic_base_binding: cap.value.atomicBaseBinding,
+                native_merge_queue_enabled: cap.value.nativeMergeQueueEnabled,
+                strict_required_status_checks: cap.value.strictRequiredStatusChecks,
+                residual_risk: cap.value.residualRisk,
+                reason: cap.value.reason,
+              }
+            } else {
+              integrationAssurance = {
+                mode: 'rest_expected_head_unverified',
+                atomic_base_binding: false,
+                native_merge_queue_enabled: false,
+                strict_required_status_checks: null,
+                residual_risk: 'external_base_advance_between_precheck_and_put',
+                reason: `能力探测失败降级：${cap.error.detail}`,
+              }
+            }
+          }
+        }
+        const worktree = await inspectTicketWorktree(taskPreview.worktree_path)
+        if (!worktree.ok) {
+          if (!batchScan) return worktree
+          recordCandidateFailure(candidate.task_id, worktree.error)
+          continue
+        }
+        if (!worktree.value.clean) {
+          const dirty = makeError('WORKSPACE_ERROR', 'ticket worktree 不干净，不能评估自动合并')
+          if (!batchScan) return err(dirty)
+          recordCandidateFailure(candidate.task_id, dirty)
+          continue
+        }
+        if (
+          worktree.value.head !== candidate.head_sha ||
+          worktree.value.branch !== candidate.head_branch
+        ) {
+          const headMismatch = makeError(
+            'CONFLICT',
+            'worktree HEAD 或分支与已就绪 check target 不一致',
+          )
+          if (!batchScan) return err(headMismatch)
+          recordCandidateFailure(candidate.task_id, headMismatch)
+          continue
+        }
+        const diff = await diffDigest(
+          taskPreview.worktree_path,
+          taskPreview.baseline_commit,
+          candidate.head_sha,
+        )
+        if (!diff.ok) {
+          if (!batchScan) return diff
+          recordCandidateFailure(candidate.task_id, diff.error)
+          continue
+        }
+        if (diff.value !== candidate.diff_digest) {
+          const diffMismatch = makeError(
+            'CONFLICT',
+            'baseline..HEAD diff_digest 与 check target 不一致',
+          )
+          if (!batchScan) return err(diffMismatch)
+          recordCandidateFailure(candidate.task_id, diffMismatch)
+          continue
+        }
+        const prFilesResult =
+          options.pullRequestStates?.listPullRequestFiles === undefined
+            ? undefined
+            : await options.pullRequestStates.listPullRequestFiles({
+                repoId: taskPreview.repo_id,
+                remoteUrl: candidate.remote_url,
+                number: candidate.pr_number,
+              })
+        if (prFilesResult !== undefined && !prFilesResult.ok) {
+          if (!batchScan) return prFilesResult
+          recordCandidateFailure(candidate.task_id, prFilesResult.error)
+          continue
+        }
+        const governance = await evaluateTaskGovernanceForHead(
+          taskPreview,
+          repo,
+          candidate.head_sha,
+          prFilesResult?.value,
+        )
+        if (!governance.ok) {
+          if (!batchScan) return governance
+          recordCandidateFailure(candidate.task_id, governance.error)
+          continue
+        }
 
-          const enqueued = await enqueueMergeActionIntent(c, {
-            task_id: task.id,
-            project_id: task.repo_id,
-            repo_id: task.repo_id,
-            remote_url: repo.remote_url,
-            base_branch: repo.default_branch,
-            head_branch: candidate.head_branch,
-            head_sha: candidate.head_sha,
-            ...(effectiveBaseSha === null ? {} : { base_sha: effectiveBaseSha }),
-            ...(candidate.integration_tree_sha === null
-              ? {}
-              : { integration_tree_sha: candidate.integration_tree_sha }),
-            diff_digest: candidate.diff_digest,
-            environment: 'production',
-            reversibility: 'partially_reversible',
-            affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
-            pr_title: `Merge PR #${candidate.pr_number}: ${task.ticket_title}`,
-            pr_body: `Zero-Touch Merge PR #${candidate.pr_number} (${candidate.pr_url}) for ticket ${task.ticket_id} at ${candidate.head_sha}`,
-            pr_number: candidate.pr_number,
-            merge_method: repo.merge_method,
-            delete_branch: repo.delete_branch_on_merge,
-            review_evidence_digest: effectiveReviewDigest,
-            check_evidence_digest: candidate.check_evidence_digest,
-            merge_slot_lease_token: slot.slot.lease_token,
-            merge_slot_generation: slot.slot.lease_generation,
-            ...(approvedDecision === undefined ? {} : { decision: approvedDecision }),
-            ...(integrationAssurance === null
-              ? {}
-              : {
-                  extraHandoff: {
-                    integration_assurance: {
-                      ...integrationAssurance,
-                      probed_at: now,
-                    },
+        const verifiedLocalBaseSha = await resolveEffectiveDiffBase(
+          taskPreview.worktree_path,
+          taskPreview,
+          candidate.head_sha,
+        )
+        const candidateBaseIntegrated =
+          candidate.base_sha !== null &&
+          /^[a-f0-9]{40}$/.test(candidate.base_sha) &&
+          (await isAncestor(taskPreview.worktree_path, candidate.base_sha, candidate.head_sha))
+        const liveBaseIntegrated =
+          livePrBaseSha !== null &&
+          /^[a-f0-9]{40}$/.test(livePrBaseSha) &&
+          (await isAncestor(taskPreview.worktree_path, livePrBaseSha, candidate.head_sha))
+        const resolvedEffectiveBaseSha = candidateBaseIntegrated
+          ? candidate.base_sha
+          : liveBaseIntegrated
+            ? livePrBaseSha
+            : /^[a-f0-9]{40}$/.test(verifiedLocalBaseSha)
+              ? verifiedLocalBaseSha
+              : (candidate.base_sha ?? livePrBaseSha)
+
+        const now = nowFn()
+        const settled = await asRole(
+          'keel_control',
+          async (c): Promise<Result<MergeQueueDecision>> => {
+            const task = (
+              await c.query<ManagedTicketTask>(
+                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+                [candidate.task_id],
+              )
+            ).rows[0]
+            if (
+              task === undefined ||
+              task.status !== 'PR_READY' ||
+              task.completion_target !== 'merged' ||
+              task.pending_decision_id !== null ||
+              task.lease_token !== null
+            ) {
+              return ok({ taskId: candidate.task_id, outcome: 'SKIPPED' })
+            }
+            const existingIntent = await c.query(
+              `SELECT 1 FROM managed_action_intent i
+             JOIN managed_action_outbox o ON o.action_intent_id=i.id
+             WHERE i.task_id=$1 AND i.action='merge_pr' AND i.head_sha=$2
+               AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN','SUCCEEDED')
+             LIMIT 1`,
+              [task.id, candidate.head_sha],
+            )
+            if (existingIntent.rowCount !== 0) {
+              return ok({ taskId: task.id, outcome: 'SKIPPED' })
+            }
+
+            const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
+            if (staleTarget !== null) {
+              return ok(staleTarget)
+            }
+            const extBlocked = await checkExternalPrReviewGateInTx(
+              c,
+              task,
+              candidate,
+              options.reviewRework,
+            )
+            if (extBlocked !== null) {
+              return ok(extBlocked)
+            }
+            const approval = objectRecord(objectRecord(task.handoff)?.pr_decision_approval)
+            const matchingApproval =
+              approval !== null &&
+              approval.head_sha === candidate.head_sha &&
+              approval.pr_number === candidate.pr_number &&
+              typeof approval.resolution_id === 'string'
+                ? approval
+                : null
+            const approvedDecision =
+              matchingApproval !== null &&
+              typeof matchingApproval.request_id === 'string' &&
+              typeof matchingApproval.request_revision === 'number' &&
+              typeof matchingApproval.resolution_id === 'string' &&
+              typeof matchingApproval.digest === 'string'
+                ? {
+                    request_id: matchingApproval.request_id,
+                    request_revision: matchingApproval.request_revision,
+                    resolution_id: matchingApproval.resolution_id,
+                    digest: matchingApproval.digest,
+                  }
+                : undefined
+
+            const review = await findQualifyingReviewStage(
+              c,
+              task.id,
+              candidate.head_sha,
+              candidate.diff_digest,
+            )
+            const approvedReviewDigest =
+              matchingApproval !== null &&
+              typeof matchingApproval.review_evidence_digest === 'string'
+                ? matchingApproval.review_evidence_digest
+                : null
+            const effectiveReviewDigest = review.ok
+              ? review.value.evidenceDigest
+              : approvedReviewDigest
+            if (
+              (governance.value.tier === 'redline' && matchingApproval === null) ||
+              effectiveReviewDigest === null
+            ) {
+              const downgradeReasons =
+                governance.value.tier === 'redline' ? [...governance.value.redline.reasons] : []
+              if (!review.ok) {
+                downgradeReasons.push(review.error.detail)
+              }
+              const decisionId = await downgradeTaskOnRedlineInTx(
+                c,
+                task,
+                {
+                  prNumber: candidate.pr_number,
+                  prUrl: candidate.pr_url,
+                  headSha: candidate.head_sha,
+                  headBranch: candidate.head_branch,
+                  baseBranch: candidate.base_branch,
+                  remoteUrl: candidate.remote_url,
+                  reasons: downgradeReasons,
+                  matchedFiles:
+                    governance.value.tier === 'redline'
+                      ? governance.value.redline.matchedFiles
+                      : [],
+                  fileCount: governance.value.fileCount,
+                  actionCategory: 'merge_pr.redline',
+                },
+                now,
+                repo,
+              )
+              if (!decisionId.ok) return decisionId
+              return ok({
+                taskId: task.id,
+                outcome: 'WAITING_HUMAN',
+                decisionRequestId: decisionId.value,
+                reasons: downgradeReasons,
+              })
+            }
+
+            if (governance.value.tier === 'elevated' && matchingApproval === null) {
+              if (!review.ok) {
+                return ok({
+                  taskId: task.id,
+                  outcome: 'SKIPPED',
+                  reasons: [review.error.detail],
+                })
+              }
+              const elevatedCheck = verifyElevatedReviewGate(
+                review.value.elevatedReviewGate,
+                candidate.head_sha,
+                candidate.diff_digest,
+                repo,
+                task.handoff,
+              )
+              if (!elevatedCheck.ok) {
+                const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
+                const suffix =
+                  governance.value.matchedFiles.length > 5
+                    ? ` 等 ${governance.value.matchedFiles.length} 个文件`
+                    : ''
+                const elevatedReasons = [
+                  `命中加审路径（${preview}${suffix}）`,
+                  elevatedCheck.error.detail,
+                ]
+                const decisionId = await downgradeTaskOnRedlineInTx(
+                  c,
+                  task,
+                  {
+                    prNumber: candidate.pr_number,
+                    prUrl: candidate.pr_url,
+                    headSha: candidate.head_sha,
+                    headBranch: candidate.head_branch,
+                    baseBranch: candidate.base_branch,
+                    remoteUrl: candidate.remote_url,
+                    reasons: elevatedReasons,
+                    matchedFiles: governance.value.matchedFiles,
+                    fileCount: governance.value.fileCount,
+                    actionCategory: 'merge_pr.elevated_review',
                   },
-                }),
-            created_at: now,
-          })
-          await attachMergeQueueIntentInTx(c, {
-            repoId: task.repo_id,
-            baseBranch: repo.default_branch,
-            holderTaskId: task.id,
-            intentId: enqueued.intentId,
-            leaseToken: slot.slot.lease_token,
-            now,
-          })
-          return ok({
-            taskId: task.id,
-            outcome: 'MERGING',
-            outboxId: enqueued.outboxId,
-            intentId: enqueued.intentId,
-          })
-        },
-      )
-      if (!settled.ok) return settled
-      if (settled.value.outcome === 'MERGING') {
-        busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
-      } else if (settled.value.reasons?.includes('MERGE_QUEUE_BUSY')) {
-        busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
-      } else if (settled.value.reasons?.includes('MERGE_SYNC_PIPELINE_BUSY')) {
-        busyRepoBranches.set(repoBranchKey, 'MERGE_SYNC_PIPELINE_BUSY')
+                  now,
+                  repo,
+                )
+                if (!decisionId.ok) return decisionId
+                return ok({
+                  taskId: task.id,
+                  outcome: 'WAITING_HUMAN',
+                  decisionRequestId: decisionId.value,
+                  reasons: elevatedReasons,
+                })
+              }
+            }
+
+            const activeSiblingSync = await c.query(
+              `SELECT 1
+               FROM managed_ticket_task s
+               WHERE s.id <> $1
+                 AND s.repo_id = $2
+                 AND s.status IN ('READY','RUNNING','WAITING_GATEWAY','PR_OPENED','CHECKING')
+                 AND (s.handoff->'merge_sync'->>'conflict') = 'false'
+                 AND COALESCE(s.handoff->'merge_sync'->>'synced_head_sha', '') <> ''
+                 AND s.updated_at > ($4::timestamptz - interval '15 minutes')
+                 AND COALESCE(
+                   (
+                     SELECT ct2.base_branch
+                     FROM managed_check_target ct2
+                     WHERE ct2.task_id = s.id
+                     ORDER BY ct2.created_at DESC
+                     LIMIT 1
+                   ),
+                   $3
+                 ) = $3
+               LIMIT 1`,
+              [task.id, task.repo_id, repo.default_branch, now],
+            )
+            if (activeSiblingSync.rowCount !== 0) {
+              return ok({
+                taskId: task.id,
+                outcome: 'SKIPPED',
+                reasons: ['MERGE_SYNC_PIPELINE_BUSY'],
+              })
+            }
+
+            const effectiveBaseSha = resolvedEffectiveBaseSha
+            const slot = await acquireMergeQueueSlotInTx(c, {
+              repoId: task.repo_id,
+              baseBranch: repo.default_branch,
+              holderTaskId: task.id,
+              holderHeadSha: candidate.head_sha,
+              baseSha: effectiveBaseSha,
+              integrationTreeSha: candidate.integration_tree_sha,
+              now,
+            })
+            if (!slot.acquired) {
+              return ok({
+                taskId: task.id,
+                outcome: 'SKIPPED',
+                reasons: ['MERGE_QUEUE_BUSY'],
+              })
+            }
+
+            const enqueued = await enqueueMergeActionIntent(c, {
+              task_id: task.id,
+              project_id: task.repo_id,
+              repo_id: task.repo_id,
+              remote_url: repo.remote_url,
+              base_branch: repo.default_branch,
+              head_branch: candidate.head_branch,
+              head_sha: candidate.head_sha,
+              ...(effectiveBaseSha === null ? {} : { base_sha: effectiveBaseSha }),
+              ...(candidate.integration_tree_sha === null
+                ? {}
+                : { integration_tree_sha: candidate.integration_tree_sha }),
+              diff_digest: candidate.diff_digest,
+              environment: 'production',
+              reversibility: 'partially_reversible',
+              affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
+              pr_title: `Merge PR #${candidate.pr_number}: ${task.ticket_title}`,
+              pr_body: `Zero-Touch Merge PR #${candidate.pr_number} (${candidate.pr_url}) for ticket ${task.ticket_id} at ${candidate.head_sha}`,
+              pr_number: candidate.pr_number,
+              merge_method: repo.merge_method,
+              delete_branch: repo.delete_branch_on_merge,
+              review_evidence_digest: effectiveReviewDigest,
+              check_evidence_digest: candidate.check_evidence_digest,
+              merge_slot_lease_token: slot.slot.lease_token,
+              merge_slot_generation: slot.slot.lease_generation,
+              ...(approvedDecision === undefined ? {} : { decision: approvedDecision }),
+              ...(integrationAssurance === null
+                ? {}
+                : {
+                    extraHandoff: {
+                      integration_assurance: {
+                        ...integrationAssurance,
+                        probed_at: now,
+                      },
+                    },
+                  }),
+              created_at: now,
+            })
+            await attachMergeQueueIntentInTx(c, {
+              repoId: task.repo_id,
+              baseBranch: repo.default_branch,
+              holderTaskId: task.id,
+              intentId: enqueued.intentId,
+              leaseToken: slot.slot.lease_token,
+              now,
+            })
+            return ok({
+              taskId: task.id,
+              outcome: 'MERGING',
+              outboxId: enqueued.outboxId,
+              intentId: enqueued.intentId,
+            })
+          },
+        )
+        if (!settled.ok) {
+          if (!batchScan) return settled
+          recordCandidateFailure(candidate.task_id, settled.error)
+          continue
+        }
+        if (settled.value.outcome === 'MERGING') {
+          busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
+        } else if (settled.value.reasons?.includes('MERGE_QUEUE_BUSY')) {
+          busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
+        } else if (settled.value.reasons?.includes('MERGE_SYNC_PIPELINE_BUSY')) {
+          busyRepoBranches.set(repoBranchKey, 'MERGE_SYNC_PIPELINE_BUSY')
+        }
+        decisions.push(settled.value)
+      } catch (candidateError) {
+        const failure = errorFrom(
+          candidateError,
+          'CONFLICT',
+          '评估自动合并红线或入队 merge_pr 失败',
+        )
+        if (!batchScan) return err(failure)
+        recordCandidateFailure(candidate.task_id, failure)
       }
-      decisions.push(settled.value)
+    }
+    if (
+      batchScan &&
+      firstCandidateError !== null &&
+      decisions.every((item) => item.outcome === 'SKIPPED')
+    ) {
+      return err(firstCandidateError)
     }
     return ok(decisions)
   } catch (error) {

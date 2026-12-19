@@ -35,7 +35,6 @@ import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { readTaskGitHubObservationSummaryInTx } from './budget-evidence.js'
 import { acceptDecision } from './decision-acceptor.js'
 import { decisionRequestDigest } from './decision-protocol.js'
-import { readTicketLivenessInTx } from './liveness-store.js'
 import {
   deduplicateOwnerDecisionCards,
   resolveValidatedRecommendedOption,
@@ -1262,7 +1261,7 @@ describe('#557 热点持有者健康重观测、释放自动唤醒与保守重�
     expect(cDepFailed.ok && cDepFailed.value.last_error).toContain('DEPENDENCY_FAILED:')
   })
 
-  it('持有者纯心跳停滞/失租转既有监督恢复并释放等待者 + 旧 DEPENDENCY_WAIT_TIMEOUT 保守重建与缺证停人', async () => {
+  it('持有者纯心跳停滞/失租转既有监督恢复并释放等待者', async () => {
     const t0Ms = Date.now() + 60_000
     const t0 = new Date(t0Ms).toISOString()
 
@@ -1323,66 +1322,6 @@ describe('#557 热点持有者健康重观测、释放自动唤醒与保守重�
     expect(bStillWaiting.ok && bStillWaiting.value.last_error).toContain(
       `DEPENDENCY_WAIT:${fLease.taskAId}`,
     )
-
-    // 3) 旧 DEPENDENCY_WAIT_TIMEOUT 保守重建（有结构化 hotspot_coordination 时自动重建续等）+ 缺证记录停人工
-    const fLegacy = await seedHotspotTrioFixture(t0)
-    await resetSupervisorScanCursor()
-    await claimManagedTicketTask(t0, fLegacy.taskAId)
-    await asOwner((c) =>
-      c.query(`UPDATE managed_ticket_task SET lease_until=$2 WHERE id=$1`, [fLegacy.taskAId, t90]),
-    )
-    await reconcileProactiveHotspotCoordination(t0, { repoId: fLegacy.repoId })
-
-    // 退化为 v0.12.0 遗留状态：清掉 dependency_wait 并写成 DEPENDENCY_WAIT_TIMEOUT:...
-    await asOwner(async (c) => {
-      await c.query(
-        `UPDATE managed_ticket_task
-         SET last_error=$2,
-             handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}'
-         WHERE id=$1`,
-        [
-          fLegacy.taskBId,
-          `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${fLegacy.taskAId} 超时，交由监督评估兜底策略`,
-        ],
-      )
-      // 另一条 D 设为缺证孤立超时记录（无 hotspot_coordination / 无协调事件 / 仅孤立报错）
-      await c.query(
-        `UPDATE managed_ticket_task
-         SET status='PAUSED', last_error='DEPENDENCY_WAIT_TIMEOUT: orphan legacy record without evidence', handoff='{}'::jsonb
-         WHERE id=$1`,
-        [fLegacy.taskCId],
-      )
-    })
-
-    const reconB = await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskBId })
-    expect(reconB).toMatchObject({
-      taskId: fLegacy.taskBId,
-      status: 'PAUSED',
-      action: 'coordinate_dependency_reconstructed',
-    })
-    const bReconTicket = await getManagedTicket(fLegacy.taskBId)
-    expect(bReconTicket.ok && bReconTicket.value.last_error).toContain(
-      `DEPENDENCY_WAIT:${fLegacy.taskAId}`,
-    )
-
-    const gapC = await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskCId })
-    expect(gapC).toMatchObject({
-      taskId: fLegacy.taskCId,
-      status: 'PAUSED',
-      action: 'dependency_wait_legacy_evidence_missing',
-    })
-    // 缺证记录后续零忙等，且活性投影明确责权与下一触发条件
-    expect(await reconcileReplanAndAdaptiveWaits(t20, { taskId: fLegacy.taskCId })).toBeNull()
-    const gapSupTick = await tickTianwenSupervisor({ now: () => t20 }, { taskId: fLegacy.taskCId })
-    expect(gapSupTick.ok && gapSupTick.value).toBeNull()
-    const cLiveness = await asRole('keel_control', (c) =>
-      readTicketLivenessInTx(c, fLegacy.taskCId, t20),
-    )
-    expect(cLiveness).toMatchObject({
-      liveness_state: 'anomalous',
-      owner: 'human_operator',
-      next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-    })
   })
 
   it('#554 决策卡保留建议来源与分歧，绝不用首个选项冒充推荐，且交换顺序不改变结论', async () => {
@@ -1686,8 +1625,8 @@ describe('#591 开放授权内 GitHub 观测注入、安全边界与消融对照
     try {
       await asOwner(async (c) => {
         await c.query(
-          `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-           VALUES ($1, 'github', 'https://github.com/acme/keel-591.git', 'main', 'managed', 'keel', 'high_autonomy')`,
+          `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+           VALUES ($1, 'github', 'https://github.com/acme/keel-591.git', 'main', 'keel', 'high_autonomy')`,
           [repoId],
         )
         await c.query(`INSERT INTO managed_package (digest, body) VALUES ($1, $2::jsonb)`, [

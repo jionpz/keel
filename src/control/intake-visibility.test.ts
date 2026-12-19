@@ -27,7 +27,6 @@ const NOW = '2026-12-03T10:00:00.000Z'
 async function seedRepo(
   opts: {
     readonly issueWriteback?: 'off' | 'comment' | 'comment_and_close'
-    readonly ingressEngine?: 'legacy' | 'managed'
     readonly issueLabel?: string
   } = {},
 ): Promise<{ readonly repoId: string; readonly remoteUrl: string }> {
@@ -36,16 +35,10 @@ async function seedRepo(
   await asOwner((c) =>
     c.query(
       `INSERT INTO repo(
-         id, provider, remote_url, default_branch, issue_writeback, ingress_engine, issue_label
+         id, provider, remote_url, default_branch, issue_writeback, issue_label
        )
-       VALUES ($1, 'github', $2, 'main', $3, $4, $5)`,
-      [
-        repoId,
-        remoteUrl,
-        opts.issueWriteback ?? 'comment',
-        opts.ingressEngine ?? 'managed',
-        opts.issueLabel ?? 'keel',
-      ],
+       VALUES ($1, 'github', $2, 'main', $3, $4)`,
+      [repoId, remoteUrl, opts.issueWriteback ?? 'comment', opts.issueLabel ?? 'keel'],
     ),
   )
   return { repoId, remoteUrl }
@@ -142,7 +135,7 @@ describe('Issue 接单本地投影', () => {
   })
 
   it('Poller 扫描与并发排队真实同步 blocker / queued 状态，且下轮不变零刷屏', async () => {
-    const { repoId, remoteUrl } = await seedRepo({ ingressEngine: 'managed' })
+    const { repoId, remoteUrl } = await seedRepo()
     const requests: string[] = []
     let blockerState: 'open' | 'closed' = 'open'
     let commentSeq = 500
@@ -219,7 +212,6 @@ describe('Issue 接单本地投影', () => {
         issue_label: 'keel',
         issue_dependency_check: 'on',
         issue_writeback: 'comment',
-        ingress_engine: 'managed',
       }
 
       const stop = createStopToken()
@@ -311,7 +303,7 @@ describe('Issue 接单本地投影', () => {
   })
 
   it('Console API、Automation API（read_pending + 审计）与 CLI keel status --repo 只读视图一致', async () => {
-    const { repoId, remoteUrl } = await seedRepo({ ingressEngine: 'managed' })
+    const { repoId, remoteUrl } = await seedRepo()
     const pkgBody = fixtureRoutePackage({ completionTarget: 'pr_ready' })
     const pkgDigest = sha256CanonicalJson(pkgBody)
     const wfId = randomUUID()
@@ -431,7 +423,6 @@ describe('Issue 接单本地投影', () => {
       provider: 'github',
       remote_url: 'https://github.com/acme/queue-test.git',
       default_branch: 'main',
-      ingress_engine: 'managed',
       issue_label: 'keel',
       issue_dependency_check: 'on',
     }

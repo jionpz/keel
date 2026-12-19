@@ -18,8 +18,8 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
 
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-         VALUES ($1, 'github', 'https://github.com/acme/status-demo.git', 'main', 'managed', 'keel')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+         VALUES ($1, 'github', 'https://github.com/acme/status-demo.git', 'main', 'keel')`,
         [repoId],
       )
       await c.query(
@@ -65,7 +65,7 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       lines.length = 0
       await statusMain(['--repo', 'https://github.com/acme/status-demo.git', '--json'])
       const parsed = JSON.parse(lines.join('\n')) as {
-        repo: { id: string; ingress_engine: string }
+        repo: { id: string }
         counts: {
           running: number
           ready: number
@@ -87,7 +87,6 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         }
       }
       expect(parsed.repo.id).toBe(repoId)
-      expect(parsed.repo.ingress_engine).toBe('managed')
       expect(parsed.counts).toMatchObject({
         running: 0,
         ready: 1,
@@ -130,8 +129,8 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
     const repoId = randomUUID()
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-         VALUES ($1, 'github', 'https://github.com/acme/cwd-detected.git', 'main', 'managed', 'keel')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+         VALUES ($1, 'github', 'https://github.com/acme/cwd-detected.git', 'main', 'keel')`,
         [repoId],
       )
     })
@@ -170,8 +169,8 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       const repoId2 = randomUUID()
       await asOwner(async (c) => {
         await c.query(
-          `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-           VALUES ($1, 'github', 'https://github.com/acme/second-repo.git', 'main', 'managed', 'keel')`,
+          `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+           VALUES ($1, 'github', 'https://github.com/acme/second-repo.git', 'main', 'keel')`,
           [repoId2],
         )
       })
@@ -209,8 +208,8 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
 
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
-         VALUES ($1, 'github', 'https://github.com/acme/status-mix.git', 'main', 'managed', 'keel')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label)
+         VALUES ($1, 'github', 'https://github.com/acme/status-mix.git', 'main', 'keel')`,
         [repoId],
       )
       await c.query(

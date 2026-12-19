@@ -120,7 +120,6 @@ function baseRepo(over: Partial<ReadinessRepoRow> = {}): ReadinessRepoRow {
     provider: 'github',
     default_branch: 'main',
     remote_url: 'https://github.com/acme/app.git',
-    ingress_engine: 'managed',
     local_path: '/workspace/app',
     route_package_path: VALID_ROUTE_FILE,
     autonomy_preset: 'high_autonomy',

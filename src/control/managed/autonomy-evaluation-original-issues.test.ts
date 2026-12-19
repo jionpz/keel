@@ -49,8 +49,8 @@ async function seedRepoAndPolicy(input: {
 
   await asOwner(async (c) => {
     await c.query(
-      `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-       VALUES ($1, 'github', $2, 'main', 'managed', 'keel', $3)`,
+      `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+       VALUES ($1, 'github', $2, 'main', 'keel', $3)`,
       [repoId, input.remoteUrl, input.preset ?? 'high_autonomy'],
     )
     await c.query(

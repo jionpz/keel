@@ -401,7 +401,7 @@ export async function findInterruptedIssueContinuation(
  * 从 GitHub 读取 issue 详情并在受控镜像基线上创建 `remote_mirror` managed workflow。
  *
  * 若前序 workflow 已持久化取消且明确正在接续，补齐下一工作流，不重新取消旧工作；
- * 并发冲突或被 legacy 引擎占用（`CONFLICT`）视为已认领，`created: false` 返回而不触发 `issue_error`。
+ * 并发冲突或已被占用（`CONFLICT`）视为已认领，`created: false` 返回而不触发 `issue_error`。
  */
 export async function runManagedIssue(
   input: PollIssueInput,
@@ -620,7 +620,7 @@ export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
   return asRole('keel_control', async (c) => {
     const r = await c.query<RepoRow>(
       `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check, issue_writeback,
-              ingress_engine, local_path, route_package_path, default_scope_paths
+              local_path, route_package_path, default_scope_paths
        FROM repo
        WHERE provider = 'github'
        ORDER BY created_at, id`,
@@ -730,7 +730,6 @@ export function createIntakeDeps(options: {
               for (const repo of recInput.repos) {
                 if (recInput.shouldStop()) break
                 if (!UUID_RE.test(repo.id)) continue
-                if (repo.ingress_engine === 'legacy') continue
                 if (
                   recInput.canAccessRemote !== undefined &&
                   !recInput.canAccessRemote(repo.remote_url)

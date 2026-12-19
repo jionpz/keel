@@ -853,7 +853,6 @@ export interface RepoReadinessView {
   readonly repo_id: string
   readonly remote_url: string
   readonly host: string | null
-  readonly ingress_engine: string
   readonly autonomy_preset: string
   readonly status: 'ready' | 'degraded' | 'blocker'
   readonly findings: readonly ReadinessFindingView[]

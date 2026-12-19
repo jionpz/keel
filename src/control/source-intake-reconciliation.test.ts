@@ -317,8 +317,8 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
     const repoId = randomUUID()
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-         VALUES ($1, 'github', 'https://github.com/acme/guard.git', 'main', 'managed', 'keel', 'high_autonomy')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+         VALUES ($1, 'github', 'https://github.com/acme/guard.git', 'main', 'keel', 'high_autonomy')`,
         [repoId],
       )
       await c.query(
@@ -401,10 +401,10 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
 
     await asOwner(async (c) => {
       await c.query(
-        `INSERT INTO repo (id, provider, remote_url, local_path, default_branch, ingress_engine, issue_label, autonomy_preset)
+        `INSERT INTO repo (id, provider, remote_url, local_path, default_branch, issue_label, autonomy_preset)
          VALUES
-           ($1, 'github', $2, $3, 'main', 'managed', 'keel', 'high_autonomy'),
-           ($4, 'github', $5, $6, 'main', 'managed', 'keel', 'high_autonomy')`,
+           ($1, 'github', $2, $3, 'main', 'keel', 'high_autonomy'),
+           ($4, 'github', $5, $6, 'main', 'keel', 'high_autonomy')`,
         [repoAId, repoARemote, gitA.work, repoBId, repoBRemote, gitB.work],
       )
       await c.query(
@@ -548,7 +548,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: repoARemote,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: routePkgPath, scopePaths: ['*'], worktreeRoot: base },
       listIssuesForReconciliation: listIssuesMultiPage,
@@ -564,7 +563,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: repoBRemote,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: routePkgPath, scopePaths: ['*'], worktreeRoot: base },
       listIssuesForReconciliation: listIssuesMultiPage,
@@ -591,7 +589,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: repoARemote,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: routePkgPath, scopePaths: ['*'], worktreeRoot: base },
       listIssuesForReconciliation: listIssuesMultiPage,
@@ -796,8 +793,8 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
     const remoteUrl = 'https://github.com/acme/safety-565.git'
     await asOwner((c) =>
       c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-         VALUES ($1, 'github', $2, 'main', 'managed', 'keel', 'high_autonomy')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+         VALUES ($1, 'github', $2, 'main', 'keel', 'high_autonomy')`,
         [repoId, remoteUrl],
       ),
     )
@@ -822,7 +819,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: remoteUrl,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: '/tmp/route.json', scopePaths: ['*'] },
       listIssuesForReconciliation: async () =>
@@ -857,7 +853,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: remoteUrl,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: '/tmp/route.json', scopePaths: ['*'] },
       listIssuesForReconciliation: async () =>
@@ -904,7 +899,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: remoteUrl,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: '/tmp/route.json', scopePaths: ['*'] },
       listIssuesForReconciliation: async () =>
@@ -975,8 +969,8 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
     const remoteUrl = 'https://github.com/acme/asof-565.git'
     await asOwner((c) =>
       c.query(
-        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
-         VALUES ($1, 'github', $2, 'main', 'managed', 'keel', 'high_autonomy')`,
+        `INSERT INTO repo (id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+         VALUES ($1, 'github', $2, 'main', 'keel', 'high_autonomy')`,
         [repoId, remoteUrl],
       ),
     )
@@ -999,7 +993,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: remoteUrl,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: '/tmp/route.json', scopePaths: ['*'] },
       listIssuesForReconciliation: async () =>
@@ -1090,7 +1083,6 @@ describe('#565 来源独立对账、持久台账、扫描边界与有界补接',
         remote_url: remoteUrl,
         default_branch: 'main',
         issue_label: 'keel',
-        ingress_engine: 'managed',
       },
       managedConfig: { routePackagePath: '/tmp/route.json', scopePaths: ['*'] },
       listIssuesForReconciliation: async () =>

@@ -39,19 +39,30 @@ import {
   fixtureRoutePlan,
 } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
+import { authorizeAction } from './action-authorization.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileAction,
   reconcileUncertainActions,
+  reconcileUncertainActionsDetailed,
   runActionGatewayOnce,
 } from './action-gateway.js'
 import {
+  claimActionOutbox,
   type EnqueueMergeActionInput,
   enqueueMergeActionIntent,
   getActionOutbox,
+  getExecutionPermit,
+  issuePermit,
+  markActionExecuting,
 } from './action-store.js'
-import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import {
+  listDelegationPolicies,
+  recordDelegationPolicy,
+  revokeDelegationPolicy,
+} from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
+import { getActiveMergeQueueSlot } from './merge-queue-store.js'
 import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
@@ -1045,6 +1056,68 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
       })
     },
   )
+
+  it('merge_pr 在 EXECUTING 期间崩溃且租约过期后，首轮对账将 EXPIRED 许可核销为 CONSUMED 并收口 MERGED（零重复合并）', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/crash-merge.ts': 'export const crashedMerge = true\n' },
+    })
+
+    // 正常领取 merge_pr outbox、签发 permit 并进入 EXECUTING
+    const claimed = await claimActionOutbox(LATER)
+    if (claimed === null) throw new Error('expected merge_pr outbox claim')
+    expect(claimed.intent.action).toBe('merge_pr')
+    const policies = await listDelegationPolicies(claimed.intent.project_id)
+    const auth = authorizeAction(
+      {
+        project_id: claimed.intent.project_id,
+        action: claimed.intent.action,
+        environment: claimed.intent.environment,
+        reversibility: claimed.intent.reversibility,
+        affected_resources: claimed.intent.affected_resources,
+        attempts: claimed.outbox.attempts,
+        available_evidence: ['checks', 'diff', 'review', 'verify'],
+        now: LATER,
+      },
+      policies,
+    )
+    if (!auth.ok) throw new Error(auth.reason)
+    const permit = await issuePermit(claimed, auth, LATER)
+    const executing = await markActionExecuting(claimed, permit, LATER, 'legacy_direct')
+    if (!executing.ok) throw executing.error
+
+    // 模拟远端合并已经成功，但本地进程在落账前崩溃，随后执行租约过期
+    ctx.gateway.merged = true
+    ctx.gateway.mergeSha = MERGE_SHA
+    await asRole('keel_control', (c) =>
+      c.query(
+        "UPDATE managed_action_outbox SET lease_until='2026-11-11T00:05:00.000Z' WHERE id=$1",
+        [claimed.outbox.id],
+      ),
+    )
+
+    const reconcileAt = '2026-11-11T00:06:00.000Z'
+    const report = await reconcileUncertainActionsDetailed({
+      ...ctx.actionDeps,
+      now: () => reconcileAt,
+    })
+    expect(report.ok).toBe(true)
+    if (!report.ok) throw report.error
+    expect(report.value.results).toMatchObject([
+      { outboxId: claimed.outbox.id, status: 'SUCCEEDED', prNumber: 42 },
+    ])
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+    expect(ctx.gateway.deletedBranches).toEqual([])
+    expect(await getActionOutbox(claimed.outbox.id)).toMatchObject({
+      status: 'SUCCEEDED',
+      result: { reconciled: true, merge: { merge_sha: MERGE_SHA, branch_deleted: false } },
+    })
+    expect(await getExecutionPermit(permit.id)).toMatchObject({ status: 'CONSUMED' })
+    expect(await getManagedTicket(ctx.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'MERGED' },
+    })
+    expect(await getActiveMergeQueueSlot(ctx.repoId, 'main', reconcileAt)).toBeNull()
+  })
 
   it.each([
     { label: '目标明确匹配', actualBase: 'main', reader: true, status: 'SUCCEEDED' },

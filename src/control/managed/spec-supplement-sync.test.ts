@@ -1517,4 +1517,434 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
       await rm(base, { recursive: true, force: true })
     }
   })
+
+  it('PR_CHECKS_FAILED 收到受信任规范补充正确转入 post_pr_rework、失效旧证据且重复拉取幂等，同时保留轮次上限与人工暂停边界及单工作流故障隔离', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-spec-pr-checks-failed-'))
+    const remote = join(base, 'remote.git')
+    const work = join(base, 'work')
+    const savedKeelHome = process.env.KEEL_HOME
+    process.env.KEEL_HOME = join(base, 'keel-home')
+    try {
+      await mkdir(work, { recursive: true })
+      await git(base, 'init', '--bare', remote)
+      await git(work, 'init', '-b', 'main')
+      await git(work, 'config', 'user.email', 'test@keel.local')
+      await git(work, 'config', 'user.name', 'Test User')
+      await writeFile(join(work, 'app.ts'), 'export const v = 1\n')
+      await git(work, 'add', 'app.ts')
+      await git(work, 'commit', '-m', 'init')
+      await git(work, 'remote', 'add', 'origin', remote)
+      await git(work, 'push', '-u', 'origin', 'main')
+      const baseCommit = await git(work, 'rev-parse', 'HEAD')
+
+      const repoId = randomUUID()
+      const pkg = fixtureRoutePackage({ completionTarget: 'merged' })
+      const pkgPath = join(base, 'route-pkg.json')
+      await writeFile(pkgPath, JSON.stringify(pkg))
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO repo(id, provider, remote_url, default_branch, local_path, autonomy_preset, trusted_spec_authors)
+           VALUES($1, 'github', $2, 'main', $3, 'conservative', '["maintainer1"]'::jsonb)`,
+          [repoId, 'https://github.com/acme/ci-spec.git', work],
+        )
+      })
+
+      const createWfWithPrTicket = async (
+        issueNum: number,
+        status: 'PR_CHECKS_FAILED' | 'PAUSED',
+        prReworkCount = 0,
+      ) => {
+        const wfRes = await createManagedWorkflow(repoId, pkgPath, `Issue #${issueNum} 需求`, {
+          scopePaths: ['app.ts'],
+          worktreeRoot: join(base, `wt-${issueNum}`),
+          externalIssue: `acme/ci-spec#${issueNum}`,
+          baselineCommit: baseCommit,
+        })
+        if (!wfRes.ok) throw wfRes.error
+        const wfId = wfRes.value
+        const taskId = randomUUID()
+        const nodeId = randomUUID()
+        const intentId = randomUUID()
+        const permitId = randomUUID()
+        const targetId = randomUUID()
+        const headSha = String(issueNum).padStart(40, 'a')
+        const digest = 'd'.repeat(64)
+        await asOwner(async (c) => {
+          const pkgDigest = (
+            await c.query<{ package_digest: string }>(
+              'SELECT package_digest FROM managed_workflow WHERE id=$1',
+              [wfId],
+            )
+          ).rows[0]?.package_digest
+          if (!pkgDigest) throw new Error('missing package_digest')
+          await c.query(
+            `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan, status, created_at)
+             VALUES($1, 1, $2, '{"nodes":[]}'::jsonb, 'COMMITTED', $3)`,
+            [wfId, digest, NOW],
+          )
+          await c.query(
+            `UPDATE managed_workflow SET current_graph_version=1, status='WAITING_GATEWAY' WHERE id=$1`,
+            [wfId],
+          )
+          await c.query(
+            `INSERT INTO managed_ticket_task(
+               id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+               worktree_path, current_stage, status, completion_target, pr_rework_count,
+               last_error, handoff, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7, 'land', $8, 'merged', $9, $10, $11::jsonb, $12, $12
+             )`,
+            [
+              taskId,
+              repoId,
+              pkgDigest,
+              `T-${issueNum}`,
+              `Ticket #${issueNum}`,
+              baseCommit,
+              work,
+              status,
+              prReworkCount,
+              status === 'PAUSED'
+                ? 'PAUSED_BY_USER: operator paused'
+                : 'CHECK_RED: unit test failed',
+              JSON.stringify({
+                pull_request: {
+                  number: issueNum,
+                  url: `https://github.com/acme/ci-spec/pull/${issueNum}`,
+                  head_sha: headSha,
+                },
+              }),
+              NOW,
+            ],
+          )
+          await c.query(
+            `INSERT INTO managed_workflow_node(id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size, scope_paths, depends_on, acceptance, status, ticket_task_id)
+             VALUES($1, $2, 1, 'main', $3, $4, 'S', '["app.ts"]'::jsonb, '[]'::jsonb, '["pass"]'::jsonb, 'WAITING_GATEWAY', $5)`,
+            [nodeId, wfId, `T-${issueNum}`, `Ticket #${issueNum}`, taskId],
+          )
+          for (const stage of ['verify', 'review', 'land'] as const) {
+            await c.query(
+              `INSERT INTO managed_workflow_evidence(
+                 id, workflow_id, graph_version, node_id, stage, input_commit,
+                 diff_digest, stage_digest, branch, target_digest, result_digest,
+                 evidence_digest, status, created_at
+               ) VALUES ($1,$2,1,$3,$4,$5,$6,$7,$8,$9,$10,$11,'VALID',$12)`,
+              [
+                randomUUID(),
+                wfId,
+                nodeId,
+                stage,
+                headSha,
+                digest,
+                digest,
+                `ai/t-${issueNum}`,
+                sha256Text(`target:${wfId}:${stage}`),
+                digest,
+                digest,
+                NOW,
+              ],
+            )
+          }
+          const policyId = randomUUID()
+          await c.query(
+            `INSERT INTO managed_delegation_policy(
+               id, policy_id, version, project_id, approved_by_owner, approved_at, valid_from, rules, created_at
+             ) VALUES ($1, $2, 1, $3, 'owner', $4, $4, '[{"id":"r1"}]'::jsonb, $4)`,
+            [policyId, `p-ci-${issueNum}`, repoId, NOW],
+          )
+          await c.query(
+            `INSERT INTO managed_action_intent(
+               id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+               head_sha, diff_digest, environment, reversibility, affected_resources,
+               pr_title, pr_body, idempotency_key, created_at
+             ) VALUES ($1,$2,$3,$3,'push_and_pr','https://github.com/acme/ci-spec.git','main',$4,$5,$6,'production','reversible','["branch"]'::jsonb,'t','b',$7,$8)`,
+            [
+              intentId,
+              taskId,
+              repoId,
+              `ai/t-${issueNum}`,
+              headSha,
+              digest,
+              `idem-${issueNum}`,
+              NOW,
+            ],
+          )
+          await c.query(
+            `INSERT INTO managed_execution_permit(
+               id, action_intent_id, project_id, repo_id, action, authorization_kind,
+               authorization_id, authorization_version, authorization_rule_id, authorization_digest,
+               authorization_epoch, task_control_generation, budget, expected_sha, diff_digest,
+               target_digest, required_checks, environment, idempotency_key, issued_at, expires_at
+             ) VALUES ($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'r1',$5,0,0,'{}'::jsonb,$6,$7,$8,'["ci/test"]'::jsonb,'production',$9,$10,'2026-12-04T12:00:00.000Z')`,
+            [
+              permitId,
+              intentId,
+              repoId,
+              policyId,
+              '1'.repeat(64),
+              headSha,
+              digest,
+              '2'.repeat(64),
+              `permit:${permitId}`,
+              NOW,
+            ],
+          )
+          await c.query(`UPDATE managed_execution_permit SET status='CONSUMED' WHERE id=$1`, [
+            permitId,
+          ])
+          await c.query(
+            `INSERT INTO managed_check_target(
+               id, action_intent_id, permit_id, task_id, project_id, repo_id, remote_url,
+               base_branch, head_branch, head_sha, diff_digest, authorization_id, authorization_version,
+               pr_number, pr_url, required_checks, status, failure_kind, deadline_at, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$5,'https://github.com/acme/ci-spec.git','main',$6,$7,$8,$9,1,$10,$11,'["ci/test"]'::jsonb,'FAILED','CHECK_RED',$12,$13,$13)`,
+            [
+              targetId,
+              intentId,
+              permitId,
+              taskId,
+              repoId,
+              `ai/t-${issueNum}`,
+              headSha,
+              digest,
+              policyId,
+              issueNum,
+              `https://github.com/acme/ci-spec/pull/${issueNum}`,
+              '2026-12-03T13:00:00.000Z',
+              NOW,
+            ],
+          )
+        })
+        return { wfId, taskId, nodeId, headSha }
+      }
+
+      // 1) PR_CHECKS_FAILED 任务（正常额度内）
+      const ciFailed = await createWfWithPrTicket(901, 'PR_CHECKS_FAILED', 0)
+      // 2) PR_CHECKS_FAILED 任务（已达 maxPrReworkRounds=1 上限，应安全升级 WAITING_HUMAN）
+      const ciAtLimit = await createWfWithPrTicket(902, 'PR_CHECKS_FAILED', 1)
+      // 3) 人工暂停 PAUSED 任务（绝不得因新评论被静默唤醒）
+      const manuallyPaused = await createWfWithPrTicket(903, 'PAUSED', 0)
+      // 4) 故障工作流（listIssueComments 抛错，测试单工作流故障隔离不影响 901/902）
+      const brokenWf = await createWfWithPrTicket(900, 'PR_CHECKS_FAILED', 0)
+      // 让 brokenWf 的 updated_at 最早，确保排在遍历最前
+      await asOwner((c) =>
+        c.query("UPDATE managed_workflow SET updated_at='2026-12-03T11:00:00.000Z' WHERE id=$1", [
+          brokenWf.wfId,
+        ]),
+      )
+
+      const makeComment = (id: number, body: string): IssueComment => ({
+        id,
+        author: 'maintainer1',
+        authorAssociation: 'MEMBER',
+        body,
+        createdAt: '2026-12-03T12:05:00.000Z',
+      })
+      const gateway = {
+        async getIssue(_remoteUrl: string, issueNumber: number): Promise<Result<IssueInfo>> {
+          return ok({
+            number: issueNumber,
+            title: `Issue #${issueNumber}`,
+            body: 'body',
+            state: 'open' as const,
+            labels: ['keel'],
+            author: 'maintainer1',
+            authorAssociation: 'MEMBER',
+            updatedAt: NOW,
+            closedAt: null,
+            isPullRequest: false,
+            openBlockers: 0,
+          })
+        },
+        async listIssueComments(
+          _remoteUrl: string,
+          issueNumber: number,
+        ): Promise<Result<IssueCommentPage>> {
+          if (issueNumber === 900) {
+            throw new Error('simulated single-workflow gateway crash')
+          }
+          return ok({
+            comments: [makeComment(9000 + issueNumber, `维护者补充规范 #${issueNumber}`)],
+            truncated: false,
+          })
+        },
+      }
+
+      const first = await syncManagedSpecSupplements(gateway, '2026-12-03T12:06:00.000Z', {
+        maxPrReworkRounds: 1,
+      })
+      // 900 故障被隔离记录在 failures，901 与 902 正常完成处理
+      expect(first.failures).toMatchObject([{ workflowId: brokenWf.wfId, issueNumber: 900 }])
+      expect(first.applied.find((item) => item.issueNumber === 901)).toMatchObject({
+        phase: 'post_pr_rework',
+        outcome: 'applied',
+      })
+      expect(first.applied.find((item) => item.issueNumber === 902)).toMatchObject({
+        phase: 'post_pr_rework',
+        outcome: 'rework_limit',
+      })
+
+      const state901 = await asOwner(async (c) => ({
+        task: (
+          await c.query<{
+            status: string
+            current_stage: string
+            pr_rework_count: number
+            control_generation: number
+            handoff: { pr_rework?: { source?: string; comment_id?: number } }
+          }>(
+            'SELECT status, current_stage, pr_rework_count, control_generation, handoff FROM managed_ticket_task WHERE id=$1',
+            [ciFailed.taskId],
+          )
+        ).rows[0],
+        validEvidence: (
+          await c.query(
+            "SELECT stage FROM managed_workflow_evidence WHERE node_id=$1 AND status='VALID'",
+            [ciFailed.nodeId],
+          )
+        ).rows,
+      }))
+      expect(state901.task).toMatchObject({
+        status: 'READY',
+        current_stage: 'execute',
+        pr_rework_count: 1,
+        control_generation: 1,
+      })
+      expect(state901.task?.handoff.pr_rework).toMatchObject({
+        source: 'spec_supplement',
+        comment_id: 9901,
+      })
+      expect(state901.validEvidence).toEqual([])
+
+      // 902 超轮次上限安全升 WAITING_HUMAN，不绕过返工上限
+      const task902 = (
+        await asOwner((c) =>
+          c.query<{ status: string; pending_decision_id: string | null }>(
+            'SELECT status, pending_decision_id FROM managed_ticket_task WHERE id=$1',
+            [ciAtLimit.taskId],
+          ),
+        )
+      ).rows[0]
+      expect(task902?.status).toBe('WAITING_HUMAN')
+      expect(task902?.pending_decision_id).not.toBeNull()
+
+      // 903 人工暂停任务绝不被静默唤醒
+      const task903 = (
+        await asOwner((c) =>
+          c.query<{ status: string; last_error: string | null }>(
+            'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+            [manuallyPaused.taskId],
+          ),
+        )
+      ).rows[0]
+      expect(task903?.status).toBe('PAUSED')
+      expect(task903?.last_error).toContain('PAUSED_BY_USER')
+
+      // 重复拉取同一批评论保持严格幂等（applied 为空，不重复递增值）
+      const replay = await syncManagedSpecSupplements(gateway, '2026-12-03T12:07:00.000Z', {
+        maxPrReworkRounds: 1,
+      })
+      expect(replay.applied).toEqual([])
+      const task901AfterReplay = (
+        await asOwner((c) =>
+          c.query<{ pr_rework_count: number; control_generation: number }>(
+            'SELECT pr_rework_count, control_generation FROM managed_ticket_task WHERE id=$1',
+            [ciFailed.taskId],
+          ),
+        )
+      ).rows[0]
+      expect(task901AfterReplay).toEqual({ pr_rework_count: 1, control_generation: 1 })
+
+      // 并发乱序场景：快照读到 PR_CHECKS_FAILED 后、锁内提交前人工并发暂停（PAUSED），
+      // 必须整体回滚事务（不覆盖 PAUSED、不阻塞待发 outbox、不落库补丁）
+      const racing = await createWfWithPrTicket(904, 'PR_CHECKS_FAILED', 0)
+      const racingOutboxId = randomUUID()
+      await asOwner(async (c) => {
+        const intentRow = (
+          await c.query<{ id: string }>(
+            'SELECT id FROM managed_action_intent WHERE task_id=$1 LIMIT 1',
+            [racing.taskId],
+          )
+        ).rows[0]
+        if (intentRow === undefined) throw new Error('expected intent for racing task')
+        await c.query(
+          `INSERT INTO managed_action_outbox(id, action_intent_id, status, attempts, fence, created_at, updated_at)
+           VALUES ($1, $2, 'PENDING', 0, 0, $3, $3)`,
+          [racingOutboxId, intentRow.id, NOW],
+        )
+      })
+      let releasePauseTx!: () => void
+      let pauseDone!: Promise<void>
+      const pauseLockAcquired = new Promise<void>((resolve) => {
+        // 用独立事务先锁住 task 行并写入 PAUSED（未提交），让 syncManagedSpecSupplements
+        // 的 MVCC 快照读到 PR_CHECKS_FAILED 并在 FOR UPDATE 上排队等待，随后再提交 PAUSED。
+        pauseDone = asRole('keel_control', async (c) => {
+          await c.query('SELECT id FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+            racing.taskId,
+          ])
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', last_error='PAUSED_BY_USER: concurrent pause race', updated_at=$2
+             WHERE id=$1`,
+            [racing.taskId, '2026-12-03T12:08:00.000Z'],
+          )
+          resolve()
+          await new Promise<void>((done) => {
+            releasePauseTx = done
+          })
+        })
+      })
+      await pauseLockAcquired
+      const syncPromise = syncManagedSpecSupplements(gateway, '2026-12-03T12:08:01.000Z', {
+        workflowId: racing.wfId,
+        maxPrReworkRounds: 1,
+      })
+      // 等待 sync 事务真正进入行锁等待（确定性同步，无盲等竞态）
+      for (let i = 0; i < 200; i += 1) {
+        const waiting = await asOwner(
+          async (c) =>
+            (
+              await c.query<{ n: number }>(
+                'SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted',
+              )
+            ).rows[0]?.n ?? 0,
+        )
+        if (waiting > 0) break
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      releasePauseTx()
+      const [, raceResult] = await Promise.all([pauseDone, syncPromise])
+      expect(raceResult.applied).toEqual([])
+      expect(raceResult.failures ?? []).toEqual([])
+      const racingAfter = await asOwner(async (c) => ({
+        task: (
+          await c.query<{ status: string; last_error: string | null }>(
+            'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+            [racing.taskId],
+          )
+        ).rows[0],
+        outbox: (
+          await c.query<{ status: string }>(
+            'SELECT status FROM managed_action_outbox WHERE id=$1',
+            [racingOutboxId],
+          )
+        ).rows[0],
+        supplements: (
+          await c.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM managed_spec_supplement WHERE workflow_id=$1',
+            [racing.wfId],
+          )
+        ).rows[0]?.n,
+      }))
+      expect(racingAfter).toEqual({
+        task: { status: 'PAUSED', last_error: 'PAUSED_BY_USER: concurrent pause race' },
+        outbox: { status: 'PENDING' },
+        supplements: 0,
+      })
+    } finally {
+      if (savedKeelHome === undefined) delete process.env.KEEL_HOME
+      else process.env.KEEL_HOME = savedKeelHome
+      await rm(base, { recursive: true, force: true })
+    }
+  })
 })

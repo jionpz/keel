@@ -68,7 +68,19 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
           ...(review?.explicitMaxRounds === true ? { maxPrReworkRounds: review.maxRounds } : {}),
         })
         const applied = progress.applied.filter((item) => item.outcome === 'applied').length
-        return { worked: applied > 0, checkpoint: { spec_supplements_applied: applied } }
+        const firstFailure = progress.failures?.[0]
+        return {
+          worked: applied > 0,
+          ...(firstFailure === undefined
+            ? {}
+            : { reasonCode: firstFailure.error.kind, detail: firstFailure.error.detail }),
+          checkpoint: {
+            spec_supplements_applied: applied,
+            ...(progress.failures === undefined
+              ? {}
+              : { spec_supplements_failed_count: progress.failures.length }),
+          },
+        }
       },
     },
   ]

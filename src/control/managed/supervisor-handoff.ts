@@ -69,13 +69,6 @@ export interface SupervisionHandoffState {
     readonly holder_status?: string
     readonly holder_liveness_state?: string
     readonly holder_anomaly?: string | null
-    readonly reconstructed_from_legacy_timeout?: boolean
-  }
-  readonly dependency_wait_legacy_gap?: {
-    readonly detected_at: string
-    readonly missing_evidence: string
-    readonly owner: 'human_operator'
-    readonly next_trigger: string
   }
   readonly replan_followup?: {
     readonly child_workflow_id: string
@@ -366,7 +359,6 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
   const rawSystemicIsolated = asObjectRecord(raw.systemic_isolated)
   const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
   const rawDepWait = asObjectRecord(raw.dependency_wait)
-  const rawDepLegacyGap = asObjectRecord(raw.dependency_wait_legacy_gap)
   const rawReplanFollowup = asObjectRecord(raw.replan_followup)
   return {
     ...(asObjectRecord(raw.active_rescue) !== null
@@ -457,26 +449,6 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
             (rawDepWait.holder_anomaly === null || typeof rawDepWait.holder_anomaly === 'string')
               ? { holder_anomaly: rawDepWait.holder_anomaly }
               : {}),
-            ...(typeof rawDepWait.reconstructed_from_legacy_timeout === 'boolean'
-              ? {
-                  reconstructed_from_legacy_timeout: rawDepWait.reconstructed_from_legacy_timeout,
-                }
-              : {}),
-          },
-        }
-      : {}),
-    ...(rawDepLegacyGap !== null &&
-    typeof rawDepLegacyGap.detected_at === 'string' &&
-    typeof rawDepLegacyGap.missing_evidence === 'string'
-      ? {
-          dependency_wait_legacy_gap: {
-            detected_at: rawDepLegacyGap.detected_at,
-            missing_evidence: rawDepLegacyGap.missing_evidence,
-            owner: 'human_operator' as const,
-            next_trigger: String(
-              rawDepLegacyGap.next_trigger ??
-                'explicit_ticket_resume_or_cancel_after_verifying_dependency',
-            ),
           },
         }
       : {}),

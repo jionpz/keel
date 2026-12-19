@@ -28,7 +28,6 @@ it('#629 存在尚未核验的实际工作分支时，配置通过展示中性�
       repos: [
         {
           ...row,
-          ingress_engine: 'managed',
           autonomy_preset: 'high_autonomy',
           status: 'ready',
           findings: [

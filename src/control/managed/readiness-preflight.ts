@@ -63,7 +63,6 @@ export interface RepoReadinessProjection {
   readonly remote_url: string
   readonly host: string | null
   readonly enabled: boolean
-  readonly ingress_engine: string
   readonly autonomy_preset: string
   readonly status: 'ready' | 'degraded' | 'blocker'
   readonly config_fingerprint: string
@@ -106,7 +105,6 @@ export interface ReadinessRepoRow {
   readonly remote_url: string
   readonly default_branch?: string | null
   readonly enabled?: boolean
-  readonly ingress_engine?: string | null
   readonly local_path?: string | null
   readonly route_package_path?: string | null
   readonly autonomy_preset?: string | null
@@ -261,7 +259,6 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   const now = input.now ?? new Date().toISOString()
   const repo = input.repo
   const findings: ReadinessFinding[] = []
-  const ingressEngine = (repo.ingress_engine ?? 'managed').trim() || 'managed'
   const autonomyPreset = (repo.autonomy_preset ?? 'conservative').trim() || 'conservative'
   const enterpriseHosts = env.KEEL_GITHUB_ENTERPRISE_HOSTS
   const parsedRemote =
@@ -312,16 +309,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     }
   }
 
-  // 2. managed 接单引擎与本地绑定目录
-  if (ingressEngine !== 'managed') {
-    pushFinding({
-      code: 'legacy_ingress_unsupported',
-      severity: 'blocker',
-      fact: `仓库 ingress_engine=${ingressEngine}，legacy-v01 引擎已下线`,
-      impact: '该仓库在 poller 中会被跳过且无法创建任务',
-      remediation: `执行 \`keel register-repo ${repo.remote_url} --ingress-engine managed --local-path <dir>\``,
-    })
-  }
+  // 2. 本地绑定目录
   const localPath = repo.local_path?.trim() ?? ''
   if (localPath === '') {
     pushFinding({
@@ -625,7 +613,6 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
 
   const fingerprintParts = [
     repo.remote_url,
-    ingressEngine,
     localPath,
     routePath,
     autonomyPreset,
@@ -648,7 +635,6 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     remote_url: repo.remote_url,
     host,
     enabled: repo.enabled ?? true,
-    ingress_engine: ingressEngine,
     autonomy_preset: autonomyPreset,
     status: highestRepoStatus(findings),
     config_fingerprint: configFingerprint,
@@ -863,7 +849,7 @@ export async function collectAutonomyReadinessWithQuery(
   const tokenResolver = opts.resolveToken ?? ((host: string) => resolveGitHubToken(host, { env }))
 
   const repoRows = (await query(
-    `SELECT id, provider, remote_url, default_branch, ingress_engine, local_path,
+    `SELECT id, provider, remote_url, default_branch, local_path,
             route_package_path, autonomy_preset, max_auto_merge_files,
             verification_contract, elevated_review,
             elevated_review_profile, protected_paths

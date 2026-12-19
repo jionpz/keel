@@ -253,8 +253,6 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
         remoteUrl,
         '--local-path',
         repoDir,
-        '--ingress-engine',
-        'managed',
         '--route-package',
         routePkgPath,
         '--issue-writeback',
@@ -275,15 +273,14 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
         'Issue=#{issue_number} SHA={head_sha}',
       ])
       const registered = await asOwner(async (client) => {
-        const res = await client.query<{ id: string; ingress_engine: string }>(
-          'SELECT id, ingress_engine FROM repo WHERE remote_url = $1',
+        const res = await client.query<{ id: string }>(
+          'SELECT id FROM repo WHERE remote_url = $1',
           [remoteUrl],
         )
         return res.rows[0]
       })
       expect(registered).toBeDefined()
       if (!registered) return
-      expect(registered.ingress_engine).toBe('managed')
       const repoId = registered.id
 
       // 发布 Zero-Touch delegation policy

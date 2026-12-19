@@ -2510,7 +2510,6 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             repo_id: 'repo-ghe-1',
             remote_url: 'https://octocorp.ghe.com/acme/widget.git',
             host: 'octocorp.ghe.com',
-            ingress_engine: 'managed',
             autonomy_preset: 'conservative',
             status: 'degraded',
             findings: [

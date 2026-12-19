@@ -8175,55 +8175,58 @@ describe('managed ingress remote mirror baseline', () => {
     expect(outboxCount).toBe(1)
     expect(prCreateCount).toBe(1)
 
-    // 路径 B：无人手工 retry 的存量全归档滞留单（旧 BUDGET_EXCEEDED: ROOT_DELTA_REPAIR_LIMIT）由天问 Step A2 自动唤醒并收敛 DONE
-    const seededLegacy = await seedWorkflow(fixtureRoutePlan('S', 1), {
+    // 路径 B：切到 high_autonomy 后，全归档滞留单（ROOT_DELTA_REPAIR_LIMIT）由天问 Step A2 自动唤醒并收敛 DONE
+    const seededHighAuto = await seedWorkflow(fixtureRoutePlan('S', 1), {
       completionTarget: 'branch_ready',
       externalIssue: 'acme/widget#5478',
     })
-    let legacyFailCount = 0
-    const legacyWorker: ManagedWorkflowWorker = {
+    let repairFailCount = 0
+    const repairWorker: ManagedWorkflowWorker = {
       ...obligationVerifyingWorker(happyWorker()),
       verifyRootIntegration: async () => {
-        legacyFailCount += 1
-        return legacyFailCount <= 4
-          ? err(makeError('STAGE_GATE_FAILED', `legacy distinct defect ${legacyFailCount}`))
+        repairFailCount += 1
+        return repairFailCount <= 4
+          ? err(makeError('STAGE_GATE_FAILED', `distinct defect ${repairFailCount}`))
           : ok(undefined)
       },
     }
-    const legacyPaused = await tickUntil(
-      seededLegacy.workflowId,
-      legacyWorker,
+    const pausedRoot = await tickUntil(
+      seededHighAuto.workflowId,
+      repairWorker,
       (r) => r.status === 'PAUSED',
       50,
       { now },
     )
-    expect(legacyPaused.at(-1)?.status).toBe('PAUSED')
-    await asOwner((c) =>
-      c.query(
+    expect(pausedRoot.at(-1)?.status).toBe('PAUSED')
+    await asOwner(async (c) => {
+      await c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [
+        seededHighAuto.repoId,
+      ])
+      await c.query(
         `UPDATE managed_workflow
-         SET last_error='BUDGET_EXCEEDED: ROOT_DELTA_REPAIR_LIMIT: 已达根集成最小返工上限（3/3）'
+         SET last_error='ROOT_DELTA_REPAIR_LIMIT: 已达根集成最小返工上限（3/3）'
          WHERE id=$1`,
-        [seededLegacy.workflowId],
-      ),
-    )
+        [seededHighAuto.workflowId],
+      )
+    })
 
-    const autoResumed = await tickTianwenSupervisor({}, { repoId: seededLegacy.repoId })
+    const autoResumed = await tickTianwenSupervisor({}, { repoId: seededHighAuto.repoId })
     expect(autoResumed).toMatchObject({
       ok: true,
       value: {
         kind: 'deterministic_recovery',
-        workflowId: seededLegacy.workflowId,
+        workflowId: seededHighAuto.workflowId,
         action: 'root_gate_auto_resumed',
         status: 'READY',
       },
     })
-    const legacyDone = await tickManagedWorkflow(legacyWorker, undefined, {
+    const resumedDone = await tickManagedWorkflow(repairWorker, undefined, {
       inlineTicket: false,
       now,
     })
-    expect(legacyDone).toMatchObject({
+    expect(resumedDone).toMatchObject({
       ok: true,
-      value: { workflowId: seededLegacy.workflowId, status: 'DONE' },
+      value: { workflowId: seededHighAuto.workflowId, status: 'DONE' },
     })
   }, 60_000)
 

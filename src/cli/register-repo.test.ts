@@ -528,22 +528,17 @@ describe('managed ingress 仓库配置', () => {
       async (c) =>
         (
           await c.query<{
-            ingress_engine: string
             route_package_path: string | null
             default_scope_paths: readonly string[] | null
-          }>(
-            'SELECT ingress_engine, route_package_path, default_scope_paths FROM repo WHERE remote_url=$1',
-            [url],
-          )
+          }>('SELECT route_package_path, default_scope_paths FROM repo WHERE remote_url=$1', [url])
         ).rows[0],
     )
   }
 
-  it('新建默认 managed 与 NULL；可写入 route 包与 * / 多路径 scope；重复注册保留原值', async () => {
+  it('新建默认 route/scope 为 NULL；可写入 route 包与 * / 多路径 scope；重复注册保留原值', async () => {
     const plain = remote('ingress-plain')
     expect((await run([plain])).exitCode).toBeUndefined()
     expect(await ingressRow(plain)).toEqual({
-      ingress_engine: 'managed',
       route_package_path: null,
       default_scope_paths: null,
     })
@@ -551,28 +546,18 @@ describe('managed ingress 仓库配置', () => {
     const url = remote('ingress-managed')
     const pkgFile = join(sandbox, 'route.json')
     writeFileSync(pkgFile, JSON.stringify(fixtureRoutePackage()))
-    const noLocal = await run([
-      url,
-      '--ingress-engine',
-      'managed',
-      '--route-package',
-      pkgFile,
-      '--default-scope',
-      '*',
-    ])
+    const noLocal = await run([url, '--route-package', pkgFile, '--default-scope', '*'])
     expect(noLocal.exitCode).toBeUndefined()
     expect(noLocal.warn).toContain('--local-path')
     expect(await ingressRow(url)).toEqual({
-      ingress_engine: 'managed',
       route_package_path: pkgFile,
       default_scope_paths: ['*'],
     })
 
-    // 重复注册只改 label 时保留三个 managed ingress 字段
+    // 重复注册只改 label 时保留 managed ingress 配置字段
     const relabeled = await run([url, '--issue-label', 'triage'])
     expect(relabeled.exitCode).toBeUndefined()
     expect(await ingressRow(url)).toEqual({
-      ingress_engine: 'managed',
       route_package_path: pkgFile,
       default_scope_paths: ['*'],
     })
@@ -583,13 +568,12 @@ describe('managed ingress 仓库配置', () => {
     expect(updated.exitCode).toBeUndefined()
     expect(updated.warn).toBe('')
     expect(await ingressRow(url)).toEqual({
-      ingress_engine: 'managed',
       route_package_path: pkgFile,
       default_scope_paths: ['src', 'docs'],
     })
   })
 
-  it('拒绝非法或已移除引擎、route 包与非法 scope，且不写库', async () => {
+  it('拒绝非法 route 包与非法 scope，且不写库', async () => {
     const url = remote('ingress-invalid')
     const dirPath = join(sandbox, 'not-a-file')
     mkdirSync(dirPath)
@@ -599,9 +583,6 @@ describe('managed ingress 仓库配置', () => {
     writeFileSync(invalidPkg, JSON.stringify({ protocol_version: '1.0' }))
 
     for (const args of [
-      [url, '--ingress-engine', 'legacy'],
-      [url, '--ingress-engine', 'auto'],
-      [url, '--ingress-engine'],
       [url, '--route-package', join(sandbox, 'missing.json')],
       [url, '--route-package', dirPath],
       [url, '--route-package', badJson],
@@ -822,58 +803,6 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
       if (prevProfilesFile === undefined) delete process.env.KEEL_MODEL_PROFILES_FILE
       else process.env.KEEL_MODEL_PROFILES_FILE = prevProfilesFile
     }
-  })
-
-  it('既有 legacy 仓库传入 --autonomy-preset high-autonomy 时自动升级 ingress_engine=managed，显式 --ingress-engine 则保留显式值', async () => {
-    const legacyUrl = remote('upgrade-high-autonomy')
-    const initRes = await run([legacyUrl])
-    expect(initRes.exitCode, initRes.stderr).toBeUndefined()
-
-    const setLegacyEngine = async (url: string): Promise<void> => {
-      await asOwner((c) =>
-        c.query("UPDATE repo SET ingress_engine='legacy' WHERE remote_url=$1", [url]),
-      )
-    }
-    const readEngine = async (url: string): Promise<string | undefined> => {
-      const q = await asOwner((c) =>
-        c.query<{ ingress_engine: string; autonomy_preset: string }>(
-          'SELECT ingress_engine, autonomy_preset FROM repo WHERE remote_url=$1',
-          [url],
-        ),
-      )
-      return q.rows[0]?.ingress_engine
-    }
-    await setLegacyEngine(legacyUrl)
-    expect(await readEngine(legacyUrl)).toBe('legacy')
-
-    // 未显式传 --ingress-engine 且开启 high-autonomy 时自动切入 managed
-    const upgraded = await run([
-      legacyUrl,
-      '--autonomy-preset',
-      'high-autonomy',
-      '--owner',
-      'owner-upgrade',
-      '--confirm',
-    ])
-    expect(upgraded.exitCode, upgraded.stderr).toBeUndefined()
-    expect(upgraded.stdout).toContain('ingressEngine: managed')
-    expect(await readEngine(legacyUrl)).toBe('managed')
-
-    // 若已传入显式 --ingress-engine managed 且原本已是 managed，保持一致
-    const explicitUrl = remote('explicit-managed-kept')
-    expect((await run([explicitUrl])).exitCode).toBeUndefined()
-    const explicitRes = await run([
-      explicitUrl,
-      '--ingress-engine',
-      'managed',
-      '--autonomy-preset',
-      'high-autonomy',
-      '--owner',
-      'owner-explicit',
-      '--confirm',
-    ])
-    expect(explicitRes.exitCode, explicitRes.stderr).toBeUndefined()
-    expect(await readEngine(explicitUrl)).toBe('managed')
   })
 
   it('high-autonomy 敏感代码防降级：缺 profile 时保留敏感 protected_paths 并告警；拒绝绕过；补配 profile 自动升级加审（#374）', async () => {

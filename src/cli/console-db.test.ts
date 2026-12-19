@@ -721,21 +721,21 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         ),
       ).toBe(true)
     }
-    // 已落库的旧证据没有 matched_rules 和修订号，仍可依靠首次请求绑定的完整原因和路径归组。
+    // 缺少可选 matched_rules 但保留精确 revision 绑定时仍可归组；缺 revision 则不盲目按 revision 1 归组。
     await asOwner((c) =>
       c.query(
-        `UPDATE managed_ticket_task SET handoff = (handoff #- '{redline_downgrade,matched_rules}')
-       #- '{redline_downgrade,decision_request_revision}' WHERE id = ANY($1::uuid[])`,
+        `UPDATE managed_ticket_task SET handoff = handoff #- '{redline_downgrade,matched_rules}'
+         WHERE id = ANY($1::uuid[])`,
         [[first.task_id, second.task_id]],
       ),
     )
-    const legacy = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+    const withoutRules = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
       (card) => card.affected_tasks.some((m) => m.request_id === second.request_id),
     )
-    expect(legacy?.affected_tasks).toHaveLength(2)
+    expect(withoutRules?.affected_tasks).toHaveLength(2)
     expect((await pauseManagedTicket(first.task_id, '稍后核对首项', now)).ok).toBe(true)
     const remaining = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
-      (card) => card.dedup_key === legacy?.dedup_key,
+      (card) => card.dedup_key === withoutRules?.dedup_key,
     )
     expect(remaining?.affected_tasks).toEqual([expect.objectContaining(second)])
   })
