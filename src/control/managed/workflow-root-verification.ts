@@ -1745,8 +1745,7 @@ async function checkRootAuthorityAndOwnerBudgetOnFailure(
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
-    const revoked =
-      caps.budgetedPolicyRevokedWithoutActive === true || caps.policyRevokedWithoutActive === true
+    const revoked = isAnyPolicyRevocationBlocked(caps)
 
     if (revoked || metadata?.failureClass === 'auth_blocked' || failureCode === 'AUTH_BLOCKED') {
       const authDetail = revoked ? `委托策略已撤销或授权不可用：${failureDetail}` : failureDetail
@@ -2723,8 +2722,45 @@ export interface PausedRootGateWakeResult {
   readonly detail: string
 }
 
+async function resumePausedRootGateToReadyInTx(
+  c: PoolClient,
+  lockedWf: ManagedWorkflow,
+  input: {
+    readonly now: string
+    readonly action: PausedRootGateWakeResult['action']
+    readonly autoResumedPayload: Record<string, unknown>
+    readonly detail: string
+  },
+): Promise<PausedRootGateWakeResult> {
+  assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
+  await c.query(
+    `UPDATE managed_workflow
+     SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
+     WHERE id=$1`,
+    [lockedWf.id, input.now],
+  )
+  await workflowEvent(c, lockedWf.id, 'ManagedWorkflowRootGateAutoResumed', {
+    graphVersion: lockedWf.current_graph_version,
+    ...input.autoResumedPayload,
+  })
+  await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+    from: 'PAUSED',
+    to: 'READY',
+    action: input.action,
+    error: null,
+  })
+  return {
+    workflowId: lockedWf.id,
+    status: 'READY',
+    action: input.action,
+    detail: input.detail,
+  }
+}
+
 /**
  * 在天问监督 Step A2 中恢复全归档但因暂态基础设施退避（到期）或旧版固定上限滞留的 PAUSED 工作流。
+ *
+ * SQL 下推过滤未到期退避、非高自治旧上限与已自动恢复图版本，避免冷却中的前 16 条工作流饿死后续已到期候选。
  */
 export async function reconcilePausedRootVerificationWorkflowsInTx(
   c: PoolClient,
@@ -2741,14 +2777,39 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
     `SELECT w.id, w.repo_id, w.current_graph_version, w.last_error, r.autonomy_preset
      FROM managed_workflow w
      JOIN repo r ON r.id = w.repo_id
+     LEFT JOIN LATERAL (
+       SELECT CASE
+                WHEN e.payload->>'next_retry_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                THEN (e.payload->>'next_retry_at')::timestamptz
+                ELSE NULL
+              END AS retry_at
+       FROM managed_workflow_event e
+       WHERE e.workflow_id = w.id
+         AND e.type = 'ManagedWorkflowRootVerificationDeferred'
+       ORDER BY e.seq DESC
+       LIMIT 1
+     ) deferred ON true
      WHERE w.status='PAUSED'
        AND w.lease_token IS NULL
        AND w.current_graph_version > 0
        AND ($1::uuid IS NULL OR w.id=$1)
        AND ($2::uuid IS NULL OR w.repo_id=$2)
        AND (
-         starts_with(COALESCE(w.last_error, ''), $3)
-         OR starts_with(COALESCE(w.last_error, ''), $4)
+         (
+           starts_with(COALESCE(w.last_error, ''), $3)
+           AND (deferred.retry_at IS NULL OR deferred.retry_at <= $5::timestamptz)
+         )
+         OR (
+           starts_with(COALESCE(w.last_error, ''), $4)
+           AND r.autonomy_preset = 'high_autonomy'
+           AND NOT EXISTS (
+             SELECT 1 FROM managed_workflow_event e
+             WHERE e.workflow_id = w.id
+               AND e.type = 'ManagedWorkflowRootGateAutoResumed'
+               AND (e.payload->>'graphVersion')::int = w.current_graph_version
+               AND e.payload->>'reason' = 'legacy_root_delta_repair_limit_resumed'
+           )
+         )
        )
        AND EXISTS (
          SELECT 1 FROM managed_workflow_node n
@@ -2759,13 +2820,14 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
          WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
            AND n.status <> 'ARCHIVED'
        )
-     ORDER BY w.updated_at ASC
+     ORDER BY GREATEST(w.updated_at, COALESCE(deferred.retry_at, w.updated_at)) ASC, w.id ASC
      LIMIT 16`,
     [
       options.workflowId ?? null,
       options.repoId ?? null,
       ROOT_VERIFY_TRANSIENT_PREFIX,
       ROOT_DELTA_REPAIR_LIMIT_PREFIX,
+      now,
     ],
   )
 
@@ -2800,10 +2862,7 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
-    if (
-      caps.budgetedPolicyRevokedWithoutActive === true ||
-      caps.policyRevokedWithoutActive === true
-    ) {
+    if (isAnyPolicyRevocationBlocked(caps)) {
       continue
     }
     if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
@@ -2828,29 +2887,14 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
           continue
         }
       }
-      assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
-      await c.query(
-        `UPDATE managed_workflow
-         SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
-         WHERE id=$1`,
-        [lockedWf.id, now],
-      )
-      await workflowEvent(c, lockedWf.id, 'ManagedWorkflowRootGateAutoResumed', {
-        graphVersion: lockedWf.current_graph_version,
-        reason: 'root_verify_transient_backoff_elapsed',
-      })
-      await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
-        from: 'PAUSED',
-        to: 'READY',
+      return resumePausedRootGateToReadyInTx(c, lockedWf, {
+        now,
         action: 'root_verify_backoff_resumed',
-        error: null,
-      })
-      return {
-        workflowId: lockedWf.id,
-        status: 'READY',
-        action: 'root_verify_backoff_resumed',
+        autoResumedPayload: {
+          reason: 'root_verify_transient_backoff_elapsed',
+        },
         detail: `根验证基础设施暂障退避到期，自动恢复 READY 等待重观测`,
-      }
+      })
     }
 
     const alreadyAutoResumed = (
@@ -2866,30 +2910,15 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
     ).rowCount
     if ((alreadyAutoResumed ?? 0) > 0) continue
 
-    assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
-    await c.query(
-      `UPDATE managed_workflow
-       SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
-       WHERE id=$1`,
-      [lockedWf.id, now],
-    )
-    await workflowEvent(c, lockedWf.id, 'ManagedWorkflowRootGateAutoResumed', {
-      graphVersion: lockedWf.current_graph_version,
-      reason: 'legacy_root_delta_repair_limit_resumed',
-      previousError: lockedWf.last_error,
-    })
-    await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
-      from: 'PAUSED',
-      to: 'READY',
+    return resumePausedRootGateToReadyInTx(c, lockedWf, {
+      now,
       action: 'root_gate_auto_resumed',
-      error: null,
-    })
-    return {
-      workflowId: lockedWf.id,
-      status: 'READY',
-      action: 'root_gate_auto_resumed',
+      autoResumedPayload: {
+        reason: 'legacy_root_delta_repair_limit_resumed',
+        previousError: lockedWf.last_error,
+      },
       detail: `全归档存量暂停工作流自动解除旧固定轮次滞留并恢复根门重验`,
-    }
+    })
   }
 
   return null
@@ -3064,10 +3093,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
       const caps = deriveRepoOwnerBudgetCaps(policies, now, {
         hardDeadlineAt: usage.ownerHardDeadlineAt,
       })
-      if (
-        caps.budgetedPolicyRevokedWithoutActive === true ||
-        caps.policyRevokedWithoutActive === true
-      ) {
+      if (isAnyPolicyRevocationBlocked(caps)) {
         continue
       }
       if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue

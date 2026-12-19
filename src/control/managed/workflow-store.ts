@@ -776,8 +776,7 @@ export async function claimManagedWorkflow(
       const caps = deriveRepoOwnerBudgetCaps(policies, now, {
         hardDeadlineAt: usage.ownerHardDeadlineAt,
       })
-      const revoked =
-        caps.budgetedPolicyRevokedWithoutActive === true || caps.policyRevokedWithoutActive === true
+      const revoked = isAnyPolicyRevocationBlocked(caps)
       const gate = evaluateOwnerBudgetGate(caps, usage, now)
       if (revoked || gate.exhausted) {
         const blockCode = revoked ? 'AUTH_BLOCKED' : 'OWNER_BUDGET_EXHAUSTED'

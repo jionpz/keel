@@ -1439,14 +1439,22 @@ async function persistMergeSyncRecoveryCooldown(
   now: string,
 ): Promise<void> {
   const nextCheckAt = new Date(Date.parse(now) + MERGE_SYNC_RECOVERY_COOLDOWN_MS).toISOString()
-  await asRole('keel_control', (c) =>
-    c.query(
+  await asRole('keel_control', async (c) => {
+    const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+    if (!wfLock.ok) return
+    const locked = await lockGuardedTaskForRecoveryInTx(c, {
+      taskId,
+      expectedStatus: 'PAUSED',
+      expectedGeneration: expectedGen,
+      rejectManualPause: true,
+    })
+    if (locked === null) return
+    await c.query(
       `UPDATE managed_ticket_task
-       SET handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb, updated_at=$4
-       WHERE id=$1 AND status='PAUSED' AND control_generation=$2`,
+       SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb, updated_at=$3
+       WHERE id=$1`,
       [
-        taskId,
-        expectedGen,
+        locked.id,
         JSON.stringify({
           merge_sync_recovery: {
             last_checked_at: now,
@@ -1456,8 +1464,8 @@ async function persistMergeSyncRecoveryCooldown(
         }),
         now,
       ],
-    ),
-  )
+    )
+  })
 }
 
 /**
@@ -1978,14 +1986,20 @@ export async function tryReobserveDueHeadDriftCooldown(
         const updated = await asRole('keel_control', async (c) => {
           const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
           if (!wfLock.ok) return false
+          const locked = await lockGuardedTaskForRecoveryInTx(c, {
+            taskId: candidate.task.id,
+            expectedStatus: 'PAUSED',
+            expectedGeneration: binding.controlGeneration,
+            rejectManualPause: true,
+          })
+          if (locked === null) return false
           const res = await c.query(
             `UPDATE managed_ticket_task
-             SET control_generation=control_generation+1, handoff=$3::jsonb, updated_at=$4
-             WHERE id=$1 AND status='PAUSED' AND control_generation=$2`,
+             SET control_generation=control_generation+1, handoff=$2::jsonb, updated_at=$3
+             WHERE id=$1`,
             [
-              candidate.task.id,
-              binding.controlGeneration,
-              mergeSupervisionHandoffJson(candidate.task.handoff, {
+              locked.id,
+              mergeSupervisionHandoffJson(locked.handoff, {
                 nonBusinessExit: {
                   ...exit,
                   next_retry_at: new Date(hintMs).toISOString(),
