@@ -205,6 +205,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
   const startedAt = now()
   const componentStartedAt = new Map<ServiceComponentName, string>()
 
+  const pendingHealthWrites = new Map<ServiceComponentName, Promise<boolean>>()
   const write = (
     component: ServiceComponentName,
     status: ServiceHealthStatus,
@@ -214,8 +215,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       checkpoint?: ServiceCheckpoint
       lastSuccessAt?: string | null
     } = {},
-  ): Promise<boolean> =>
-    persistHealth({
+  ): Promise<boolean> => {
+    const record: ServiceHealthRecord = {
       component,
       status,
       now: now(),
@@ -227,13 +228,25 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       checkpoint: input.checkpoint ?? {},
       startedAt: componentStartedAt.get(component) ?? null,
       lastSuccessAt: input.lastSuccessAt ?? null,
-    }).then(
-      () => true,
-      (error: unknown) => {
-        onHealthError(error)
-        return false
-      },
-    )
+    }
+    const persist = () =>
+      persistHealth(record).then(
+        () => true,
+        (error: unknown) => {
+          onHealthError(error)
+          return false
+        },
+      )
+    // 每个角色按提交次序落盘；慢心跳不能覆盖更新的扫描或关停状态。
+    const previous = pendingHealthWrites.get(component)
+    const pending = previous === undefined ? persist() : previous.then(persist, persist)
+    pendingHealthWrites.set(component, pending)
+    const clear = () => {
+      if (pendingHealthWrites.get(component) === pending) pendingHealthWrites.delete(component)
+    }
+    void pending.then(clear, clear)
+    return pending
+  }
 
   const rtId = readRuntimeIdentity({ bypassCache: true })
   const pendingBackfillRoles = new Set<ServiceComponentName>(
@@ -351,7 +364,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
   const serviceCheckpoint = (): ServiceCheckpoint => buildServiceCheckpoint(stop.requested)
   let pendingServiceHeartbeat: Promise<boolean> | undefined
   const serviceHeartbeat = setInterval(() => {
-    if (!serviceHeartbeatActive) return
+    if (!serviceHeartbeatActive || pendingHealthWrites.has('service')) return
     pendingServiceHeartbeat = write('service', 'RUNNING', {
       checkpoint: serviceCheckpoint(),
     }).then(async (ok) => {
@@ -485,7 +498,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     fn: () => Promise<T>,
   ): Promise<T> => {
     const timer = setInterval(() => {
-      void heartbeat(name, undefined, true)
+      // 周期心跳非业务进度；上一次落盘未结束，不排队累计心跳。
+      if (!pendingHealthWrites.has(name)) void heartbeat(name, undefined, true)
     }, heartbeatMs)
     timer.unref?.()
     try {
