@@ -980,10 +980,7 @@ async function checkDependencyWaiterStopGuardsInTx(
   const caps = deriveRepoOwnerBudgetCaps(policies, now, {
     hardDeadlineAt: usage.ownerHardDeadlineAt,
   })
-  if (
-    caps.policyRevokedWithoutActive === true ||
-    caps.budgetedPolicyRevokedWithoutActive === true
-  ) {
+  if (isAnyPolicyRevocationBlocked(caps)) {
     return { kind: 'stop_silent', reason: 'policy_revoked' }
   }
   const gate = evaluateOwnerBudgetGate(caps, usage, now)
@@ -1029,6 +1026,16 @@ export async function reconcileProactiveHotspotCoordination(
     )
     if (activeRows.rows.length === 0) return null
 
+    // 仅扫描存在活跃窄热点持仓者的仓库，并下推窄热点路径过滤，避免空闲仓库或宽范围任务填满 LIMIT 32 导致饿死。
+    const activeHotspotRepoIds = [
+      ...new Set(
+        activeRows.rows
+          .filter((holder) => holder.scope_paths.some(isNarrowHotspotScopePath))
+          .map((holder) => holder.repo_id),
+      ),
+    ]
+    if (activeHotspotRepoIds.length === 0) return null
+
     const readyRows = await c.query<{
       task_id: string
       ticket_id: string
@@ -1051,9 +1058,19 @@ export async function reconcileProactiveHotspotCoordination(
          AND NOT COALESCE(t.handoff->'supervision' ? 'hotspot_coordination', false)
          AND ($1::uuid IS NULL OR t.id = $1)
          AND ($2::uuid IS NULL OR t.repo_id = $2)
+         AND t.repo_id = ANY($3::uuid[])
+         AND EXISTS (
+           SELECT 1
+           FROM jsonb_array_elements_text(n.scope_paths) AS sp(val)
+           WHERE trim(both '/' FROM btrim(sp.val)) NOT IN ('', '.')
+             AND (
+               position('/' IN trim(both '/' FROM btrim(sp.val))) > 0
+               OR position('.' IN trim(both '/' FROM btrim(sp.val))) > 0
+             )
+         )
        ORDER BY t.created_at ASC, t.id ASC
        LIMIT 32`,
-      [options.taskId ?? null, options.repoId ?? null],
+      [options.taskId ?? null, options.repoId ?? null, activeHotspotRepoIds],
     )
     if (readyRows.rows.length === 0) return null
 
