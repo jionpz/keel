@@ -24,6 +24,7 @@ import {
 } from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
 import { buildTriageEntries, type TriageEntry, type TriageLane } from '../utils/triage.js'
+import { MOBILE_TRIAGE_MEDIA_QUERY, useCompactViewport } from '../utils/useCompactViewport.js'
 import {
   isWorkItemCompleted,
   recordHasUncertainGateway,
@@ -73,6 +74,7 @@ export function TriageInboxView({
   const [expandedRowKeys, setExpandedRowKeys] = useState<readonly React.Key[]>([])
   const [errorFeedback, setErrorFeedback] = useState<string | null>(null)
   const [msgApi, contextHolder] = message.useMessage()
+  const isMobile = useCompactViewport(MOBILE_TRIAGE_MEDIA_QUERY)
 
   const entries = useMemo(() => buildTriageEntries(items, meta), [items, meta])
 
@@ -163,6 +165,334 @@ export function TriageInboxView({
 
   const hasInfraAlert = Boolean((doctor && !doctor.ok) || unhealthyWorkers.length > 0)
 
+  const entryRowKey = (record: TriageEntry) =>
+    record.children && record.item.owner_decision_card
+      ? record.item.owner_decision_card.dedup_key
+      : record.item.id
+
+  const renderRecommendationBlock = (r: TriageEntry) => {
+    const card = r.item.owner_decision_card
+    if (!card) return null
+    if (!r.children && r.item.ticket_task_id) {
+      const member = card.affected_tasks.find((m) => m.task_id === r.item.ticket_task_id)
+      if (member && member.recommended_option_id !== undefined) {
+        const sourceLabel =
+          member.recommendation_source === 'request_suggested' ? '默认建议' : '天问推荐'
+        const whyLine =
+          member.why_ai_cannot_proceed && member.why_ai_cannot_proceed !== r.reasonText ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              需人工原因：{humanizeStatusPrefix(member.why_ai_cannot_proceed)}
+            </Typography.Text>
+          ) : null
+        if (member.recommended_option_id === null) {
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                暂无默认建议，请打开详情查看影响后自行选择
+              </Typography.Text>
+              {whyLine}
+            </div>
+          )
+        }
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+              <Tag color="green" className="keel-compact-tag">
+                {sourceLabel}
+              </Tag>
+              <span>{member.recommended_option_text ?? member.recommended_option_id}</span>
+              {member.recommendation_rationale ? (
+                <span style={{ color: 'var(--keel-ink-3)' }}>
+                  {' '}
+                  · 依据：{member.recommendation_rationale}
+                </span>
+              ) : null}
+            </div>
+            {whyLine}
+          </div>
+        )
+      }
+    }
+    const rec = card.recommendation
+    const cardWhyLine =
+      card.why_ai_cannot_proceed && card.why_ai_cannot_proceed !== r.reasonText ? (
+        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+          需人工原因：{humanizeStatusPrefix(card.why_ai_cannot_proceed)}
+        </Typography.Text>
+      ) : null
+    if (!rec) return cardWhyLine
+    if (rec.status === 'divergent') {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+            <Tag color="warning" className="keel-compact-tag">
+              建议存在分歧
+            </Tag>
+            <span>{rec.summary}</span>
+          </div>
+          {rec.opinions.map((op) => (
+            <Typography.Text key={op.option_id} type="secondary" style={{ fontSize: 11 }}>
+              · {op.summary}
+            </Typography.Text>
+          ))}
+          {cardWhyLine}
+        </div>
+      )
+    }
+    if (rec.status === 'partial') {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+            <Tag color="processing" className="keel-compact-tag">
+              部分有建议
+            </Tag>
+            <span>{rec.summary}</span>
+          </div>
+          {rec.opinions.map((op) => (
+            <Typography.Text key={op.option_id} type="secondary" style={{ fontSize: 11 }}>
+              · {op.summary}
+            </Typography.Text>
+          ))}
+          {cardWhyLine}
+        </div>
+      )
+    }
+    if (rec.status === 'consensus' && rec.option_id) {
+      const rationales = rec.opinions[0]?.rationales ?? []
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+            <Tag color="green" className="keel-compact-tag">
+              一致建议
+            </Tag>
+            <span>{rec.option_text ?? rec.summary}</span>
+            {rationales.length > 0 ? (
+              <span style={{ color: 'var(--keel-ink-3)' }}> · 依据：{rationales.join('；')}</span>
+            ) : null}
+          </div>
+          {cardWhyLine}
+        </div>
+      )
+    }
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+          暂无默认建议（{rec.summary}）
+        </Typography.Text>
+        {cardWhyLine}
+      </div>
+    )
+  }
+
+  const renderEntryActions = (r: TriageEntry, mobile = false) => {
+    if (r.children) {
+      const groupKey = r.item.owner_decision_card?.dedup_key ?? r.item.id
+      const isExpanded = expandedRowKeys.includes(groupKey)
+      return (
+        <Button
+          size={mobile ? 'middle' : 'small'}
+          block={mobile}
+          onClick={(e) => {
+            e.stopPropagation()
+            toggleGroupExpand(groupKey)
+          }}
+        >
+          {isExpanded ? '收起' : `展开 ${r.children.length} 项`}
+        </Button>
+      )
+    }
+    const { item, lane: itemLane } = r
+    const ticketTaskId = item.ticket_task_id
+    const activeRowBusy = ticketTaskId ? busyByTask[ticketTaskId] : undefined
+    const rowDisabled = Boolean(activeRowBusy)
+    const showReconcilePr =
+      Boolean(ticketTaskId) &&
+      (item.can_reconcile_pr !== undefined
+        ? item.can_reconcile_pr
+        : recordHasUncertainGateway(item) || (Boolean(item.pr_url) && item.status === 'PAUSED'))
+    const showReobserveChecks =
+      Boolean(ticketTaskId) &&
+      (item.can_reobserve_checks !== undefined
+        ? item.can_reobserve_checks
+        : item.status === 'PR_CHECKS_FAILED')
+    const showSupervise =
+      Boolean(ticketTaskId) &&
+      (item.can_supervise !== undefined
+        ? item.can_supervise
+        : itemLane === 'anomaly' || item.status === 'PAUSED' || item.status === 'PR_CHECKS_FAILED')
+
+    const secondaryButtons = (
+      <>
+        {item.pr_url ? (
+          <Button
+            size="small"
+            href={item.pr_url}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => e.stopPropagation()}
+          >
+            查看 PR
+          </Button>
+        ) : null}
+        {ticketTaskId && showReconcilePr ? (
+          <Tooltip title="只读查询 GitHub PR 最新状态，不会改动当前任务">
+            <Button
+              size="small"
+              icon={<SyncOutlined />}
+              loading={activeRowBusy === `${ticketTaskId}:reconcile-pr`}
+              disabled={rowDisabled}
+              onClick={(e) => {
+                e.stopPropagation()
+                void handleQuickAction(ticketTaskId, 'reconcile-pr', '已完成远端 PR 状态核对')
+              }}
+            >
+              核对远端 PR
+            </Button>
+          </Tooltip>
+        ) : null}
+        {ticketTaskId && showReobserveChecks ? (
+          <Tooltip title="重新拉取该 PR 最新提交的远端 CI 检查结果">
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={activeRowBusy === `${ticketTaskId}:reobserve-checks`}
+              disabled={rowDisabled}
+              onClick={(e) => {
+                e.stopPropagation()
+                void handleQuickAction(
+                  ticketTaskId,
+                  'reobserve-checks',
+                  '已发起重新读取远端 CI 检查状态，请稍候查看最新结果',
+                  {
+                    ...(item.check_target_id ? { target_id: item.check_target_id } : {}),
+                    ...(item.check_head_sha ? { head_sha: item.check_head_sha } : {}),
+                  },
+                )
+              }}
+            >
+              重新检查 CI
+            </Button>
+          </Tooltip>
+        ) : null}
+        {ticketTaskId && showSupervise ? (
+          <Tooltip title="触发天问自动诊断卡住或异常原因，并在安全范围内尝试恢复">
+            <Button
+              size="small"
+              icon={<RobotOutlined />}
+              loading={activeRowBusy === `${ticketTaskId}:supervise`}
+              disabled={rowDisabled}
+              onClick={(e) => {
+                e.stopPropagation()
+                void handleQuickAction(ticketTaskId, 'supervise', '已完成天问诊断与恢复动作')
+              }}
+            >
+              天问诊断救援
+            </Button>
+          </Tooltip>
+        ) : null}
+      </>
+    )
+
+    const primaryButton = (
+      <Button
+        type={itemLane === 'redline' || itemLane === 'human' ? 'primary' : 'default'}
+        danger={itemLane === 'redline'}
+        size={mobile ? 'middle' : 'small'}
+        block={mobile}
+        {...(mobile ? { className: 'keel-triage-mobile-cta' } : {})}
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelectItem(item)
+        }}
+      >
+        {itemLane === 'redline' ? '审阅红线并拍板' : itemLane === 'human' ? '立即处理' : '打开排查'}
+        <RightOutlined style={{ fontSize: 10 }} />
+      </Button>
+    )
+
+    if (mobile) {
+      return (
+        <div className="keel-triage-mobile-actions">
+          <div className="keel-triage-mobile-secondary">{secondaryButtons}</div>
+          {primaryButton}
+        </div>
+      )
+    }
+
+    return (
+      <Space size={5} wrap style={{ justifyContent: 'flex-end' }}>
+        {secondaryButtons}
+        {primaryButton}
+      </Space>
+    )
+  }
+
+  const renderMobileCard = (r: TriageEntry, isMember = false) => {
+    const key = entryRowKey(r)
+    const isGroup = Boolean(r.children)
+    const isExpanded = isGroup && expandedRowKeys.includes(key)
+    return (
+      <article
+        key={String(key)}
+        data-testid={isGroup ? 'triage-decision-group' : `triage-row-${r.item.shortRef}`}
+        className={
+          isMember ? 'keel-triage-mobile-member' : `keel-triage-mobile-card lane-${r.lane}`
+        }
+      >
+        <div className="keel-triage-mobile-head">
+          <Space size={6} wrap>
+            <Tag color={r.badgeColor} className="keel-compact-tag" style={{ fontWeight: 600 }}>
+              {r.badgeLabel}
+            </Tag>
+            <span className="keel-meta-pill">{shortRepoTitle(r.item.repo)}</span>
+            <strong className="mono" style={{ fontSize: 12 }}>
+              {isGroup ? `${r.children?.length ?? 0} 项同源待拍板` : r.item.shortRef}
+            </strong>
+            {!isGroup && r.item.pr_number != null && (
+              <span className="keel-mono-chip">
+                <BranchesOutlined />
+                <span>PR #{r.item.pr_number}</span>
+              </span>
+            )}
+          </Space>
+          <span
+            className="tabular"
+            style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', flexShrink: 0 }}
+          >
+            {fmtCompactRelative(r.item.updated_at) || '—'}
+          </span>
+        </div>
+
+        <div className="keel-triage-mobile-title">
+          {isGroup ? '点击展开逐项处理' : r.item.title}
+        </div>
+
+        <div style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>{r.reasonText}</div>
+
+        {renderRecommendationBlock(r)}
+
+        {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            命中规则：{r.item.owner_decision_card?.root_cause?.matched_rules?.join('，')}
+          </Typography.Text>
+        )}
+
+        {isGroup ? (
+          <div className="keel-triage-mobile-group">
+            {renderEntryActions(r, true)}
+            {isExpanded && r.children ? (
+              <div className="keel-triage-mobile-members">
+                {r.children.map((child) => renderMobileCard(child, true))}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          renderEntryActions(r, true)
+        )}
+      </article>
+    )
+  }
+
   return (
     <main
       className="keel-scroll-page keel-view-enter"
@@ -185,7 +515,7 @@ export function TriageInboxView({
               </Button>
             ) : null}
             {hasHumanDecisions && (
-              <span>
+              <span className="keel-triage-shortcuts">
                 <Typography.Text keyboard>N</Typography.Text> 跳下一待拍板
               </span>
             )}
@@ -462,6 +792,10 @@ export function TriageInboxView({
                 )
               }
             />
+          ) : isMobile ? (
+            <div className="keel-triage-mobile-list" data-testid="triage-mobile-list">
+              {visibleEntries.map((r) => renderMobileCard(r))}
+            </div>
           ) : (
             <Table<TriageEntry>
               size="small"
@@ -471,11 +805,7 @@ export function TriageInboxView({
                 showSizeChanger: false,
               }}
               scroll={{ x: 'max-content' }}
-              rowKey={(record) =>
-                record.children && record.item.owner_decision_card
-                  ? record.item.owner_decision_card.dedup_key
-                  : record.item.id
-              }
+              rowKey={entryRowKey}
               expandable={{
                 expandRowByClick: true,
                 expandedRowKeys,
@@ -530,138 +860,7 @@ export function TriageInboxView({
                       <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                         {r.reasonText}
                       </div>
-                      {(() => {
-                        const card = r.item.owner_decision_card
-                        if (!card) return null
-                        if (!r.children && r.item.ticket_task_id) {
-                          const member = card.affected_tasks.find(
-                            (m) => m.task_id === r.item.ticket_task_id,
-                          )
-                          if (member && member.recommended_option_id !== undefined) {
-                            const sourceLabel =
-                              member.recommendation_source === 'request_suggested'
-                                ? '默认建议'
-                                : '天问推荐'
-                            const whyLine =
-                              member.why_ai_cannot_proceed &&
-                              member.why_ai_cannot_proceed !== r.reasonText ? (
-                                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                  需人工原因：{humanizeStatusPrefix(member.why_ai_cannot_proceed)}
-                                </Typography.Text>
-                              ) : null
-                            if (member.recommended_option_id === null) {
-                              return (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                                    暂无默认建议，请打开详情查看影响后自行选择
-                                  </Typography.Text>
-                                  {whyLine}
-                                </div>
-                              )
-                            }
-                            return (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                                  <Tag color="green" className="keel-compact-tag">
-                                    {sourceLabel}
-                                  </Tag>
-                                  <span>
-                                    {member.recommended_option_text ?? member.recommended_option_id}
-                                  </span>
-                                  {member.recommendation_rationale ? (
-                                    <span style={{ color: 'var(--keel-ink-3)' }}>
-                                      {' '}
-                                      · 依据：{member.recommendation_rationale}
-                                    </span>
-                                  ) : null}
-                                </div>
-                                {whyLine}
-                              </div>
-                            )
-                          }
-                        }
-                        const rec = card.recommendation
-                        const cardWhyLine =
-                          card.why_ai_cannot_proceed &&
-                          card.why_ai_cannot_proceed !== r.reasonText ? (
-                            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                              需人工原因：{humanizeStatusPrefix(card.why_ai_cannot_proceed)}
-                            </Typography.Text>
-                          ) : null
-                        if (!rec) return cardWhyLine
-                        if (rec.status === 'divergent') {
-                          return (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                                <Tag color="warning" className="keel-compact-tag">
-                                  建议存在分歧
-                                </Tag>
-                                <span>{rec.summary}</span>
-                              </div>
-                              {rec.opinions.map((op) => (
-                                <Typography.Text
-                                  key={op.option_id}
-                                  type="secondary"
-                                  style={{ fontSize: 11 }}
-                                >
-                                  · {op.summary}
-                                </Typography.Text>
-                              ))}
-                              {cardWhyLine}
-                            </div>
-                          )
-                        }
-                        if (rec.status === 'partial') {
-                          return (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                                <Tag color="processing" className="keel-compact-tag">
-                                  部分有建议
-                                </Tag>
-                                <span>{rec.summary}</span>
-                              </div>
-                              {rec.opinions.map((op) => (
-                                <Typography.Text
-                                  key={op.option_id}
-                                  type="secondary"
-                                  style={{ fontSize: 11 }}
-                                >
-                                  · {op.summary}
-                                </Typography.Text>
-                              ))}
-                              {cardWhyLine}
-                            </div>
-                          )
-                        }
-                        if (rec.status === 'consensus' && rec.option_id) {
-                          const rationales = rec.opinions[0]?.rationales ?? []
-                          return (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                              <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                                <Tag color="green" className="keel-compact-tag">
-                                  一致建议
-                                </Tag>
-                                <span>{rec.option_text ?? rec.summary}</span>
-                                {rationales.length > 0 ? (
-                                  <span style={{ color: 'var(--keel-ink-3)' }}>
-                                    {' '}
-                                    · 依据：{rationales.join('；')}
-                                  </span>
-                                ) : null}
-                              </div>
-                              {cardWhyLine}
-                            </div>
-                          )
-                        }
-                        return (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                              暂无默认建议（{rec.summary}）
-                            </Typography.Text>
-                            {cardWhyLine}
-                          </div>
-                        )
-                      })()}
+                      {renderRecommendationBlock(r)}
                       {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
                         <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                           命中规则：
@@ -689,146 +888,7 @@ export function TriageInboxView({
                   key: 'actions',
                   width: 260,
                   align: 'right',
-                  render: (_v, r) => {
-                    if (r.children) {
-                      const groupKey = r.item.owner_decision_card?.dedup_key ?? r.item.id
-                      const isExpanded = expandedRowKeys.includes(groupKey)
-                      return (
-                        <Button
-                          size="small"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            toggleGroupExpand(groupKey)
-                          }}
-                        >
-                          {isExpanded ? '收起' : `展开 ${r.children.length} 项`}
-                        </Button>
-                      )
-                    }
-                    const { item, lane: itemLane } = r
-                    const ticketTaskId = item.ticket_task_id
-                    const activeRowBusy = ticketTaskId ? busyByTask[ticketTaskId] : undefined
-                    const rowDisabled = Boolean(activeRowBusy)
-                    const showReconcilePr =
-                      Boolean(ticketTaskId) &&
-                      (item.can_reconcile_pr !== undefined
-                        ? item.can_reconcile_pr
-                        : recordHasUncertainGateway(item) ||
-                          (Boolean(item.pr_url) && item.status === 'PAUSED'))
-                    const showReobserveChecks =
-                      Boolean(ticketTaskId) &&
-                      (item.can_reobserve_checks !== undefined
-                        ? item.can_reobserve_checks
-                        : item.status === 'PR_CHECKS_FAILED')
-                    const showSupervise =
-                      Boolean(ticketTaskId) &&
-                      (item.can_supervise !== undefined
-                        ? item.can_supervise
-                        : itemLane === 'anomaly' ||
-                          item.status === 'PAUSED' ||
-                          item.status === 'PR_CHECKS_FAILED')
-                    return (
-                      <Space size={5} wrap style={{ justifyContent: 'flex-end' }}>
-                        {item.pr_url ? (
-                          <Button
-                            size="small"
-                            href={item.pr_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            查看 PR
-                          </Button>
-                        ) : null}
-                        {ticketTaskId && showReconcilePr ? (
-                          <Tooltip title="只读查询 GitHub PR 最新状态，不会改动当前任务">
-                            <Button
-                              size="small"
-                              icon={<SyncOutlined />}
-                              loading={activeRowBusy === `${ticketTaskId}:reconcile-pr`}
-                              disabled={rowDisabled}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void handleQuickAction(
-                                  ticketTaskId,
-                                  'reconcile-pr',
-                                  '已完成远端 PR 状态核对',
-                                )
-                              }}
-                            >
-                              核对远端 PR
-                            </Button>
-                          </Tooltip>
-                        ) : null}
-                        {ticketTaskId && showReobserveChecks ? (
-                          <Tooltip title="重新拉取该 PR 最新提交的远端 CI 检查结果">
-                            <Button
-                              size="small"
-                              icon={<ReloadOutlined />}
-                              loading={activeRowBusy === `${ticketTaskId}:reobserve-checks`}
-                              disabled={rowDisabled}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void handleQuickAction(
-                                  ticketTaskId,
-                                  'reobserve-checks',
-                                  '已发起重新读取远端 CI 检查状态，请稍候查看最新结果',
-                                  {
-                                    ...(item.check_target_id
-                                      ? { target_id: item.check_target_id }
-                                      : {}),
-                                    ...(item.check_head_sha
-                                      ? { head_sha: item.check_head_sha }
-                                      : {}),
-                                  },
-                                )
-                              }}
-                            >
-                              重新检查 CI
-                            </Button>
-                          </Tooltip>
-                        ) : null}
-                        {ticketTaskId && showSupervise ? (
-                          <Tooltip title="触发天问自动诊断卡住或异常原因，并在安全范围内尝试恢复">
-                            <Button
-                              size="small"
-                              icon={<RobotOutlined />}
-                              loading={activeRowBusy === `${ticketTaskId}:supervise`}
-                              disabled={rowDisabled}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void handleQuickAction(
-                                  ticketTaskId,
-                                  'supervise',
-                                  '已完成天问诊断与恢复动作',
-                                )
-                              }}
-                            >
-                              天问诊断救援
-                            </Button>
-                          </Tooltip>
-                        ) : null}
-                        <Button
-                          type={
-                            itemLane === 'redline' || itemLane === 'human' ? 'primary' : 'default'
-                          }
-                          danger={itemLane === 'redline'}
-                          size="small"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onSelectItem(item)
-                          }}
-                        >
-                          {itemLane === 'redline'
-                            ? '审阅红线并拍板'
-                            : itemLane === 'human'
-                              ? '立即处理'
-                              : '打开排查'}
-                          <RightOutlined style={{ fontSize: 10 }} />
-                        </Button>
-                      </Space>
-                    )
-                  },
+                  render: (_v, r) => renderEntryActions(r),
                 },
               ]}
             />

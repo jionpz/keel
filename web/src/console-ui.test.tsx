@@ -3619,4 +3619,245 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       '群聊草稿不应丢失',
     )
   })
+
+  it('拍板中心在 <=720px 手机竖屏下切换为竖屏拍板卡片流：不渲染表格、忠实呈现分歧与展开成员拍板', async () => {
+    const originalMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: (query: string) => ({
+        matches: query.includes('720px'),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    })
+    try {
+      const redlineItem: WorkItem = {
+        id: 't-mobile-redline',
+        ticket_task_id: 't-mobile-redline',
+        shortRef: 'T-MOB-1',
+        title: '修改生产迁移脚本',
+        repo: REPO_URL,
+        repo_id: 'r1',
+        repo_provider: 'github',
+        item_type: 'ticket',
+        status: 'WAITING_HUMAN',
+        current_stage: 'land',
+        decision_category: 'merge_pr.redline',
+        pr_number: 701,
+        pr_url: 'https://github.com/jionpz/keel/pull/701',
+        updated_at: NOW_ISO,
+        owner_decision_card: {
+          dedup_key: 'redline-mob-1',
+          repo_id: 'r1',
+          root_cause: {
+            reasons: ['命中受保护路径'],
+            matched_files: ['migrations/099.sql'],
+            matched_rules: ['migrations/**'],
+          },
+          primary_request_id: 'req-mob-1',
+          primary_revision: 1,
+          decision_key: 'merge_pr.redline',
+          action_category: 'merge_pr.redline',
+          fact: '命中 migrations/** 受保护路径',
+          impact: { environment: 'prod', reversibility: 'hard', affected_resources: ['db'] },
+          options: [
+            { id: 'approve', text: '批准合并' },
+            { id: 'reject', text: '拒绝并关闭 PR' },
+          ],
+          recommendation: {
+            status: 'consensus',
+            option_id: 'approve',
+            option_text: '批准合并',
+            summary: '1/1 项一致推荐批准合并',
+            opinions: [
+              {
+                option_id: 'approve',
+                option_text: '批准合并',
+                task_ids: ['t-mobile-redline'],
+                request_ids: ['req-mob-1'],
+                rationales: ['已完成加审且 required checks 全绿'],
+                summary: '批准合并（1 项）',
+              },
+            ],
+            unrecommended_task_ids: [],
+          },
+          why_ai_cannot_proceed: '命中红线路径，需人工确认',
+          affected_tasks: [
+            {
+              task_id: 't-mobile-redline',
+              ticket_id: 'T-MOB-1',
+              ticket_title: '修改生产迁移脚本',
+              task_status: 'WAITING_HUMAN',
+              request_id: 'req-mob-1',
+              request_revision: 1,
+              decision_key: 'merge_pr.redline',
+              created_at: NOW_ISO,
+              question: '是否合并红线 PR',
+              pr_number: 701,
+              pr_url: 'https://github.com/jionpz/keel/pull/701',
+              head_sha: 'a'.repeat(40),
+              recommended_option_id: 'approve',
+              recommended_option_text: '批准合并',
+              recommendation_source: 'tianwen_proposal',
+              recommendation_rationale: '已完成加审且 required checks 全绿',
+              why_ai_cannot_proceed: '命中红线路径，需人工确认',
+            },
+          ],
+          suppressed_duplicate_count: 0,
+          created_at: NOW_ISO,
+        },
+        raw: {},
+      }
+
+      const divergentCard: OwnerDecisionCard = {
+        dedup_key: 'div-mob-group',
+        repo_id: 'r1',
+        root_cause: null,
+        primary_request_id: 'req-div-1',
+        primary_revision: 1,
+        decision_key: 'design.choice',
+        action_category: 'design',
+        fact: '两项任务对缓存策略存在分歧',
+        impact: { environment: 'dev', reversibility: 'reversible', affected_resources: ['cache'] },
+        options: [
+          { id: 'opt_a', text: '方案 A' },
+          { id: 'opt_b', text: '方案 B' },
+        ],
+        recommendation: {
+          status: 'divergent',
+          option_id: null,
+          option_text: null,
+          summary: '成员建议存在分歧，请展开逐项确认',
+          opinions: [
+            {
+              option_id: 'opt_a',
+              option_text: '方案 A',
+              task_ids: ['t-div-1'],
+              request_ids: ['req-div-1'],
+              rationales: ['更简单'],
+              summary: '方案 A（1 项）',
+            },
+            {
+              option_id: 'opt_b',
+              option_text: '方案 B',
+              task_ids: ['t-div-2'],
+              request_ids: ['req-div-2'],
+              rationales: ['低延迟'],
+              summary: '方案 B（1 项）',
+            },
+          ],
+          unrecommended_task_ids: [],
+        },
+        why_ai_cannot_proceed: '业务权衡需人工拍板',
+        affected_tasks: [
+          {
+            task_id: 't-div-1',
+            ticket_id: 'T-DIV-1',
+            ticket_title: '缓存方案任务 1',
+            task_status: 'WAITING_HUMAN',
+            request_id: 'req-div-1',
+            request_revision: 1,
+            decision_key: 'design.choice',
+            created_at: NOW_ISO,
+            question: '选 A 还是 B',
+            pr_number: null,
+            pr_url: null,
+            head_sha: null,
+            recommended_option_id: 'opt_a',
+            recommended_option_text: '方案 A',
+            recommendation_source: 'tianwen_proposal',
+            recommendation_rationale: '更简单',
+            why_ai_cannot_proceed: '业务权衡需人工拍板',
+          },
+          {
+            task_id: 't-div-2',
+            ticket_id: 'T-DIV-2',
+            ticket_title: '缓存方案任务 2',
+            task_status: 'WAITING_HUMAN',
+            request_id: 'req-div-2',
+            request_revision: 1,
+            decision_key: 'design.choice',
+            created_at: NOW_ISO,
+            question: '选 A 还是 B',
+            pr_number: null,
+            pr_url: null,
+            head_sha: null,
+            recommended_option_id: 'opt_b',
+            recommended_option_text: '方案 B',
+            recommendation_source: 'tianwen_proposal',
+            recommendation_rationale: '低延迟',
+            why_ai_cannot_proceed: '业务权衡需人工拍板',
+          },
+        ],
+        suppressed_duplicate_count: 1,
+        created_at: NOW_ISO,
+      }
+      const divItem1: WorkItem = {
+        id: 't-div-1',
+        ticket_task_id: 't-div-1',
+        shortRef: 'T-DIV-1',
+        title: '缓存方案任务 1',
+        repo: REPO_URL,
+        repo_id: 'r1',
+        item_type: 'ticket',
+        status: 'WAITING_HUMAN',
+        updated_at: NOW_ISO,
+        owner_decision_card: divergentCard,
+        raw: {},
+      }
+      const divItem2: WorkItem = {
+        id: 't-div-2',
+        ticket_task_id: 't-div-2',
+        shortRef: 'T-DIV-2',
+        title: '缓存方案任务 2',
+        repo: REPO_URL,
+        repo_id: 'r1',
+        item_type: 'ticket',
+        status: 'WAITING_HUMAN',
+        updated_at: NOW_ISO,
+        owner_decision_card: divergentCard,
+        raw: {},
+      }
+
+      const onSelectItem = vi.fn()
+      render(
+        <TriageInboxView
+          items={[redlineItem, divItem1, divItem2]}
+          meta={null}
+          doctor={null}
+          onSelectItem={onSelectItem}
+          onOpenOverview={vi.fn()}
+          onActionSuccess={vi.fn()}
+        />,
+      )
+
+      const mobileList = screen.getByTestId('triage-mobile-list')
+      expect(document.querySelector('table')).toBeNull()
+
+      const redlineCard = within(mobileList).getByTestId('triage-row-T-MOB-1')
+      expect(redlineCard.textContent).toContain('migrations/**')
+      fireEvent.click(within(redlineCard).getByRole('button', { name: /审阅红线并拍板/ }))
+      expect(onSelectItem).toHaveBeenCalledWith(redlineItem)
+
+      const groupCard = within(mobileList).getByTestId('triage-decision-group')
+      expect(groupCard.textContent).toContain('建议存在分歧')
+      expect(groupCard.textContent).not.toContain('一致建议')
+      fireEvent.click(within(groupCard).getByRole('button', { name: /展开 2 项/ }))
+      const member2 = within(groupCard).getByTestId('triage-row-T-DIV-2')
+      expect(member2.textContent).toContain('天问推荐')
+      expect(member2.textContent).toContain('方案 B')
+      fireEvent.click(within(member2).getByRole('button', { name: /立即处理/ }))
+      expect(onSelectItem).toHaveBeenCalledWith(divItem2)
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        value: originalMatchMedia,
+      })
+    }
+  })
 })
