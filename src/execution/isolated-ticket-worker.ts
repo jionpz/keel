@@ -35,6 +35,7 @@ import {
   resolveTianwenProfileRoute,
   TIMEOUT_STAGES,
 } from './model-routing.js'
+import type { StageRouteCooldownEntry, StageRouteCooldownTracker } from './route-cooldown.js'
 import {
   roleForTicketRole,
   type StageTimeoutMs,
@@ -50,6 +51,8 @@ export interface IsolatedTicketWorkerOptions {
   readonly routing: ModelRoutingSettings
   /** 用宿主环境构造的探针 descriptor，只取 harness 名与工具清单。 */
   readonly descriptor: HarnessDescriptor
+  /** 可选跨 worker 共享阶段路由冷却表（由 `createManagedTicketWorker` 注入）。 */
+  readonly routeCooldown?: StageRouteCooldownTracker
 }
 
 /**
@@ -139,6 +142,7 @@ export function createIsolatedTicketWorker(
           expectedHead: input.input_commit,
           allowWipContinuation,
         },
+        options.routeCooldown,
       )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
@@ -166,8 +170,13 @@ export function createIsolatedTicketWorker(
       const route = routeFor('plan', 'Architect')
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
       const env = sanitizeHostExecutorEnv(process.env)
-      return await runWithModelFallbacks(options.harness, route.value, env, (adapter) =>
-        workerFor(adapter).plan(input),
+      return await runWithModelFallbacks(
+        options.harness,
+        route.value,
+        env,
+        (adapter) => workerFor(adapter).plan(input),
+        undefined,
+        options.routeCooldown,
       )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
@@ -483,8 +492,9 @@ async function runWithModelFallbacks<
     readonly expectedHead?: string
     readonly allowWipContinuation?: boolean
   },
+  routeCooldown?: StageRouteCooldownTracker,
 ): Promise<ResultWithUsage<T> & { readonly provenance?: ManagedExecutionProvenance }> {
-  const candidates: readonly ResolvedModelRoute[] = [
+  const allCandidates: readonly ResolvedModelRoute[] = [
     route,
     ...(route.fallback_models ?? []).map((fb) => {
       const fbModel = typeof fb === 'string' ? fb : fb.model
@@ -495,7 +505,41 @@ async function runWithModelFallbacks<
       }
     }),
   ]
-  const details: string[] = []
+  const skippedCooling: Array<{
+    readonly candidate: ResolvedModelRoute
+    readonly entry: StageRouteCooldownEntry
+  }> = []
+  const candidates: ResolvedModelRoute[] = []
+  for (const candidate of allCandidates) {
+    const active = routeCooldown?.activeCooldown(harness, candidate.model) ?? null
+    if (active !== null) {
+      skippedCooling.push({ candidate, entry: active })
+    } else {
+      candidates.push(candidate)
+    }
+  }
+  if (candidates.length === 0 && skippedCooling.length > 0) {
+    const earliestUntilMs = Math.min(...skippedCooling.map((item) => item.entry.untilMs))
+    const earliestIso = new Date(earliestUntilMs).toISOString()
+    const summary = skippedCooling
+      .map(
+        ({ candidate, entry }) =>
+          `${candidate.model ?? harness}(冷却至 ${new Date(entry.untilMs).toISOString()})`,
+      )
+      .join(' | ')
+    return {
+      ok: false,
+      error: makeError(
+        'HARNESS_UNAVAILABLE',
+        `当前所有候选模型路由均在冷却期内（reset at ${earliestIso}）：${summary}`,
+      ),
+      usage: ZERO_USAGE,
+    }
+  }
+  const details: string[] = skippedCooling.map(
+    ({ candidate, entry }) =>
+      `${candidate.model ?? harness}: 冷却中跳过（reset at ${new Date(entry.untilMs).toISOString()}）`,
+  )
   const hops: ExecutionFailoverHop[] = []
   let totalUsage: Usage = ZERO_USAGE
   let lastFailure:
@@ -596,6 +640,7 @@ async function runWithModelFallbacks<
     hops.push(hop)
 
     if (res.ok) {
+      routeCooldown?.recordSuccess(harness, candidate.model)
       const mergedProvenance: ManagedExecutionProvenance = {
         harness_id: hop.harness,
         model: hop.model,
@@ -650,6 +695,7 @@ async function runWithModelFallbacks<
         provenance,
       }
     }
+    routeCooldown?.recordTransientFailure(harness, candidate.model, res.error.detail)
     lastFailure = res
     details.push(`${candidate.model ?? harness}: ${res.error.detail}`)
   }
@@ -667,7 +713,7 @@ async function runWithModelFallbacks<
           failover_trace: hops,
           usage_accumulated: totalUsage,
         }
-  if (candidates.length === 1 && lastFailure !== undefined) {
+  if (allCandidates.length === 1 && lastFailure !== undefined) {
     return finalProvenance === undefined
       ? { ok: false, error: lastFailure.error, usage: totalUsage }
       : { ok: false, error: lastFailure.error, usage: totalUsage, provenance: finalProvenance }
