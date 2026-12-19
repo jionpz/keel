@@ -1,0 +1,10 @@
+{"type":"session","id":"00000000-0000-4000-8000-000000000201"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"auto_retry_start"}
+{"type":"auto_retry_end","success":true}
+{"type":"tool_execution_start","id":"tc_1"}
+{"type":"tool_execution_end","id":"tc_1"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"{\"status\":\"ok\"}"}],"stopReason":"stop","usage":{"input":320,"output":48,"cost":{"total":0.0085}}}}
+{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"{\"status\":\"ok\"}"}],"stopReason":"stop","usage":{"input":320,"output":48,"cost":{"total":0.0085}}}]}
+{"type":"agent_settled","aborted":false}

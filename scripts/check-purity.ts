@@ -16,6 +16,7 @@
 
 import { readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /**
  * 受检文件（相对仓库根）。
@@ -44,12 +45,32 @@ function stripComments(source: string): string {
     .replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length))
 }
 
-interface Violation {
-  file: string
-  line: number
-  label: string
-  why: string
-  text: string
+export interface PurityViolation {
+  readonly file: string
+  readonly line: number
+  readonly label: string
+  readonly why: string
+  readonly text: string
+}
+
+/** 扫描单份源码中的禁用全局调用（已剥离注释），供 CLI 与回归单测共用。 */
+export function checkPuritySource(file: string, content: string): PurityViolation[] {
+  const violations: PurityViolation[] = []
+  const lines = stripComments(content).split('\n')
+  lines.forEach((line, i) => {
+    for (const { label, pattern, why } of BANNED) {
+      if (pattern.test(line)) {
+        violations.push({
+          file,
+          line: i + 1,
+          label,
+          why,
+          text: line.trim(),
+        })
+      }
+    }
+  })
+  return violations
 }
 
 function main(): void {
@@ -59,7 +80,7 @@ function main(): void {
     process.exit(1)
   }
 
-  const violations: Violation[] = []
+  const violations: PurityViolation[] = []
 
   for (const file of prodFiles) {
     let content: string
@@ -70,20 +91,7 @@ function main(): void {
       console.error('  若文件被重命名，请同步更新本脚本与 .dependency-cruiser.cjs')
       process.exit(1)
     }
-    const lines = stripComments(content).split('\n')
-    lines.forEach((line, i) => {
-      for (const { label, pattern, why } of BANNED) {
-        if (pattern.test(line)) {
-          violations.push({
-            file: relative(process.cwd(), file),
-            line: i + 1,
-            label,
-            why,
-            text: line.trim(),
-          })
-        }
-      }
-    })
+    violations.push(...checkPuritySource(relative(process.cwd(), file), content))
   }
 
   if (violations.length > 0) {
@@ -102,4 +110,7 @@ function main(): void {
   console.log(`✓ C3 纯度检查通过（扫描 ${prodFiles.length} 个文件，禁用项 ${BANNED.length} 类）`)
 }
 
-main()
+const entryPath = process.argv[1]
+if (entryPath !== undefined && pathToFileURL(resolve(entryPath)).href === import.meta.url) {
+  main()
+}

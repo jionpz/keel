@@ -1,0 +1,4 @@
+{"type":"session","id":"00000000-0000-4000-8000-000000000202"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"```call:default_api:read{path:\"a.ts\"}Generation failed with finish reason: MALFORMED_FUNCTION_CALL"}],"stopReason":"stop","usage":{"input":150,"output":22,"cost":{"total":0.003}}}}
+{"type":"agent_settled","aborted":false}

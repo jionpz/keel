@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","cwd":"/workspace","session_id":"00000000-0000-4000-8000-000000000301","tools":["Read","Edit","Bash"],"model":"fixture-claude"}
+{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000301","event":{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":180,"output_tokens":2}}}}
+{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000301","event":{"type":"message_delta","usage":{"output_tokens":36}}}
+{"type":"assistant","session_id":"00000000-0000-4000-8000-000000000301","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"{\"ok\":true}"}],"usage":{"input_tokens":180,"output_tokens":36}}}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":950,"num_turns":1,"result":"{\"ok\":true}","session_id":"00000000-0000-4000-8000-000000000301","total_cost_usd":0.0156,"usage":{"input_tokens":180,"output_tokens":36}}

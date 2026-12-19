@@ -1,0 +1,12 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000101"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `fixture-model` not found"}}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"sed -n '1,40p' src/app.ts","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"sed -n '1,40p' src/app.ts","aggregated_output":"export const v = 1\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"/workspace/src/app.ts"}]}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"{\"summary\":\"updated app\",\"ok\":true}"}}
+{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":140,"reasoning_output_tokens":45}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"pnpm run test","aggregated_output":"ok\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"{\"summary\":\"verified\",\"ok\":true}"}}
+{"type":"turn.completed","usage":{"input_tokens":400,"cached_input_tokens":200,"output_tokens":60,"reasoning_output_tokens":15}}
