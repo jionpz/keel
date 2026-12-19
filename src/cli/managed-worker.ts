@@ -18,6 +18,7 @@ import {
   TIMEOUT_STAGES,
   type TimeoutStage,
 } from '../execution/model-routing.js'
+import { StageRouteCooldownTracker } from '../execution/route-cooldown.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { createHarnessAdapter, type HarnessId, resolveOptionalModel } from './harness-options.js'
@@ -28,6 +29,7 @@ export interface ManagedWorkerSelection {
   readonly harnessRouting?: ManagedHarnessRouting
   readonly model?: string
   readonly modelRouting?: ModelRoutingSettings
+  readonly routeCooldown?: StageRouteCooldownTracker
 }
 
 function requireTicketHarness(harness: HarnessId): void {
@@ -78,6 +80,7 @@ export async function createManagedTicketWorker(
     })
     if (!preflight.ok) throw new Error(preflight.error.detail)
   }
+  const routeCooldown = selection.routeCooldown ?? new StageRouteCooldownTracker()
   const workers = new Map<HarnessId, ReturnType<typeof createIsolatedTicketWorker>>()
   for (const harness of harnesses) {
     requireTicketHarness(harness)
@@ -88,6 +91,7 @@ export async function createManagedTicketWorker(
         ...(override === undefined ? {} : { model: override }),
         routing: modelRouting,
         descriptor: createHarnessAdapter(harness, undefined).describe(),
+        routeCooldown,
       }),
     )
   }
