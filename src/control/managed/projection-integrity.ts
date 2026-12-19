@@ -35,9 +35,6 @@ export const AUTHORITATIVE_VS_DERIVED_CONTRACT = {
     'managed_issue_claim',
     'issue_delivery',
     'managed_tianwen_proposal',
-    'managed_systemic_incident',
-    'managed_runtime_upgrade',
-    'managed_runtime_upgrade_event',
   ],
   derivedProjections: [
     'managed_merge_queue_slot',

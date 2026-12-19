@@ -66,10 +66,10 @@ import {
   readHeartbeatStallForFenceInTx,
   type SelectedAnomalyCandidate,
   SUPERVISOR_ACTION_CATEGORY,
+  sanitizeSupervisionText,
   type TianwenSupervisorDeps,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
-import { sanitizeSystemicText } from './systemic-healing-store.js'
 import { assessTicketResumeWorktree } from './ticket-resume.js'
 import {
   assertManagedTicketStatusTransition,
@@ -1067,7 +1067,7 @@ export async function tryDeterministicRecovery(
         if (locked === undefined || locked.status !== 'PR_READY') return false
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
         const nextGen = Number(locked.control_generation) + 1
-        const safeErr = sanitizeSystemicText(mergeRes.error.detail, 800)
+        const safeErr = sanitizeSupervisionText(mergeRes.error.detail, 800)
         await c.query(
           `UPDATE managed_ticket_task
            SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,

@@ -4,7 +4,7 @@
  * 职责与严格单向架构分层（C2）：
  *   - 作为监督器唯一外部入口（`tickTianwenSupervisor` / `resetSupervisorScanCursor`）并保持既有公开导出兼容；
  *   - 仅协调 7 个单向步骤，具体机制委托下层单一职责子模块：
- *     - Step A (`systemic-healing-store.ts`): 系统级修复台账对账；
+ *     - Step A (`adaptive-rescue-store.ts`): 冷却/依赖等待与受控重规划对账；
  *     - Step A2 (`adaptive-rescue-store.ts`): 自适应冷却/依赖等待/重规划子工作流对账；
  *     - Step B (`supervisor-scanner.ts`): SQL 下推候选扫描、游标分页与跨仓公平调度；
  *     - Step C (`supervisor-deterministic.ts`): 零 LLM 确定性恢复；
@@ -86,8 +86,6 @@ import {
 } from './supervisor-human-reeval.js'
 import {
   computeSqlEpochTagInTx,
-  DEFAULT_SUPERVISOR_PAGE_SIZE,
-  MAX_SUPERVISOR_PAGE_SIZE,
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
   recordLastServedFairness,
   resetSupervisorScanCursor as resetScannerCursor,
@@ -97,17 +95,12 @@ import {
   type SupervisorOutcomeKind,
   type SupervisorScanCursor,
   type SupervisorScanStats,
+  sanitizeSupervisionText,
   selectAnomalyCandidates,
   type TianwenSupervisorDeps,
   type TianwenSupervisorOptions,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
-import {
-  aggregateAndLinkSystemicFault,
-  reconcileSystemicIncidents,
-  resolveLiveComponentVersions,
-  sanitizeSystemicText,
-} from './systemic-healing-store.js'
 import {
   buildHighAutonomyTianwenFailoverPolicy,
   classifyTianwenFailure,
@@ -156,39 +149,7 @@ export async function tickTianwenSupervisor(
 ): Promise<Result<TianwenSupervisorTickResult | null>> {
   const nowFn = deps.now ?? (() => new Date().toISOString())
 
-  // Step A: 系统级修复台账对账（含不确定建单恢复、4 道修复证据验证与有界隔离）
-  const pageSize = Math.min(
-    MAX_SUPERVISOR_PAGE_SIZE,
-    Math.max(1, Math.trunc(options.pageSize ?? DEFAULT_SUPERVISOR_PAGE_SIZE)),
-  )
-  const systemicOutcome = await reconcileSystemicIncidents({
-    ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
-    ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
-    pageSize,
-    ...(deps.issueGateway === undefined ? {} : { issueGateway: deps.issueGateway }),
-    ...(deps.pullRequestStates === undefined ? {} : { pullRequestStates: deps.pullRequestStates }),
-    ...(deps.requiredChecks === undefined ? {} : { requiredChecks: deps.requiredChecks }),
-    ...(deps.componentVersions === undefined ? {} : { componentVersions: deps.componentVersions }),
-    ...(deps.runtimeVersion === undefined ? {} : { runtimeVersion: deps.runtimeVersion }),
-    ...(deps.systemicFaultProbe === undefined
-      ? {}
-      : { systemicFaultProbe: deps.systemicFaultProbe }),
-    ...(deps.upgradeChannel === undefined ? {} : { upgradeChannel: deps.upgradeChannel }),
-    ...(deps.systemicHealing === undefined ? {} : { healingConfig: deps.systemicHealing }),
-    now: nowFn(),
-  })
-  if (systemicOutcome !== null) {
-    return ok({
-      kind: systemicOutcome.kind,
-      ...(systemicOutcome.taskId === undefined ? {} : { taskId: systemicOutcome.taskId }),
-      ...(systemicOutcome.issueNumber === null ? {} : { issueNumber: systemicOutcome.issueNumber }),
-      action: systemicOutcome.action,
-      status: systemicOutcome.status,
-      detail: systemicOutcome.detail,
-    })
-  }
-
-  // Step A2: 自适应冷却调度、跨任务依赖等待与受控重规划子工作流对账（#377）
+  // Step A: 自适应冷却调度、跨任务依赖等待与受控重规划子工作流对账（#377）
   const pullRequestStates =
     deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
   const adaptiveWaitOutcome = await reconcileReplanAndAdaptiveWaits(nowFn(), {
@@ -676,7 +637,7 @@ export async function tickTianwenSupervisor(
             assertManagedTicketStatusTransition('PAUSED', 'FAILED', 'SupervisorFailTicket')
           }
           const nextGen = Number(task.control_generation) + 1
-          const detail = sanitizeSystemicText(
+          const detail = sanitizeSupervisionText(
             `SUPERVISOR_RESCUE_BUDGET_EXHAUSTED: ${budgetDecision.reason}（原错误=${task.last_error ?? candidate.anomaly}），高自治下安全终结为 FAILED 并保留现场（计入自治分母）`,
             1500,
           )
@@ -726,7 +687,7 @@ export async function tickTianwenSupervisor(
             attempt: Math.max(1, task.attempts),
             decision_key: `${SUPERVISOR_DECISION_KEY}.exhausted.${stableFaultFingerprint.slice(0, 12)}`,
             kind: 'recovery',
-            question: `${budgetDecision.reason}（原异常：${sanitizeSystemicText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
+            question: `${budgetDecision.reason}（原异常：${sanitizeSupervisionText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
             options: ['确认已手工处理现场并继续执行', '停止并取消当前任务'],
             option_specs: [
               { text: '确认已手工处理现场并继续执行', control_effect: 'approve_once' },
@@ -819,7 +780,7 @@ export async function tickTianwenSupervisor(
           attempt: Number(task.control_generation) * 100 + totalAttempts + 1,
           decision_key: `${SUPERVISOR_DECISION_KEY}.g${task.control_generation}`,
           kind: 'recovery',
-          question: sanitizeSystemicText(
+          question: sanitizeSupervisionText(
             `任务在阶段 ${task.current_stage} 遇到异常（${candidate.anomaly}：${originalError ?? '无明确错误信息'}）。请结合证据、工作区评估与项目委托策略决定最安全的恢复方式。`,
             12000,
           ),
@@ -1222,7 +1183,7 @@ export async function tickTianwenSupervisor(
             requestId: prepared.request.id,
             revision: prepared.request.revision,
             category: failureCategory,
-            detail: sanitizeSystemicText(failureError.detail, 400),
+            detail: sanitizeSupervisionText(failureError.detail, 400),
             attemptCount: failoverDecision.nextState.attempt_count,
             formatRetryCount: failoverDecision.nextState.format_retry_count,
             nextRetryAt: failoverDecision.nextRetryAt,
@@ -1250,7 +1211,7 @@ export async function tickTianwenSupervisor(
           failoverDecision.decision === 'isolate_permanent_or_exhausted'
             ? failoverDecision.reasonCode
             : 'TIANWEN_FAILOVER_EXHAUSTED'
-        const isolatedError = sanitizeSystemicText(`${reasonCode}: ${failureError.detail}`, 1000)
+        const isolatedError = sanitizeSupervisionText(`${reasonCode}: ${failureError.detail}`, 1000)
         await c.query(
           `UPDATE managed_ticket_task
            SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
@@ -1265,7 +1226,7 @@ export async function tickTianwenSupervisor(
           revision: prepared.request.revision,
           category: failureCategory,
           reasonCode,
-          detail: sanitizeSystemicText(failureError.detail, 400),
+          detail: sanitizeSupervisionText(failureError.detail, 400),
           attemptCount: failoverDecision.nextState.attempt_count,
           costUsd: failoverDecision.nextState.total_cost_usd,
         })
@@ -1323,13 +1284,6 @@ export async function tickTianwenSupervisor(
     }
 
     const decision = validDecision
-    const plan = decision.supervision_plan
-    const preSettleNow = nowFn()
-    const settlementComponentVersions = await resolveLiveComponentVersions(
-      deps.componentVersions,
-      deps.runtimeVersion,
-      preSettleNow,
-    )
 
     // Step F: Phase 3 Control Plane 校验并执行
     const settled = await asRole('keel_control', (c) =>
@@ -1342,7 +1296,6 @@ export async function tickTianwenSupervisor(
         allowedProfiles,
         settleTime,
         failoverSummaryBase,
-        settlementComponentVersions,
         roundUsage,
       }),
     )
@@ -1351,69 +1304,7 @@ export async function tickTianwenSupervisor(
       return err(makeError('PROTOCOL_ERROR', '监督决策结算结果为空'))
     }
 
-    // Step G: 若本次诊断标记 systemic=true，检查是否跨任务/跨仓触发受控聚合建单与关联
-    let systemicAggOutcome: Awaited<ReturnType<typeof aggregateAndLinkSystemicFault>> | null = null
-    if (
-      plan?.systemic === true &&
-      plan.fault_class !== 'business_or_redline_stop' &&
-      settled.kind === 'rescued' &&
-      !['isolate_cancel', 'terminate_failed'].includes(plan.recommended_action)
-    ) {
-      systemicAggOutcome = await aggregateAndLinkSystemicFault({
-        originRepoId: prepared.task.repo_id,
-        rootCauseCode: plan.root_cause_code,
-        faultClass: plan.fault_class,
-        ...(plan.fault_attribution === undefined
-          ? {}
-          : { proposedAttribution: plan.fault_attribution }),
-        diagnosis: plan.diagnosis,
-        ...(plan.compatible_fix_hint === undefined
-          ? {}
-          : { compatibleFixHint: plan.compatible_fix_hint }),
-        ...(plan.fix_probe_hint === undefined ? {} : { fixProbeHint: plan.fix_probe_hint }),
-        latestTaskId: prepared.task.id,
-        componentVersions: settlementComponentVersions,
-        ...(deps.systemicHealing === undefined ? {} : { healingConfig: deps.systemicHealing }),
-        issueGateway: deps.issueGateway,
-        now: settleTime,
-      })
-    }
-
     recordLastServedFairness(options, candidate)
-    if (systemicAggOutcome !== null && systemicAggOutcome.outcome === 'investigating') {
-      return ok({
-        kind: 'systemic_investigating',
-        taskId: prepared.task.id,
-        requestId: prepared.request.id,
-        revision: prepared.request.revision,
-        ...(plan?.recommended_action === undefined ? {} : { action: plan.recommended_action }),
-        status: settled.status,
-        detail:
-          systemicAggOutcome.reason ?? '系统性故障归属尚不明确，已登记调查台账且未向任何仓库建单',
-        scanStats,
-      })
-    }
-    if (
-      systemicAggOutcome !== null &&
-      (systemicAggOutcome.outcome === 'linked' || systemicAggOutcome.outcome === 'external_wait')
-    ) {
-      return ok({
-        kind: 'systemic_issue_linked',
-        taskId: prepared.task.id,
-        requestId: prepared.request.id,
-        revision: prepared.request.revision,
-        ...(systemicAggOutcome.issueNumber === null
-          ? {}
-          : { issueNumber: systemicAggOutcome.issueNumber }),
-        ...(plan?.recommended_action === undefined ? {} : { action: plan.recommended_action }),
-        status: 'PAUSED',
-        detail:
-          systemicAggOutcome.issueNumber !== null
-            ? `已为同根因任务聚合并挂载授权修复单 #${systemicAggOutcome.issueNumber}，等待修复证据验证通过后恢复`
-            : '已为外部依赖不可用创建有界探针等待，等待依赖恢复后继续推进',
-        scanStats,
-      })
-    }
 
     return ok({
       kind: settled.kind,

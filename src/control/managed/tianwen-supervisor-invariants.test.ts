@@ -18,10 +18,7 @@ import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { makeError } from '../../contracts/errors.js'
-import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
-import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { type Context, ZERO_USAGE } from '../../contracts/types.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
@@ -42,7 +39,6 @@ import {
   normalizedErrorCode,
 } from './liveness-policy.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
-import { reconcileSystemicIncidents } from './systemic-healing-store.js'
 import { buildTianwenProposal, DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
@@ -193,9 +189,7 @@ describe('#393 天问监督器与系统自愈并发锁序及不变量回归', ()
 
   beforeEach(async () => {
     resetSupervisorScanCursor()
-    await asOwner((c) =>
-      c.query('TRUNCATE repo, managed_package, managed_runtime_upgrade RESTART IDENTITY CASCADE'),
-    )
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
   })
 
   afterAll(async () => {
@@ -203,9 +197,7 @@ describe('#393 天问监督器与系统自愈并发锁序及不变量回归', ()
     for (const d of dirs) {
       await rm(d, { recursive: true, force: true }).catch(() => undefined)
     }
-    await asOwner((c) =>
-      c.query('TRUNCATE repo, managed_package, managed_runtime_upgrade RESTART IDENTITY CASCADE'),
-    )
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     await closePool()
   })
 
@@ -295,180 +287,6 @@ describe('#393 天问监督器与系统自愈并发锁序及不变量回归', ()
     expect(supSettler.ok && supSettler.value?.kind).toBe('rejected')
     const afterSettled = await getManagedTicket(fx.taskId)
     expect(afterSettled.ok && afterSettled.value.status).toBe('WAITING_HUMAN')
-  })
-
-  it('2. Step A2 并发系统自愈抢占短期租约：upgradeChannel.requestUpgrade 至多调用一次且 recovery_failures 不丢失更新', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'keel-inv-a2-'))
-    dirs.push(dir)
-    const fx = await seedWorkflowTaskFixture(dir)
-    const incidentId = randomUUID()
-    const fixMergeSha = 'a'.repeat(40)
-
-    await asOwner(async (c) => {
-      await c.query(
-        `UPDATE managed_ticket_task SET status='PAUSED', last_error='SYSTEMIC_ISSUE_WAIT:#388 pending' WHERE id=$1`,
-        [fx.taskId],
-      )
-      await c.query(
-        `INSERT INTO managed_systemic_incident (
-           id, idempotency_key, fingerprint, attribution, root_cause_code,
-           origin_repo_id, target_repo_id, target_remote_url, status,
-           issue_number, issue_title, issue_marker, component_fingerprint,
-           required_fix_spec, affected_task_ids, recovery_failures, max_recovery_failures,
-           created_at, updated_at
-         ) VALUES (
-           $1, $2, $3, 'keel', 'keel.verify.concurrent_a2',
-           $4, $4, $5, 'FIX_MERGED_PENDING_DEPLOY',
-           388, 'fix a2 race', '<!-- m -->', '{"keel":"0.9.0-rc.1"}'::jsonb,
-           '{"component":"keel","requiredVersion":"0.9.0-rc.2","requiredCapability":null,"observedBrokenVersion":"0.9.0-rc.1","fixProbeHint":null}'::jsonb,
-           $6::jsonb, 0, 5, now(), now()
-         )`,
-        [
-          incidentId,
-          `idemp-${incidentId}`,
-          `fp-${incidentId}`,
-          fx.repoId,
-          fx.remoteUrl,
-          JSON.stringify([fx.taskId]),
-        ],
-      )
-    })
-
-    const okRes = <T>(value: T) => ({ ok: true as const, value })
-    const issueGateway: IssueGateway = {
-      async getIssue(_remoteUrl, num) {
-        return okRes({
-          number: num,
-          title: 'fix',
-          body: '',
-          state: 'closed',
-          stateReason: 'completed',
-          labels: ['keel-systemic-fix'],
-          linkedPullRequests: [
-            {
-              number: 406,
-              state: 'closed',
-              merged: true,
-              mergeCommitSha: fixMergeSha,
-              headSha: fixMergeSha,
-              baseBranch: 'main',
-            },
-          ],
-        })
-      },
-      async listLinkedPullRequests() {
-        return okRes([
-          {
-            number: 406,
-            state: 'closed',
-            merged: true,
-            mergeCommitSha: fixMergeSha,
-            headSha: fixMergeSha,
-            baseBranch: 'main',
-          },
-        ])
-      },
-      async createIssueComment() {
-        return okRes({ id: 1, body: '', author: 'bot', createdAt: NOW })
-      },
-      async closeIssue() {
-        return okRes(undefined)
-      },
-      async listIssueComments() {
-        return okRes({ comments: [], truncated: false })
-      },
-      async issueActor() {
-        return okRes('keel-bot')
-      },
-    }
-    const pullRequestStates: PullRequestStateGateway = {
-      async getPullRequest(input) {
-        return okRes({
-          number: input.number,
-          url: `https://github.com/org/repo/pull/${input.number}`,
-          state: 'closed',
-          merged: true,
-          mergedAt: NOW,
-          mergeSha: fixMergeSha,
-          closedAt: NOW,
-          headSha: fixMergeSha,
-          baseBranch: 'main',
-          headBranch: 'ai/fix-388',
-        })
-      },
-    }
-    const requiredChecks: RequiredCheckGateway = {
-      async observeRequiredChecks(input) {
-        return okRes({
-          repoId: input.repoId,
-          repo: 'org/repo',
-          remoteUrl: input.remoteUrl,
-          prNumber: input.prNumber,
-          prUrl: `https://github.com/org/repo/pull/${input.prNumber}`,
-          prState: 'closed',
-          prMerged: true,
-          prMergeable: true,
-          prMergeableState: 'clean',
-          headBranch: 'ai/fix-388',
-          baseBranch: 'main',
-          headSha: fixMergeSha,
-          observedAt: input.observedAt,
-          checks: [
-            {
-              name: 'CI/check',
-              source: 'check_run',
-              conclusion: 'success',
-              externalId: '1',
-              detailsUrl: null,
-            },
-          ],
-        })
-      },
-    }
-
-    let upgradeCalls = 0
-    const reconcileOnce = () =>
-      reconcileSystemicIncidents({
-        pageSize: 10,
-        issueGateway,
-        pullRequestStates,
-        requiredChecks,
-        componentVersions: { keel: '0.9.0-rc.1' },
-        healingConfig: {
-          targetRepos: { keel: { repoId: fx.repoId, remoteUrl: fx.remoteUrl, enabled: true } },
-          probeBackoffBaseMs: 0,
-        },
-        upgradeChannel: {
-          channelId: 'conc-upgrade-test',
-          async requestUpgrade(req) {
-            upgradeCalls++
-            await new Promise((r) => setTimeout(r, 150))
-            return {
-              status: 'rejected',
-              channelId: 'conc-upgrade-test',
-              auditRef: `aud-${req.incidentId}`,
-              detail: 'simulated single-flight failure',
-            }
-          },
-        },
-        now: new Date().toISOString(),
-      })
-
-    const results = await Promise.all([reconcileOnce(), reconcileOnce(), reconcileOnce()])
-    expect(upgradeCalls).toBe(1)
-    expect(results.filter((r) => r?.kind === 'systemic_deployment_pending')).toHaveLength(1)
-    expect(results.filter((r) => r === null)).toHaveLength(2)
-
-    const incAfter = (
-      await asOwner((c) =>
-        c.query<{ recovery_failures: number; lease_token: string | null }>(
-          'SELECT recovery_failures, lease_token FROM managed_systemic_incident WHERE id=$1',
-          [incidentId],
-        ),
-      )
-    ).rows[0]
-    expect(incAfter?.recovery_failures).toBe(1)
-    expect(incAfter?.lease_token).toBeNull()
   })
 
   it('3. blockPendingActionsInTx({ taskAlreadyLocked: true }) 与并发 outbox -> task 零 AB-BA 死锁与 25P02 污染', async () => {

@@ -31,7 +31,6 @@ export type AdaptiveFaultClass =
   | 'worktree_anomaly'
   | 'model_or_harness_fault'
   | 'scope_or_plan_adjustment'
-  | 'systemic_keel_defect'
   | 'business_or_redline_stop'
 
 export type AdaptiveRescueAction =
@@ -242,16 +241,6 @@ export const DEFAULT_ADAPTIVE_RESCUE_POLICY: AdaptiveRescuePolicyConfig = {
         'revise_plan_split',
         'targeted_investigate',
         'rework',
-      ],
-    },
-    systemic_keel_defect: {
-      maxRescues: 3,
-      maxExtraStageAttempts: 1,
-      preferredOrder: [
-        'cooldown_reschedule',
-        'targeted_investigate',
-        'rework',
-        'switch_diagnostic_profile',
       ],
     },
     business_or_redline_stop: {

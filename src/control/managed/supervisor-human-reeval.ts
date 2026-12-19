@@ -65,7 +65,6 @@ import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
   mergeSupervisionHandoffJson,
-  readSupervisionState,
 } from './supervisor-handoff.js'
 import {
   computeSqlEpochTagInTx,
@@ -630,7 +629,6 @@ export async function loadEscalationContextInTx(
     checkpointProvenanceStatus,
     prBaseSha: repoBinding?.default_branch ?? null,
     checkConclusionDigest: checkTarget?.failure_kind ?? null,
-    systemicIncidentState: readSupervisionState(task.handoff).systemic_wait?.fingerprint ?? null,
   })
   const priorReeval = readHumanReevalState(task.handoff)
   const runtimeCapabilityChanged =

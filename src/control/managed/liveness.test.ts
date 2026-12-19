@@ -612,12 +612,6 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       ).owner,
     ).toBe('human_operator')
     expect(
-      evaluateTicketLiveness(
-        makeBaseFacts({ status: 'PAUSED', lastError: 'SYSTEMIC_ISSUE_WAIT:#88' }),
-        NOW,
-      ).owner,
-    ).toBe('systemic_reconciler')
-    expect(
       evaluateTicketLiveness(makeBaseFacts({ status: 'READY', attempts: 5, maxAttempts: 5 }), NOW)
         .anomaly,
     ).toBe('ready_budget_exhausted')
@@ -744,13 +738,13 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         })
         skippedIds.push(taskId)
       } else {
-        // SYSTEMIC_ISSUE_WAIT
+        // DEPENDENCY_WAIT（受控技术等待）
         skippedIds.push(
           await insertRawTask({
             repoId,
             digest,
             status: 'PAUSED',
-            lastError: 'SYSTEMIC_ISSUE_WAIT:#500 (shared_bug)',
+            lastError: 'DEPENDENCY_WAIT:target-500 (shared_hotspot)',
             createdAt: ts,
             updatedAt: ts,
           }),
@@ -2001,18 +1995,18 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       )
       expect(before?.anomaly).toBe('heartbeat_only_stall')
 
-      // 三次预同步、候选扫描、确定性分支入口都使用原时刻；锁内重查时才越过租约边界。
+      // 两次预同步、候选扫描、确定性分支入口都使用原时刻；锁内重查时才越过租约边界。
       let nowReads = 0
       const decide = vi.fn(async (): Promise<never> => {
         throw new Error('已失效的心跳候选不得启动诊断')
       })
       expect(
         await tickTianwenSupervisor(
-          { now: () => (++nowReads <= 5 ? NOW : afterExpiry), decide },
+          { now: () => (++nowReads <= 4 ? NOW : afterExpiry), decide },
           { taskId },
         ),
       ).toEqual(ok(null))
-      expect(nowReads).toBeGreaterThan(5)
+      expect(nowReads).toBeGreaterThan(4)
       expect(decide).not.toHaveBeenCalled()
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,

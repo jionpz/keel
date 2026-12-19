@@ -14,6 +14,8 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
+import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
+import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import type { AdaptiveRescuePolicyConfig } from './adaptive-rescue-policy.js'
@@ -33,12 +35,6 @@ import {
   type TicketLivenessProjection,
 } from './liveness-policy.js'
 import { localVerificationWaitJoin } from './stage-progress-event.js'
-import type {
-  ComponentVersionSnapshot,
-  SystemicFaultProbe,
-  SystemicHealingConfig,
-  SystemicUpgradeChannel,
-} from './systemic-healing-policy.js'
 import type { TianwenFailoverPolicy, TianwenFailureCategory } from './tianwen-failover-policy.js'
 import { assessTicketResumeWorktree, type TicketResumeWorktreeAssessment } from './ticket-resume.js'
 import { listManagedTicketStagesInTx, toIsoString } from './ticket-store.js'
@@ -63,6 +59,18 @@ export interface SupervisorScanStats {
   readonly nextCursor: SupervisorScanCursor | null
 }
 
+export function sanitizeSupervisionText(raw: string, maxLen = 1000): string {
+  const secrets = gitAuthSecrets(readTokenFromEnv())
+  const redacted = sanitizeCiDiagnosticText(raw, secrets, maxLen)
+  return redacted
+    .replace(/\/Users\/[^\s"'`),;]+/g, '<local-path>')
+    .replace(/\/home\/[^\s"'`),;]+/g, '<local-path>')
+    .replace(/\/private\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
+    .replace(/\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
+    .replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
+    .slice(0, maxLen)
+}
+
 export interface TianwenSupervisorDeps {
   readonly decide?: ManagedTicketDecisionRunner
   readonly actionDeps?: import('./action-gateway.js').ManagedActionGatewayDeps
@@ -72,12 +80,6 @@ export interface TianwenSupervisorDeps {
   readonly reviewRework?: ReviewReworkConfig
   readonly allowedProfiles?: readonly string[]
   readonly runtimeVersion?: string
-  readonly componentVersions?:
-    | ComponentVersionSnapshot
-    | (() => Promise<ComponentVersionSnapshot> | ComponentVersionSnapshot)
-  readonly systemicHealing?: SystemicHealingConfig
-  readonly systemicFaultProbe?: SystemicFaultProbe
-  readonly upgradeChannel?: SystemicUpgradeChannel
   readonly syncBranch?: typeof syncTicketBranchWithBase
   readonly livenessThresholds?: Partial<LivenessThresholds>
   readonly failoverPolicy?: Partial<TianwenFailoverPolicy>
@@ -94,12 +96,6 @@ export interface TianwenSupervisorOptions {
 
 export type SupervisorOutcomeKind =
   | 'deterministic_recovery'
-  | 'systemic_reconciled'
-  | 'systemic_issue_linked'
-  | 'systemic_investigating'
-  | 'systemic_deployment_pending'
-  | 'systemic_recovery_blocked'
-  | 'systemic_isolated'
   | 'rescued'
   | 'cooldown'
   | 'isolated'
@@ -542,15 +538,6 @@ export async function selectAnomalyCandidates(
       WHERE t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
         AND ($1::uuid IS NULL OR t.id = $1)
         AND ($2::uuid IS NULL OR t.repo_id = $2)
-        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISSUE_WAIT:#%')
-        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_EXTERNAL_WAIT:%')
-        AND NOT (
-          COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%'
-          AND (
-            NULLIF(t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag', '') IS NULL
-            OR (t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag') = ep.reeval_epoch_tag
-          )
-        )
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'REPLAN_CHILD_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')

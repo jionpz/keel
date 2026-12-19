@@ -58,12 +58,12 @@ import { classifyMergedObservation } from './merge-observation.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { mergeSupervisionHandoffJson } from './supervisor-handoff.js'
-import type {
-  SelectedAnomalyCandidate,
-  TianwenSupervisorDeps,
-  TianwenSupervisorTickResult,
+import {
+  type SelectedAnomalyCandidate,
+  sanitizeSupervisionText,
+  type TianwenSupervisorDeps,
+  type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
-import { sanitizeSystemicText } from './systemic-healing-store.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
@@ -592,7 +592,7 @@ async function recoverPausedPrReadyStalled(
       taskId: candidate.task.id,
       action: 'pr_ready_stalled_backoff',
       status: 'PAUSED',
-      detail: `PR #${readyTarget.pr_number} 远端只读仍受阻（${sanitizeSystemicText(livePr.error.detail, 200)}），延后重评`,
+      detail: `PR #${readyTarget.pr_number} 远端只读仍受阻（${sanitizeSupervisionText(livePr.error.detail, 200)}），延后重评`,
     }
   }
 
@@ -685,7 +685,7 @@ async function recoverPausedPrReadyStalled(
     }
   }
 
-  const safeErr = sanitizeSystemicText(mergeRes.error.detail, 800)
+  const safeErr = sanitizeSupervisionText(mergeRes.error.detail, 800)
   await asRole('keel_control', async (c) => {
     const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
     if (!wfLock.ok) return

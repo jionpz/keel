@@ -1,16 +1,12 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { join, resolve } from 'node:path'
 import type { GitPushGateway } from '../contracts/git-push.js'
 import {
   collectAutonomyReadiness,
   probeHostGitCapability,
 } from '../control/managed/readiness-preflight.js'
-import type { SystemicFaultProbe } from '../control/managed/systemic-healing-policy.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import { createManagedPoolComponent, createOutboxComponent } from '../control/service/components.js'
 import { createGitHubReadComponents } from '../control/service/github-read.js'
@@ -38,16 +34,11 @@ import {
   type ModelRoutingSettings,
   preflightModelRouting,
 } from '../execution/model-routing.js'
-import { asRole, closePool } from '../fact/db.js'
+import { closePool } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
-import {
-  acquireResidentLock,
-  lockErrorMessage,
-  RESIDENT_LOCK_CLASS_ID,
-  RESIDENT_LOCK_OBJ_IDS,
-} from '../fact/resident-lock.js'
+import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { createStopToken, DEFAULT_INTERVAL_MS } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
@@ -62,7 +53,6 @@ import {
   MAX_INGRESS_CONCURRENCY,
 } from './managed-ingress.js'
 import { createManagedTicketWorker } from './managed-worker.js'
-import { loadSystemicRuntimeSettings, type SystemicRuntimeSettings } from './supervisor-runtime.js'
 
 type FlagValue = string | number | boolean
 
@@ -141,8 +131,6 @@ export interface ServiceMainDeps {
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
-  readonly systemicSettings?: SystemicRuntimeSettings
-  readonly systemicFaultProbe?: SystemicFaultProbe
   readonly intakeDeps?: IntakeReadDeps
   readonly closePool?: () => Promise<void>
 }
@@ -184,8 +172,6 @@ export function buildDefaultComponents(options: {
   readonly modelRouting: ModelRoutingSettings
   readonly now: () => string
   readonly ticketWorkers: number
-  readonly systemicSettings?: SystemicRuntimeSettings
-  readonly systemicFaultProbe?: SystemicFaultProbe
   readonly intervals: {
     readonly managed: number
     readonly issueScan: number
@@ -202,7 +188,6 @@ export function buildDefaultComponents(options: {
   const provider = options.provider
   const pushGateway = options.push ?? new GitCliPushGateway()
   const allowedProfiles = Object.keys(options.modelRouting.profiles?.profiles ?? {})
-  const systemic = options.systemicSettings ?? loadSystemicRuntimeSettings()
   return [
     {
       ...createManagedPoolComponent({
@@ -226,16 +211,6 @@ export function buildDefaultComponents(options: {
           ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
           allowedProfiles,
           runtimeVersion: readRuntimeVersion(),
-          componentVersions: systemic.getComponentVersions,
-          ...(systemic.systemicHealing === undefined
-            ? {}
-            : { systemicHealing: systemic.systemicHealing }),
-          ...(systemic.upgradeChannel === undefined
-            ? {}
-            : { upgradeChannel: systemic.upgradeChannel }),
-          ...(options.systemicFaultProbe === undefined
-            ? {}
-            : { systemicFaultProbe: options.systemicFaultProbe }),
           now: options.now,
         },
       }),
@@ -355,8 +330,6 @@ export async function serveMain(
   }
   let managedBy: 'systemd' | 'cli' =
     process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
-  let drainUpgradeIdPromise: Promise<string | null> | null = null
-  let runCompletedNormally = false
   try {
     const { positionals, flags } = parseArgs(argv)
     if (flags.help === true) {
@@ -391,7 +364,6 @@ export async function serveMain(
     if (!model.ok) throw new Error(model.error.detail)
     const routing = loadModelRoutingSettings(process.env)
     if (!routing.ok) throw new Error(routing.error.detail)
-    const systemicSettings = deps.systemicSettings ?? loadSystemicRuntimeSettings(process.env)
     if (ingressHarness !== null) {
       const preflight = preflightModelRouting({
         harness: ingressHarness,
@@ -520,10 +492,6 @@ export async function serveMain(
         modelRouting: routing.value,
         now,
         ticketWorkers,
-        systemicSettings,
-        ...(deps.systemicFaultProbe === undefined
-          ? {}
-          : { systemicFaultProbe: deps.systemicFaultProbe }),
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           issueScan: ingressInterval,
@@ -569,22 +537,9 @@ export async function serveMain(
       ...(deps.signals === undefined ? {} : { signals: deps.signals }),
       lockBackendPid: serviceLock.backendPid ?? null,
       launchProfile,
-      onStopSignal: (signal) => {
-        if (signal === 'SIGTERM' && deps.signals === undefined && drainUpgradeIdPromise === null) {
-          drainUpgradeIdPromise = asRole('keel_control', async (c) => {
-            const res = await c.query<{ id: string }>(
-              `SELECT id FROM managed_runtime_upgrade
-               WHERE component='keel' AND status='DRAINING'
-               ORDER BY updated_at DESC LIMIT 1`,
-            )
-            return res.rows[0]?.id ?? null
-          }).catch(() => null)
-        }
-      },
       now,
       heartbeatMs,
     })
-    runCompletedNormally = true
   } catch (error) {
     const detail = redactError(error)
     if (locks.length > 0 && !lockLost) {
@@ -605,118 +560,11 @@ export async function serveMain(
   } finally {
     startupSignals.off('SIGTERM', onStartupSignal)
     startupSignals.off('SIGINT', onStartupSignal)
-    const drainUpgradeId = drainUpgradeIdPromise === null ? null : await drainUpgradeIdPromise
     for (const lock of locks.reverse()) await lock.release().catch(() => undefined)
-    if (
-      runCompletedNormally &&
-      !lockLost &&
-      drainUpgradeId !== null &&
-      deps.signals === undefined
-    ) {
-      await handleLateDrainExitRecovery({ drainUpgradeId, managedBy, argv }).catch(() => undefined)
-    }
     await lockLossHealth
     await (deps.closePool ?? closePool)().catch(() => undefined)
     clearTimeout(exitDeadline)
   }
-}
-
-async function handleLateDrainExitRecovery(input: {
-  readonly drainUpgradeId: string
-  readonly managedBy: 'systemd' | 'cli'
-  readonly argv: readonly string[]
-}): Promise<void> {
-  const state = await asRole('keel_control', async (c) => {
-    const upgRes = await c.query<{ status: string; last_error: string | null }>(
-      `SELECT status, last_error FROM managed_runtime_upgrade WHERE id=$1 LIMIT 1`,
-      [input.drainUpgradeId],
-    )
-    const activeRes = await c.query<{ exists: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM managed_runtime_upgrade
-         WHERE component='keel'
-           AND status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
-       ) AS exists`,
-    )
-    const locksRes = await c.query<{ service_held: boolean; upgrade_held: boolean }>(
-      `SELECT
-         EXISTS (
-           SELECT 1 FROM pg_locks
-           WHERE locktype='advisory'
-             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
-             AND classid=$1::oid AND objid=$2::oid AND objsubid=2
-             AND mode='ExclusiveLock' AND granted
-         ) AS service_held,
-         EXISTS (
-           SELECT 1 FROM pg_locks
-           WHERE locktype='advisory'
-             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
-             AND classid=$1::oid AND objid=$3::oid AND objsubid=2
-             AND mode='ExclusiveLock' AND granted
-         ) AS upgrade_held`,
-      [
-        RESIDENT_LOCK_CLASS_ID,
-        RESIDENT_LOCK_OBJ_IDS['keel-service'],
-        RESIDENT_LOCK_OBJ_IDS['keel-upgrade'],
-      ],
-    )
-    return {
-      upgrade: upgRes.rows[0],
-      hasActiveUpgrade: activeRes.rows[0]?.exists === true,
-      serviceHeld: locksRes.rows[0]?.service_held === true,
-      upgradeHeld: locksRes.rows[0]?.upgrade_held === true,
-    }
-  })
-  if (
-    state.upgrade === undefined ||
-    state.upgrade.status !== 'FAILED' ||
-    !(state.upgrade.last_error ?? '').includes('排空超时') ||
-    state.hasActiveUpgrade ||
-    state.serviceHeld ||
-    state.upgradeHeld
-  ) {
-    return
-  }
-  if (input.managedBy === 'systemd') {
-    console.warn(
-      JSON.stringify({
-        event: 'service_late_drain_exit_recovery',
-        upgrade_id: input.drainUpgradeId,
-        managed_by: 'systemd',
-        exit_code: 75,
-        detail:
-          '排空超时结算 FAILED 后迟到退出，返回非零退出码交由 systemd Restart=on-failure 拉起',
-      }),
-    )
-    process.exitCode = 75
-    return
-  }
-  const installRoot = process.env.KEEL_INSTALL_ROOT?.trim()
-  const currentEntry =
-    installRoot !== undefined && installRoot !== ''
-      ? join(resolve(installRoot), 'current', 'dist', 'cli', 'index.js')
-      : null
-  const entry =
-    currentEntry !== null && existsSync(currentEntry)
-      ? currentEntry
-      : (process.argv[1] ?? resolve('dist/cli/index.js'))
-  if (!existsSync(entry)) return
-  const child = spawn(process.execPath, [entry, 'serve', ...input.argv], {
-    cwd: process.cwd(),
-    detached: true,
-    stdio: 'ignore',
-    env: process.env,
-  })
-  child.unref()
-  console.warn(
-    JSON.stringify({
-      event: 'service_late_drain_exit_recovery',
-      upgrade_id: input.drainUpgradeId,
-      managed_by: 'cli',
-      replacement_pid: child.pid ?? null,
-      detail: '排空超时结算 FAILED 后迟到退出，已在保留原启动参数下自愈拉起替代 serve 实例',
-    }),
-  )
 }
 
 function staleAfter(flags: Readonly<Record<string, FlagValue>>): number {

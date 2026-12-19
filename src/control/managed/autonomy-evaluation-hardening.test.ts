@@ -987,7 +987,7 @@ describe('自治评测加固：固定队列、历史时点与最终交付证据 
       )
     })
 
-    // 3a-3: 仅关闭系统修复单（ManagedSupervisorSystemicIssueReconciled delivered:false），原任务仍 PAUSED
+    // 3a-3: 仅进入依赖等待且未交付，原任务仍 PAUSED，不计为已交付或自动自愈成功
     const waitPausedId = await seedDeliveredTask({
       repoId: repoA.repoId,
       pkgDigest: repoA.pkgDigest,
@@ -999,15 +999,8 @@ describe('自治评测加固：固定队列、历史时点与最终交付证据 
     })
     await asRole('keel_control', async (c) => {
       await c.query(
-        `UPDATE managed_ticket_task SET last_error='SYSTEMIC_ISSUE_WAIT:#901' WHERE id=$1`,
+        `UPDATE managed_ticket_task SET last_error='DEPENDENCY_WAIT:target-901' WHERE id=$1`,
         [waitPausedId],
-      )
-      await c.query(
-        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
-         VALUES
-           ($1,'ManagedSupervisorSystemicIssueLinked','{"issueRef":"#901"}'::jsonb,$2),
-           ($1,'ManagedSupervisorSystemicIssueReconciled','{"issueRef":"#901","delivered":false}'::jsonb,$3)`,
-        [waitPausedId, T0, new Date(t0Ms + HOUR_MS).toISOString()],
       )
     })
 

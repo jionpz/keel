@@ -424,10 +424,9 @@ export async function scanOnce(
         continue
       }
 
-      const isSystemicFixIssue = (issue.labels ?? []).includes('keel-systemic-fix')
       const driveReq: DriveRequest = {
         externalRef,
-        priority: isSystemicFixIssue ? 'urgent' : 'work',
+        priority: 'work',
         input: {
           issueUrl,
           repoId: repo.id,

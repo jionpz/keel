@@ -1,6 +1,6 @@
 # 后端规范 · 天问主动自治监督者（`#362` / `#364`）
 
-> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环、跨任务热点错峰协调、跨任务系统根因去重建单与对账恢复边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)、[ADR-0024](../../adr/0024-ai-native-autonomous-cycle.md) 与 [ADR-0026](../../adr/0026-unattended-three-hard-lines.md)。
+> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环与跨任务热点错峰协调边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)、[ADR-0024](../../adr/0024-ai-native-autonomous-cycle.md) 与 [ADR-0026](../../adr/0026-unattended-three-hard-lines.md)。
 
 ---
 
@@ -8,8 +8,7 @@
 
 - **Control Plane 发现并执行**：`tickTianwenSupervisor` 由 `keel serve`（`managed` 组件解耦为独立并发的 `decision` / `supervise` / `workflow` 三路协调循环，消除队头阻塞）或运维命令 `keel managed supervise-once` 触发，基于持久事实（状态、租约、阶段历史、check target、outbox、热点范围重叠与进展指纹）识别异常与冲突热点。
 - **Execution Plane 只读诊断提案**：天问监督与决策上下文经过 `sanitizeText` 脱敏（剥离凭据、签名与本机路径前缀），通过 `worker.decide` 运行并开放只读工作区调查工具（`resolveTianwenReadOnlyNativeTools`，严格剔除任何映射至 `edit`/`write`/`bash` 的工具），**无任何数据库写权限或 GitHub 写凭据**。
-- **Control Plane 权威核验与落库**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。
-- **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`；跨项目系统级故障的去重聚合、幂等键、不确定外部建单对账与 4 道恢复验证台账由仅允许 `keel_control` 读写的 `managed_systemic_incident`（migration `046`，`keel_execution` 零权限）承载。
+- **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`（跨项目系统级自愈与预授权运行时自升级子系统已随 Contract 迁移 `058` 退役）。
 
 ---
 
@@ -20,7 +19,7 @@
 1. **正常运行**：`RUNNING` 且 `lease_until > clock_timestamp()`，或 `READY` 且 `attempts < max_attempts`。
 2. **人工显式暂停**：`last_error` 以 `PAUSED:` / `PAUSED_BY_USER` / `MANUALLY_PAUSED` 开头，或最近暂停相关事件为人工 `ManagedTicketPaused`。
 3. **已有活跃 `DecisionRequest`**：`pending_decision_id IS NOT NULL` 且对应请求状态为 `OPEN` / `PROCESSING` / `WAITING_HUMAN`（分别由既有天问决策流或人工通道处理）。
-4. **正常外部等待**：`CHECKING` / `PR_OPENED` / `PR_READY` 且不存在 `UNCERTAIN` outbox 或 `FAILED` check target；`WAITING_GATEWAY` / `MERGING` 且有 `PENDING` / `LEASED` / 有效租约 `EXECUTING` outbox；以及等待系统修复单关闭的 `SYSTEMIC_ISSUE_WAIT:#<N>`。
+4. **正常外部等待**：`CHECKING` / `PR_OPENED` / `PR_READY` 且不存在 `UNCERTAIN` outbox 或 `FAILED` check target；`WAITING_GATEWAY` / `MERGING` 且有 `PENDING` / `LEASED` / 有效租约 `EXECUTING` outbox。
 
 ### 2.2 识别与确定性优先处置
 
@@ -33,9 +32,9 @@
 
 ### 2.3 有界公平可续扫（消除扫描饥饿，#373）
 
-- **SQL 下推过滤**：`selectAnomalyCandidates` 在数据库中通过 LATERAL 事实汇总（租约、活跃决策、outbox 状态、check target、最近有效进展 `last_meaningful_progress_at` 与纯心跳区分）直接剔除正常任务、合法等待、人工暂停及 `SYSTEMIC_ISSUE_WAIT:#<N>`，不再先取 `LIMIT 32` 后再内存丢弃。
+- **SQL 下推过滤**：`selectAnomalyCandidates` 在数据库中通过 LATERAL 事实汇总（租约、活跃决策、outbox 状态、check target、最近有效进展 `last_meaningful_progress_at` 与纯心跳区分）直接剔除正常任务、合法等待与人工暂停，不再先取 `LIMIT 32` 后再内存丢弃。
 - **跨仓 × 跨故障类别公平探测 + 微秒游标续扫**：每轮扫描严格受 `pageSize`（默认 `32`，上限 `128`）约束；优先抽取不同 `(repo_id, anomaly_bucket)` 的队首代表并按上轮已服务对象轮转，同时推进 `(cursor_updated_at, id)` 精确微秒游标并支持回绕续扫，确保千级多仓混合队列在有限轮数内覆盖全部可恢复任务且健康任务零干扰。
-- **系统等待与专属等待对账同样有界公平（#543）**：`reconcileSystemicIssueWaits` 采用 `LIMIT 32` + 独立游标续扫；`reconcileReplanAndAdaptiveWaits` 对 `ADAPTIVE_RESCUE_COOLDOWN`、`DEPENDENCY_WAIT`（保留 `#557` 到期重观测）与 `REPLAN_CHILD_WORKFLOW` / `SCOPE_FOLLOWUP_WORKFLOW` 执行 SQL 就绪下推过滤，并与 `wakeOwnerBudgetExhaustedWorkflowsInTx` 共享跨仓公平探测 + `(updated_at, id)` 微秒游标续扫及锁内前缀/租约/人工暂停/撤销/预算复核，消除多仓或大量未就绪等待引起的饥饿与误唤醒。
+- **专属等待对账同样有界公平（#543）**：`reconcileReplanAndAdaptiveWaits` 对 `ADAPTIVE_RESCUE_COOLDOWN`、`DEPENDENCY_WAIT`（保留 `#557` 到期重观测）与 `REPLAN_CHILD_WORKFLOW` / `SCOPE_FOLLOWUP_WORKFLOW` 执行 SQL 就绪下推过滤，并与 `wakeOwnerBudgetExhaustedWorkflowsInTx` 共享跨仓公平探测 + `(updated_at, id)` 微秒游标续扫及锁内前缀/租约/人工暂停/撤销/预算复核，消除多仓或大量未就绪等待引起的饥饿与误唤醒。
 - **`supervisor_recovery` 隔离**：`tickPendingTicketTianwen` 显式跳过 `action_category = 'supervisor_recovery'`，防止普通决策循环误抢天问监督的 `PROCESSING` 请求。
 
 ### 2.4 全生命周期活性清单（状态 × 合法等待条件 × 进展期限 × 责任方 × 下一步）
@@ -48,7 +47,7 @@
 | `RUNNING` | `lease_until > now`，且仍有可采信进展或正在等待原期限内的本地验证命令 | 租约、最近有效进展的静默截止时间；本次本地检查仍在运行时，不早于原墙钟期限 | `ticket_worker` | 租约过期按预算恢复/终结或交天问；纯心跳无进展围栏转 `PAUSED`（`MT-006`） |
 | `WAITING_HUMAN` | 存在未过 `expires_at` 的有效活跃 `DecisionRequest` | `decision.expires_at`（监督 `PROCESSING` 另受 `lease_until + 60s` 约束） | `human_operator` / `tianwen_decision` | 孤立或过期请求取消旧单并转 `PAUSED` 重新评估（`MT-035`） |
 | `WAITING_GATEWAY` | 存在未超期 `PENDING` / `LEASED` / 未过期 `EXECUTING` outbox | `outbox.lease_until` 或 `PENDING` 10m 阈值 | `action_gateway` | 过期 `EXECUTING` 转 `UNCERTAIN` 对账；超期 `LEASED`/`PENDING` 重置 `PENDING`；孤立转 `PAUSED` |
-| `PAUSED` | 人工显式暂停或挂载有效 `SYSTEMIC_ISSUE_WAIT:#<N>` | 系统依赖展示 7d 参考期限 | `human_operator` / `systemic_reconciler` | 非人工停滞先走确定性恢复，再交天问诊断救援 |
+| `PAUSED` | 人工显式暂停或可唤醒技术冷却/依赖等待 | 人工暂停无自动截止；冷却/依赖等待按截止时间唤醒 | `human_operator` | 非人工停滞先走确定性恢复，再交天问诊断救援 |
 | `PR_OPENED` | 存在未超期且非 `FAILED` 的 `managed_check_target` | `COALESCE(reobserve_deadline_at, deadline_at) + 5m` | `check_gateway` | 缺失或超期收敛转 `PAUSED`（`MT-036`） |
 | `CHECKING` | 存在观测中 `managed_check_target`（`PENDING`/`CHECKING` 未超期） | `COALESCE(reobserve_deadline_at, deadline_at) + 5m` | `check_gateway` | 目标已 `READY` 同步进 `PR_READY`（`MT-014`）；超期转 `PR_CHECKS_FAILED`（`MT-015`） |
 | `PR_READY` | `pr_ready` 等归档，或 `merged` 宽限内等待 `merge_controller` | `updated_at + 5m` | `merge_controller` / `workflow_archive` | 超宽限自动触发合并门禁复核，受阻转 `PAUSED`（`MT-038`） |
@@ -76,13 +75,12 @@
 
 ---
 
-## 4. 防死循环与跨任务系统根因去重
+## 4. 防死循环与有界救援
 
 - **全归档根验收诊断暂障**：当诊断调用或格式失败后，在当前暂停版本的工作流事件中记录失败类别及机器可读的下次重试时刻。调度在有界候选窗口之前排除尚在冷却的根；到期按重试时刻重新排队，让同一时间之前已在等待的独立候选先走，再核验当前图、租约、委托与所有者预算。同一时间戳的再次暂停仍由持久状态事件区分，旧的诊断结果和冷却不适用于新暂停。诊断成功后重新获锁，并以当时的时钟校验所有者截止期再接受结果；子票以 `branch_ready` 交付时保留已配置的所有者截止期供根门读取。冷却不改根的暂停原因，也不计为已恢复、业务决议或用户通知。
 
 - **防死循环与三条硬底线**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；`high_autonomy` 下高自治仅以「所有者显式总预算/截止期、策略撤销或 `must_stop` 越权红线、所有者取消」三条底线为硬停机，原故障类别次数、救援总次数（6）、同策略连续无进展次数（2）与默认 4 小时窗口均降为 `soft_signals`（仅禁止重复执行已证明无效的同一策略，全部分支耗尽后由天问提议 `terminate_failed` 经 `terminateTaskNonBusinessInTx` 诚实终结为 `FAILED` 而不阻塞兄弟票）；`conservative` 与显式所有者配置维持原有硬上限。
 - **重复失败先换策后继续**：`selectAnomalyCandidates` 新增 `ready_repeated_failure`（`READY` 且当前 `control_generation` 下同指纹连续失败已写入 `handoff.repeated_failure`），优先于 worker 再次认领交天问切换策略；`high_autonomy` 未配置显式 `max_attempts` 时，`claimManagedTicketTask` 在切片次数耗尽后暂停为 `PAUSED (ATTEMPT_LIMIT_REACHED)` 交天问决策与自动扩充切片额度。
-- **跨任务系统根因聚合**：同一仓库内有 `>= 2` 个非终态任务诊断为同一 `systemic: true` 且相同 `root_cause_code` 时，以 `<!-- keel:systemic-root-cause:v1 fingerprint=<sha256> -->` 先查本地再查远端 open issue（每仓库同时挂起的系统修复单上限为 **3** 张），经 `IssueGateway.createIssue` 创建唯一修复单并将受影响任务置为 `PAUSED`（`SYSTEMIC_ISSUE_WAIT:#<N>`）；当修复单关闭且兼容条件满足时，对账自动恢复 `READY`。
 
 ---
 
@@ -126,30 +124,7 @@
 
 ---
 
-## 7. 跨项目系统级自愈闭环与证据驱动恢复（#376）
-
-> 纯策略源位于 `src/control/managed/systemic-healing-policy.ts`，持久化台账与证据收集器位于 `src/control/managed/systemic-healing-store.ts`，持久化表为 `managed_systemic_incident`（仅 `keel_control` 可写，`keel_execution` 零权限）。
-
-1. **6 类可信故障归属与组件版本指纹**：
-   - `attributeSystemicFault` 交叉核验 `root_cause_code` 命名空间（`keel.*` / `jstack.*` / `jspace.*` / `business.*` / `external.*` / `unknown.*`）、`fault_class`、`fault_attribution` 与实际受影响仓库范围，将故障划分为 `business_project`、`keel`、`jstack`、`jspace`、`external_dependency`、`unknown` 6 类，并记录当前组件版本指纹（`keel`、`jstack`、`.jstack/lock.json`、`jspace`、`harness`）。
-   - **冲突与未知 Fail-Closed**：一旦信号冲突或无法归属即降级为 `unknown`，登记 `INVESTIGATING` 调查台账，**绝不向任意业务仓或框架仓写入修复单**。
-2. **所有者显式目标仓库映射与跨仓路由授权**：
-   - `resolveAuthorizedTargetRepo` 强制 `keel` / `jstack` / `jspace` 修复单只能路由至所有者显式配置（`KEEL_SYSTEMIC_TARGET_REPOS_JSON` / `KEEL_SYSTEMIC_TARGET_REPOS_FILE` / `SystemicHealingConfig.targetRepos`）且在 `repo` 表已注册并启用的目标仓库；未配置、被禁用或未注册的目标路由直接拒绝并审计 `ManagedSupervisorSystemicRouteRejected`。
-   - `business_project` 仅允许收敛于来源仓库自身；`external_dependency` 进入 `EXTERNAL_WAIT` 有界探针退避等待而不伪造代码仓修复单。
-3. **跨仓/跨任务活跃故障聚合、持久化幂等与并发保护**：
-   - 仅纳入诊断后未推进（`latest_progress_seq <= diagnosed_event_seq`）、控制代次未变、未持活跃执行租约、非健康交付状态且非显式人工暂停的任务；旧诊断快照（`active_systemic_fault`）会在 stage 推进、人工暂停/恢复和动作入队时同步清除。
-   - 聚合采用数据库 `pg_advisory_xact_lock`、唯一活跃指纹索引、epoch 级持久化 `idempotency_key`、目标仓库并发开放预算（默认 ≤ 3），以及**先按 marker 查远端再建单 + 响应丢失转 `UNCERTAIN_ISSUE` 重试对账**机制，确保并发监督、网络超限与进程重启下不重复建单。
-   - 建单正文与所有事件严格经 `sanitizeSystemicText` 剥离令牌与本机绝对路径；故障节点经 `isolateWorkflowNodeOnNonBusinessExitInTx` 隔离等待，不阻塞同仓或同工作流独立兄弟节点继续推进。
-4. **防修复任务饥饿调度**：
-   - 系统修复单携带 `keel-systemic-fix` 标签，在 `src/ingress/poller.ts` 中赋予最高 `urgent` 接入优先级，并在 `claimManagedWorkflow` / `claimManagedTicketTask` 的 `ORDER BY` 中优先于普通 backlog 认领，防止受影响业务任务占满执行位导致目标仓修复流程饥饿。
-5. **以 4 道修复证据驱动恢复（Issue 关闭仅作信号）**：
-   - `evaluateSystemicRecoveryEvidence` 对所有非外部故障归属（含 `business_project` 与 `keel` / `jstack` / `jspace`）统一强制核验：**① 非 `not_planned`/重复关闭且有关联修复 PR 已合入目标分支；② 修复 PR 必要 CI 检查全部核验通过；③ 对应组件实际加载了满足版本与 `requiredCapability` 要求的运行时（版本号缺失或 `unknown` 一律拒绝跳过，已合并但仍运行旧版本或缺失能力指纹时进入 `FIX_MERGED_PENDING_DEPLOY` 明确记录待部署依赖，仅当显式注入预授权 `upgradeChannel` 时方可受控触发升级并记录审计与回滚索引）；④ 原故障定向探针 `systemicFaultProbe` 实测通过（默认探针遇到未配置专用探测的 `requiredCapability` 时 fail-closed 返回 `not_configured`，禁止退化为基线 SHA 放行）**。
-   - 恢复前在 `resumeWaitingTasksForVerifiedIncident` 内按 `workflow -> task` 锁序加锁复核 `SYSTEMIC_*_WAIT` 前缀、人工任务暂停、父工作流终止/人工暂停、仓库授权策略撤销、所有者根预算上限及传统切片尝试额度；被保护任务在自愈恢复瞬间保持 `PAUSED` 并剥离 `systemic_wait`（写入 `systemic_resume_protected` 与 `ManagedSupervisorSystemicResumeProtected` 事件）确保台账收敛至 `VERIFIED_RECOVERED` 不自旋；随后在正常服务驱动下，人工暂停与超预算任务保持 `PAUSED`，策略撤销任务转入 `WAITING_HUMAN`（`missing_or_denied_authority`）待重授后评估且零越权阶段执行；授权 `high_autonomy` 任务切片用尽时安全展期继续交付 `DONE`。
-   - 验证失败、依赖长期不可用或超等待截止期限时，按指数退避重排并在 `maxRecoveryFailures` 次后安全收敛为 `ISOLATED`（高自治下安全终结 `FAILED` 并保留兄弟节点独立推进）；同时在聚合建单前阻止来自系统修复工作流自身的递归故障衍生（`ManagedSupervisorSystemicRecursionBlocked`），并对同指纹复发施加有界轮次上限（`maxIncidentEpochsPerFingerprint` 默认 `2`，合法 `e2` 保留 `e1` 血缘与既有修复证据，超限或无变化隔离后阻断并审计 `ManagedSupervisorSystemicRecurrenceBlocked`）。
-
----
-
-## 8. 自适应救援预算、真实进展核验与受控重规划（#377）
+## 7. 自适应救援预算、真实进展核验与受控重规划（#377）
 
 高自治把可尝试的动作、已证实的失败与剩余预算交给当前天问上下文，不用固定分数预选工程策略。名单按名称排列；猜测不算进展，接纳仍由当前授权与硬门禁决定。保守预设保留既有排序。
 

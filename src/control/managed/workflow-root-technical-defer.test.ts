@@ -94,7 +94,7 @@ it('#593 合法的显式冷却不会被当成可以立即重验的技术暂缓',
   }
 })
 
-it('#593 真实合流冲突、耗尽或未知根因和显式系统性处置不被模型标签覆盖', () => {
+it('#593 真实合流冲突、耗尽或未知根因不被模型标签覆盖', () => {
   const technicalEscalation = {
     ...deferred,
     supervision_plan: { ...plan, recommended_action: 'escalate_human' },
@@ -110,10 +110,4 @@ it('#593 真实合流冲突、耗尽或未知根因和显式系统性处置不�
       canReobserveDeferredRootWithoutNewAuthority(technicalEscalation, lockedPauseReason),
     ).toBe(false)
   }
-  expect(
-    decide({
-      ...technicalEscalation,
-      supervision_plan: { ...technicalEscalation.supervision_plan, systemic: true },
-    }),
-  ).toBe(false)
 })

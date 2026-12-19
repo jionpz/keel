@@ -91,7 +91,6 @@
             "worktree_anomaly",
             "model_or_harness_fault",
             "scope_or_plan_adjustment",
-            "systemic_keel_defect",
             "business_or_redline_stop"
           ]
         },
@@ -191,13 +190,6 @@
           }
         },
         "rollback_method": {"type": "string", "minLength": 1, "maxLength": 2000},
-        "systemic": {"type": "boolean"},
-        "compatible_fix_hint": {"type": "string", "minLength": 1, "maxLength": 500},
-        "fault_attribution": {
-          "enum": ["business_project", "keel", "jstack", "jspace", "external_dependency", "unknown"]
-        },
-        "component_version": {"type": "string", "minLength": 1, "maxLength": 128},
-        "fix_probe_hint": {"type": "string", "minLength": 1, "maxLength": 500},
         "owner_escalation": {
           "type": "object",
           "additionalProperties": false,

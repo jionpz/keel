@@ -36,7 +36,6 @@ import { hasSupervisorRecoveryPolicyCandidate } from './decision-acceptor.js'
 import { isDelegationPolicyActiveAt } from './decision-applicability.js'
 import { DELEGATION_POLICY_SELECT } from './policy-store.js'
 import { validateRoutePackage } from './route-protocol.js'
-import { parseSystemicTargetReposJson } from './systemic-healing-policy.js'
 
 export type ReadinessSeverity =
   | 'blocker'
@@ -150,7 +149,6 @@ export interface EvaluateRepoReadinessInput {
   readonly now?: string
   readonly hostTokenAvailable?: boolean
   readonly availableBackupModels?: ReadonlySet<string>
-  readonly systemicHealingConfigured?: boolean
   readonly jstackVersion?: string | null
   readonly readFileFn?: (path: string) => string
 }
@@ -169,33 +167,6 @@ function inactivePolicyReason(policies: readonly DelegationPolicyVersion[]): {
     code: 'delegation_policy_expired',
     fact: '委托策略未生效、已过期或没有所有者批准的当前版本',
   }
-}
-
-function hasSystemicRoutingConfigured(env: NodeJS.ProcessEnv): {
-  readonly configured: boolean
-  readonly invalidReason?: string
-} {
-  const filePath = env.KEEL_SYSTEMIC_TARGET_REPOS_FILE?.trim()
-  const rawJson = env.KEEL_SYSTEMIC_TARGET_REPOS_JSON?.trim()
-  let raw: string | undefined
-  if (filePath !== undefined && filePath !== '') {
-    try {
-      raw = readFileSync(filePath, 'utf8')
-    } catch (error) {
-      return {
-        configured: false,
-        invalidReason: `系统修复路由文件读取失败（${filePath}）：${redactSecretsInText(
-          error instanceof Error ? error.message : String(error),
-        )}`,
-      }
-    }
-  } else if (rawJson !== undefined && rawJson !== '') {
-    raw = rawJson
-  }
-  if (raw === undefined) return { configured: false }
-  const parsed = parseSystemicTargetReposJson(raw)
-  if (!parsed.ok) return { configured: false, invalidReason: parsed.error.detail }
-  return { configured: Object.keys(parsed.value).length > 0 }
 }
 
 function checkBackupFallbackModels(
@@ -545,44 +516,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     }
   }
 
-  // 6. 可选能力（跨仓系统自愈路由与升级授权）—— 缺失绝不误报基础交付不可用
-  const systemic =
-    input.systemicHealingConfigured !== undefined
-      ? { configured: input.systemicHealingConfigured }
-      : hasSystemicRoutingConfigured(env)
-  if (!systemic.configured) {
-    pushFinding({
-      code: 'optional_systemic_healing_unconfigured',
-      severity: 'optional_unavailable',
-      fact:
-        systemic.invalidReason ??
-        '未配置跨仓系统自愈目标路由（KEEL_SYSTEMIC_TARGET_REPOS_JSON / FILE）',
-      impact: '仅影响跨仓库自动提交系统性修复单的可选能力；本仓库基础开发/PR/交付完全正常',
-      remediation:
-        '如需启用系统自愈建单，可由所有者配置 KEEL_SYSTEMIC_TARGET_REPOS_FILE 并授权目标仓',
-      requires_owner_confirmation: true,
-    })
-  }
-  const hasUpgradeRule = Boolean(
-    activePolicies.some((policy) =>
-      policy.rules.some(
-        (rule) =>
-          rule.mode === 'delegated' &&
-          (rule.actions.includes('repo_pr_merge') || rule.actions.includes('*')) &&
-          rule.resource_selectors.some((p) => p.includes('upgrade') || p === '*'),
-      ),
-    ),
-  )
-  if (autonomyPreset === 'high_autonomy' && activePolicies.length > 0 && !hasUpgradeRule) {
-    pushFinding({
-      code: 'optional_upgrade_authorization_absent',
-      severity: 'optional_unavailable',
-      fact: '当前有效策略未包含可选自动升级授权模式',
-      impact: '仅影响可选组件升级工作流；常规需求与缺陷修复的自主交付不受影响',
-      remediation: '保持默认即可；如需开通自动升级需由所有者显式发布包含相应范围的策略',
-      requires_owner_confirmation: true,
-    })
-  }
+  // 6. 可选能力提示 —— 缺失绝不误报基础交付不可用
   if (autonomyPreset === 'high_autonomy') {
     const conservativeThreshold =
       typeof repo.max_auto_merge_files === 'number' &&
@@ -626,7 +560,6 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
       .join(','),
     input.routing.ok ? (input.routing.value.profile ?? '') : 'invalid_routing',
     String(input.hostTokenAvailable ?? true),
-    systemic.configured ? 'sys_on' : 'sys_off',
   ]
   const configFingerprint = fingerprintParts.join('|')
 
@@ -831,7 +764,6 @@ export interface CollectAutonomyReadinessOptions {
   readonly resolveToken?: (host: string) => Promise<string | undefined>
   readonly repoId?: string
   readonly availableBackupModels?: ReadonlySet<string>
-  readonly systemicHealingConfigured?: boolean
   readonly jstackVersion?: string | null
 }
 
@@ -961,9 +893,6 @@ export async function collectAutonomyReadinessWithQuery(
         ...(opts.availableBackupModels === undefined
           ? {}
           : { availableBackupModels: opts.availableBackupModels }),
-        ...(opts.systemicHealingConfigured === undefined
-          ? {}
-          : { systemicHealingConfigured: opts.systemicHealingConfigured }),
         ...(opts.jstackVersion === undefined ? {} : { jstackVersion: opts.jstackVersion }),
       }),
     )

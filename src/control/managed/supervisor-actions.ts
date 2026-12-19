@@ -81,13 +81,8 @@ import {
   type SelectedAnomalyCandidate,
   SUPERVISOR_ACTION_CATEGORY,
   type SupervisorFailoverSummary,
+  sanitizeSupervisionText,
 } from './supervisor-scanner.js'
-import {
-  attributeSystemicFault,
-  type ComponentVersionSnapshot,
-  computeSystemicFingerprint,
-} from './systemic-healing-policy.js'
-import { buildActiveSystemicFaultSnapshot, sanitizeSystemicText } from './systemic-healing-store.js'
 import { buildTianwenProposal } from './tianwen-failover-policy.js'
 import {
   adoptManagedTicketCommitInTx,
@@ -125,7 +120,6 @@ function supervisorInstruction(): string {
     '- 若为模型/Harness 故障且 `allowed_diagnostic_profiles` 非空可切换为授权名单内 `diagnostic_profile`（`switch_diagnostic_profile`）；\n' +
     '- 若扩展 scope 且在 `workflow_scope_paths` 内非红线，选 `expand_scope` 并写 `expand_scope_paths`；\n' +
     '- 若属于真实业务取舍、权限越界或缺乏授权，必须将缺口写入 `missing_authority` 并推荐 `escalate_human`（由人工决定），绝不可越权代答；\n' +
-    '- 涉及多个任务共同系统缺陷时设 `systemic=true` 与稳定的 `root_cause_code`。\n' +
     '- `operator_summary` 必须用 1–3 句简明中文直接告诉人工操作者故障原因与建议动作。\n' +
     '只输出一个符合给定 JSON Schema 的 `TianwenDecision` JSON 对象。'
   )
@@ -178,7 +172,7 @@ export function buildSanitizedDiagnosisContext(input: {
       max_attempts: input.task.max_attempts,
       completion_target: input.ticketPackage.completion_target,
       last_error:
-        input.task.last_error === null ? null : sanitizeSystemicText(input.task.last_error, 800),
+        input.task.last_error === null ? null : sanitizeSupervisionText(input.task.last_error, 800),
     },
     worktree_assessment: input.assessment
       ? {
@@ -189,7 +183,7 @@ export function buildSanitizedDiagnosisContext(input: {
             : input.assessment.kind === 'adoptable_commit'
               ? { head: input.assessment.head }
               : input.assessment.kind === 'missing_worktree'
-                ? { detail: sanitizeSystemicText(input.assessment.detail, 400) }
+                ? { detail: sanitizeSupervisionText(input.assessment.detail, 400) }
                 : {}),
         }
       : null,
@@ -243,7 +237,7 @@ export function buildSanitizedDiagnosisContext(input: {
       stage: s.stage,
       attempt: s.attempt,
       status: s.status,
-      error: s.error === null ? null : sanitizeSystemicText(s.error, 400),
+      error: s.error === null ? null : sanitizeSupervisionText(s.error, 400),
       output_commit: s.output_commit,
     })),
     delegation_policies: input.policies,
@@ -360,7 +354,6 @@ export async function executeApprovedSupervisorActionInTx(
     readonly allowedProfiles: readonly string[]
     readonly settleTime: string
     readonly failoverSummaryBase: SupervisorFailoverSummary
-    readonly settlementComponentVersions: ComponentVersionSnapshot
     readonly roundUsage?: Usage
   },
 ): Promise<ApprovedSupervisorSettlementResult> {
@@ -651,7 +644,6 @@ export async function executeApprovedSupervisorActionInTx(
     faultClass: plan.fault_class,
     rootCauseCode: plan.root_cause_code,
     recommendedAction: plan.recommended_action,
-    systemic: plan.systemic === true,
     faultFingerprint: input.faultFingerprint,
     failover: input.failoverSummaryBase,
   })
@@ -661,7 +653,8 @@ export async function executeApprovedSupervisorActionInTx(
     plan.recommended_action === 'escalate_human'
   ) {
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-    const operatorSummary = decision.operator_summary ?? sanitizeSystemicText(plan.diagnosis, 380)
+    const operatorSummary =
+      decision.operator_summary ?? sanitizeSupervisionText(plan.diagnosis, 380)
     await escalateTaskForHumanInTx(c, locked, {
       request: currentReq,
       reason: 'supervisor_escalated_human',
@@ -900,9 +893,9 @@ export async function executeApprovedSupervisorActionInTx(
         const guidance = {
           fault_class: plan.fault_class,
           root_cause_code: plan.root_cause_code,
-          diagnosis: sanitizeSystemicText(plan.diagnosis, 1500),
-          guidance: sanitizeSystemicText(plan.guidance ?? plan.expected_effect, 1500),
-          rollback_method: sanitizeSystemicText(plan.rollback_method, 500),
+          diagnosis: sanitizeSupervisionText(plan.diagnosis, 1500),
+          guidance: sanitizeSupervisionText(plan.guidance ?? plan.expected_effect, 1500),
+          rollback_method: sanitizeSupervisionText(plan.rollback_method, 500),
           recorded_at: settleTime,
         }
         assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
@@ -1237,7 +1230,7 @@ export async function executeApprovedSupervisorActionInTx(
             `targeted_investigate 指定的诊断 profile '${profile}' 不在已授权白名单内`,
           )
         }
-        const focusText = sanitizeSystemicText(
+        const focusText = sanitizeSupervisionText(
           plan.investigation_focus ?? plan.guidance ?? plan.diagnosis,
           1500,
         )
@@ -1245,14 +1238,14 @@ export async function executeApprovedSupervisorActionInTx(
           mode: 'targeted_investigate',
           fault_class: plan.fault_class,
           root_cause_code: plan.root_cause_code,
-          diagnosis: sanitizeSystemicText(plan.diagnosis, 1500),
+          diagnosis: sanitizeSupervisionText(plan.diagnosis, 1500),
           guidance: focusText,
           investigation_focus: focusText,
-          strategy_rationale: sanitizeSystemicText(
+          strategy_rationale: sanitizeSupervisionText(
             plan.strategy_rationale ?? settleBudget.selection_rationale,
             500,
           ),
-          rollback_method: sanitizeSystemicText(plan.rollback_method, 500),
+          rollback_method: sanitizeSupervisionText(plan.rollback_method, 500),
           recorded_at: settleTime,
         }
         assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
@@ -1308,7 +1301,10 @@ export async function executeApprovedSupervisorActionInTx(
         const nextRetryAt = new Date(
           (Date.parse(settleTime) || Date.now()) + cooldownMs,
         ).toISOString()
-        const cooldownReason = sanitizeSystemicText(plan.strategy_rationale ?? plan.diagnosis, 500)
+        const cooldownReason = sanitizeSupervisionText(
+          plan.strategy_rationale ?? plan.diagnosis,
+          500,
+        )
         const cooldownErr =
           `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}${nextRetryAt}:${cooldownReason}`.slice(0, 1000)
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
@@ -1427,7 +1423,7 @@ export async function executeApprovedSupervisorActionInTx(
         const waitDeadlineAt = new Date(
           (Date.parse(settleTime) || Date.now()) + waitMs,
         ).toISOString()
-        const depReason = sanitizeSystemicText(depWait.reason ?? plan.diagnosis, 500)
+        const depReason = sanitizeSupervisionText(depWait.reason ?? plan.diagnosis, 500)
         const depErr = `${DEPENDENCY_WAIT_ERROR_PREFIX}${targetTask.id}:${depReason}`.slice(0, 1000)
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
         await c.query(
@@ -1583,7 +1579,7 @@ export async function executeApprovedSupervisorActionInTx(
           targetStatus,
           targetStatus === 'CANCELLED' ? 'CancelTicket' : 'SupervisorFailTicket',
         )
-        const terminalError = sanitizeSystemicText(
+        const terminalError = sanitizeSupervisionText(
           `${targetStatus === 'CANCELLED' ? 'SUPERVISOR_ISOLATED' : 'SUPERVISOR_TERMINATED'}: ${plan.diagnosis}`,
           1500,
         )
@@ -1661,7 +1657,7 @@ export async function executeApprovedSupervisorActionInTx(
       strategyFingerprint,
       faultClass: plan.fault_class,
       action: switchOutcome.action,
-      selectionRationale: sanitizeSystemicText(
+      selectionRationale: sanitizeSupervisionText(
         plan.strategy_rationale ?? settleBudget.selection_rationale,
         600,
       ),
@@ -1670,63 +1666,12 @@ export async function executeApprovedSupervisorActionInTx(
         effective: h.effective,
         progressReason: h.progress_reason ?? null,
       })),
-      expectedEffect: sanitizeSystemicText(plan.expected_effect, 600),
+      expectedEffect: sanitizeSupervisionText(plan.expected_effect, 600),
       exitCondition: settleBudget.exit_condition,
       remainingRescues: settleBudget.remaining_rescues,
       remainingCostUsd: settleBudget.remaining_cost_usd,
       remainingDurationMs: settleBudget.remaining_duration_ms,
     })
-  }
-
-  if (
-    switchOutcome.kind === 'rescued' &&
-    plan.systemic === true &&
-    !['isolate_cancel', 'terminate_failed'].includes(plan.recommended_action)
-  ) {
-    const seqRow = (
-      await c.query<{ max_seq: string | number }>(
-        'SELECT COALESCE(MAX(seq), 0)::bigint AS max_seq FROM managed_ticket_event WHERE task_id=$1',
-        [locked.id],
-      )
-    ).rows[0]
-    const attribution = attributeSystemicFault({
-      rootCauseCode: plan.root_cause_code,
-      faultClass: plan.fault_class,
-      ...(plan.fault_attribution === undefined
-        ? {}
-        : { proposedAttribution: plan.fault_attribution }),
-    })
-    const sysFp = computeSystemicFingerprint({
-      attribution: attribution.attribution,
-      rootCauseCode: plan.root_cause_code,
-      originRepoId: locked.repo_id,
-    })
-    const faultSnapshot = buildActiveSystemicFaultSnapshot({
-      attribution: attribution.attribution,
-      rootCauseCode: plan.root_cause_code,
-      fingerprint: sysFp,
-      controlGeneration: nextGen,
-      diagnosedEventSeq: Number(seqRow?.max_seq ?? 0),
-      stage: locked.current_stage,
-      faultError: prepared.originalError,
-      componentFingerprint: input.settlementComponentVersions,
-      ...(plan.compatible_fix_hint === undefined
-        ? {}
-        : { compatibleFixHint: plan.compatible_fix_hint }),
-      ...(plan.fix_probe_hint === undefined ? {} : { fixProbeHint: plan.fix_probe_hint }),
-      diagnosedAt: settleTime,
-    })
-    await c.query(
-      `UPDATE managed_ticket_task
-       SET handoff = jsonb_set(
-         COALESCE(handoff, '{}'::jsonb),
-         '{supervision,active_systemic_fault}',
-         $2::jsonb,
-         true
-       )
-       WHERE id=$1`,
-      [locked.id, JSON.stringify(faultSnapshot)],
-    )
   }
 
   await recordRoundUsageIfNeeded()

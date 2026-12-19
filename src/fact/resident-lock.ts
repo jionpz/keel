@@ -19,7 +19,7 @@ import { redactError } from '../shared/redact.js'
 import { connectionString } from './db.js'
 import { assertKeelDatabaseIdentity } from './db-identity.js'
 
-export type ResidentRole = 'keel-service' | 'keel-upgrade'
+export type ResidentRole = 'keel-service'
 
 /** advisory lock 的 classid：ASCII "KEEL" */
 export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
@@ -27,7 +27,6 @@ export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
 /** 每个常驻角色一个 objid —— 不同的锁互不阻塞 */
 export const RESIDENT_LOCK_OBJ_IDS = {
   'keel-service': 3,
-  'keel-upgrade': 4,
 } as const satisfies Record<ResidentRole, number>
 
 export interface AcquireResidentLockOptions {
