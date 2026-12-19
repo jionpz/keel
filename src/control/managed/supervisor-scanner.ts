@@ -14,8 +14,6 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
-import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
-import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import type { ReviewReworkConfig } from '../../shared/review-config.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import type { AdaptiveRescuePolicyConfig } from './adaptive-rescue-policy.js'
@@ -59,17 +57,7 @@ export interface SupervisorScanStats {
   readonly nextCursor: SupervisorScanCursor | null
 }
 
-export function sanitizeSupervisionText(raw: string, maxLen = 1000): string {
-  const secrets = gitAuthSecrets(readTokenFromEnv())
-  const redacted = sanitizeCiDiagnosticText(raw, secrets, maxLen)
-  return redacted
-    .replace(/\/Users\/[^\s"'`),;]+/g, '<local-path>')
-    .replace(/\/home\/[^\s"'`),;]+/g, '<local-path>')
-    .replace(/\/private\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
-    .replace(/\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
-    .replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
-    .slice(0, maxLen)
-}
+export { sanitizeSupervisionText } from './task-diagnostic-snapshot.js'
 
 export interface TianwenSupervisorDeps {
   readonly decide?: ManagedTicketDecisionRunner
