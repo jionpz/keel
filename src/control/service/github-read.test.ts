@@ -121,3 +121,53 @@ it('在途 Issue 需求按自己的周期读取，不随更快的 CI 轮询重�
     vi.useRealTimers()
   }
 })
+
+it('spec_supplements 单工作流故障隔离后诚实上报 DEGRADED 与失败数，不阻断健康应用与 CI 观察', async () => {
+  reads.checks.mockReset().mockResolvedValue(ok(null))
+  reads.supplements.mockReset().mockResolvedValue({
+    checkedWorkflows: 2,
+    applied: [{ workflowId: 'wf-ok', issueNumber: 2, phase: 'post_pr_rework', outcome: 'applied' }],
+    failures: [
+      {
+        workflowId: 'wf-bad',
+        issueNumber: 1,
+        error: makeError('CONFLICT', '单工作流同步失败'),
+      },
+    ],
+  })
+  const stop = createStopToken()
+  const reports = vi.fn<NonNullable<ServiceComponentContext['reportHealth']>>(async () => undefined)
+  const unavailable = async () => err<never>(makeError('NOT_FOUND', 'fixture'))
+  const [reader] = createGitHubReadComponents({
+    issues: {} as IssueGateway,
+    pullRequestStates: { getPullRequest: unavailable },
+    checks: { checks: { observeRequiredChecks: unavailable } },
+    checkIntervalMs: 5,
+    issueScanIntervalMs: 20,
+  })
+  const running = reader?.run?.({
+    now: () => '2026-12-18T00:00:00.000Z',
+    instanceId: 'reader',
+    heartbeat: async () => undefined,
+    reportHealth: reports,
+    stop,
+  })
+  try {
+    await vi.waitFor(() => {
+      expect(reports).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'DEGRADED',
+          reasonCode: 'CONFLICT',
+          checkpoint: expect.objectContaining({
+            read_phase: 'spec_supplements',
+            spec_supplements_applied: 1,
+            spec_supplements_failed_count: 1,
+          }),
+        }),
+      )
+    })
+  } finally {
+    stop.request()
+    await running
+  }
+})

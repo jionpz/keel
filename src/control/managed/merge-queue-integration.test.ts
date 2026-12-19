@@ -49,7 +49,9 @@ import {
   issuePermit,
   markActionExecuting,
 } from './action-store.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
+import { hasFutureTechnicalPauseCooldown } from './escalation-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import {
   acquireMergeQueueSlotInTx,
@@ -1562,19 +1564,251 @@ describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separ
       expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
 
       if (guardMode === 'same_base_cooldown') {
-        // 冷却窗口内不再重复只读远端
+        // 冷却窗口内即使注入真实 decide（如 keel serve 常驻监督），也不得重复只读或跌穿调用模型升人工
         reads.mockClear()
+        const decide = vi.fn(async () => {
+          throw new Error('冷却窗口内不应调用天问模型诊断')
+        })
         const revisit2 = await tickTianwenSupervisor(
           {
             now: () => '2026-11-11T00:12:20.000Z',
             pullRequestStates: gateway,
+            decide,
           },
           { taskId: task.taskId },
         )
         expect(revisit2).toMatchObject({ ok: true, value: null })
         expect(reads).not.toHaveBeenCalled()
+        expect(decide).not.toHaveBeenCalled()
         expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
       }
     },
   )
+
+  it('统一技术冷却策略按错误前缀严格绑定，PR_READY_STALLED 冷却期注入 decide 也不误调模型或升人工，到期恢复并忽略过期残留字段', async () => {
+    const now = '2026-11-11T00:12:30.000Z'
+    const future = '2026-11-11T00:13:00.000Z'
+    const past = '2026-11-11T00:12:00.000Z'
+    // 纯策略边界：前缀匹配 + 未来时间才生效；历史残留字段不屏蔽其他新故障
+    expect(
+      hasFutureTechnicalPauseCooldown(
+        { pr_ready_stalled: { next_retry_at: future } },
+        'PR_READY_STALLED: transient read error',
+        now,
+      ),
+    ).toBe(true)
+    expect(
+      hasFutureTechnicalPauseCooldown(
+        { pr_ready_stalled: { next_retry_at: future } },
+        'EXECUTION_ERROR: unrelated failure',
+        now,
+      ),
+    ).toBe(false)
+    expect(
+      hasFutureTechnicalPauseCooldown(
+        { pr_ready_stalled: { next_retry_at: past } },
+        'PR_READY_STALLED: expired cooldown',
+        now,
+      ),
+    ).toBe(false)
+    expect(
+      hasFutureTechnicalPauseCooldown(
+        { merge_sync_recovery: { next_check_at: future } },
+        'MERGE_SYNC_OSCILLATION: repeated base',
+        now,
+      ),
+    ).toBe(true)
+    expect(
+      hasFutureTechnicalPauseCooldown(
+        { merge_sync_recovery: { next_check_at: future } },
+        'ACTION_FAILED: unrelated error',
+        now,
+      ),
+    ).toBe(false)
+
+    const dir = await mkdtemp(join(tmpdir(), 'keel-resilience-pr-ready-cooldown-'))
+    tempDirs.push(dir)
+    const repo = await createRepoFixture({ baseDir: dir })
+    const gateway = new StubPrFullGateway(655)
+    gateway.baseSha = repo.initialBaseSha
+    const list = vi.spyOn(gateway, 'listPullRequestFiles')
+    list
+      .mockResolvedValueOnce(err(makeError('HARNESS_UNAVAILABLE', '初次文件清单暂不可用')))
+      .mockResolvedValueOnce(err(makeError('HARNESS_UNAVAILABLE', '复核文件清单仍暂不可用')))
+
+    const task = await driveTicketToPrReady({
+      baseDir: dir,
+      repo,
+      ticketFile: 'src/pr-ready-cooldown.ts',
+      ticketContent: 'export const cooldownGuard = 1\n',
+      gateway,
+      ticketTitle: 'PR_READY_STALLED cooldown guard with decide',
+    })
+    const decide = vi.fn(async () => {
+      throw new Error('冷却窗口内不应调用天问模型或建人工请求')
+    })
+
+    // 1. 超宽限复核失败 -> 进入 PAUSED (PR_READY_STALLED) 并写入 +60s 冷却
+    const paused = await tickTianwenSupervisor(
+      { now: () => '2026-11-11T00:12:00.000Z', pullRequestStates: gateway, decide },
+      { taskId: task.taskId },
+    )
+    expect(paused).toMatchObject({
+      ok: true,
+      value: { action: 'pause_blocked_pr_ready', status: 'PAUSED' },
+    })
+    expect(decide).not.toHaveBeenCalled()
+
+    // 2. 冷却期内（+30s）即使注入真实 decide 且不带 taskId 走全局 SQL 扫描，也不误唤模型、不升 WAITING_HUMAN
+    const reads = vi.spyOn(gateway, 'getPullRequest')
+    const duringCooldown = await tickTianwenSupervisor({
+      now: () => '2026-11-11T00:12:30.000Z',
+      pullRequestStates: gateway,
+      decide,
+    })
+    expect(duringCooldown).toMatchObject({ ok: true, value: null })
+    expect(decide).not.toHaveBeenCalled()
+    expect(reads).not.toHaveBeenCalled()
+    expect((await getManagedTicketTask(task.taskId))?.status).toBe('PAUSED')
+
+    // 3. 冷却到期（+60s）且远端恢复 -> 确定性恢复至 MERGING，全程 0 次模型调用
+    const recovered = await tickTianwenSupervisor({
+      now: () => '2026-11-11T00:13:00.000Z',
+      pullRequestStates: gateway,
+      decide,
+    })
+    expect(recovered).toMatchObject({
+      ok: true,
+      value: { action: 'recheck_stalled_pr_ready', status: 'MERGING' },
+    })
+    expect(decide).not.toHaveBeenCalled()
+    expect((await getManagedTicketTask(task.taskId))?.status).toBe('MERGING')
+  })
+
+  it('批量 delivery 隔离单仓/单任务故障不饿死其他健康 PR_READY 与红线降级，单任务调用与全批失败保持报错可见性', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-resilience-batch-delivery-'))
+    tempDirs.push(dir)
+    const badRepo = await createRepoFixture({ baseDir: join(dir, 'bad') })
+    const goodRepo = await createRepoFixture({ baseDir: join(dir, 'good') })
+    const redlineRepo = await createRepoFixture({ baseDir: join(dir, 'redline') })
+    const badGw = new StubPrFullGateway(701)
+    badGw.baseSha = badRepo.initialBaseSha
+    const goodGw = new StubPrFullGateway(702)
+    goodGw.baseSha = goodRepo.initialBaseSha
+    const redlineGw = new StubPrFullGateway(703)
+    redlineGw.baseSha = redlineRepo.initialBaseSha
+
+    // 1) Repo A：最旧的 PR_READY 任务，仅通过 check gateway 不提前入队合并，确保排在批量 delivery 最前
+    const badTask = await driveTicketToPrReady({
+      baseDir: join(dir, 'bad'),
+      repo: badRepo,
+      ticketFile: 'src/bad-delivery.ts',
+      ticketContent: 'export const badDelivery = 1\n',
+      gateway: badGw,
+      ticketTitle: 'Older failing repo candidate',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:00:30.000Z',
+    })
+    expect(
+      await runCheckGatewayOnce({ checks: badGw, now: () => '2026-11-11T00:01:00.000Z' }),
+    ).toMatchObject({ ok: true, value: { taskId: badTask.taskId, status: 'READY' } })
+
+    // 2) Repo B：较新的健康 PR_READY 任务（应直接进入 MERGING）
+    const goodTask = await driveTicketToPrReady({
+      baseDir: join(dir, 'good'),
+      repo: goodRepo,
+      ticketFile: 'src/good-delivery.ts',
+      ticketContent: 'export const goodDelivery = 1\n',
+      gateway: goodGw,
+      ticketTitle: 'Healthy repo candidate',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:01:10.000Z',
+    })
+    expect(
+      await runCheckGatewayOnce({ checks: goodGw, now: () => '2026-11-11T00:02:00.000Z' }),
+    ).toMatchObject({ ok: true, value: { taskId: goodTask.taskId, status: 'READY' } })
+
+    // 3) Repo C：命中受保护红线路径的 PR_READY 任务（必须继续降级 WAITING_HUMAN，不可绕过红线）
+    const redlineTask = await driveTicketToPrReady({
+      baseDir: join(dir, 'redline'),
+      repo: redlineRepo,
+      ticketFile: 'src/redline-delivery.ts',
+      ticketContent: 'export const redlineDelivery = 1\n',
+      gateway: redlineGw,
+      ticketTitle: 'Redline repo candidate',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:01:20.000Z',
+    })
+    expect(
+      await runCheckGatewayOnce({ checks: redlineGw, now: () => '2026-11-11T00:03:00.000Z' }),
+    ).toMatchObject({ ok: true, value: { taskId: redlineTask.taskId, status: 'READY' } })
+
+    const combinedStates: PullRequestStateGateway = {
+      getPullRequest: async (input) => {
+        if (input.repoId === badRepo.repoId) return badGw.getPullRequest(input)
+        if (input.repoId === goodRepo.repoId) return goodGw.getPullRequest(input)
+        return redlineGw.getPullRequest(input)
+      },
+      listPullRequestFiles: async (input) => {
+        if (input.repoId === badRepo.repoId) {
+          return err(makeError('HARNESS_UNAVAILABLE', 'Repo A 文件清单 API 503'))
+        }
+        if (input.repoId === redlineRepo.repoId) {
+          return ok([
+            {
+              filename: '.github/workflows/ci.yml',
+              previousFilename: null,
+              status: 'modified',
+            },
+          ])
+        }
+        return ok([{ filename: 'src/good-delivery.ts', previousFilename: null, status: 'added' }])
+      },
+    }
+
+    const batch = await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates: combinedStates,
+      now: () => '2026-11-11T00:04:00.000Z',
+    })
+    expect(batch.ok).toBe(true)
+    if (!batch.ok) throw batch.error
+    expect(batch.value.find((d) => d.taskId === badTask.taskId)).toMatchObject({
+      taskId: badTask.taskId,
+      outcome: 'SKIPPED',
+      reasons: ['HARNESS_UNAVAILABLE'],
+      error: { kind: 'HARNESS_UNAVAILABLE' },
+    })
+    expect(batch.value.find((d) => d.taskId === goodTask.taskId)).toMatchObject({
+      taskId: goodTask.taskId,
+      outcome: 'MERGING',
+    })
+    expect(batch.value.find((d) => d.taskId === redlineTask.taskId)).toMatchObject({
+      taskId: redlineTask.taskId,
+      outcome: 'WAITING_HUMAN',
+    })
+    expect((await getManagedTicketTask(badTask.taskId))?.status).toBe('PR_READY')
+    expect((await getManagedTicketTask(goodTask.taskId))?.status).toBe('MERGING')
+    expect((await getManagedTicketTask(redlineTask.taskId))?.status).toBe('WAITING_HUMAN')
+
+    // 显式单任务调用仍直接返回错误（保持 stalled_pr_ready 精确检测语义）
+    const single = await evaluateAndQueueMergeForReadyTicket({
+      taskId: badTask.taskId,
+      pullRequestStates: combinedStates,
+      now: () => '2026-11-11T00:04:10.000Z',
+    })
+    expect(single).toMatchObject({
+      ok: false,
+      error: { kind: 'HARNESS_UNAVAILABLE' },
+    })
+
+    // 仅剩故障候选时，批量扫描诚实返回错误以暴露 DEGRADED 状态
+    const onlyBadRemaining = await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates: combinedStates,
+      now: () => '2026-11-11T00:04:20.000Z',
+    })
+    expect(onlyBadRemaining).toMatchObject({
+      ok: false,
+      error: { kind: 'HARNESS_UNAVAILABLE' },
+    })
+  })
 })

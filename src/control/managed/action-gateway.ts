@@ -2365,9 +2365,16 @@ export interface UncertainReconcileMetrics {
   readonly nextObservationAt: Readonly<Record<string, string>>
 }
 
+export interface UncertainReconcileFailure {
+  readonly outboxId: string
+  readonly taskId: string
+  readonly error: KeelError
+}
+
 export interface UncertainReconcileReport {
   readonly results: readonly ManagedActionGatewayResult[]
   readonly metrics: UncertainReconcileMetrics
+  readonly failures?: readonly UncertainReconcileFailure[]
 }
 
 export async function reconcileUncertainActionsDetailed(
@@ -2375,8 +2382,17 @@ export async function reconcileUncertainActionsDetailed(
   shouldStop?: () => boolean,
 ): Promise<Result<UncertainReconcileReport>> {
   const now = clock(deps)
+  // 先收口因进程崩溃而过期的 EXECUTING 租约，避免重启首轮对账漏扫并空等完整间隔。
+  await expireExecutingActions(now)
+  if (shouldStop?.()) {
+    return ok({
+      results: [],
+      metrics: { attempted: 0, settled: 0, blocked: 0, nextObservationAt: {} },
+    })
+  }
   const uncertain = await listUncertainActions(now)
   const results: ManagedActionGatewayResult[] = []
+  const failures: UncertainReconcileFailure[] = []
   let attempted = 0
   let settled = 0
   let blocked = 0
@@ -2390,7 +2406,23 @@ export async function reconcileUncertainActionsDetailed(
     })
     if (!reconciled.ok) {
       if (isStaleUncertainSettlement(reconciled.error)) continue
-      return reconciled
+      // 非安全抛错的单条对账失败：保持 UNCERTAIN 并将下次观察排至队尾，防止饿死其他健康仓库的未知动作。
+      // 缺失 ExecutionPermit 等持久化完整性异常仍通过 throw 立即中止暴露。
+      blocked += 1
+      const nextAt = new Date(
+        Math.max(
+          Date.parse(clock(deps)) + MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS,
+          remoteNotBefore,
+        ),
+      ).toISOString()
+      nextObservationAt[claim.outbox.id] = nextAt
+      await deferUncertainObservation(claim, nextAt)
+      failures.push({
+        outboxId: claim.outbox.id,
+        taskId: claim.intent.task_id,
+        error: reconciled.error,
+      })
+      continue
     }
     if (reconciled.value.status === 'UNCERTAIN') {
       blocked += 1
@@ -2407,6 +2439,10 @@ export async function reconcileUncertainActionsDetailed(
     }
     results.push(reconciled.value)
   }
+  if (results.length === 0 && failures.length > 0) {
+    const firstFailure = failures[0]
+    if (firstFailure !== undefined) return err(firstFailure.error)
+  }
   return ok({
     results,
     metrics: {
@@ -2415,6 +2451,7 @@ export async function reconcileUncertainActionsDetailed(
       blocked,
       nextObservationAt,
     },
+    ...(failures.length === 0 ? {} : { failures }),
   })
 }
 

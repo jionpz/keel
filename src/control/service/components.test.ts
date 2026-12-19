@@ -18,7 +18,8 @@ const ticks = vi.hoisted(() => ({
   reconcileActions: vi.fn<() => Promise<Result<readonly unknown[]>>>(),
   runActionOnce: vi.fn<() => Promise<Result<unknown>>>(),
   drainWriteback: vi.fn<typeof drainIssueWriteback>(),
-  evaluateMerge: vi.fn<() => Promise<Result<readonly { outcome: string; taskId: string }[]>>>(),
+  evaluateMerge:
+    vi.fn<() => Promise<Result<readonly { outcome: string; taskId: string; error?: unknown }[]>>>(),
 }))
 vi.mock('../managed/ticket-tianwen.js', () => ({ tickPendingTicketTianwen: ticks.decision }))
 vi.mock('../managed/tianwen-supervisor.js', () => ({ tickTianwenSupervisor: ticks.supervise }))
@@ -397,5 +398,46 @@ describe('managed 解耦执行池', () => {
     ticks.reconcileActions.mockResolvedValueOnce(ok([]))
     const recoveredRes = await outbox.tick?.(context)
     expect(recoveredRes?.reasonCode).toBeUndefined()
+  })
+
+  it('delivery 批次部分成功且隔离单候选故障时，在 checkpoint 记录 failed_tasks 并保持推进', async () => {
+    const stop = createStopToken()
+    ticks.evaluateMerge
+      .mockResolvedValueOnce(
+        ok([
+          {
+            taskId: 'bad-task',
+            outcome: 'SKIPPED',
+            error: makeError('HARNESS_UNAVAILABLE', 'repo A 503'),
+          },
+          { taskId: 'good-task', outcome: 'MERGING' },
+        ]),
+      )
+      .mockResolvedValue(ok([]))
+    const health = vi.fn()
+    const component = createManagedPoolComponent({
+      worker,
+      ticketWorkers: 0,
+      intervalMs: 10,
+      delivery: { pullRequestStates: { getPullRequest: vi.fn() }, now: context.now },
+    })
+    const running = component.run?.({ ...context, stop, reportHealth: health })
+    try {
+      await vi.waitFor(() => {
+        expect(health).toHaveBeenCalledWith(
+          expect.objectContaining({
+            status: 'RUNNING',
+            checkpoint: expect.objectContaining({
+              phase: 'delivery',
+              processed: 1,
+              failed_tasks: 1,
+            }),
+          }),
+        )
+      })
+    } finally {
+      stop.request()
+      await running
+    }
   })
 })

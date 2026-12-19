@@ -344,11 +344,60 @@ export function readHumanReevalState(handoff: unknown): HumanEscalationReevalSta
   }
 }
 
+function isFutureIsoTimestamp(value: unknown, nowMs: number): boolean {
+  if (typeof value !== 'string') return false
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) && Number.isFinite(nowMs) && parsed > nowMs
+}
+
 /** 只读取当前冷却时刻；旧记录缺少其他元数据时也不判为已经到期。 */
 export function hasFutureNonBusinessRetry(handoff: unknown, now: string): boolean {
   const sup = asObject(asObject(handoff)?.supervision)
-  const next = asObject(sup?.non_business_exit)?.next_retry_at
-  return typeof next === 'string' && Date.parse(next) > Date.parse(now)
+  return isFutureIsoTimestamp(asObject(sup?.non_business_exit)?.next_retry_at, Date.parse(now))
+}
+
+/**
+ * 统一判定 `PAUSED` 任务是否仍处于未到期的技术退避/冷却窗口（与 `supervisor-scanner.ts` SQL 下推保持同源）：
+ * - `supervision.non_business_exit.next_retry_at`：通用非业务退出退避；
+ * - `supervision.adaptive_cooldown.next_retry_at`：严格绑定 `ADAPTIVE_RESCUE_COOLDOWN:` 前缀；
+ * - `pr_ready_stalled.next_retry_at`：严格绑定 `PR_READY_STALLED:` 前缀；
+ * - `merge_sync_recovery.next_check_at`：严格绑定 `MERGE_SYNC_OSCILLATION:` / `MERGE_SYNC_LIMIT:` 前缀。
+ *
+ * 按当前 `last_error` 前缀绑定可防止历史残留的冷却字段误屏蔽后续其他故障。
+ */
+export function hasFutureTechnicalPauseCooldown(
+  handoff: unknown,
+  lastError: string | null | undefined,
+  now: string,
+): boolean {
+  const nowMs = Date.parse(now)
+  if (!Number.isFinite(nowMs)) return false
+  const root = asObject(handoff)
+  if (root === null) return false
+  const sup = asObject(root.supervision)
+  if (isFutureIsoTimestamp(asObject(sup?.non_business_exit)?.next_retry_at, nowMs)) {
+    return true
+  }
+  const errText = lastError ?? ''
+  if (
+    errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') &&
+    isFutureIsoTimestamp(asObject(sup?.adaptive_cooldown)?.next_retry_at, nowMs)
+  ) {
+    return true
+  }
+  if (
+    errText.startsWith('PR_READY_STALLED:') &&
+    isFutureIsoTimestamp(asObject(root.pr_ready_stalled)?.next_retry_at, nowMs)
+  ) {
+    return true
+  }
+  if (
+    (errText.startsWith('MERGE_SYNC_OSCILLATION:') || errText.startsWith('MERGE_SYNC_LIMIT:')) &&
+    isFutureIsoTimestamp(asObject(root.merge_sync_recovery)?.next_check_at, nowMs)
+  ) {
+    return true
+  }
+  return false
 }
 
 export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetadata | null {

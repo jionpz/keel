@@ -49,6 +49,7 @@ import {
   enqueueActionIntent,
   enqueueMergeActionIntent,
   executionPermitAvailable,
+  expireExecutingActions,
   getActionIntent,
   getActionOutbox,
   getExecutionPermit,
@@ -4142,6 +4143,233 @@ describe('managed action gateway', () => {
       expect(deleteBranch).not.toHaveBeenCalled()
     } finally {
       await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('崩溃遗留的过期 EXECUTING 在首轮 reconcileUncertainActionsDetailed 即刻过期并回查远端，零重复副作用', async () => {
+    const seed = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const forbiddenPush = vi.fn(async (): Promise<never> => {
+      throw new Error('崩溃恢复回查不得重复推送')
+    })
+    const forbiddenCreate = vi.fn(async (): Promise<never> => {
+      throw new Error('崩溃恢复回查不得重复创建 PR')
+    })
+    try {
+      const claimed = await claimActionOutbox(NOW)
+      if (claimed === null) throw new Error('expected outbox claim')
+      const policies = await listDelegationPolicies(claimed.intent.project_id)
+      const auth = authorizeAction(
+        {
+          project_id: claimed.intent.project_id,
+          action: claimed.intent.action,
+          environment: claimed.intent.environment,
+          reversibility: claimed.intent.reversibility,
+          affected_resources: claimed.intent.affected_resources,
+          attempts: claimed.outbox.attempts,
+          now: NOW,
+        },
+        policies,
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claimed, auth, NOW)
+      // 模拟网关在发出远端请求后进程崩溃，EXECUTING 租约于 00:01:00Z 过期
+      const executing = await markActionExecuting(claimed, permit, NOW, 'push_and_pr')
+      if (!executing.ok) throw executing.error
+      await asRole('keel_control', (c) =>
+        c.query(
+          "UPDATE managed_action_outbox SET lease_until='2026-11-11T00:01:00.000Z' WHERE id=$1",
+          [seed.outboxId],
+        ),
+      )
+
+      const remotePr = { number: 45, url: 'https://example.test/pull/45', created: false }
+      const findExisting = vi.fn(async () => ok(remotePr))
+      // 直接调用对账（不先调 runActionGatewayOnce），应同轮完成过期收口与远端核销
+      const report = await reconcileUncertainActionsDetailed({
+        push: { inspect: real.inspect.bind(real), push: forbiddenPush },
+        pullRequests: { createPullRequest: forbiddenCreate, findExistingPullRequest: findExisting },
+        now: () => '2026-11-11T00:01:05.000Z',
+      })
+      expect(report.ok).toBe(true)
+      if (!report.ok) throw report.error
+      expect(report.value.results).toMatchObject([
+        { outboxId: seed.outboxId, status: 'SUCCEEDED', prNumber: 45 },
+      ])
+      expect(report.value.metrics.settled).toBe(1)
+      expect(findExisting).toHaveBeenCalledTimes(1)
+      expect(forbiddenPush).not.toHaveBeenCalled()
+      expect(forbiddenCreate).not.toHaveBeenCalled()
+      expect(await getActionOutbox(seed.outboxId)).toMatchObject({
+        status: 'SUCCEEDED',
+        remote_id: '45',
+      })
+      expect(await getExecutionPermit(permit.id)).toMatchObject({ status: 'CONSUMED' })
+      expect(await getManagedTicket(seed.taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'PR_OPENED' },
+      })
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('安全门禁：EXPIRED 许可无法发起新执行，未落账 SUCCEEDED 时触发器仍拒绝 EXPIRED->CONSUMED，REVOKED 永远不可逆', async () => {
+    const seed = await seedAction()
+    try {
+      const claimed = await claimActionOutbox(NOW)
+      if (claimed === null) throw new Error('expected outbox claim')
+      const policies = await listDelegationPolicies(claimed.intent.project_id)
+      const auth = authorizeAction(
+        {
+          project_id: claimed.intent.project_id,
+          action: claimed.intent.action,
+          environment: claimed.intent.environment,
+          reversibility: claimed.intent.reversibility,
+          affected_resources: claimed.intent.affected_resources,
+          attempts: claimed.outbox.attempts,
+          now: NOW,
+        },
+        policies,
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claimed, auth, NOW)
+      const executing = await markActionExecuting(claimed, permit, NOW, 'push_and_pr')
+      if (!executing.ok) throw executing.error
+      await asRole('keel_control', (c) =>
+        c.query(
+          "UPDATE managed_action_outbox SET lease_until='2026-11-11T00:01:00.000Z' WHERE id=$1",
+          [seed.outboxId],
+        ),
+      )
+
+      // 租约过期将 outbox 置为 UNCERTAIN、permit 置为 EXPIRED
+      expect(await expireExecutingActions('2026-11-11T00:01:05.000Z')).toBe(1)
+      expect(await getExecutionPermit(permit.id)).toMatchObject({ status: 'EXPIRED' })
+
+      // 1) EXPIRED 许可即使尚在原 expires_at 之前，也绝对不可再通过 managed_execution_permit_available()
+      expect(await executionPermitAvailable(permit.id, '2026-11-11T00:01:05.000Z')).toBe(false)
+
+      // 2) outbox 仍处于 UNCERTAIN（尚未核销 SUCCEEDED）时，DB 触发器必须拒绝 EXPIRED -> CONSUMED 与 EXPIRED -> VALID
+      await expect(
+        asRole('keel_control', (c) =>
+          c.query("UPDATE managed_execution_permit SET status='CONSUMED' WHERE id=$1", [permit.id]),
+        ),
+      ).rejects.toThrow(/illegal execution permit transition EXPIRED -> CONSUMED/)
+      await expect(
+        asRole('keel_control', (c) =>
+          c.query("UPDATE managed_execution_permit SET status='VALID' WHERE id=$1", [permit.id]),
+        ),
+      ).rejects.toThrow(/illegal execution permit transition EXPIRED -> VALID/)
+
+      // 3) 独立验证 REVOKED 许可永远不可逆，哪怕强行尝试转为 CONSUMED 也由触发器拒绝
+      const revokedSeed = await seedAction()
+      try {
+        const revokedClaim = await claimActionOutbox(LATER)
+        if (revokedClaim === null) throw new Error('expected second outbox claim')
+        const revokedPolicies = await listDelegationPolicies(revokedClaim.intent.project_id)
+        const revokedAuth = authorizeAction(
+          {
+            project_id: revokedClaim.intent.project_id,
+            action: revokedClaim.intent.action,
+            environment: revokedClaim.intent.environment,
+            reversibility: revokedClaim.intent.reversibility,
+            affected_resources: revokedClaim.intent.affected_resources,
+            attempts: revokedClaim.outbox.attempts,
+            now: LATER,
+          },
+          revokedPolicies,
+        )
+        if (!revokedAuth.ok) throw new Error(revokedAuth.reason)
+        const revokedPermit = await issuePermit(revokedClaim, revokedAuth, LATER)
+        await asRole('keel_control', (c) =>
+          c.query("UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1", [
+            revokedPermit.id,
+          ]),
+        )
+        await expect(
+          asRole('keel_control', (c) =>
+            c.query("UPDATE managed_execution_permit SET status='CONSUMED' WHERE id=$1", [
+              revokedPermit.id,
+            ]),
+          ),
+        ).rejects.toThrow(/illegal execution permit transition REVOKED -> CONSUMED/)
+      } finally {
+        await rm(dirname(revokedSeed.root), { recursive: true, force: true })
+      }
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
+
+  it('批量 UNCERTAIN 对账隔离单条非安全 Result 故障并继续核销健康仓，不发生队头饿死', async () => {
+    const older = await seedAction()
+    const roots = [older.root]
+    const real = new GitCliPushGateway(null)
+    const forbiddenCreate = vi.fn(async (): Promise<never> => {
+      throw new Error('只读对账不得重复创建 PR')
+    })
+    const initial = {
+      push: new FlakyPush(real),
+      pullRequests: { createPullRequest: forbiddenCreate },
+    }
+    try {
+      expect(await runActionGatewayOnce({ ...initial, now: () => NOW })).toMatchObject({
+        ok: true,
+        value: { outboxId: older.outboxId, status: 'UNCERTAIN' },
+      })
+      const healthy = await seedAction()
+      roots.push(healthy.root)
+      expect(await runActionGatewayOnce({ ...initial, now: () => LATER })).toMatchObject({
+        ok: true,
+        value: { outboxId: healthy.outboxId, status: 'UNCERTAIN' },
+      })
+
+      // 制造 older 发生漂移且本地 worktree 已被破坏，导致 reconcileTicketHeadDrift 返回 WORKSPACE_ERROR（Result 错误）
+      await rm(older.root, { recursive: true, force: true })
+      const healthyPr = { number: 46, url: 'https://example.test/healthy/pull/46', created: false }
+      const batchAt = '2026-11-11T00:02:00.000Z'
+      const report = await reconcileUncertainActionsDetailed({
+        push: {
+          inspect: async (input) => {
+            if (input.remoteUrl === older.remote) {
+              return ok({ state: 'present' as const, headSha: 'e'.repeat(40) })
+            }
+            return real.inspect(input)
+          },
+          push: real.push.bind(real),
+        },
+        pullRequests: {
+          createPullRequest: forbiddenCreate,
+          findExistingPullRequest: async (input) => {
+            if (input.repoId === older.repoId) {
+              return err(makeError('CONFLICT', '远端分支已偏移'))
+            }
+            return ok(healthyPr)
+          },
+        },
+        now: () => batchAt,
+      })
+      expect(report.ok).toBe(true)
+      if (!report.ok) throw report.error
+      // 健康仓动作照常在本轮核销成功，不被 older 的本地工作区故障队头阻塞
+      expect(report.value.results).toMatchObject([
+        { outboxId: healthy.outboxId, status: 'SUCCEEDED', prNumber: 46 },
+      ])
+      expect(report.value.failures).toMatchObject([
+        {
+          outboxId: older.outboxId,
+          taskId: older.taskId,
+          error: { kind: 'WORKSPACE_ERROR' },
+        },
+      ])
+      expect(await getActionOutbox(healthy.outboxId)).toMatchObject({
+        status: 'SUCCEEDED',
+        remote_id: '46',
+      })
+      expect(forbiddenCreate).not.toHaveBeenCalled()
+    } finally {
+      for (const root of roots) await rm(dirname(root), { recursive: true, force: true })
     }
   })
 })

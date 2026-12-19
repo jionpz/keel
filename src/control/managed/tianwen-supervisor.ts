@@ -57,7 +57,7 @@ import {
   openDecisionRequestForTicket,
 } from './decision-store.js'
 import {
-  hasFutureNonBusinessRetry,
+  hasFutureTechnicalPauseCooldown,
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
@@ -326,7 +326,10 @@ export async function tickTianwenSupervisor(
       if (task.status === 'PAUSED' && (await hasManualPauseEventInTx(c, task.id))) {
         return { kind: 'skip' as const }
       }
-      if (task.status === 'PAUSED' && hasFutureNonBusinessRetry(task.handoff, nowFn())) {
+      if (
+        task.status === 'PAUSED' &&
+        hasFutureTechnicalPauseCooldown(task.handoff, task.last_error, nowFn())
+      ) {
         return { kind: 'skip' as const }
       }
       if (

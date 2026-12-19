@@ -11,6 +11,7 @@ import { legacyDirectAttempt } from './merge-attempt-mode.js'
 
 const store = vi.hoisted(() => ({
   query: vi.fn(),
+  expireExecutingActions: vi.fn(),
   listUncertainActions: vi.fn(),
   markReconciledRetry: vi.fn(),
   deferUncertainObservation: vi.fn(),
@@ -116,7 +117,10 @@ function gateways(
   } satisfies ManagedActionGatewayDeps
 }
 
-beforeEach(() => vi.resetAllMocks())
+beforeEach(() => {
+  vi.resetAllMocks()
+  store.expireExecutingActions.mockResolvedValue(0)
+})
 
 it.each([
   {

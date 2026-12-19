@@ -92,6 +92,9 @@ function windowFixture(
           .run(JSON.stringify(merged), outboxId)
         return { rows: [{ ...existing, result: merged }] }
       }
+      if (query.includes("o.status='EXECUTING'")) {
+        return { rows: [], rowCount: 0 }
+      }
       if (query.includes('FROM managed_action_outbox')) {
         expect(params.at(-1)).toBe(20)
         const rows = sql.prepare(query).all(named) as Record<string, unknown>[]
