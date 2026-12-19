@@ -17,6 +17,7 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { reobserveClearedPrConflict } from './check-recovery.js'
 import {
   checkAuthorizationAvailable,
@@ -764,7 +765,8 @@ export async function tryReevaluateWaitingHuman(
       factEpochTag: ctx.factEpochTag,
       nowIso: now,
       hasHumanConfirmed,
-      highAutonomy: ctx.repoBinding?.autonomy_preset === 'high_autonomy',
+      highAutonomy: resolveAutonomyRuntimeCapabilities(ctx.repoBinding?.autonomy_preset)
+        .unboundedDeterministicRecheck,
       hasDeterministicDecision: ctx.attribution.recommendedExit === 'fulfill_project_decision',
     })
     if (triggerMode === 'none') {

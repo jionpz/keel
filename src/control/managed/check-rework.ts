@@ -16,6 +16,7 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
 import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { validateCheckWorktree } from './check-gateway.js'
 import { observeBoundPullRequest } from './check-reconcile.js'
 import {
@@ -276,6 +277,84 @@ type CheckSyncClaim = {
   readonly now: () => string
 }
 
+async function pauseCheckTargetForNonBusinessCooldownInTx(
+  c: PoolClient,
+  input: {
+    readonly task: ManagedTicketTask
+    readonly target: ManagedCheckTargetRecord
+    readonly summaryText: string
+    readonly checkedAt: string
+    readonly round: number
+    readonly limit: number
+    readonly assertTransition: boolean
+  },
+): Promise<Result<{ readonly taskId: string; readonly status: 'PAUSED'; readonly stage: 'land' }>> {
+  const prevExit = readNonBusinessExitState(input.task.handoff)
+  const cooldownAttempts =
+    prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
+  const nextRetryAt = new Date(
+    (Date.parse(input.checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  ).toISOString()
+  const reason =
+    `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${input.summaryText}`.slice(
+      0,
+      2000,
+    )
+  const exitMeta: NonBusinessExitMetadata = {
+    attribution: 'transient_resource_unavailable',
+    code: 'CHECK_REOBSERVE_EXHAUSTED',
+    reason,
+    retry_condition: 'ci_checks_cooldown_or_remote_state_change',
+    next_retry_at: nextRetryAt,
+    cooldown_attempts: cooldownAttempts,
+    exited_at: input.checkedAt,
+  }
+  const baseHandoff = objectRecord(input.task.handoff) ?? {}
+  const supObj = objectRecord(baseHandoff.supervision) ?? {}
+  const nextHandoff = {
+    ...baseHandoff,
+    supervision: { ...supObj, non_business_exit: exitMeta },
+  }
+  if (input.assertTransition) {
+    assertManagedTicketStatusTransition(input.task.status, 'PAUSED', 'PauseTicket')
+  }
+  await c.query(
+    `UPDATE managed_ticket_task
+     SET status='PAUSED',
+         pending_decision_id=NULL,
+         pending_decision_revision=NULL,
+         last_error=$2,
+         handoff=$3::jsonb,
+         lease_token=NULL,
+         lease_until=NULL,
+         updated_at=$4
+     WHERE id=$1`,
+    [input.task.id, reason, JSON.stringify(nextHandoff), input.checkedAt],
+  )
+  await isolateWorkflowNodeOnNonBusinessExitInTx(c, input.task.id, reason, input.checkedAt)
+  await ticketEvent(c, input.task.id, 'ManagedTicketPaused', {
+    code: 'CHECK_REOBSERVE_EXHAUSTED',
+    detail: reason,
+    nonBusinessExit: exitMeta,
+  })
+  await ticketEvent(c, input.task.id, 'ManagedNonBusinessExit', {
+    targetId: input.target.id,
+    prNumber: input.target.pr_number,
+    prUrl: input.target.pr_url,
+    headSha: input.target.head_sha,
+    round: input.round,
+    limit: input.limit,
+    code: 'CHECK_REOBSERVE_EXHAUSTED',
+    attribution: exitMeta.attribution,
+    reason,
+    retryCondition: exitMeta.retry_condition,
+    cooldownAttempts,
+    ownerOnly: false,
+    nextRetryAt,
+  })
+  return ok({ taskId: input.task.id, status: 'PAUSED' as const, stage: 'land' as const })
+}
+
 function checkSyncBinding(task: ManagedTicketTask, target: ManagedCheckTargetRecord): string {
   return sha256CanonicalJson({
     target: target.id,
@@ -422,7 +501,8 @@ export async function recoverFailedPrChecks(
     const nowFn = options.now ?? (() => new Date().toISOString())
     const preflightRepoBinding = await getRepoBinding(candidate.task.repo_id)
     const preflightHighAutonomy =
-      preflightRepoBinding?.autonomy_preset === 'high_autonomy' && explicitCiLimit === undefined
+      resolveAutonomyRuntimeCapabilities(preflightRepoBinding?.autonomy_preset)
+        .autoReworkAndRootRecovery && explicitCiLimit === undefined
     const previewTarget = await asRole('keel_control', (c) =>
       lockCheckTargetForRecovery(c, candidate.targetId),
     )
@@ -701,68 +781,19 @@ export async function recoverFailedPrChecks(
             }
             const pausedSummaryText = activeTarget.last_error ?? `${activeTarget.failure_kind}`
             const pausedRepoBinding = await getRepoBinding(task.repo_id, c)
-            if (pausedRepoBinding?.autonomy_preset === 'high_autonomy') {
-              const prevExit = readNonBusinessExitState(task.handoff)
-              const cooldownAttempts =
-                prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
-              const nextRetryAt = new Date(
-                (Date.parse(checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-              ).toISOString()
-              const reason =
-                `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${pausedSummaryText}`.slice(
-                  0,
-                  2000,
-                )
-              const exitMeta: NonBusinessExitMetadata = {
-                attribution: 'transient_resource_unavailable',
-                code: 'CHECK_REOBSERVE_EXHAUSTED',
-                reason,
-                retry_condition: 'ci_checks_cooldown_or_remote_state_change',
-                next_retry_at: nextRetryAt,
-                cooldown_attempts: cooldownAttempts,
-                exited_at: checkedAt,
-              }
-              const baseHandoff = objectRecord(task.handoff) ?? {}
-              const supObj = objectRecord(baseHandoff.supervision) ?? {}
-              const nextHandoff = {
-                ...baseHandoff,
-                supervision: { ...supObj, non_business_exit: exitMeta },
-              }
-              await c.query(
-                `UPDATE managed_ticket_task
-                 SET status='PAUSED',
-                     pending_decision_id=NULL,
-                     pending_decision_revision=NULL,
-                     last_error=$2,
-                     handoff=$3::jsonb,
-                     lease_token=NULL,
-                     lease_until=NULL,
-                     updated_at=$4
-                 WHERE id=$1`,
-                [task.id, reason, JSON.stringify(nextHandoff), checkedAt],
-              )
-              await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, reason, checkedAt)
-              await ticketEvent(c, task.id, 'ManagedTicketPaused', {
-                code: 'CHECK_REOBSERVE_EXHAUSTED',
-                detail: reason,
-                nonBusinessExit: exitMeta,
-              })
-              await ticketEvent(c, task.id, 'ManagedNonBusinessExit', {
-                targetId: activeTarget.id,
-                prNumber: activeTarget.pr_number,
-                prUrl: activeTarget.pr_url,
-                headSha: activeTarget.head_sha,
+            if (
+              resolveAutonomyRuntimeCapabilities(pausedRepoBinding?.autonomy_preset)
+                .autoCooldownNonBusiness
+            ) {
+              return pauseCheckTargetForNonBusinessCooldownInTx(c, {
+                task,
+                target: activeTarget,
+                summaryText: pausedSummaryText,
+                checkedAt,
                 round: candidate.ciReworkCount,
                 limit,
-                code: 'CHECK_REOBSERVE_EXHAUSTED',
-                attribution: exitMeta.attribution,
-                reason,
-                retryCondition: exitMeta.retry_condition,
-                cooldownAttempts,
-                ownerOnly: false,
-                nextRetryAt,
+                assertTransition: false,
               })
-              return ok({ taskId: task.id, status: 'PAUSED' as const, stage: 'land' as const })
             }
             return escalatePausedTarget(
               'CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时',
@@ -799,69 +830,19 @@ export async function recoverFailedPrChecks(
 
           const summaryText = target.last_error ?? `${target.failure_kind}`
           const repoBinding = await getRepoBinding(task.repo_id, c)
-          if (authValid && repoBinding?.autonomy_preset === 'high_autonomy') {
-            const prevExit = readNonBusinessExitState(task.handoff)
-            const cooldownAttempts =
-              prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
-            const nextRetryAt = new Date(
-              (Date.parse(checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
-            ).toISOString()
-            const reason =
-              `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${summaryText}`.slice(
-                0,
-                2000,
-              )
-            const exitMeta: NonBusinessExitMetadata = {
-              attribution: 'transient_resource_unavailable',
-              code: 'CHECK_REOBSERVE_EXHAUSTED',
-              reason,
-              retry_condition: 'ci_checks_cooldown_or_remote_state_change',
-              next_retry_at: nextRetryAt,
-              cooldown_attempts: cooldownAttempts,
-              exited_at: checkedAt,
-            }
-            const baseHandoff = objectRecord(task.handoff) ?? {}
-            const supObj = objectRecord(baseHandoff.supervision) ?? {}
-            const nextHandoff = {
-              ...baseHandoff,
-              supervision: { ...supObj, non_business_exit: exitMeta },
-            }
-            assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
-            await c.query(
-              `UPDATE managed_ticket_task
-             SET status='PAUSED',
-                 pending_decision_id=NULL,
-                 pending_decision_revision=NULL,
-                 last_error=$2,
-                 handoff=$3::jsonb,
-                 lease_token=NULL,
-                 lease_until=NULL,
-                 updated_at=$4
-             WHERE id=$1`,
-              [task.id, reason, JSON.stringify(nextHandoff), checkedAt],
-            )
-            await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, reason, checkedAt)
-            await ticketEvent(c, task.id, 'ManagedTicketPaused', {
-              code: 'CHECK_REOBSERVE_EXHAUSTED',
-              detail: reason,
-              nonBusinessExit: exitMeta,
-            })
-            await ticketEvent(c, task.id, 'ManagedNonBusinessExit', {
-              targetId: target.id,
-              prNumber: target.pr_number,
-              prUrl: target.pr_url,
-              headSha: target.head_sha,
+          if (
+            authValid &&
+            resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset).autoCooldownNonBusiness
+          ) {
+            return pauseCheckTargetForNonBusinessCooldownInTx(c, {
+              task,
+              target,
+              summaryText,
+              checkedAt,
               round: candidate.ciReworkCount,
               limit,
-              code: 'CHECK_REOBSERVE_EXHAUSTED',
-              attribution: exitMeta.attribution,
-              reason,
-              retryCondition: exitMeta.retry_condition,
-              cooldownAttempts,
-              ownerOnly: false,
-              nextRetryAt,
+              assertTransition: true,
             })
-            return ok({ taskId: task.id, status: 'PAUSED', stage: 'land' })
           }
 
           const reasonPrefix = authValid
@@ -1082,8 +1063,8 @@ export async function recoverFailedPrChecks(
       const checkedAt = nowFn()
       const failedChecks = await failedChecksForTarget(c, task, target)
       const repoBinding = await getRepoBinding(task.repo_id, c)
-      const highAutonomy =
-        repoBinding?.autonomy_preset === 'high_autonomy' && explicitCiLimit === undefined
+      const repoCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+      const highAutonomy = repoCaps.autoReworkAndRootRecovery && explicitCiLimit === undefined
 
       const pureMechanicalSync =
         syncedOutcome !== null &&
@@ -1493,7 +1474,7 @@ export async function recoverFailedPrChecks(
         failedChecks.length === 0 && target.failure_kind === 'PR_CONFLICT'
           ? (target.last_error ?? 'PR 与基线存在合并冲突')
           : summarizeFailedChecksText(failedChecks)
-      if (repoBinding?.autonomy_preset === 'high_autonomy') {
+      if (repoCaps.autoCooldownNonBusiness) {
         const budgetBlocked = !budgetVerdict.allowed ? budgetVerdict : null
         const code =
           budgetBlocked !== null

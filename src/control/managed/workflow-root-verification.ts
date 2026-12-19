@@ -51,6 +51,11 @@ import {
   REPLAN_DELIVERED_ERROR_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  isAnyPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+  resolveAutonomyRuntimeCapabilities,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
@@ -1584,12 +1589,8 @@ async function recordRootVerificationBlockedWithLease(
   const res = await asRole('keel_control', async (c) => {
     const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
     if (!verified.ok) return verified
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        claim.workflow.repo_id,
-      ])
-    ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, claim.workflow.repo_id)
+    const highAutonomy = autonomyCaps.autoReworkAndRootRecovery
     const enrichedMeta: RootVerificationFailureMetadata = {
       ...metadata,
       failureClass: classifyRootFailureClass(failureCode, metadata?.failureClass),
@@ -1660,12 +1661,8 @@ async function recordRootVerificationDeferredWithLease(
 
     const attempt = deferredRows.length + 1
     if (attempt > MAX_ROOT_VERIFY_TRANSIENT_ATTEMPTS) {
-      const repoRow = (
-        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-          claim.workflow.repo_id,
-        ])
-      ).rows[0]
-      const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+      const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, claim.workflow.repo_id)
+      const highAutonomy = autonomyCaps.autoReworkAndRootRecovery
       const exhaustedDetail = `检查基础设施持续暂障已达重试上限（${deferredRows.length}/${MAX_ROOT_VERIFY_TRANSIENT_ATTEMPTS}）：${failureDetail}`
       await recordRootVerificationFailedEventInTx(
         c,
@@ -1841,12 +1838,8 @@ async function spawnRootDeltaRepairInTx(
     usedRepairRounds: priorRoundCount,
   }
 
-  const repoRow = (
-    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-      workflow.repo_id,
-    ])
-  ).rows[0]
-  const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+  const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, workflow.repo_id)
+  const highAutonomy = autonomyCaps.autoReworkAndRootRecovery
 
   if (
     failureCode === 'INTEGRATION_MERGE_CONFLICT' &&
@@ -2786,7 +2779,7 @@ export async function reconcilePausedRootVerificationWorkflowsInTx(
 
     const isTransient = wf.last_error.startsWith(ROOT_VERIFY_TRANSIENT_PREFIX)
     const isHighAutonomyLimit =
-      wf.autonomy_preset === 'high_autonomy' &&
+      resolveAutonomyRuntimeCapabilities(wf.autonomy_preset).autoReworkAndRootRecovery &&
       wf.last_error.startsWith(ROOT_DELTA_REPAIR_LIMIT_PREFIX)
 
     if (!isTransient && !isHighAutonomyLimit) continue
@@ -3249,12 +3242,8 @@ export async function reconcileStalledRootVerificationWithTianwen(
     }
     const pause = await readStalledRootPauseInTx(c, locked.id, nowFn())
     if (!isSameStalledRootPause(pause, candidate.pause)) return null
-    const repoCheck = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        locked.repo_id,
-      ])
-    ).rows[0]
-    if (repoCheck?.autonomy_preset !== 'high_autonomy') {
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, locked.repo_id)
+    if (!autonomyCaps.autoReworkAndRootRecovery) {
       return null
     }
     const policies2 = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
@@ -3272,8 +3261,7 @@ export async function reconcileStalledRootVerificationWithTianwen(
       hardDeadlineAt: usage2.ownerHardDeadlineAt,
     })
     if (
-      caps2.budgetedPolicyRevokedWithoutActive === true ||
-      caps2.policyRevokedWithoutActive === true ||
+      isAnyPolicyRevocationBlocked(caps2) ||
       evaluateOwnerBudgetGate(caps2, usage2, acceptedAt).exhausted ||
       (switchCount2 ?? 0) >= MAX_ROOT_STRATEGY_SWITCHES
     ) {

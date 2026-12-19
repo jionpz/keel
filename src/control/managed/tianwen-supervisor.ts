@@ -45,6 +45,7 @@ import {
   reconcileReplanAndAdaptiveWaits,
   resetAdaptiveWaitScanCursor,
 } from './adaptive-rescue-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import {
   readRootWorkflowBudgetUsageInTx,
   readTaskGitHubObservationSummaryInTx,
@@ -488,8 +489,8 @@ export async function tickTianwenSupervisor(
           : evaluateOwnerBudgetGate(ownerBudgetCaps, ownerRootUsage, prepTime)
 
       const repoBinding = await getRepoBinding(task.repo_id, c)
-      const autonomyPreset: 'high_autonomy' | 'conservative' =
-        repoBinding?.autonomy_preset === 'high_autonomy' ? 'high_autonomy' : 'conservative'
+      const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+      const autonomyPreset = autonomyCaps.preset
       const hasAdoptableCommit = candidate.assessment?.kind === 'adoptable_commit'
       const worktreeNeedsReset =
         candidate.assessment?.kind === 'drifted' ||
@@ -596,12 +597,11 @@ export async function tickTianwenSupervisor(
         }
       }
 
-      // 超出自适应预算、策略撤销或硬上限：高自治非业务技术故障干净终结为 FAILED（绝不制造伪成功或无效等待）
+      // 超出自适应预算、策略撤销或硬上限：开启非业务退出能力时干净终结为 FAILED（绝不制造伪成功或无效等待）
       if (budgetDecision.kind === 'exhausted') {
-        const repoBindingForBudget = await getRepoBinding(task.repo_id, c)
         const isHighAutonomyNonBusiness =
           ownerHardCaps.policyAvailable &&
-          repoBindingForBudget?.autonomy_preset === 'high_autonomy' &&
+          autonomyCaps.autoCooldownNonBusiness &&
           !isManualPauseError(task.last_error) &&
           !(task.last_error?.startsWith('MUST_STOP') === true) &&
           !(task.last_error?.startsWith('UNAUTHORIZED_ACTION') === true)
@@ -906,17 +906,16 @@ export async function tickTianwenSupervisor(
               ownerBudgetCaps.explicitMaxAttempts -
                 (ownerRootUsage?.knownAttempts ?? initialBudgetState.ledger.attempts),
             )
-      const resolvedFailoverPolicy: TianwenFailoverPolicy =
-        autonomyPreset === 'high_autonomy'
-          ? {
-              ...buildHighAutonomyTianwenFailoverPolicy({
-                remainingOwnerCostUsd,
-                remainingOwnerAttempts,
-                allowedProfileCount: allowedProfiles.length,
-              }),
-              ...(deps.failoverPolicy ?? {}),
-            }
-          : failoverPolicy
+      const resolvedFailoverPolicy: TianwenFailoverPolicy = autonomyCaps.adaptiveFailoverPolicy
+        ? {
+            ...buildHighAutonomyTianwenFailoverPolicy({
+              remainingOwnerCostUsd,
+              remainingOwnerAttempts,
+              allowedProfileCount: allowedProfiles.length,
+            }),
+            ...(deps.failoverPolicy ?? {}),
+          }
+        : failoverPolicy
 
       return {
         kind: 'ready' as const,

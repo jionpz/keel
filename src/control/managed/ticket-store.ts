@@ -17,6 +17,12 @@ import {
   readReplanBudgetInheritance,
 } from './adaptive-rescue-policy.js'
 import {
+  computeNextAttemptSlice,
+  isAnyPolicyRevocationBlocked,
+  isBudgetedPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   reserveRootDispatchBudgetInTx,
@@ -222,10 +228,7 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
-    if (
-      caps.policyRevokedWithoutActive === true ||
-      caps.budgetedPolicyRevokedWithoutActive === true
-    ) {
+    if (isAnyPolicyRevocationBlocked(caps)) {
       continue
     }
     if (evaluateOwnerBudgetGate(caps, effectiveUsage, now).exhausted) continue
@@ -261,22 +264,20 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
     ) {
       continue
     }
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        locked.repo_id,
-      ])
-    ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, locked.repo_id)
     let nextMaxAttempts: number | null = null
     if (locked.attempts >= locked.max_attempts) {
-      if (!highAutonomy) continue
       const remainingExplicit =
         caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
           ? null
           : Math.max(0, caps.explicitMaxAttempts - effectiveUsage.knownAttempts)
-      if (remainingExplicit !== null && remainingExplicit <= 0) continue
-      const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
-      nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
+      nextMaxAttempts = computeNextAttemptSlice({
+        attempts: locked.attempts,
+        maxAttempts: locked.max_attempts,
+        remainingExplicitAttempts: remainingExplicit,
+        allowAutoExtend: autonomyCaps.autoExtendAttempts,
+      })
+      if (nextMaxAttempts === null) continue
     }
     assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
     const nextGen = Number(locked.control_generation) + 1
@@ -413,12 +414,7 @@ export async function claimManagedTicketTask(
         }
       }
 
-      const repoRow = (
-        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-          task.repo_id,
-        ])
-      ).rows[0]
-      const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+      const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, task.repo_id)
 
       // 派发新阶段尝试前先串行校验原始根工作流累计用量、撤销/截止期与所有者总预算（未配置则不封顶）
       const rootWfId = await resolveRootWorkflowIdInTx(c, { taskId: task.id })
@@ -431,7 +427,7 @@ export async function claimManagedTicketTask(
         hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
       })
 
-      if (highAutonomy && budgetCaps.budgetedPolicyRevokedWithoutActive === true) {
+      if (isBudgetedPolicyRevocationBlocked(budgetCaps)) {
         assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
         const pauseError = `${OWNER_BUDGET_EXHAUSTED_PREFIX} 委托策略已被所有者撤销且无有效替代版本，停止自动派发`
         const nextGen = Number(task.control_generation) + 1
@@ -487,7 +483,10 @@ export async function claimManagedTicketTask(
         const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
         const remainingExplicitAttempts =
           explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
-        if (highAutonomy && (remainingExplicitAttempts === null || remainingExplicitAttempts > 0)) {
+        if (
+          autonomyCaps.autoExtendAttempts &&
+          (remainingExplicitAttempts === null || remainingExplicitAttempts > 0)
+        ) {
           assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
           const pauseError = `ATTEMPT_LIMIT_REACHED: 阶段尝试次数已达当前切片上限（${task.attempts}/${task.max_attempts}），转交天问切换策略`
           const nextGen = Number(task.control_generation) + 1

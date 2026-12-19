@@ -40,6 +40,10 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  isBudgetedPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+} from './autonomy-runtime.js'
+import {
   checkRootBudgetForExplicitResumeInTx,
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
@@ -1247,23 +1251,16 @@ export async function tickManagedWorkflow(
         }
       }
       const planNow = tickNow
-      const budgetReservation = await asRole('keel_control', async (c) => {
-        const repoRow = (
-          await c.query<{ autonomy_preset: string }>(
-            'SELECT autonomy_preset FROM repo WHERE id=$1',
-            [claim.workflow.repo_id],
-          )
-        ).rows[0]
-        return reserveRootDispatchBudgetInTx(c, {
+      const budgetReservation = await asRole('keel_control', (c) =>
+        reserveRootDispatchBudgetInTx(c, {
           workflowId: claim.workflow.id,
           repoId: claim.workflow.repo_id,
           consumer: 'workflow_plan',
           leaseToken: claim.token,
           leaseSeconds: managedExecutionLeaseSeconds(worker.maxRunMs),
           now: planNow,
-          checkRevocation: repoRow?.autonomy_preset === 'high_autonomy',
-        })
-      })
+        }),
+      )
       if (budgetReservation.kind === 'policy_revoked') {
         return finish(
           'PAUSED',
@@ -1369,13 +1366,7 @@ export async function tickManagedWorkflow(
             await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
               `owner_budget:${rootWfId ?? claim.workflow.id}`,
             ])
-            const row = (
-              await c.query<{ autonomy_preset: string }>(
-                'SELECT autonomy_preset FROM repo WHERE id=$1',
-                [claim.workflow.repo_id],
-              )
-            ).rows[0]
-            const highAutonomy = row?.autonomy_preset === 'high_autonomy'
+            const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, claim.workflow.repo_id)
             const policies = await readRepoDelegationPoliciesInTx(c, claim.workflow.repo_id)
             const usageNow = tickNow
             const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
@@ -1417,9 +1408,9 @@ export async function tickManagedWorkflow(
               hasObservableTokens: rootUsage.hasObservableTokens || plannedTokens > 0,
               hasUnobservableTokens: rootUsage.hasUnobservableTokens || plannedTokensUnobservable,
             }
-            const policyRevoked = highAutonomy && caps.budgetedPolicyRevokedWithoutActive === true
+            const policyRevoked = isBudgetedPolicyRevocationBlocked(caps)
             const gate = evaluateOwnerBudgetGate(caps, mergedUsage, usageNow)
-            return { highAutonomy, policyRevoked, gate }
+            return { autoExtendAttempts: autonomyCaps.autoExtendAttempts, policyRevoked, gate }
           })
           if (planGateCheck.policyRevoked || planGateCheck.gate.exhausted) {
             const budgetDetail = planGateCheck.policyRevoked
@@ -1444,7 +1435,7 @@ export async function tickManagedWorkflow(
           }
           const nowMs = tickNowMs
           const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs, {
-            highAutonomy: planGateCheck.highAutonomy,
+            highAutonomy: planGateCheck.autoExtendAttempts,
           })
           if (!permanentConfig && backoffS !== undefined) {
             const retryAfter = new Date(nowMs + backoffS * 1000).toISOString()

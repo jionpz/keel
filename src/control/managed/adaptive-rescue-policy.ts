@@ -13,6 +13,7 @@ import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { type AutonomyPreset, matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import {
   filterActiveDelegationPolicies,
   pureScopeAllows,
@@ -847,7 +848,8 @@ export function evaluateAdaptiveRescueBudget(input: {
   readonly modelRequestedMaxRescues?: number
   readonly config?: AdaptiveRescuePolicyConfig
 }): AdaptiveBudgetDecision {
-  const isHighAutonomy = input.autonomyPreset === 'high_autonomy'
+  const runtimeCaps = resolveAutonomyRuntimeCapabilities(input.autonomyPreset)
+  const isHighAutonomy = runtimeCaps.softEmpiricalRescueLimits
   const config = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
   const hardCaps = mergeOwnerHardCaps(input.ownerHardCaps, config)
   const totalCostUsd =

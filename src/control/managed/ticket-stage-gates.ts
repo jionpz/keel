@@ -22,6 +22,7 @@ import {
   formatTestWeakeningDetail,
 } from '../../shared/test-weakening.js'
 import type { RepoActionBinding } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
@@ -586,14 +587,14 @@ export async function validateExecuteStageResult(input: {
         : failed
     }
     let policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
-    if (!policyCheck.ok && repoBinding?.autonomy_preset === 'high_autonomy') {
+    if (!policyCheck.ok) {
       const repaired = await tryAutoNormalizeBranchCommitsMetadata({
         worktreePath: claim.task.worktree_path,
         baseCommit: commitBase,
         headCommit: resolvedCommit,
         policy: repoCommitPolicy,
         commits: commits.value,
-        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+        defaultScope: repoBinding?.default_scope_paths?.[0] ?? null,
       })
       if (repaired.ok && repaired.value.repaired) {
         const previousHeadSha = resolvedCommit
@@ -624,7 +625,7 @@ export async function validateExecuteStageResult(input: {
       }
     }
     if (!policyCheck.ok) {
-      const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+      const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
       const commitPolicySig = sha256CanonicalJson({
         commits: commits.value.map((entry) => `${entry.subject}\n${entry.body}`.trim()),
         detail: policyCheck.error.detail,
@@ -635,7 +636,7 @@ export async function validateExecuteStageResult(input: {
       const repeatedCommitPolicy =
         priorCommitPolicy !== undefined &&
         objectRecord(priorCommitPolicy.evidence)?.commit_policy_signature === commitPolicySig
-      const canReworkCommitPolicy = highAutonomy
+      const canReworkCommitPolicy = autonomyCaps.autoReworkAndRootRecovery
         ? !repeatedCommitPolicy && claim.attempt < claim.task.max_attempts
         : claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
           claim.attempt + 1 < claim.task.max_attempts
@@ -663,7 +664,7 @@ export async function validateExecuteStageResult(input: {
         )
         const stageEvidence = { ...evidence, commit_policy_signature: commitPolicySig }
         const persisted = await withManagedTicketClaim(claim, async (c) => {
-          if (highAutonomy) {
+          if (autonomyCaps.autoReworkAndRootRecovery) {
             const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
               taskId: claim.task.id,
               repoId: claim.task.repo_id,
@@ -702,7 +703,7 @@ export async function validateExecuteStageResult(input: {
               claim.task.id,
               `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`,
               JSON.stringify(handoffPatch),
-              highAutonomy,
+              autonomyCaps.autoExtendAttempts,
             ],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {

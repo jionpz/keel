@@ -22,6 +22,12 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  computeNextAttemptSlice,
+  isAnyPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+  resolveAutonomyRuntimeCapabilities,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   settleRootDispatchBudgetInTx,
@@ -441,7 +447,9 @@ export async function tryDeterministicRecovery(
           return null
         }
         if (Number(locked.attempts) < Number(locked.max_attempts)) return null
-        if (candidate.task.repo_autonomy_preset === 'high_autonomy') {
+        if (
+          resolveAutonomyRuntimeCapabilities(candidate.task.repo_autonomy_preset).autoExtendAttempts
+        ) {
           const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
           const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
             taskId: locked.id,
@@ -717,7 +725,9 @@ export async function tryDeterministicRecovery(
       ) {
         return null
       }
-      if (candidate.task.repo_autonomy_preset === 'high_autonomy') {
+      if (
+        resolveAutonomyRuntimeCapabilities(candidate.task.repo_autonomy_preset).autoExtendAttempts
+      ) {
         const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
         const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
         const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
@@ -1499,35 +1509,31 @@ export async function tryDeterministicRecovery(
         if (!isPausedWorktreeRecoveryEligible(locked.last_error, liveAssessment.kind)) {
           return null
         }
-        const repoRow = (
-          await c.query<{ autonomy_preset: string }>(
-            'SELECT autonomy_preset FROM repo WHERE id=$1',
-            [locked.repo_id],
-          )
-        ).rows[0]
+        const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, locked.repo_id)
         const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
         const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
         const caps = deriveRepoOwnerBudgetCaps(policies, now, {
           hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
         })
         if (
-          caps.policyRevokedWithoutActive === true ||
-          caps.budgetedPolicyRevokedWithoutActive === true ||
+          isAnyPolicyRevocationBlocked(caps) ||
           evaluateOwnerBudgetGate(caps, rootUsage, now).exhausted
         ) {
           return null
         }
-        const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
         let nextMaxAttempts: number | null = null
         if (Number(locked.attempts) >= Number(locked.max_attempts)) {
-          if (!highAutonomy) return null
           const remainingExplicit =
             caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
               ? null
               : Math.max(0, caps.explicitMaxAttempts - rootUsage.knownAttempts)
-          if (remainingExplicit !== null && remainingExplicit <= 0) return null
-          const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
-          nextMaxAttempts = Math.max(Number(locked.max_attempts), Number(locked.attempts) + step)
+          nextMaxAttempts = computeNextAttemptSlice({
+            attempts: Number(locked.attempts),
+            maxAttempts: Number(locked.max_attempts),
+            remainingExplicitAttempts: remainingExplicit,
+            allowAutoExtend: autonomyCaps.autoExtendAttempts,
+          })
+          if (nextMaxAttempts === null) return null
         }
         assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
         const nextGen = Number(locked.control_generation) + 1

@@ -41,6 +41,10 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  isBudgetedPolicyRevocationBlocked,
+  readRepoAutonomyCapabilitiesInTx,
+} from './autonomy-runtime.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   resolveRootWorkflowIdInTx,
@@ -976,23 +980,18 @@ export async function failNonVerifyHarnessUnavailable(
         ? {}
         : { executeCheckpoint: checkpointOptions.executeCheckpoint }),
     })
-  const highAutonomy = await asRole('keel_control', async (c) => {
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        claim.task.repo_id,
-      ])
-    ).rows[0]
-    return repoRow?.autonomy_preset === 'high_autonomy'
-  })
+  const autonomyCaps = await asRole('keel_control', (c) =>
+    readRepoAutonomyCapabilitiesInTx(c, claim.task.repo_id),
+  )
   const permanentConfigError = isPermanentHarnessConfigError(detail)
   const backoffSeconds = permanentConfigError
     ? undefined
     : computeInfraBackoffSeconds(consecutive, detail, nowMs, {
-        highAutonomy,
+        highAutonomy: autonomyCaps.autoExtendAttempts,
       })
   const pause =
     permanentConfigError ||
-    (!highAutonomy && claim.attempt >= claim.task.max_attempts) ||
+    (!autonomyCaps.autoExtendAttempts && claim.attempt >= claim.task.max_attempts) ||
     backoffSeconds === undefined
   const infraBackoff: InfraBackoffState | undefined = pause
     ? undefined
@@ -1103,12 +1102,7 @@ export async function failStage(
     )
 
     // 先结算当前 attempt 与 usage，再统一判根预算边界（最后一格先结算再判退避）
-    const repoRow = (
-      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
-        claim.task.repo_id,
-      ])
-    ).rows[0]
-    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const autonomyCaps = await readRepoAutonomyCapabilitiesInTx(c, claim.task.repo_id)
     const policies = await readRepoDelegationPoliciesInTx(c, claim.task.repo_id)
     const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
       taskId: claim.task.id,
@@ -1118,8 +1112,7 @@ export async function failStage(
     const budgetCaps = deriveRepoOwnerBudgetCaps(policies, settleNowIso, {
       hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
     })
-    const policyRevokedBlock =
-      highAutonomy && budgetCaps.budgetedPolicyRevokedWithoutActive === true
+    const policyRevokedBlock = isBudgetedPolicyRevocationBlocked(budgetCaps)
     const ownerGate = evaluateOwnerBudgetGate(budgetCaps, rootUsage, settleNowIso)
     const ownerExhausted = policyRevokedBlock || ownerGate.exhausted
     const permanentConfigError =
@@ -1136,7 +1129,7 @@ export async function failStage(
     const applyOwnerBudgetPause =
       ownerExhaustedReason !== null &&
       (!pause ||
-        (highAutonomy &&
+        (autonomyCaps.autoExtendAttempts &&
           !permanentConfigError &&
           [
             'HARNESS_UNAVAILABLE',

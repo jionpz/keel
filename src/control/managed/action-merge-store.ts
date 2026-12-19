@@ -23,6 +23,7 @@ import {
   outboxRow,
   staleUncertainSettlementError,
 } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
@@ -349,7 +350,9 @@ export async function resetTaskForMergeBranchSync(
       )
     ).rows[0]
     if (taskRow === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    const highAutonomy = taskRow.autonomy_preset === 'high_autonomy'
+    const highAutonomy = resolveAutonomyRuntimeCapabilities(
+      taskRow.autonomy_preset,
+    ).autoReworkAndRootRecovery
     const handoffObj =
       typeof taskRow.handoff === 'object' &&
       taskRow.handoff !== null &&

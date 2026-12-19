@@ -21,6 +21,7 @@ import {
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
 import { getRepoBinding } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import {
   recheckAndReopenInvalidatedStageDecisionsInTx,
@@ -1027,11 +1028,7 @@ async function runClaimedManagedTicket(
       protocolBudget.last_head_commit !== null &&
       protocolBudget.last_head_commit === executeCheckpoint.head_commit
     const canAutoRecoverReceipt =
-      recoverableCommit &&
-      !repeatedSameCheckpointReceipt &&
-      (repoBinding?.autonomy_preset === 'high_autonomy' ||
-        protocolBudget.count < protocolBudget.limit) &&
-      claim.attempt < claim.task.max_attempts
+      recoverableCommit && !repeatedSameCheckpointReceipt && claim.attempt < claim.task.max_attempts
 
     const nextPause = canAutoRecoverReceipt ? false : requestedPause
     const repeatedFailurePatch =
@@ -1555,8 +1552,8 @@ async function runClaimedManagedTicket(
   }
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   const rework = finalResult.status === 'rework'
-  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
-  if (!highAutonomy) {
+  const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+  if (!autonomyCaps.autoReworkAndRootRecovery) {
     if (
       (rework || verifyReworkDelta > 0) &&
       claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT
@@ -1590,7 +1587,7 @@ async function runClaimedManagedTicket(
   }
   try {
     const persisted = await withManagedTicketClaim(claim, async (c) => {
-      if (rework && highAutonomy) {
+      if (rework && autonomyCaps.autoReworkAndRootRecovery) {
         const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
           taskId: claim.task.id,
           repoId: claim.task.repo_id,
@@ -1645,7 +1642,7 @@ async function runClaimedManagedTicket(
              max_attempts=CASE WHEN $3::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-          [claim.task.id, 1, highAutonomy],
+          [claim.task.id, 1, autonomyCaps.autoExtendAttempts],
         )
         await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
           stageId,

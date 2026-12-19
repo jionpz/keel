@@ -15,6 +15,7 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-writeback.js'
 import { selectLatestValidReviewComment } from '../review-marker.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import {
   checkHighAutonomyRootBudgetInTx,
@@ -756,8 +757,8 @@ export async function pollManagedPrReviewReworkDetailedOnce(
 
           const currentRound = Number(task.pr_rework_count ?? 0)
           const highAutonomyUnlimited =
-            candidate.autonomy_preset === 'high_autonomy' &&
-            deps.reviewRework.explicitMaxRounds !== true
+            resolveAutonomyRuntimeCapabilities(candidate.autonomy_preset)
+              .autoReworkAndRootRecovery && deps.reviewRework.explicitMaxRounds !== true
           let budgetVerdict: Awaited<ReturnType<typeof checkHighAutonomyRootBudgetInTx>> = {
             allowed: true,
           }

@@ -11,6 +11,7 @@ import {
   pruneClosedOrUnlabeledIntakeStatuses,
   recordIssueIntakeStatus,
 } from '../control/intake-visibility.js'
+import { readRepoAutonomyCapabilitiesInTx } from '../control/managed/autonomy-runtime.js'
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
@@ -635,11 +636,8 @@ async function isRepoAuthorizationRevoked(
   repoId: string,
   nowIso: string,
 ): Promise<{ readonly revoked: boolean; readonly reason: string }> {
-  const { autonomyPreset, policies } = await asRole('keel_control', async (c) => {
-    const r = await c.query<{ autonomy_preset: string }>(
-      'SELECT autonomy_preset FROM repo WHERE id = $1 LIMIT 1',
-      [repoId],
-    )
+  const { autonomyCaps, policies } = await asRole('keel_control', async (c) => {
+    const caps = await readRepoAutonomyCapabilitiesInTx(c, repoId)
     const p = await c.query<{
       id: string
       valid_from: Date | string
@@ -655,7 +653,7 @@ async function isRepoAuthorizationRevoked(
       [repoId],
     )
     return {
-      autonomyPreset: r.rows[0]?.autonomy_preset ?? 'conservative',
+      autonomyCaps: caps,
       policies: p.rows,
     }
   })
@@ -691,7 +689,7 @@ async function isRepoAuthorizationRevoked(
   const revoked =
     policies.length > 0 &&
     activeCount === 0 &&
-    (hasRevokedHistory || autonomyPreset === 'high_autonomy')
+    (hasRevokedHistory || autonomyCaps.enforceSensitiveCodeElevatedReview)
   return {
     revoked,
     reason: revoked ? '仓库委托授权策略已撤销，当前禁止自动补接与执行' : '允许接单',

@@ -30,6 +30,7 @@ import {
   listKnownBranchPushHeadShas,
   type RepoActionBinding,
 } from './action-store.js'
+import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
@@ -764,10 +765,10 @@ async function rejectHeadDriftInTx(input: {
     })
   }
 
-  // HEAD_DRIFT_LIMIT（非安全类越权）：high_autonomy 下先冷却 PAUSED，避免无意义阻塞人工
+  // HEAD_DRIFT_LIMIT（非安全类越权）：开启非业务冷却能力时先冷却 PAUSED，避免无意义阻塞人工
   if (input.reason === 'HEAD_DRIFT_LIMIT') {
     const repoBinding = await getRepoBinding(lockedTask.repo_id, c)
-    if (repoBinding?.autonomy_preset === 'high_autonomy') {
+    if (resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset).autoCooldownNonBusiness) {
       const pauseTrigger = resolvePauseTransitionTrigger(lockedTask.status)
       if (lockedTask.status !== 'PAUSED' && pauseTrigger !== null) {
         await revokeTaskActionsAndTargetsInTx(
@@ -1785,7 +1786,8 @@ export async function reconcileTicketHeadDrift(
   }
 
   const highAutonomyUnlimited =
-    repoBinding.autonomy_preset === 'high_autonomy' && explicitLimit === undefined
+    resolveAutonomyRuntimeCapabilities(repoBinding.autonomy_preset).autoReworkAndRootRecovery &&
+    explicitLimit === undefined
   const effectiveLimit = highAutonomyUnlimited ? Math.max(limit, driftStats.count + 1) : limit
 
   if (highAutonomyUnlimited) {
@@ -2086,7 +2088,8 @@ export async function reconcileLocalStageHeadDrift(
 
   const driftStats = await asRole('keel_control', (c) => countHeadDriftAdopted(c, task.id))
   const highAutonomyUnlimited =
-    repoBinding.autonomy_preset === 'high_autonomy' && explicitLimit === undefined
+    resolveAutonomyRuntimeCapabilities(repoBinding.autonomy_preset).autoReworkAndRootRecovery &&
+    explicitLimit === undefined
   const effectiveLimit = highAutonomyUnlimited ? Math.max(limit, driftStats.count + 1) : limit
 
   const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, actualHeadSha)
