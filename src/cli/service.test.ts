@@ -682,16 +682,18 @@ describe('serveMain', () => {
       expect([...reconciled]).toEqual([repos[0]?.remote_url])
       expect((await health()).find((row) => row.name === 'ingress')?.status).toBe('DEGRADED')
       publicList = 'unavailable'
-      await waitUntil('混合故障保留认证原因，同时列出暂不可用仓库', async () => {
+      // 后台每轮都会更新 health，不从下一轮读取上一轮的断言。
+      await waitUntil('同一份混合故障快照仍列出被拒和暂不可用两个仓库', async () => {
         const row = (await health()).find((r) => r.name === 'ingress')
+        if (row?.reason_code !== 'AUTH_FAILED') return false
+        const { denied_repo_ids: deniedRepos, unavailable_repo_ids: unavailableRepos } =
+          row.checkpoint
         return (
-          row?.reason_code === 'AUTH_FAILED' &&
-          row.checkpoint.unavailable_repo_ids?.includes('repo-0')
+          deniedRepos?.length === 1 &&
+          deniedRepos[0] === 'repo-1' &&
+          unavailableRepos?.length === 1 &&
+          unavailableRepos[0] === 'repo-0'
         )
-      })
-      expect((await health()).find((row) => row.name === 'ingress')?.checkpoint).toMatchObject({
-        denied_repo_ids: ['repo-1'],
-        unavailable_repo_ids: ['repo-0'],
       })
       enterpriseToken = 'test-restored'
       await waitUntil('其他仓库恢复接单，剩余列表故障独立报告', async () => {
