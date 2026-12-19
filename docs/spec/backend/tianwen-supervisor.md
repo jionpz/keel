@@ -34,7 +34,7 @@
 
 - **SQL 下推过滤**：`selectAnomalyCandidates` 在数据库中通过 LATERAL 事实汇总（租约、活跃决策、outbox 状态、check target、最近有效进展 `last_meaningful_progress_at` 与纯心跳区分）直接剔除正常任务、合法等待与人工暂停，不再先取 `LIMIT 32` 后再内存丢弃。
 - **跨仓 × 跨故障类别公平探测 + 微秒游标续扫**：每轮扫描严格受 `pageSize`（默认 `32`，上限 `128`）约束；优先抽取不同 `(repo_id, anomaly_bucket)` 的队首代表并按上轮已服务对象轮转，同时推进 `(cursor_updated_at, id)` 精确微秒游标并支持回绕续扫，确保千级多仓混合队列在有限轮数内覆盖全部可恢复任务且健康任务零干扰。
-- **专属等待对账同样有界公平（#543）**：`reconcileReplanAndAdaptiveWaits` 对 `ADAPTIVE_RESCUE_COOLDOWN`、`DEPENDENCY_WAIT`（保留 `#557` 到期重观测）与 `REPLAN_CHILD_WORKFLOW` / `SCOPE_FOLLOWUP_WORKFLOW` 执行 SQL 就绪下推过滤，并与 `wakeOwnerBudgetExhaustedWorkflowsInTx` 共享跨仓公平探测 + `(updated_at, id)` 微秒游标续扫及锁内前缀/租约/人工暂停/撤销/预算复核，消除多仓或大量未就绪等待引起的饥饿与误唤醒。
+- **专属等待对账同样有界公平（#543）**：`reconcileReplanAndAdaptiveWaits` 对 `ADAPTIVE_RESCUE_COOLDOWN`、`DEPENDENCY_WAIT`（保留 `#557` 到期重观测）与 `REPLAN_CHILD_WORKFLOW` / `SCOPE_FOLLOWUP_WORKFLOW` 执行 SQL 就绪下推过滤，并与 `wakeOwnerBudgetExhaustedWorkflowsInTx` 共享跨仓公平探测 + `(updated_at, id)` 微秒游标续扫及锁内前缀/租约/人工暂停/撤销/预算复核，消除多仓或大量未就绪等待引起的饥饿与误唤醒；全归档暂停根门唤醒（`reconcilePausedRootVerificationWorkflowsInTx`）与主动热点协调（`reconcileProactiveHotspotCoordination`）同样通过 SQL 下推过滤未到期退避、不适用预设、已恢复图版本、无活跃热点仓与宽范围路径，杜绝 `LIMIT` 队头饥饿。
 - **`supervisor_recovery` 隔离**：`tickPendingTicketTianwen` 显式跳过 `action_category = 'supervisor_recovery'`，防止普通决策循环误抢天问监督的 `PROCESSING` 请求。
 
 ### 2.4 全生命周期活性清单（状态 × 合法等待条件 × 进展期限 × 责任方 × 下一步）
