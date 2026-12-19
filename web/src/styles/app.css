@@ -3022,7 +3022,125 @@ button {
   }
 }
 
+.keel-triage-mobile-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.keel-triage-mobile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 12px;
+  border-bottom: 1px solid var(--keel-border);
+  border-left: 3px solid transparent;
+}
+
+.keel-triage-mobile-card:last-child {
+  border-bottom: 0;
+}
+
+.keel-triage-mobile-card.lane-redline,
+.keel-triage-mobile-card.lane-failed {
+  border-left-color: var(--keel-rose);
+}
+
+.keel-triage-mobile-card.lane-human,
+.keel-triage-mobile-card.lane-anomaly {
+  border-left-color: var(--keel-amber);
+}
+
+.keel-triage-mobile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.keel-triage-mobile-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.45;
+  color: var(--keel-ink);
+  word-break: break-word;
+}
+
+.keel-triage-mobile-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.keel-triage-mobile-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.keel-triage-mobile-secondary:empty {
+  display: none;
+}
+
+.keel-triage-mobile-cta {
+  min-height: 38px;
+  font-weight: 550;
+}
+
+.keel-triage-mobile-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.keel-triage-mobile-members {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.keel-triage-mobile-member {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--keel-bg-subtle, rgba(127, 127, 127, 0.06));
+  border: 1px solid var(--keel-border);
+}
+
 @media (max-width: 720px) {
+  .keel-triage-shortcuts {
+    display: none;
+  }
+
+  .keel-page-inner {
+    padding: 14px 12px 28px;
+  }
+
+  .keel-page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .keel-topbar {
+    padding-inline: 10px;
+    gap: 6px;
+  }
+
+  .keel-gate-dock {
+    position: sticky;
+    bottom: 0;
+    z-index: 10;
+    background: var(--keel-surface);
+    border-top: 1px solid var(--keel-border);
+    padding: 12px 14px;
+    margin-inline: -14px;
+  }
+
   .keel-funnel-grid,
   .keel-andon-strip,
   .keel-kpi-strip,
