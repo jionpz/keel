@@ -23,7 +23,7 @@ import type {
   WorkflowNodeSummary,
   WorkflowRecord,
 } from '../types.js'
-import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
+import { extractIssueRefNumber, fmtTime, shortId } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
 import {
   antdTagColor,
@@ -38,7 +38,6 @@ import {
   evaluateWorkflowNodeRetry,
   evaluateWorkflowRetry,
   nodeStageReceipt,
-  summarizeEvidenceByNode,
   workflowIssueRef,
   workflowOptionLabel,
   workflowShortTitle,
@@ -391,8 +390,6 @@ export function WorkflowView({
   const parsedWf = wf ? parseWorkflowRequest(wf.request, '未命名工作流') : null
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
-  const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
-  const graphVersion = wf ? Number(detail?.graph?.version ?? wf.current_graph_version ?? 0) : 0
 
   const workflowRetry = evaluateWorkflowRetry(wf, nodes)
   const activeRetryingKey = wf && retryingState?.workflowId === wf.id ? retryingState.key : null
@@ -444,7 +441,7 @@ export function WorkflowView({
               <BranchesOutlined style={{ marginRight: 8, color: 'var(--keel-emerald)' }} />
               工作流编排
             </h1>
-            <div className="keel-page-sub">子任务依赖、阶段进展与验收记录</div>
+            <div className="keel-page-sub">查看多子任务依赖关系与实时推进进度</div>
           </div>
 
           {workflows.length > 0 && (
@@ -541,37 +538,12 @@ export function WorkflowView({
             >
               <Descriptions
                 size="small"
-                column={{ xs: 1, sm: 2, md: 4 }}
+                column={{ xs: 1, sm: 2, md: 3 }}
                 items={[
-                  {
-                    key: 'ver',
-                    label: '计划版本',
-                    children: (
-                      <strong className="mono">
-                        {graphVersion > 0 ? `v${graphVersion}` : '尚未生成'}
-                      </strong>
-                    ),
-                  },
                   {
                     key: 'target',
                     label: '交付目标',
                     children: <strong>{completionTargetLabel(wf.completion_target)}</strong>,
-                  },
-                  {
-                    key: 'base',
-                    label: '基准提交',
-                    children: wf.baseline_commit ? (
-                      <Typography.Text
-                        code
-                        copyable={{ text: wf.baseline_commit }}
-                        className="mono"
-                        style={{ fontSize: 11 }}
-                      >
-                        {shortSha(wf.baseline_commit)}
-                      </Typography.Text>
-                    ) : (
-                      '—'
-                    ),
                   },
                   {
                     key: 'updated',
@@ -850,184 +822,6 @@ export function WorkflowView({
                 ]}
               />
             </Card>
-
-            <Card
-              size="small"
-              title={`阶段执行记录 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
-              styles={{ body: { padding: evidenceSummary.length > 0 ? 0 : '16px 12px' } }}
-            >
-              {evidenceSummary.length === 0 ? (
-                <Empty
-                  description="暂无阶段执行记录"
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  styles={{ image: { height: 32, marginBottom: 6 } }}
-                />
-              ) : (
-                <Table
-                  size="small"
-                  pagination={false}
-                  scroll={{ x: 'max-content' }}
-                  rowKey={(r) => `${r.nodeId ?? 'none'}:${r.stage}`}
-                  dataSource={evidenceSummary}
-                  expandable={{
-                    expandedRowRender: (row) => (
-                      <Table
-                        size="small"
-                        pagination={false}
-                        rowKey={(item) => item.id}
-                        dataSource={[...row.items]}
-                        columns={[
-                          {
-                            title: '状态',
-                            key: 'status',
-                            width: 90,
-                            render: (_v, item) => (
-                              <Tag
-                                className="keel-compact-tag"
-                                color={
-                                  item.statusLabel === '有效'
-                                    ? 'green'
-                                    : item.statusLabel === '已失效'
-                                      ? 'default'
-                                      : 'warning'
-                                }
-                              >
-                                {item.statusLabel}
-                              </Tag>
-                            ),
-                          },
-                          {
-                            title: '时间',
-                            key: 'time',
-                            width: 150,
-                            render: (_v, item) => (
-                              <span className="tabular" style={{ fontSize: 11.5 }}>
-                                {fmtTime(item.timeIso)}
-                              </span>
-                            ),
-                          },
-                          {
-                            title: '结果摘要',
-                            key: 'receipt',
-                            width: 240,
-                            render: (_v, item) => <ReceiptCell receipt={item.receipt} />,
-                          },
-                          {
-                            title: '技术详情',
-                            key: 'tech',
-                            render: (_v, item) => (
-                              <Collapse
-                                ghost
-                                size="small"
-                                items={[
-                                  {
-                                    key: 'raw',
-                                    label: '查看原始字段',
-                                    children: (
-                                      <pre className="keel-tech-raw">
-                                        {JSON.stringify(item.raw, null, 2)}
-                                      </pre>
-                                    ),
-                                  },
-                                ]}
-                              />
-                            ),
-                          },
-                        ]}
-                      />
-                    ),
-                  }}
-                  columns={[
-                    {
-                      title: '子任务',
-                      dataIndex: 'nodeLabel',
-                      width: 120,
-                      render: (v: string | null) => v ?? '—',
-                    },
-                    {
-                      title: '阶段',
-                      dataIndex: 'label',
-                      render: (v: string) => <strong>{v}</strong>,
-                    },
-                    { title: '有效记录', dataIndex: 'valid', width: 90 },
-                    {
-                      title: (
-                        <Tooltip title="任务返工或重新执行后，旧轮次记录会自动标为已失效">
-                          <span>已失效</span>
-                        </Tooltip>
-                      ),
-                      dataIndex: 'invalidated',
-                      width: 90,
-                    },
-                    {
-                      title: '最近提交',
-                      dataIndex: 'latestCommit',
-                      width: 120,
-                      render: (v: string | null) =>
-                        v ? <code className="mono">{shortSha(v)}</code> : '—',
-                    },
-                  ]}
-                />
-              )}
-            </Card>
-
-            <Collapse
-              ghost
-              size="small"
-              items={[
-                {
-                  key: 'workflow-tech',
-                  label: <span style={{ fontWeight: 600, fontSize: 12 }}>技术详情</span>,
-                  children: (
-                    <Descriptions
-                      size="small"
-                      column={{ xs: 1, sm: 2 }}
-                      items={[
-                        {
-                          key: 'wfid',
-                          label: '工作流 ID',
-                          children: (
-                            <Typography.Text code copyable={{ text: wf.id }} className="mono">
-                              {wf.id}
-                            </Typography.Text>
-                          ),
-                        },
-                        {
-                          key: 'gstatus',
-                          label: '计划图状态',
-                          children: (
-                            <span>
-                              {detail.graph?.status === 'COMMITTED'
-                                ? '已确认生效'
-                                : detail.graph?.status === 'SUPERSEDED'
-                                  ? '已被新版本替代'
-                                  : detail.graph?.status === 'DRAFT'
-                                    ? '规划草稿'
-                                    : (detail.graph?.status ?? '—')}
-                            </span>
-                          ),
-                        },
-                        {
-                          key: 'digest',
-                          label: '计划摘要指纹',
-                          children: detail.graph?.plan_digest ? (
-                            <Typography.Text
-                              code
-                              copyable={{ text: detail.graph.plan_digest }}
-                              className="mono"
-                            >
-                              {shortSha(detail.graph.plan_digest)}
-                            </Typography.Text>
-                          ) : (
-                            '—'
-                          ),
-                        },
-                      ]}
-                    />
-                  ),
-                },
-              ]}
-            />
           </div>
         )}
       </div>

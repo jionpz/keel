@@ -18,14 +18,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchJSON, postAction } from '../api.js'
 import type { ProjectDecisionDetailItem, RepoDecisionsResponse, RepoRecord } from '../types.js'
 import { fmtTime, shortRepoTitle } from '../utils/format.js'
-import {
-  actionCategoryLabel,
-  decisionDispositionLabel,
-  decisionKindLabel,
-  environmentLabel,
-  humanStatusLabel,
-  reversibilityLabel,
-} from '../utils/statusText.js'
+import { decisionDispositionLabel, humanStatusLabel } from '../utils/statusText.js'
 
 const QUICK_REVOKE_REASONS = ['需求变化', '策略调整', '仅限历史任务'] as const
 
@@ -108,7 +101,7 @@ export function ProjectDecisionsDrawer({
       ) {
         return
       }
-      setErrorText(err instanceof Error ? err.message : '加载项目决定台账失败')
+      setErrorText(err instanceof Error ? err.message : '加载项目决定失败')
     } finally {
       if (seq === loadSeqRef.current) setLoading(false)
     }
@@ -205,7 +198,7 @@ export function ProjectDecisionsDrawer({
 
   return (
     <Drawer
-      title="项目决定台账（同范围已确认规则）"
+      title="已记住的项目决定"
       open={open}
       onClose={onClose}
       size="large"
@@ -312,34 +305,17 @@ export function ProjectDecisionsDrawer({
                     <strong>{isExclude ? '排除选项：' : '生效选择：'}</strong>
                     <span>{targetOptionLabel}</span>
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    <Tag className="keel-compact-tag">
-                      类型：{d.scope.decision_kinds.map((k) => decisionKindLabel(k)).join('、')}
-                    </Tag>
-                    <Tag className="keel-compact-tag">
-                      动作：{d.scope.actions.map((a) => actionCategoryLabel(a)).join('、')}
-                    </Tag>
-                    <Tag className="keel-compact-tag">
-                      环境：{d.scope.environments.map((e) => environmentLabel(e)).join('、')}
-                    </Tag>
-                    <Tag className="keel-compact-tag">
-                      可逆性：
-                      {d.scope.reversibilities.map((r) => reversibilityLabel(r)).join('、')}
-                    </Tag>
-                    {d.scope.resource_selectors.length > 0 && (
+                  {d.scope.resource_selectors.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       <Tag className="keel-compact-tag">
-                        资源：{d.scope.resource_selectors.join(', ')}
+                        涉及范围：{d.scope.resource_selectors.join('、')}
                       </Tag>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
                     创建人：{d.created_by} · 生效时间：{fmtTime(d.valid_from)}
                     {d.valid_until ? ` ～ ${fmtTime(d.valid_until)}` : '（长期有效）'}
-                    {' · 规则键：'}
-                    <span className="mono">
-                      {d.decision_key} (v{d.version})
-                    </span>
                   </Typography.Text>
 
                   {item.source_trace.question ? (

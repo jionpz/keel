@@ -1,8 +1,5 @@
 import {
   BranchesOutlined,
-  CheckCircleFilled,
-  CloseCircleFilled,
-  HeartOutlined,
   QuestionCircleOutlined,
   ReloadOutlined,
   WarningOutlined,
@@ -13,12 +10,11 @@ import type {
   ConsoleMeta,
   DoctorReportResponse,
   ProjectGroup,
-  StatsAutonomySummary,
   StatsFunnel,
   StatsResponse,
   WorkItem,
 } from '../types.js'
-import { fmtCost, fmtDurationMs, fmtListTime } from '../utils/format.js'
+import { fmtCost, fmtListTime, shortRepo } from '../utils/format.js'
 import {
   OVERVIEW_PERIOD_OPTIONS,
   type OverviewPeriod,
@@ -34,7 +30,6 @@ import {
   workerComponentLabel,
   workerHealthStatusLabel,
 } from '../utils/statusText.js'
-import { fmtCompactRelative } from '../utils/statusTransitions.js'
 import type { TriageLane } from '../utils/triage.js'
 import {
   isTerminalWorkItem,
@@ -43,7 +38,6 @@ import {
   recordNeedsHuman,
   statusDisplayLabel,
 } from '../utils/workItems.js'
-import { HarnessStatusPanel } from './HarnessStatusPanel.js'
 
 interface OverviewViewProps {
   readonly stats: StatsResponse | null
@@ -110,86 +104,6 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
   }
 }
 
-function fmtPct(rate: number): string {
-  return `${(rate * 100).toFixed(1)}%`
-}
-
-function fmtStatDuration(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms)) return '—'
-  if (ms < 1000) return `${Math.round(ms)}ms`
-  return fmtDurationMs(ms) ?? '—'
-}
-
-function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomySummary }) {
-  const { tasks, workflows, interventions, cost_and_latency: cost } = autonomy
-  const windowDays = Math.round(autonomy.window.duration_days)
-  const unattendedRateText = tasks.unattended_rate === null ? '—' : fmtPct(tasks.unattended_rate)
-  const per100Text =
-    interventions.human_interventions_per_100 === null
-      ? '—'
-      : interventions.human_interventions_per_100.toFixed(1)
-  const costText = cost.total_cost_usd === null ? '未知' : `$${cost.total_cost_usd.toFixed(2)}`
-
-  return (
-    <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
-      <div className="keel-autonomy-head">
-        <Space size={8} wrap>
-          <span className="keel-autonomy-title">自治运行摘要</span>
-          <Tag
-            color={tasks.failed > 0 ? 'warning' : tasks.matured > 0 ? 'success' : 'default'}
-            className="keel-compact-tag"
-          >
-            {tasks.matured === 0 ? '暂无样本' : `${tasks.done}/${tasks.matured} 已交付`}
-          </Tag>
-        </Space>
-        <span className="mono tabular keel-autonomy-sample">
-          近 {windowDays} 天 · 共 {tasks.total} 任务（进行中 {tasks.in_progress}）
-        </span>
-      </div>
-
-      <div className="keel-autonomy-kpi-grid">
-        <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">无人介入完成率</span>
-          <strong className="keel-kpi-value tabular">{unattendedRateText}</strong>
-          <span className="keel-autonomy-sub tabular">
-            {tasks.unattended_done}/{tasks.matured} · 失败 {tasks.failed} · 待你处理{' '}
-            {tasks.waiting_human}
-          </span>
-        </div>
-
-        <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">每百任务人工介入</span>
-          <strong className="keel-kpi-value tabular">{per100Text}</strong>
-          <span className="keel-autonomy-sub tabular">
-            人工决议 {interventions.total_human_decisions} 次 · 涉及{' '}
-            {interventions.tasks_with_human_intervention} 单
-          </span>
-        </div>
-
-        <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">多任务工作流</span>
-          <strong className="keel-kpi-value tabular">
-            {workflows.done}/{workflows.total}
-          </strong>
-          <span className="keel-autonomy-sub tabular">
-            失败 {workflows.failed} · 待你处理 {workflows.waiting_human} · 进行中{' '}
-            {workflows.in_progress}
-          </span>
-        </div>
-
-        <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">已观测成本与中位耗时</span>
-          <strong className="keel-kpi-value tabular">{costText}</strong>
-          <span className="keel-autonomy-sub tabular">
-            中位耗时 {fmtStatDuration(cost.median_duration_ms)} · 观测 {cost.tasks_with_cost}
-            {cost.tasks_missing_cost > 0 ? ` / 缺失 ${cost.tasks_missing_cost}` : ''}
-          </span>
-        </div>
-      </div>
-    </section>
-  )
-}
-
 export function OverviewView({
   stats,
   statsError,
@@ -249,7 +163,27 @@ export function OverviewView({
   const funnelTotal = Math.max(1, funnelRawTotal)
 
   const serviceHealth = stats?.service_health ?? []
-  const runtimeIdentity = stats?.runtime
+  const unhealthyWorkers = useMemo(
+    () =>
+      serviceHealth.filter(
+        (w) => w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale === true,
+      ),
+    [serviceHealth],
+  )
+  const runtimeTampered = stats?.runtime?.manifest_status === 'tampered'
+  const doctorBlockers = useMemo(
+    () => (doctor && (!doctor.ok || doctor.blockers.length > 0) ? doctor.blockers : []),
+    [doctor],
+  )
+  const repoBlockers = useMemo(
+    () => (doctor?.autonomy_readiness?.repos ?? []).filter((r) => r.status === 'blocker'),
+    [doctor],
+  )
+  const hasSystemAlert =
+    runtimeTampered ||
+    unhealthyWorkers.length > 0 ||
+    doctorBlockers.length > 0 ||
+    repoBlockers.length > 0
   const periodStats = useMemo(() => sliceStatsForPeriod(stats?.days ?? [], period), [stats, period])
   const maxCompleted = useMemo(
     () => Math.max(1, ...periodStats.days.map((d) => d.work_completed)),
@@ -263,36 +197,6 @@ export function OverviewView({
           <div>
             <Space size={8} wrap>
               <h1 className="keel-page-title">总览</h1>
-              {runtimeIdentity && (
-                <Tooltip
-                  title={
-                    runtimeIdentity.runtime_digest
-                      ? `版本 v${runtimeIdentity.version} · 摘要 ${runtimeIdentity.runtime_digest.slice(0, 12)}`
-                      : `版本 v${runtimeIdentity.version}`
-                  }
-                >
-                  <Tag
-                    color={
-                      runtimeIdentity.manifest_status === 'verified'
-                        ? 'green'
-                        : runtimeIdentity.manifest_status === 'tampered'
-                          ? 'error'
-                          : 'warning'
-                    }
-                    className="keel-compact-tag mono"
-                    data-testid="overview-runtime-identity"
-                  >
-                    v{runtimeIdentity.version}
-                    {runtimeIdentity.manifest_status === 'tampered'
-                      ? ' · 清单异常'
-                      : runtimeIdentity.manifest_status === 'dev_source'
-                        ? ' · 源码运行'
-                        : runtimeIdentity.manifest_status === 'missing'
-                          ? ' · 缺少清单'
-                          : ''}
-                  </Tag>
-                </Tooltip>
-              )}
             </Space>
             <div className="keel-page-sub">
               全项目任务实时进展与{overviewPeriodLabel(period)}执行统计
@@ -307,6 +211,60 @@ export function OverviewView({
             />
           </Tooltip>
         </div>
+
+        {hasSystemAlert && (
+          <Alert
+            type="error"
+            showIcon
+            data-testid="overview-system-alert"
+            title="运行环境或后台服务异常"
+            description={
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {runtimeTampered && <div>运行包完整性校验异常，建议重新构建或升级 Keel。</div>}
+                {doctorBlockers.length > 0 && (
+                  <div>本机环境阻断：{doctorBlockers.map(humanizeStatusPrefix).join('；')}</div>
+                )}
+                {unhealthyWorkers.length > 0 && (
+                  <div>
+                    后台服务异常：
+                    {unhealthyWorkers
+                      .map(
+                        (w) =>
+                          `${workerComponentLabel(w.name)}（${workerHealthStatusLabel(w.status, w.stale)}${w.last_error ? `：${humanizeStatusPrefix(w.last_error)}` : ''}）`,
+                      )
+                      .join('；')}
+                  </div>
+                )}
+                {repoBlockers.length > 0 && (
+                  <div>
+                    仓库配置阻断：
+                    {repoBlockers
+                      .map((r) => {
+                        const facts = r.findings
+                          .filter((f) => f.severity === 'blocker')
+                          .map((f) => f.fact)
+                          .join('、')
+                        return `${shortRepo(r.remote_url)}${facts ? `（${facts}）` : ''}`
+                      })
+                      .join('；')}
+                  </div>
+                )}
+              </div>
+            }
+            action={
+              onRefreshDoctor ? (
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined spin={doctorLoading} />}
+                  loading={doctorLoading}
+                  onClick={() => void onRefreshDoctor()}
+                >
+                  重新检测
+                </Button>
+              ) : undefined
+            }
+          />
+        )}
 
         {statsError && (
           <Alert
@@ -504,129 +462,6 @@ export function OverviewView({
             </div>
           </div>
         </section>
-
-        {stats?.autonomy && <AutonomyReadinessPanel autonomy={stats.autonomy} />}
-
-        {serviceHealth.length > 0 && (
-          <Card
-            size="small"
-            title={
-              <span>
-                <HeartOutlined style={{ marginRight: 6, color: 'var(--keel-emerald)' }} />
-                后台服务状态（{serviceHealth.length}）
-              </span>
-            }
-            data-testid="overview-worker-health"
-          >
-            <div className="keel-worker-grid">
-              {serviceHealth.map((w) => {
-                const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
-                const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
-                const seen = fmtCompactRelative(w.last_seen_at)
-                const compLabel = workerComponentLabel(w.name)
-                return (
-                  <div
-                    key={w.name}
-                    className={`keel-worker-card${bad ? ' bad' : ''}`}
-                    title={w.pid ? `${w.name} · PID ${w.pid}` : w.name}
-                  >
-                    <div className="keel-worker-head">
-                      <span style={{ fontWeight: 600, fontSize: 12 }}>{compLabel}</span>
-                      <Tag
-                        color={bad ? 'error' : healthy ? 'success' : 'default'}
-                        className="keel-compact-tag"
-                      >
-                        {bad ? (
-                          <CloseCircleFilled style={{ marginRight: 3 }} />
-                        ) : (
-                          <CheckCircleFilled style={{ marginRight: 3 }} />
-                        )}
-                        {workerHealthStatusLabel(w.status, w.stale)}
-                      </Tag>
-                    </div>
-                    <div className="keel-worker-sub">
-                      {seen ? <span>最近心跳 {seen}</span> : <span>暂无心跳记录</span>}
-                      {bad && w.pid ? <span className="mono">PID {w.pid}</span> : null}
-                    </div>
-                    {w.last_error ? (
-                      <div style={{ fontSize: 11, color: 'var(--keel-red-ink)' }}>
-                        {humanizeStatusPrefix(w.last_error)}
-                      </div>
-                    ) : null}
-                  </div>
-                )
-              })}
-            </div>
-          </Card>
-        )}
-
-        {doctor !== null && Array.isArray(doctor.harnesses) && (
-          <HarnessStatusPanel
-            doctor={doctor}
-            loading={doctorLoading}
-            {...(onRefreshDoctor === undefined ? {} : { onRefresh: onRefreshDoctor })}
-          />
-        )}
-
-        {periodStats.days.length > 1 && (
-          <Card
-            size="small"
-            title={periodTrendTitle(period)}
-            extra={<span>共完成 {periodStats.done} 单</span>}
-          >
-            <p className="keel-trend-caption">
-              每个原始任务只计一单，拆分的子任务不单算。
-              {periodStats.days[0]?.time_zone
-                ? `按首次交付日统计（${periodStats.days[0].time_zone}）。`
-                : '按首次交付日统计。'}
-            </p>
-            <div className="keel-trend-wrap">
-              <div className="keel-trend-guides" aria-hidden="true">
-                <div className="keel-trend-guide-line" />
-                <div className="keel-trend-guide-line" />
-                <div className="keel-trend-guide-line" />
-              </div>
-              <div
-                className="keel-trend-grid"
-                style={{
-                  gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
-                }}
-              >
-                {periodStats.days.map((d, idx) => {
-                  const done = d.work_completed
-                  const label = `${d.date}：完成 ${done} 单`
-                  const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
-                  return (
-                    <Tooltip key={d.date} title={label}>
-                      <div className="keel-trend-col" role="img" aria-label={label}>
-                        <div className="keel-trend-track">
-                          <div
-                            className="keel-trend-bar"
-                            style={{ height: `${(done / maxCompleted) * 100}%` }}
-                          >
-                            <span className="tabular keel-trend-count">{done}</span>
-                          </div>
-                        </div>
-                        <span
-                          className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
-                        >
-                          {d.date.slice(5)}
-                        </span>
-                      </div>
-                    </Tooltip>
-                  )
-                })}
-              </div>
-              {periodStats.done === 0 && (
-                <div className="keel-trend-empty-overlay">
-                  <span className="keel-trend-empty-pill">
-                    {overviewPeriodLabel(period)}没有完成的任务
-                  </span>
-                </div>
-              )}
-            </div>
-          </Card>
-        )}
 
         <Row gutter={[12, 12]}>
           <Col xs={24} lg={14}>
@@ -826,6 +661,66 @@ export function OverviewView({
             </Card>
           </Col>
         </Row>
+
+        {periodStats.days.length > 1 && (
+          <Card
+            size="small"
+            title={periodTrendTitle(period)}
+            extra={<span>共完成 {periodStats.done} 单</span>}
+          >
+            <p className="keel-trend-caption">
+              每个原始任务只计一单，拆分的子任务不单算。
+              {periodStats.days[0]?.time_zone
+                ? `按首次交付日统计（${periodStats.days[0].time_zone}）。`
+                : '按首次交付日统计。'}
+            </p>
+            <div className="keel-trend-wrap">
+              <div className="keel-trend-guides" aria-hidden="true">
+                <div className="keel-trend-guide-line" />
+                <div className="keel-trend-guide-line" />
+                <div className="keel-trend-guide-line" />
+              </div>
+              <div
+                className="keel-trend-grid"
+                style={{
+                  gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
+                }}
+              >
+                {periodStats.days.map((d, idx) => {
+                  const done = d.work_completed
+                  const label = `${d.date}：完成 ${done} 单`
+                  const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
+                  return (
+                    <Tooltip key={d.date} title={label}>
+                      <div className="keel-trend-col" role="img" aria-label={label}>
+                        <div className="keel-trend-track">
+                          <div
+                            className="keel-trend-bar"
+                            style={{ height: `${(done / maxCompleted) * 100}%` }}
+                          >
+                            <span className="tabular keel-trend-count">{done}</span>
+                          </div>
+                        </div>
+                        <span
+                          className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
+                        >
+                          {d.date.slice(5)}
+                        </span>
+                      </div>
+                    </Tooltip>
+                  )
+                })}
+              </div>
+              {periodStats.done === 0 && (
+                <div className="keel-trend-empty-overlay">
+                  <span className="keel-trend-empty-pill">
+                    {overviewPeriodLabel(period)}没有完成的任务
+                  </span>
+                </div>
+              )}
+            </div>
+          </Card>
+        )}
       </div>
     </main>
   )
