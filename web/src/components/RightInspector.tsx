@@ -6,7 +6,6 @@ import {
   ClockCircleOutlined,
   CloseCircleFilled,
   CloseCircleOutlined,
-  CopyOutlined,
   DollarOutlined,
   ExportOutlined,
   FileProtectOutlined,
@@ -61,15 +60,11 @@ import type {
 } from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
 import {
-  actionCategoryLabel,
-  decisionKindLabel,
-  environmentLabel,
   humanizeLivenessAction,
   humanizeLivenessOwner,
   humanizeLivenessReason,
-  reversibilityLabel,
 } from '../utils/statusText.js'
-import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
+import { isMacPlatform } from '../utils/uiHelpers.js'
 
 export interface PartialPromotionState {
   readonly itemId: string
@@ -250,36 +245,33 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
         </div>
       )}
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-        {gov.mergeMethodLabel && (
-          <span className="keel-meta-pill">
-            {gov.mergeMethodLabel}
-            {gov.deleteBranchOnMerge ? ' · 合并删分支' : ''}
-          </span>
-        )}
-        {gov.elevatedReview && (
-          <span className="keel-meta-pill">
-            <SafetyCertificateOutlined style={{ color: 'var(--keel-emerald)' }} />
-            <span>
-              高危加审 {gov.elevatedReview.completedPasses}/{gov.elevatedReview.requiredPasses} 轮
+      {(gov.elevatedReview ||
+        (gov.outboxActionLabel && gov.outboxStatusLabel && gov.outboxStatus !== 'SUCCEEDED')) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          {gov.elevatedReview && (
+            <span className="keel-meta-pill">
+              <SafetyCertificateOutlined style={{ color: 'var(--keel-emerald)' }} />
+              <span>
+                高危加审 {gov.elevatedReview.completedPasses}/{gov.elevatedReview.requiredPasses} 轮
+              </span>
             </span>
-          </span>
-        )}
-        {gov.outboxActionLabel && gov.outboxStatusLabel && (
-          <span
-            className={
-              gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED'
-                ? 'keel-signal-pill failed'
-                : 'keel-meta-pill'
-            }
-          >
-            {gov.outboxActionLabel} · {gov.outboxStatusLabel}
-          </span>
-        )}
-      </div>
+          )}
+          {gov.outboxActionLabel && gov.outboxStatusLabel && gov.outboxStatus !== 'SUCCEEDED' && (
+            <span
+              className={
+                gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED'
+                  ? 'keel-signal-pill failed'
+                  : 'keel-meta-pill'
+              }
+            >
+              {gov.outboxActionLabel} · {gov.outboxStatusLabel}
+            </span>
+          )}
+        </div>
+      )}
 
-      {gov.mergeSyncLabel && (
-        <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>{gov.mergeSyncLabel}</div>
+      {gov.mergeSyncLabel?.includes('冲突') && (
+        <div style={{ fontSize: 11.5, color: 'var(--keel-red-ink)' }}>{gov.mergeSyncLabel}</div>
       )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -433,7 +425,6 @@ export function RightInspector({
   onFocusTimelineEvent,
 }: RightInspectorProps) {
   const { inspector } = model
-  const inspectCommand = `keel work inspect ${model.kind}:${itemId}`
   const [tab, setTab] = useState<'summary' | 'dialogue' | 'diff'>('summary')
   const [selectedOption, setSelectedOption] = useState<string>(() =>
     resolveDefaultGateOption(inspector.gate),
@@ -471,7 +462,6 @@ export function RightInspector({
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
   const [submitConfirmOpen, setSubmitConfirmOpen] = useState(false)
   const noteInputRef = useRef<TextAreaRef | null>(null)
-  const { copiedKey, failedKey, copy } = useCopyFeedback()
   const isMac = isMacPlatform()
   const submitShortcut = isMac ? '⌘↵' : 'Ctrl+Enter'
 
@@ -1109,16 +1099,6 @@ export function RightInspector({
       description={
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
           <div>失败原因：{partialPromote.error}</div>
-          {partialPromote.recoveryCommand ? (
-            <Typography.Text
-              code
-              copyable={{ text: partialPromote.recoveryCommand }}
-              className="mono"
-              style={{ fontSize: 11 }}
-            >
-              {partialPromote.recoveryCommand}
-            </Typography.Text>
-          ) : null}
           <div>
             <Button
               size="small"
@@ -1335,25 +1315,7 @@ export function RightInspector({
           </div>
         )}
 
-      {isActionableGate && supportsScopeChoice && gate?.outreach ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <Tag
-            color={
-              gate.outreach.status === 'delivered'
-                ? 'green'
-                : gate.outreach.status === 'unknown_needs_reconcile'
-                  ? 'warning'
-                  : 'default'
-            }
-            className="keel-compact-tag"
-            data-testid="gate-outreach-badge"
-          >
-            {gate.outreach.label}
-          </Tag>
-        </div>
-      ) : null}
-
-      {isActionableGate && supportsScopeChoice && (
+      {isActionableGate && supportsScopeChoice && canPromoteRequest && canPromoteSelected && (
         <div
           data-testid="decision-scope-controls"
           style={{
@@ -1366,38 +1328,30 @@ export function RightInspector({
             background: 'var(--keel-surface)',
           }}
         >
-          {canPromoteRequest ? (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 6,
-                flexWrap: 'wrap',
-              }}
-            >
-              <span style={{ fontSize: 11.5, fontWeight: 600 }}>回答适用范围</span>
-              <Segmented
-                size="small"
-                value={effectiveReplyScope}
-                onChange={(v) => setReplyScope(v as 'this_time_only' | 'promote_same_scope')}
-                options={[
-                  { label: '仅本次（默认）', value: 'this_time_only' },
-                  {
-                    label: '同范围以后沿用',
-                    value: 'promote_same_scope',
-                    disabled: !canPromoteSelected,
-                  },
-                ]}
-              />
-            </div>
-          ) : null}
-          {!canPromoteSelected ? (
-            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-              {gate.unpromotableReason ??
-                '当前所选操作或审批类门禁仅限本次生效，不可转为长期项目决定。'}
-            </Typography.Text>
-          ) : effectiveReplyScope === 'promote_same_scope' ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 600 }}>回答适用范围</span>
+            <Segmented
+              size="small"
+              value={effectiveReplyScope}
+              onChange={(v) => setReplyScope(v as 'this_time_only' | 'promote_same_scope')}
+              options={[
+                { label: '仅本次（默认）', value: 'this_time_only' },
+                {
+                  label: '以后同类自动沿用',
+                  value: 'promote_same_scope',
+                },
+              ]}
+            />
+          </div>
+          {effectiveReplyScope === 'promote_same_scope' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {excludeCandidateOptions.length > 0 ? (
                 <Radio.Group
@@ -1417,7 +1371,7 @@ export function RightInspector({
                 <Select
                   size="small"
                   data-testid="decision-exclude-option-select"
-                  placeholder="选择要在同范围长期排除的业务选项"
+                  placeholder="选择要在同类场景长期排除的选项"
                   value={resolvedExcludedOptionId || undefined}
                   onChange={(val) => setExcludedOptionId(val ?? '')}
                   options={excludeCandidateOptions.map((opt) => ({
@@ -1449,32 +1403,20 @@ export function RightInspector({
                     selectedOptionObj?.label ??
                     selectedOptionObj?.text ??
                     (selectedOption || '未选')
+                  const resources = gate.impact?.affectedResources ?? []
                   return (
                     <>
                       <div>
-                        <strong>生效预览（确认前核对）：</strong>
+                        <strong>生效预览：</strong>
                         {rulePolarity === 'exclude'
-                          ? `同范围以后禁止选用「${excludedLabel}」（剩余 ${Math.max(0, gate.options.filter((o) => o.promotable !== false).length - (resolvedExcludedOptionId ? 1 : 0))} 个业务选项${
+                          ? `以后同类问题不再选用「${excludedLabel}」（剩余 ${Math.max(0, gate.options.filter((o) => o.promotable !== false).length - (resolvedExcludedOptionId ? 1 : 0))} 个选项${
                               gate.options.filter((o) => o.promotable !== false).length > 2
                                 ? '，存在多个剩余选项时不会擅自推定唯一答案'
                                 : ''
                             }）`
-                          : `同范围以后自动采用「${selectedLabel}」`}
+                          : `以后同类问题自动采用「${selectedLabel}」`}
                       </div>
-                      <div>
-                        范围：{gate.decisionKey ?? '—'} · 类型：
-                        {gate.decisionKindLabel ?? decisionKindLabel(gate.decisionKind)} · 动作：
-                        {gate.actionCategoryLabel ?? actionCategoryLabel(gate.actionCategory)}
-                      </div>
-                      <div>
-                        环境：
-                        {gate.impact?.environmentLabel ??
-                          environmentLabel(gate.impact?.environment)}{' '}
-                        · 可逆性：
-                        {gate.impact?.reversibilityLabel ??
-                          reversibilityLabel(gate.impact?.reversibility)}{' '}
-                        · 涉及资源：{gate.impact?.affectedResources.join(', ') || '无'}
-                      </div>
+                      {resources.length > 0 && <div>涉及范围：{resources.join('、')}</div>}
                     </>
                   )
                 })()}
@@ -2038,76 +1980,6 @@ export function RightInspector({
             {dialogueContent}
           </section>
         )}
-
-        <Collapse
-          ghost
-          size="small"
-          items={[
-            {
-              key: 'logs',
-              label: <span style={{ fontWeight: 600, fontSize: 12 }}>技术详情与命令行</span>,
-              children: (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <Space size={6} wrap>
-                    <Button
-                      size="small"
-                      icon={
-                        copiedKey === 'cli-status' ? (
-                          <CheckOutlined className="keel-check-pop" />
-                        ) : (
-                          <CopyOutlined />
-                        )
-                      }
-                      onClick={() => void copy('cli-status', inspectCommand)}
-                    >
-                      {copiedKey === 'cli-status'
-                        ? '已复制状态命令'
-                        : failedKey === 'cli-status'
-                          ? '复制失败'
-                          : '复制状态命令'}
-                    </Button>
-                    <Button
-                      size="small"
-                      icon={
-                        copiedKey === 'logs-json' ? (
-                          <CheckOutlined className="keel-check-pop" />
-                        ) : (
-                          <CopyOutlined />
-                        )
-                      }
-                      onClick={() =>
-                        void copy('logs-json', JSON.stringify(inspector.logsPayload, null, 2))
-                      }
-                    >
-                      {copiedKey === 'logs-json'
-                        ? '已复制技术 JSON'
-                        : failedKey === 'logs-json'
-                          ? '复制失败'
-                          : '复制技术 JSON'}
-                    </Button>
-                  </Space>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--keel-ink-2)',
-                      background: 'var(--keel-surface)',
-                      border: '1px solid var(--keel-border-soft)',
-                      padding: '6px 8px',
-                      borderRadius: 6,
-                      wordBreak: 'break-all',
-                    }}
-                  >
-                    {inspectCommand}
-                  </div>
-                  <pre className="keel-tech-raw" style={{ maxHeight: 240 }}>
-                    {JSON.stringify(inspector.logsPayload, null, 2)}
-                  </pre>
-                </div>
-              ),
-            },
-          ]}
-        />
       </div>
 
       {/* 3. 底部锚定人工拍板裁决台 */}

@@ -36,7 +36,11 @@ import type {
   WorkItem,
 } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
-import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
+import {
+  humanizeStatusPrefix,
+  workerComponentLabel,
+  workerHealthStatusLabel,
+} from '../utils/statusText.js'
 import { buildTriageEntries } from '../utils/triage.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
 import { recordIsRedline } from '../utils/workItems.js'
@@ -373,45 +377,37 @@ export function TopBar({
               </Space>
             }
             content={
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 276 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 256 }}>
                 {doctor.blockers.length > 0 && (
                   <Alert
                     type="error"
                     showIcon
-                    title={doctor.blockers.map((b) => `阻塞问题：${b}`).join('；')}
+                    title={doctor.blockers.map(humanizeStatusPrefix).join('；')}
                   />
                 )}
-                {doctor.harnesses.map((h) => (
-                  <div
-                    key={h.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      fontSize: 12,
-                    }}
-                  >
-                    <Space size={5}>
-                      <span>{harnessDisplayName(h.id)}</span>
-                      {h.id === doctor.selected_harness && (
-                        <span className="keel-meta-pill">默认</span>
-                      )}
-                    </Space>
-                    <Space size={4}>
-                      <Tag
-                        className="keel-compact-tag"
-                        color={
-                          h.available
-                            ? 'success'
-                            : h.id === doctor.selected_harness
-                              ? 'error'
-                              : 'default'
-                        }
-                      >
-                        {h.available ? (h.version ?? '已安装') : '未安装'}
-                      </Tag>
-                      {(h.available || h.id === doctor.selected_harness) && (
+                {doctor.harnesses
+                  .filter((h) => h.available || h.id === doctor.selected_harness)
+                  .map((h) => (
+                    <div
+                      key={h.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        fontSize: 12,
+                      }}
+                    >
+                      <Space size={5}>
+                        <span>{harnessDisplayName(h.id)}</span>
+                        {h.id === doctor.selected_harness && (
+                          <span className="keel-meta-pill">默认</span>
+                        )}
+                      </Space>
+                      <Space size={4}>
+                        <Tag className="keel-compact-tag" color={h.available ? 'success' : 'error'}>
+                          {h.available ? (h.version ?? '已安装') : '未安装'}
+                        </Tag>
                         <Tag
                           className="keel-compact-tag"
                           color={
@@ -428,29 +424,29 @@ export function TopBar({
                               ? '缺少密钥'
                               : '待验证'}
                         </Tag>
-                      )}
-                    </Space>
-                  </div>
-                ))}
+                      </Space>
+                    </div>
+                  ))}
                 {serviceHealth.length > 0 && (
                   <div className="keel-popover-workers">
-                    <div className="keel-popover-workers-title">后台服务状态</div>
-                    {serviceHealth.map((w) => {
-                      const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
-                      const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
-                      const compLabel = workerComponentLabel(w.name)
-                      return (
+                    <div className="keel-popover-workers-title">后台服务</div>
+                    {unhealthyDaemons.length === 0 ? (
+                      <div className="keel-popover-worker-row">
+                        <span>全部后台服务</span>
+                        <Tag className="keel-compact-tag" color="success">
+                          运行正常
+                        </Tag>
+                      </div>
+                    ) : (
+                      unhealthyDaemons.map((w) => (
                         <div key={w.name} className="keel-popover-worker-row" title={w.name}>
-                          <span>{compLabel}</span>
-                          <Tag
-                            className="keel-compact-tag"
-                            color={bad ? 'error' : healthy ? 'success' : 'default'}
-                          >
+                          <span>{workerComponentLabel(w.name)}</span>
+                          <Tag className="keel-compact-tag" color="error">
                             {workerHealthStatusLabel(w.status, w.stale)}
                           </Tag>
                         </div>
-                      )
-                    })}
+                      ))
+                    )}
                   </div>
                 )}
               </div>
@@ -463,10 +459,10 @@ export function TopBar({
               data-testid="topbar-harness-pill"
               title={
                 harnessHasBlocker
-                  ? '默认 AI 编程工具存在环境问题，点击查看详情'
+                  ? '本机 AI 编程工具存在环境问题，点击查看详情'
                   : unhealthyDaemons.length > 0
                     ? `${unhealthyDaemons.length} 个后台服务异常或心跳超时，点击查看详情`
-                    : '查看本机 AI 编程工具与后台服务状态'
+                    : '运行环境正常，点击查看详情'
               }
             >
               {infraHasAlert ? (
@@ -476,10 +472,10 @@ export function TopBar({
               )}
               <span className="tabular">
                 {harnessHasBlocker
-                  ? `工具异常 · ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`
+                  ? '环境异常'
                   : unhealthyDaemons.length > 0
                     ? `后台异常 · ${unhealthyDaemons.length}`
-                    : `AI 工具 ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`}
+                    : '环境正常'}
               </span>
             </Button>
           </Popover>

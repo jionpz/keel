@@ -471,12 +471,6 @@ export function TriageInboxView({
 
         {renderRecommendationBlock(r)}
 
-        {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
-          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-            命中规则：{r.item.owner_decision_card?.root_cause?.matched_rules?.join('，')}
-          </Typography.Text>
-        )}
-
         {isGroup ? (
           <div className="keel-triage-mobile-group">
             {renderEntryActions(r, true)}
@@ -861,12 +855,6 @@ export function TriageInboxView({
                         {r.reasonText}
                       </div>
                       {renderRecommendationBlock(r)}
-                      {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
-                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                          命中规则：
-                          {r.item.owner_decision_card?.root_cause?.matched_rules?.join('，')}
-                        </Typography.Text>
-                      )}
                     </div>
                   ),
                 },

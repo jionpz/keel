@@ -690,7 +690,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     render(<App />)
     const group = await screen.findByTestId('triage-decision-group')
     expect(group.textContent).toContain(reason)
-    expect(group.textContent).toContain('protected_paths:.github/workflows/**')
+    expect(group.textContent).not.toContain('protected_paths:.github/workflows/**')
     expect(screen.getByTestId('triage-lane-all').textContent).toContain('3')
     expect(screen.getByTestId('triage-lane-redline').textContent).toContain('1')
     expect(screen.getByRole('button', { name: /立即处理/ })).toBeTruthy()
@@ -1727,7 +1727,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onOpenTicket={vi.fn()}
       />,
     )
-    expect(screen.getByText(/尚未生成/)).toBeTruthy()
+    expect(screen.getByText(/子任务列表/)).toBeTruthy()
+    expect(screen.queryByText(/阶段执行记录/)).toBeNull()
 
     const onJump = vi.fn()
     render(
@@ -2271,14 +2272,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
 
-    const panel = screen.getByTestId('autonomy-readiness-panel')
-    expect(panel.textContent).toContain('自治运行摘要')
-    expect(panel.textContent).toContain('90.0%')
-    expect(panel.textContent).toContain('18/20')
-    expect(panel.textContent).toContain('10.0')
-    expect(panel.textContent).toContain('8/10')
-    expect(panel.textContent).toContain('$0.25')
-    expect(panel.textContent).toContain('缺失 1')
+    expect(screen.queryByTestId('autonomy-readiness-panel')).toBeNull()
+    expect(screen.queryByTestId('overview-worker-health')).toBeNull()
+    expect(screen.queryByTestId('overview-system-alert')).toBeNull()
     cleanup()
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -2391,21 +2387,18 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       },
     }
     render(<HarnessStatusPanel doctor={report} />)
-    expect(screen.getByTestId('git-capability-tag').textContent).toContain('Git 2.34.1 就绪')
-    expect(screen.getByTestId('git-capability-tag').textContent).not.toContain(
-      'isolated_ort_worktree',
-    )
-    expect(screen.getByText('octocorp.ghe.com：凭据就绪')).toBeTruthy()
+    expect(screen.queryByTestId('git-capability-tag')).toBeNull()
+    expect(screen.queryByText('octocorp.ghe.com：凭据就绪')).toBeNull()
     const repoRow = screen.getByTestId('repo-readiness-repo-ghe-1')
     expect(repoRow.textContent).toContain('acme/widget')
     expect(repoRow.textContent).toContain('部分降级')
     expect(repoRow.textContent).toContain('保守模式')
     expect(repoRow.textContent).toContain('仓库当前仍处于 conservative 保守预设')
-    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('处置 45.0s')
-    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('等待 2m')
+    expect(screen.getByTestId('repo-readiness-list').textContent).not.toContain('处置 45.0s')
+    expect(screen.getByTestId('repo-readiness-list').textContent).not.toContain('等待 2m')
   })
 
-  it('OverviewView 渲染运行指纹与清单验签状态', () => {
+  it('OverviewView 正常时隐藏内部运行指纹与清单状态，仅在清单篡改或环境异常时告警', () => {
     render(
       <OverviewView
         stats={{
@@ -2415,7 +2408,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             version: '0.9.0-rc.2',
             tag: 'v0.9.0-rc.2',
             source_commit: 'c'.repeat(40),
-            runtime_digest: 'sha256:' + 'd'.repeat(64),
+            runtime_digest: `sha256:${'d'.repeat(64)}`,
             manifest_status: 'verified',
           },
           generated_at: NOW_ISO,
@@ -2429,9 +2422,36 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onSelectProject={vi.fn()}
       />,
     )
-    const runtimeBadge = screen.getByTestId('overview-runtime-identity')
-    expect(runtimeBadge.textContent).toBe('v0.9.0-rc.2')
-    expect(runtimeBadge.className).toContain('ant-tag-green')
+    expect(screen.queryByTestId('overview-runtime-identity')).toBeNull()
+    expect(screen.queryByTestId('overview-system-alert')).toBeNull()
+    cleanup()
+
+    render(
+      <OverviewView
+        stats={{
+          days: [],
+          totals: { tasks: 2, tasks_done: 1, runs: 3, cost_usd: '0.10' },
+          runtime: {
+            version: '0.9.0-rc.2',
+            tag: 'v0.9.0-rc.2',
+            source_commit: 'c'.repeat(40),
+            runtime_digest: `sha256:${'d'.repeat(64)}`,
+            manifest_status: 'tampered',
+          },
+          generated_at: NOW_ISO,
+        }}
+        statsError={false}
+        items={[]}
+        projects={[]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('overview-system-alert').textContent).toContain(
+      '运行包完整性校验异常',
+    )
   })
 
   it('无 hash 默认首屏进入异常裁决收件箱，避免少数问题掩盖全局可见性', async () => {
@@ -3144,13 +3164,13 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     )
     const backLink = screen.getByRole('link', { name: /返回原单 \(#180\)/ })
     expect(backLink.getAttribute('href')).toBe('https://github.com/jionpz/keel/issues/180')
-    expect(screen.getByTestId('gate-outreach-badge').textContent).toContain('已通知')
+    expect(screen.queryByTestId('gate-outreach-badge')).toBeNull()
 
-    // 切换至“同范围以后沿用” + “记录为排除规则”
+    // 切换至“以后同类自动沿用” + “记录为排除规则”
     const scopeControls = screen.getByTestId('decision-scope-controls')
-    fireEvent.click(within(scopeControls).getByText('同范围以后沿用'))
+    fireEvent.click(within(scopeControls).getByText('以后同类自动沿用'))
     const preview = screen.getByTestId('decision-scope-preview')
-    expect(preview.textContent).toContain('export.format')
+    expect(preview.textContent).not.toContain('export.format')
     expect(preview.textContent).toContain('exports/a.parquet')
     fireEvent.click(within(scopeControls).getByLabelText('记录为排除规则'))
     expect(screen.getByTestId('decision-scope-preview').textContent).toContain(
@@ -3282,13 +3302,13 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
     const partialScope = screen.getByTestId('decision-scope-controls')
-    fireEvent.click(within(partialScope).getByText('同范围以后沿用'))
+    fireEvent.click(within(partialScope).getByText('以后同类自动沿用'))
     fireEvent.click(within(partialScope).getByLabelText('记录为排除规则'))
     fireEvent.click(screen.getByRole('button', { name: /Parquet/ }))
     fireEvent.click(screen.getByRole('button', { name: /提交决定/ }))
     const alert = await screen.findByTestId('partial-promotion-alert')
     expect(alert.textContent).toContain('同范围规则版本冲突')
-    expect(alert.textContent).toContain('keel managed rule-promote')
+    expect(alert.textContent).not.toContain('keel managed rule-promote')
     expect(screen.getByTestId('latest-resolution-conclusion')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /重试写入规则/ }))
     await waitFor(() =>
@@ -3355,8 +3375,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onActionSuccess={onSuccess}
       />,
     )
-    expect(screen.getByTestId('decision-scope-controls').textContent).toContain('审批类请求')
-    expect(screen.getByTestId('gate-outreach-badge').textContent).toBe('待投递原单通知')
+    expect(screen.queryByTestId('decision-scope-controls')).toBeNull()
+    expect(screen.queryByTestId('gate-outreach-badge')).toBeNull()
     cleanup()
 
     const resolvedRes = makeTicketRes({
@@ -3840,7 +3860,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       expect(document.querySelector('table')).toBeNull()
 
       const redlineCard = within(mobileList).getByTestId('triage-row-T-MOB-1')
-      expect(redlineCard.textContent).toContain('migrations/**')
+      expect(redlineCard.textContent).toContain('修改生产迁移脚本')
+      expect(redlineCard.textContent).not.toContain('migrations/**')
       fireEvent.click(within(redlineCard).getByRole('button', { name: /审阅红线并拍板/ }))
       expect(onSelectItem).toHaveBeenCalledWith(redlineItem)
 

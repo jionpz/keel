@@ -1,20 +1,17 @@
 import {
   CheckCircleFilled,
-  CheckOutlined,
   CloseCircleFilled,
   CodeOutlined,
   ControlOutlined,
-  CopyOutlined,
   ExperimentOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   ToolOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Button, Collapse, Descriptions, Space, Tag } from 'antd'
+import { Collapse, Descriptions, Space, Tag } from 'antd'
 import type { TimelineEntry } from '../utils/detailViewModel.js'
 import { fmtClock, fmtDurationMs } from '../utils/format.js'
-import { useCopyFeedback } from '../utils/uiHelpers.js'
 
 export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
   switch (kind) {
@@ -98,15 +95,13 @@ export function TimelineEventCard({
   showProgress,
   highlighted = false,
 }: TimelineEventCardProps) {
-  const { copiedKey, failedKey, copy } = useCopyFeedback()
   const run = entry.run
   const failedChecks = entry.checks?.filter((check) => !check.passed) ?? []
   const passedChecks = entry.checks?.filter((check) => check.passed) ?? []
   const runDurationMs = run ? Date.parse(run.lastIso) - Date.parse(run.firstIso) : Number.NaN
   const runDurationText =
     Number.isFinite(runDurationMs) && runDurationMs >= 1000 ? fmtDurationMs(runDurationMs) : null
-  const rawPayload = entry.techRaw ?? entry.payload
-  const hasTechDetails = Boolean((entry.techFields && entry.techFields.length > 0) || rawPayload)
+  const hasTechDetails = Boolean(entry.techFields && entry.techFields.length > 0)
 
   const factItems = withUniqueKeys(entry.facts ?? [], (fact) => `${fact.label}-${fact.value}`)
   const failedCheckItems = withUniqueKeys(
@@ -327,12 +322,6 @@ export function TimelineEventCard({
           </div>
         ) : null}
 
-        {run && showProgress && run.readableMessages.length === 0 ? (
-          <div style={{ marginTop: 4, fontSize: 11, color: 'var(--keel-ink-3)' }}>
-            这 {run.count} 条仅为后台运行心跳，无文字输出，直接看上方阶段结果即可。
-          </div>
-        ) : null}
-
         {hasTechDetails ? (
           <Collapse
             ghost
@@ -341,76 +330,26 @@ export function TimelineEventCard({
             items={[
               {
                 key: 'tech',
-                label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>技术详情</span>,
+                label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>更多详情</span>,
                 children: (
-                  <div>
-                    {techFieldItems.length > 0 ? (
-                      <Descriptions
-                        size="small"
-                        column={1}
-                        className="keel-kv-descriptions"
-                        style={{ marginBottom: 4 }}
-                        items={techFieldItems.map(({ item: field, key }) => ({
-                          key,
-                          label: field.label,
-                          children: (
-                            <span
-                              className={field.mono ? 'mono' : undefined}
-                              title={field.title ?? field.value}
-                            >
-                              {field.value}
-                            </span>
-                          ),
-                        }))}
-                      />
-                    ) : null}
-                    {rawPayload ? (
-                      <Collapse
-                        ghost
-                        size="small"
-                        style={{ marginTop: 4 }}
-                        items={[
-                          {
-                            key: 'raw',
-                            label: (
-                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
-                                查看原始 JSON
-                              </span>
-                            ),
-                            children: (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                                <div>
-                                  <Button
-                                    size="small"
-                                    type="text"
-                                    icon={
-                                      copiedKey === entry.id ? (
-                                        <CheckOutlined className="keel-check-pop" />
-                                      ) : (
-                                        <CopyOutlined />
-                                      )
-                                    }
-                                    onClick={() =>
-                                      void copy(entry.id, JSON.stringify(rawPayload, null, 2))
-                                    }
-                                  >
-                                    {copiedKey === entry.id
-                                      ? '已复制 JSON'
-                                      : failedKey === entry.id
-                                        ? '复制失败'
-                                        : '复制 JSON'}
-                                  </Button>
-                                </div>
-                                <pre className="keel-tech-raw">
-                                  {JSON.stringify(rawPayload, null, 2)}
-                                </pre>
-                              </div>
-                            ),
-                          },
-                        ]}
-                      />
-                    ) : null}
-                  </div>
+                  <Descriptions
+                    size="small"
+                    column={1}
+                    className="keel-kv-descriptions"
+                    style={{ marginBottom: 4 }}
+                    items={techFieldItems.map(({ item: field, key }) => ({
+                      key,
+                      label: field.label,
+                      children: (
+                        <span
+                          className={field.mono ? 'mono' : undefined}
+                          title={field.title ?? field.value}
+                        >
+                          {field.value}
+                        </span>
+                      ),
+                    }))}
+                  />
                 ),
               },
             ]}
