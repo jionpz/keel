@@ -6,11 +6,16 @@ import type {
 } from '../types.js'
 import { extractIssueRefNumber, fmtCost, shortId, shortSha } from './format.js'
 import type { StageReceipt } from './stageReceipt.js'
-import { humanStatusLabel, type StatusTone, statusToneOf } from './statusText.js'
+import {
+  humanizeStatusPrefix,
+  humanStatusLabel,
+  type StatusTone,
+  statusToneOf,
+} from './statusText.js'
 import type { TeamChatMessage } from './teamChat.js'
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from './workflowRequest.js'
-import { evaluateWorkflowRetry } from './workflowView.js'
+import { completionTargetLabel, evaluateWorkflowRetry, workflowStageLabel } from './workflowView.js'
 
 export interface StepperNode {
   readonly key: string
@@ -162,7 +167,9 @@ export interface DecisionGateOutreach {
 
 export interface DecisionGateImpactView {
   readonly environment?: string | null
+  readonly environmentLabel?: string | null
   readonly reversibility?: string | null
+  readonly reversibilityLabel?: string | null
   readonly affectedResources: readonly string[]
 }
 
@@ -172,8 +179,12 @@ export interface ActiveDecisionGate {
   readonly revision?: number
   readonly decisionKey?: string | null
   readonly decisionKind?: string | null
+  readonly decisionKindLabel?: string | null
   readonly actionCategory?: string | null
+  readonly actionCategoryLabel?: string | null
   readonly impact?: DecisionGateImpactView | null
+  readonly isDestructive?: boolean
+  readonly impactWarning?: string | null
   readonly promotable?: boolean
   readonly unpromotableReason?: string | null
   readonly outreach?: DecisionGateOutreach | null
@@ -232,11 +243,14 @@ export interface TicketLivenessView {
   readonly status: string
   readonly liveness_state: 'active' | 'valid_wait' | 'expired_wait' | 'anomalous' | 'terminal'
   readonly owner: string
+  readonly owner_label?: string
   readonly waiting_reason: string
+  readonly waiting_reason_label?: string
   readonly last_meaningful_progress_at: string | null
   readonly last_heartbeat_at: string | null
   readonly deadline_at: string | null
   readonly next_eligible_action: string
+  readonly next_action_label?: string
   readonly next_eligible_at: string | null
   readonly anomaly: string | null
 }
@@ -374,19 +388,21 @@ export function buildTicketViewModel(
     subtitle: `${issueRef} · 工作项 ${shortId(t.id)}`,
     statusLabel: label,
     statusTone: tone,
-    phaseLabel: `第 ${t.attempts}/${t.max_attempts} 轮`,
-    attemptLabel: `${t.attempts}/${t.max_attempts} 轮尝试`,
+    phaseLabel: `当前阶段：${workflowStageLabel(t.current_stage)}`,
+    attemptLabel: `尝试 ${t.attempts}/${t.max_attempts} 次`,
     reworkLabel: t.rework_count > 0 ? `返工 ${t.rework_count} 次` : null,
-    modeLabel: t.completion_target === 'merged' ? '合并到主分支' : t.completion_target,
+    modeLabel: `目标：${completionTargetLabel(t.completion_target)}`,
     steps: defaultSteps(t.current_stage, tone),
     objectiveText: detail.node?.acceptance?.join('；') || t.ticket_title || '执行托管任务',
     timeline: [],
     chatMessages: [],
     inspector: {
-      headerTitle: `${label} · ${t.current_stage}`,
+      headerTitle: `${label} · ${workflowStageLabel(t.current_stage)}`,
       bannerTone: tone,
       bannerTitle: label,
-      currentActionText: t.last_error || `${t.current_stage} 阶段 · ${label}`,
+      currentActionText: t.last_error
+        ? humanizeStatusPrefix(t.last_error)
+        : `${workflowStageLabel(t.current_stage)}阶段 · ${label}`,
       nextStep: {
         kind: tone === 'done' ? 'done' : 'none',
         title: label,
@@ -394,14 +410,18 @@ export function buildTicketViewModel(
         href: null,
         linkLabel: null,
       },
-      summaryText: t.last_error || latestStage?.status || label,
+      summaryText: t.last_error
+        ? humanizeStatusPrefix(t.last_error)
+        : latestStage?.status
+          ? humanStatusLabel(latestStage.status, meta)
+          : label,
       candidateCommit: shortSha(latestStage?.output_commit ?? t.baseline_commit),
       latestToolEvent: null,
       latestEventId: null,
-      workBranch: pr ? `${pr.head_branch} → ${pr.base_branch}` : t.worktree_path || null,
+      workBranch: pr ? `${pr.head_branch} → ${pr.base_branch}` : null,
       worktreePath: t.worktree_path || null,
       costSummary: cost,
-      dialogueTitle: openDecision ? '当前需要你的决定' : '工作项与系统对话',
+      dialogueTitle: openDecision ? '当前需要你的决定' : '决策与协作记录',
       dialogueHint: openDecision?.question ?? '当前无需人工介入。',
       dialogueMessages: [],
       gate: openDecision
@@ -412,11 +432,13 @@ export function buildTicketViewModel(
             actionCategory: openDecision.action_category,
             question: openDecision.question,
             options: openDecision.options ?? [],
-            cliCommands: [`pnpm keel managed decision-answer ${t.id}`],
+            cliCommands: [
+              `keel managed ticket-answer ${openDecision.id} --revision ${openDecision.revision} --option <option_id>`,
+            ],
           }
         : null,
       canPause: t.status === 'RUNNING' || t.status === 'READY' || t.status === 'WAITING_HUMAN',
-      canResume: t.status === 'PAUSED' || t.status === 'FAILED',
+      canResume: t.status === 'PAUSED' && !pr,
       canCancel: tone !== 'done' && t.status !== 'CANCELLED',
       logsPayload: { ticket: t, stages: detail.stages, events: detail.events },
     },
@@ -454,12 +476,15 @@ export function buildWorkflowFallbackViewModel(
     subtitle: `${extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`}`,
     statusLabel: label,
     statusTone: tone,
-    phaseLabel: `图 v${wf.current_graph_version}`,
+    phaseLabel:
+      wf.current_graph_version && wf.current_graph_version > 0
+        ? `计划 v${wf.current_graph_version}`
+        : '规划中',
     attemptLabel: null,
     reworkLabel: null,
-    modeLabel: wf.completion_target ?? null,
+    modeLabel: wf.completion_target ? `目标：${completionTargetLabel(wf.completion_target)}` : null,
     steps: defaultSteps('plan', tone),
-    objectiveText: parsed.body || parsed.title || '等待生成执行图',
+    objectiveText: parsed.body || parsed.title || '等待生成执行计划',
     objectiveMarkdown: parsed.body ?? null,
     issueBodyMarkdown: parsed.body ?? null,
     timeline: [],
@@ -468,7 +493,7 @@ export function buildWorkflowFallbackViewModel(
       headerTitle: `工作流 · ${label}`,
       bannerTone: tone,
       bannerTitle: label,
-      currentActionText: wf.last_error || label,
+      currentActionText: wf.last_error ? humanizeStatusPrefix(wf.last_error) : label,
       nextStep: {
         kind: retry.canRetry ? 'paused' : tone === 'done' ? 'done' : 'none',
         title: retry.canRetry ? '可恢复工作流执行' : label,
@@ -479,7 +504,7 @@ export function buildWorkflowFallbackViewModel(
           ? { inlineAction: { kind: 'retry_workflow', label: '重试工作流', targetId: wf.id } }
           : {}),
       },
-      summaryText: wf.last_error || label,
+      summaryText: wf.last_error ? humanizeStatusPrefix(wf.last_error) : label,
       candidateCommit: null,
       latestToolEvent: null,
       latestEventId: null,

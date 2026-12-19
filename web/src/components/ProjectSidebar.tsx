@@ -20,7 +20,7 @@ import type {
   WorkItem,
 } from '../types.js'
 import type { AssociatedPrItem, RelationPill } from '../utils/detailViewModel.js'
-import { repoBrowserUrl, shortId, shortRepoTitle } from '../utils/format.js'
+import { repoBrowserUrl, shortRepoTitle } from '../utils/format.js'
 import { statusToneOf } from '../utils/statusText.js'
 import {
   fmtCompactRelative,
@@ -95,6 +95,14 @@ function renderItemInlineBadges(item: WorkItem) {
         : checkSt === 'CHECKING' || checkSt === 'PENDING'
           ? 'var(--keel-amber)'
           : 'var(--keel-ink-3)'
+  const prCheckLabel =
+    checkSt === 'READY'
+      ? 'CI 已通过'
+      : checkSt === 'FAILED'
+        ? 'CI 失败'
+        : checkSt === 'CHECKING' || checkSt === 'PENDING'
+          ? 'CI 检查中'
+          : '已关联 PR'
 
   return (
     <span className="keel-inline-badges">
@@ -108,18 +116,15 @@ function renderItemInlineBadges(item: WorkItem) {
           PR 待核对
         </Tag>
       )}
-      {item.model_call_summary && !isStuck && (
-        <Tooltip title={item.model_call_summary}>
-          <Tag className="keel-compact-tag">模型观测</Tag>
+      {!uncertain && isStuck && (
+        <Tooltip title={item.liveness_reason ?? '任务长时间未推进，可点开查看详情或触发恢复'}>
+          <Tag color="error" className="keel-compact-tag">
+            长时间无进展
+          </Tag>
         </Tooltip>
       )}
-      {!uncertain && isStuck && (
-        <Tag color="error" className="keel-compact-tag">
-          控制面待恢复
-        </Tag>
-      )}
       {prNum != null && (
-        <span className="keel-mono-chip" title={`PR #${prNum}`}>
+        <span className="keel-mono-chip" title={`PR #${prNum} · ${prCheckLabel}`}>
           <span
             style={{
               width: 5,
@@ -172,7 +177,7 @@ export function ProjectSidebar({
     () => new Set(recentUpdates.filter((u) => u.isTransition).map((u) => u.itemId)),
     [recentUpdates],
   )
-  const showRecentSection = recentUpdates.length > 0 && (hasLiveTransitions || groups.length > 5)
+  const showRecentSection = recentUpdates.length > 0 && hasLiveTransitions
 
   const filterCounts = useMemo(() => {
     let needs = 0
@@ -227,8 +232,7 @@ export function ProjectSidebar({
         const ms = Date.parse(ts)
         return Number.isFinite(ms) && ms >= cutoff
       })
-      const pool = recentMatched.length > 0 ? recentMatched : [...groups]
-      base = [...pool].sort((a, b) => {
+      base = [...recentMatched].sort((a, b) => {
         const aTrans = a.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
         const bTrans = b.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
         if (bTrans !== aTrans) return bTrans - aTrans
@@ -447,8 +451,12 @@ export function ProjectSidebar({
                     target="_blank"
                     rel="noreferrer"
                     className="keel-pr-card"
+                    title={`在远端打开 ${pr.title}`}
                   >
                     {inner}
+                    <ExportOutlined
+                      style={{ fontSize: 9, color: 'var(--keel-ink-3)', flexShrink: 0 }}
+                    />
                   </a>
                 ) : (
                   <div key={pr.id} className="keel-pr-card">
@@ -463,26 +471,46 @@ export function ProjectSidebar({
             <section className="keel-side-section">
               <div className="keel-side-label">依赖与关联</div>
               <div className="keel-relation-wrap">
-                {relations.map((rel) => (
-                  <Button
-                    key={rel.id}
-                    size="small"
-                    icon={
-                      rel.kind === 'depends' ? (
-                        <NodeIndexOutlined style={{ color: 'var(--keel-emerald)' }} />
-                      ) : (
-                        <LinkOutlined style={{ color: 'var(--keel-emerald)' }} />
-                      )
-                    }
-                    onClick={() => {
-                      if (rel.targetTaskId) onJumpToTaskId(rel.targetTaskId)
-                    }}
-                    disabled={!rel.targetTaskId}
-                    style={{ fontSize: 11, height: 22, paddingInline: 7 }}
-                  >
-                    {rel.label}
-                  </Button>
-                ))}
+                {relations.map((rel) =>
+                  rel.targetTaskId ? (
+                    <Button
+                      key={rel.id}
+                      size="small"
+                      icon={
+                        rel.kind === 'depends' ? (
+                          <NodeIndexOutlined style={{ color: 'var(--keel-emerald)' }} />
+                        ) : (
+                          <LinkOutlined style={{ color: 'var(--keel-emerald)' }} />
+                        )
+                      }
+                      onClick={() => {
+                        if (rel.targetTaskId) onJumpToTaskId(rel.targetTaskId)
+                      }}
+                      style={{ fontSize: 11, height: 22, paddingInline: 7 }}
+                    >
+                      {rel.label}
+                    </Button>
+                  ) : (
+                    <Tooltip key={rel.id} title="该关联任务尚未在工作台启动">
+                      <span>
+                        <Button
+                          size="small"
+                          icon={
+                            rel.kind === 'depends' ? (
+                              <NodeIndexOutlined style={{ color: 'var(--keel-emerald)' }} />
+                            ) : (
+                              <LinkOutlined style={{ color: 'var(--keel-emerald)' }} />
+                            )
+                          }
+                          disabled
+                          style={{ fontSize: 11, height: 22, paddingInline: 7 }}
+                        >
+                          {rel.label}
+                        </Button>
+                      </span>
+                    </Tooltip>
+                  ),
+                )}
               </div>
             </section>
           )}
@@ -618,7 +646,7 @@ export function ProjectSidebar({
           </fieldset>
         )}
 
-        {groups.length > 20 && (
+        {groups.length > 5 && (
           <Input
             size="small"
             allowClear
@@ -635,7 +663,7 @@ export function ProjectSidebar({
 
         {groups.length === 0 ? (
           <Empty
-            description="该项目暂无任务；给 GitHub Issue 打上接单标签后会自动开始执行"
+            description={`该项目暂无任务；给 ${project?.provider === 'gitlab' ? 'GitLab' : 'GitHub'} Issue 打上接单标签后会自动开始执行`}
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             styles={{ image: { height: 32, marginBottom: 6 } }}
             style={{ margin: '10px 0' }}
@@ -646,7 +674,18 @@ export function ProjectSidebar({
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             styles={{ image: { height: 32, marginBottom: 6 } }}
             style={{ margin: '10px 0' }}
-          />
+          >
+            <Button
+              size="small"
+              onClick={() => {
+                setFilter('all')
+                setQuickQuery('')
+                setScrollTop(0)
+              }}
+            >
+              清除筛选
+            </Button>
+          </Empty>
         ) : (
           <div
             ref={listViewportRef}
@@ -678,6 +717,7 @@ export function ProjectSidebar({
                   controlMode: parentTarget.control_mode ?? null,
                   completionTarget: parentTarget.completion_target ?? null,
                 })
+                const parentDotTone = anySubRedline ? 'failed' : parentTone
                 const progressText = `${group.completedSubCount}/${group.totalSubCount}`
                 const progressPct =
                   group.totalSubCount > 0
@@ -693,11 +733,11 @@ export function ProjectSidebar({
                         onClick={() => onSelectItem(parentTarget)}
                         title={`${group.shortRef} ${group.title}（${progressText} · ${parentStatusText}）`}
                       >
-                        <span className={`keel-status-dot ${parentTone}`} aria-hidden="true" />
+                        <span className={`keel-status-dot ${parentDotTone}`} aria-hidden="true" />
                         <span className="keel-issue-body">
                           <span className="keel-issue-text">
                             <strong className="keel-issue-ref">{group.shortRef}</strong>
-                            {group.title}
+                            {stripLeadingRef(group.title, group.shortRef)}
                           </span>
                           <span className="keel-tree-meta">
                             <span className="keel-progress-well">
@@ -867,11 +907,14 @@ export function ProjectSidebar({
                       onClick={() => onSelectItem(displayItem)}
                       title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
                     >
-                      <span className={`keel-status-dot ${primaryTone}`} aria-hidden="true" />
+                      <span
+                        className={`keel-status-dot ${isRedline ? 'failed' : primaryTone}`}
+                        aria-hidden="true"
+                      />
                       <span className="keel-issue-body">
                         <span className="keel-issue-text">
                           <strong className="keel-issue-ref">{group.shortRef}</strong>
-                          {group.title}
+                          {stripLeadingRef(group.title, group.shortRef)}
                         </span>
                         <span className="keel-issue-meta">
                           <span className={`keel-issue-status ${primaryTone}`}>
@@ -923,15 +966,9 @@ export function ProjectSidebar({
                                   <span className="keel-meta-pill" style={{ marginRight: 5 }}>
                                     {itemTypeLabel(item)}
                                   </span>
-                                  {item.title}
+                                  {stripLeadingRef(item.title, item.shortRef)}
                                 </span>
                                 <span className="keel-issue-meta">
-                                  <span
-                                    className="mono"
-                                    style={{ fontSize: 10, color: 'var(--keel-ink-3)' }}
-                                  >
-                                    {shortId(item.id)}
-                                  </span>
                                   <span className={`keel-issue-status ${childTone}`}>
                                     {statusDisplayLabel(item, meta)}
                                   </span>
@@ -984,13 +1021,29 @@ export function ProjectSidebar({
                           : blockers.length > 0
                             ? `等待前置 ${blockers.map((n) => `#${n}`).join('、')} 关闭后自动接单`
                             : item.reason
+                      const issueHref = browserUrl
+                        ? `${browserUrl}${project?.provider === 'gitlab' ? '/-/issues/' : '/issues/'}${item.issue_number}`
+                        : null
                       return (
                         <div
                           key={`${item.status}:${item.issue_number}`}
                           className="keel-intake-card"
                         >
                           <div className="keel-intake-title">
-                            <strong className="keel-issue-ref">#{item.issue_number}</strong>
+                            {issueHref ? (
+                              <a
+                                href={issueHref}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="keel-issue-ref"
+                                style={{ textDecoration: 'none' }}
+                                title={`在远端查看 Issue #${item.issue_number}`}
+                              >
+                                #{item.issue_number}
+                              </a>
+                            ) : (
+                              <strong className="keel-issue-ref">#{item.issue_number}</strong>
+                            )}
                             <span>{item.issue_title}</span>
                           </div>
                           <div className="keel-intake-reason">{explain}</div>
@@ -1024,15 +1077,33 @@ export function ProjectSidebar({
                 ),
                 children: (
                   <div className="keel-intake-list">
-                    {intakeSections.filtered.map((item) => (
-                      <div key={`filtered:${item.issue_number}`} className="keel-intake-card">
-                        <div className="keel-intake-title">
-                          <strong className="keel-issue-ref">#{item.issue_number}</strong>
-                          <span>{item.issue_title}</span>
+                    {intakeSections.filtered.map((item) => {
+                      const issueHref = browserUrl
+                        ? `${browserUrl}${project?.provider === 'gitlab' ? '/-/issues/' : '/issues/'}${item.issue_number}`
+                        : null
+                      return (
+                        <div key={`filtered:${item.issue_number}`} className="keel-intake-card">
+                          <div className="keel-intake-title">
+                            {issueHref ? (
+                              <a
+                                href={issueHref}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="keel-issue-ref"
+                                style={{ textDecoration: 'none' }}
+                                title={`在远端查看 Issue #${item.issue_number}`}
+                              >
+                                #{item.issue_number}
+                              </a>
+                            ) : (
+                              <strong className="keel-issue-ref">#{item.issue_number}</strong>
+                            )}
+                            <span>{item.issue_title}</span>
+                          </div>
+                          <div className="keel-intake-reason">{item.reason}</div>
                         </div>
-                        <div className="keel-intake-reason">{item.reason}</div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 ),
               },

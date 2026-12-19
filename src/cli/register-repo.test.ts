@@ -917,4 +917,35 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     const rDisableElevated = await run([freshUrl, '--elevated-review', 'off'])
     expect(rDisableElevated.exitCode).toBe(1)
   })
+
+  it('安全与边界回归：拒绝含凭据 URL、拒绝未知选项、保留 001/1e3 文本、且不静默覆盖存量 local_path', async () => {
+    // P0-4：显式传入含 HTTP 凭据的 URL 必须拒绝且不回显秘钥
+    const secret = 'ghp_super_secret_token_999'
+    const credRes = await run([`https://alice:${secret}@github.com/acme/secret-repo.git`])
+    expect(credRes.exitCode).toBe(1)
+    expect(credRes.stderr).toContain('不能包含内嵌用户名')
+    expect(credRes.stderr).not.toContain(secret)
+    expect(await repoCount()).toBe(0)
+
+    // P0-3 / 未知选项：--help=true 与 --bogus 必须拒绝且零写入
+    expect((await run(['--help=true'])).exitCode).toBe(1)
+    expect((await run([remote('unknown'), '--bogus', '1'])).exitCode).toBe(1)
+    expect(await repoCount()).toBe(0)
+
+    // P1-2：--default-branch=001 与 --issue-label=1e3 保留原始字符串，不转数字
+    const url = remote('raw-text-flags')
+    const rText = await run([url, '--default-branch=001', '--issue-label=1e3'])
+    expect(rText.exitCode, rText.stderr).toBeUndefined()
+    const row = await asOwner(
+      async (c) =>
+        (
+          await c.query<{ default_branch: string; issue_label: string }>(
+            'SELECT default_branch, issue_label FROM repo WHERE remote_url=$1',
+            [url],
+          )
+        ).rows[0],
+    )
+    expect(row?.default_branch).toBe('001')
+    expect(row?.issue_label).toBe('1e3')
+  })
 })

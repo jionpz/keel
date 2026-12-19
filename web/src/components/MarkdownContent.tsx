@@ -1,6 +1,10 @@
+import { CheckOutlined, CopyOutlined, ExportOutlined, PictureOutlined } from '@ant-design/icons'
+import { Button } from 'antd'
+import { isValidElement, type ReactNode } from 'react'
 import type { Components, UrlTransform } from 'react-markdown'
 import Markdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { useCopyFeedback } from '../utils/uiHelpers.js'
 
 interface MarkdownContentProps {
   readonly content: string
@@ -12,6 +16,46 @@ const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,/i
 
 function isSafeLink(href: string | undefined): href is string {
   return typeof href === 'string' && SAFE_LINK_RE.test(href.trim())
+}
+
+function extractTextFromNode(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractTextFromNode).join('')
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractTextFromNode(node.props.children)
+  }
+  return ''
+}
+
+function CopyablePre({ children }: { readonly children?: ReactNode }) {
+  const { copiedKey, failedKey, copy } = useCopyFeedback()
+  const codeText = extractTextFromNode(children).replace(/\n$/, '')
+  return (
+    <div style={{ position: 'relative' }}>
+      {codeText ? (
+        <Button
+          size="small"
+          type="text"
+          icon={
+            copiedKey === 'code' ? <CheckOutlined className="keel-check-pop" /> : <CopyOutlined />
+          }
+          onClick={() => void copy('code', codeText)}
+          style={{
+            position: 'absolute',
+            top: 4,
+            right: 4,
+            fontSize: 11,
+            height: 22,
+            paddingInline: 6,
+            zIndex: 1,
+          }}
+        >
+          {copiedKey === 'code' ? '已复制' : failedKey === 'code' ? '失败' : '复制'}
+        </Button>
+      ) : null}
+      <pre>{children}</pre>
+    </div>
+  )
 }
 
 const markdownUrlTransform: UrlTransform = (value, key, node) => {
@@ -45,11 +89,16 @@ const MARKDOWN_COMPONENTS: Components = {
     if (/^https?:\/\//i.test(trimmed)) {
       return (
         <a href={trimmed} target="_blank" rel="noopener noreferrer" className="keel-md-img-link">
-          [图片：{label}]
+          <PictureOutlined style={{ marginRight: 4, fontSize: 11 }} />
+          {label}
+          <ExportOutlined style={{ marginLeft: 3, fontSize: 9 }} />
         </a>
       )
     }
-    return <span>[图片：{alt?.trim() || ''}]</span>
+    return <span>[图片：{alt?.trim() || '未命名图片'}]</span>
+  },
+  pre({ children }) {
+    return <CopyablePre>{children}</CopyablePre>
   },
   table({ children }) {
     return (
@@ -70,7 +119,7 @@ const MARKDOWN_COMPONENTS: Components = {
         />
       )
     }
-    return <input type={type} readOnly />
+    return <input type={type} disabled readOnly />
   },
 }
 

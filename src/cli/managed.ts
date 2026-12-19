@@ -92,18 +92,22 @@ function parseFlags(
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? ''
     if (!arg.startsWith('--')) throw new Error(`不接受位置参数：${arg}`)
-    const name = arg.slice(2)
-    if (!known.has(name)) throw new Error(`未知选项：${arg}`)
-    if (flags.has(name)) throw new Error(`选项重复：${arg}`)
+    const body = arg.slice(2)
+    const eq = body.indexOf('=')
+    const name = eq > 0 ? body.slice(0, eq) : body
+    if (!known.has(name)) throw new Error(`未知选项：--${name}`)
+    if (flags.has(name)) throw new Error(`选项重复：--${name}`)
     if (booleans.has(name)) {
+      if (eq > 0) throw new Error(`--${name} 不接受值`)
       flags.set(name, true)
       continue
     }
-    const value = argv[i + 1]
-    if (value === undefined || value.startsWith('--')) throw new Error(`${arg} 缺少值`)
-    if (value.trim() === '') throw new Error(`${arg} 不能为空`)
+    const value = eq > 0 ? body.slice(eq + 1) : argv[i + 1]
+    if (value === undefined || (eq <= 0 && value.startsWith('--')))
+      throw new Error(`--${name} 缺少值`)
+    if (value.trim() === '') throw new Error(`--${name} 不能为空`)
     flags.set(name, value)
-    i++
+    if (eq <= 0) i++
   }
   return flags
 }
@@ -264,40 +268,60 @@ export function resolveIssueRedriveTarget<T extends Pick<RepoRow, 'id' | 'remote
   }
 }
 
+const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 CLI
+
+日常人工拍板与任务控制:
+  ticket-answer REQUEST_UUID --revision N --option OPTION_ID [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-until TIME] [--supersedes DECISION_UUID]
+  ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
+  ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
+  ticket-pause TASK_UUID --reason TEXT
+  ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
+  ticket-cancel TASK_UUID --reason TEXT
+
+工作流与排障自愈:
+  workflow-list
+  workflow-retry --workflow UUID [--node NODE_KEY]
+  workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID]
+  issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
+  ticket-recover [--repo UUID | --task TASK_UUID] [--apply]
+  supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
+  action-list [--task TASK_UUID]
+  action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
+  action-retry OUTBOX_UUID
+  action-checks [--task TASK_UUID] [--id TARGET_UUID]
+  action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
+
+项目决定与委托策略（本机 owner 显式授权入口）:
+  policy-list --project UUID
+  policy-publish FILE --owner OWNER --confirm
+  policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO] [--max-cost-usd N] [--max-tokens N]
+  policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
+  rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
+  rule-list --project REPO_UUID [--active-only]
+  rule-revoke DECISION_UUID --owner OWNER --reason TEXT --confirm
+
+后台与评测:
+  ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex|opencode] [--model ID]
+  autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json] [--markdown]
+
+日常接入与自动执行统一由 keel serve 驱动。`
+
 /** 处理 managed 子命令；连接池由统一 CLI dispatch 生命周期关闭。 */
 export async function managedMain(argv: readonly string[]): Promise<void> {
   try {
     const [command, ...rest] = argv
     if (command === '--help' || command === '-h' || command === undefined) {
-      console.log(`keel managed — jstack managed 人工运维与控制面 CLI
-ticket-answer REQUEST_UUID --revision N --option OPTION_ID [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-until TIME] [--supersedes DECISION_UUID]
-ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
-ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
-ticket-pause TASK_UUID --reason TEXT
-ticket-cancel TASK_UUID --reason TEXT
-ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
-ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex|opencode] [--model ID]
-policy-list --project UUID
-policy-publish FILE --owner OWNER --confirm
-policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO] [--max-cost-usd N] [--max-tokens N]
-policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
-workflow-list
-workflow-retry --workflow UUID [--node NODE_KEY]
-workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID]
-issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
-action-list [--task TASK_UUID]
-action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
-action-retry OUTBOX_UUID
-action-checks [--task TASK_UUID] [--id TARGET_UUID]
-action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
-rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
-rule-list --project REPO_UUID [--active-only]
-rule-revoke DECISION_UUID --owner OWNER --reason TEXT --confirm
-supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
-autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json] [--markdown]
-policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
-日常接入与自动执行统一由 keel serve 驱动。`)
+      console.log(MANAGED_HELP)
       return
+    }
+    if (rest.length === 1 && (rest[0] === '--help' || rest[0] === '-h')) {
+      const matchedLines = MANAGED_HELP.split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith(`${command} `) || line === command)
+      if (matchedLines.length > 0) {
+        console.log(matchedLines.map((line) => `用法：keel managed ${line}`).join('\n'))
+        return
+      }
     }
     switch (command) {
       case 'ticket-answer': {
@@ -895,7 +919,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         await runExternalTicketWorker(rest)
         return
       default:
-        throw new Error('用法：keel managed --help')
+        throw new Error(`未知子命令「${command}」；用法：keel managed --help`)
     }
   } catch (error) {
     reportFailure(error)

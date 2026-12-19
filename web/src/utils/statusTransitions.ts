@@ -215,14 +215,15 @@ export function buildRecentStatusUpdates(
     const liveItem = byId.get(ev.itemId) ?? null
     if (!liveItem) continue
     seenItemIds.add(ev.itemId)
+    const liveToLabel = statusDisplayLabel(liveItem, meta)
     out.push({
       id: ev.id,
       itemId: ev.itemId,
       item: liveItem,
       shortRef: itemDisplayRef(liveItem),
       title: liveItem.title,
-      fromLabel: ev.fromLabel,
-      toLabel: statusDisplayLabel(liveItem, meta),
+      fromLabel: ev.fromLabel === liveToLabel ? null : ev.fromLabel,
+      toLabel: liveToLabel,
       status: liveItem.status,
       changedAt: ev.changedAt,
       eventHint: null,
@@ -251,7 +252,9 @@ export function buildRecentStatusUpdates(
   for (const item of coldCandidates) {
     if (out.length >= limit) break
     const ts = item.status_updated_at ?? item.updated_at ?? ''
-    const eventHint = item.last_status_event ? eventTypeLabel(item.last_status_event) : null
+    const eventHint =
+      item.last_status_event_label ??
+      (item.last_status_event ? eventTypeLabel(item.last_status_event) : null)
     out.push({
       id: `recent:${item.id}:${ts}`,
       itemId: item.id,

@@ -5,6 +5,11 @@
 import { resolveValidatedRecommendedOption } from '../control/managed/decision-applicability.js'
 import { isInternalSupervisoryMenuOptions } from '../control/managed/supervisor-handoff.js'
 import {
+  INTERNAL_ERROR_LABELS,
+  MANAGED_STAGE_LABELS,
+  humanStatusLabel as sharedHumanStatusLabel,
+} from '../shared/human-labels.js'
+import {
   ownerRecommendedChoiceLabel,
   ownerRecoveryChoiceCopy,
   supervisorActionLabel,
@@ -47,37 +52,7 @@ const SOURCE_FOOTER_RE = /(?:^|\n+)来源[：:]\s*(https?:\/\/\S+)\s*$/
 const GITHUB_ISSUE_HEADER_RE = /^GitHub\s+issue\s+\S+\s*[：:]\s*(.*)$/i
 const HEADING_PREFIX_RE = /^#{1,6}\s+/
 
-const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
-  ROUTING: '规划中',
-  PENDING: '等待前置',
-  READY: '排队就绪',
-  RUNNING: '进行中',
-  WAITING_HUMAN: '待你处理',
-  WAITING_GATEWAY: '推送交付中',
-  PAUSED: '已暂停',
-  PR_OPENED: 'PR 已创建',
-  CHECKING: 'CI 检查中',
-  PR_READY: '已完成',
-  PR_CHECKS_FAILED: 'CI 未通过',
-  PR_CONFLICT: 'PR 合并冲突',
-  CHECK_NOT_TRIGGERED: 'CI 未触发',
-  MERGING: '正在合并',
-  MERGED: '已合并',
-  ARCHIVED: '已完成',
-  DONE: '已完成',
-  FAILED: '已失败',
-  CANCELLED: '已取消',
-  SUCCEEDED: '已成功',
-}
-
-const STAGE_LABELS: Readonly<Record<string, string>> = {
-  plan: '计划',
-  execute: '开发',
-  verify: '验证',
-  review: '评审',
-  land: '交付',
-  archive: '归档',
-}
+const STAGE_LABELS: Readonly<Record<string, string>> = MANAGED_STAGE_LABELS
 
 const STATUS_LABELS: Readonly<Record<TicketStageRecord['status'], string>> = {
   RUNNING: '执行中',
@@ -138,6 +113,11 @@ export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedChecksFailed: 'CI 检查未通过',
   ManagedChecksCompleted: '检查完成',
   ManagedCheckAutoReobserved: 'CI 自动重新观测',
+  ManagedCheckReobservationDecided: '已确认 CI 复检决定',
+  ManagedTicketScopeExpanded: '已扩展允许修改范围',
+  ManagedMergeQueued: 'PR 已加入合并队列',
+  ManagedPrClosedOnReject: '已按否决决定关闭 PR',
+  ManagedTicketWorktreeCleaned: '已清理临时工作区',
   ManagedHeadDriftAdopted: '分支头变更已重验采纳',
   ManagedHeadDriftRejected: '分支头变更升级人工确认',
   ManagedSupervisorStarted: '天问主动监督诊断开始',
@@ -209,32 +189,16 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
   message: '消息',
   summary: '摘要',
   reason: '原因',
+  requestId: '决策请求 ID',
+  optionId: '所选方案',
+  controlGeneration: '控制代次',
+  outboxId: '同步任务 ID',
+  anomaly: '异常类型',
+  faultClass: '故障类别',
+  terminalStatus: '终态结果',
 }
 
-const RUN_ERROR_LABELS: Readonly<Record<string, string>> = {
-  RUN_TIMEOUT: '执行超时',
-  RUN_TURN_LIMIT: '单次执行轮数已用尽',
-  RUN_FAILED: '执行失败',
-  STAGE_TIMEOUT: '阶段超时',
-  HARNESS_UNAVAILABLE: 'AI 编程工具暂不可用',
-  LEASE_EXPIRED: '任务执行中断（等待自动恢复）',
-  'owner lease expired': '任务执行中断（等待自动恢复）',
-  TEST_FAILED: '验证测试未通过',
-  STAGE_GATE_FAILED: '阶段检查未通过',
-  STALE_EVIDENCE: '代码已更新，旧的评审或检查结果已失效',
-  WORKSPACE_ERROR: '本地代码目录状态异常',
-  REDLINE_DOWNGRADE: '命中安全红线（待人工拍板）',
-  ELEVATED_DOWNGRADE: '命中高危文件加审要求（待人工拍板）',
-  COMMIT_POLICY_DOWNGRADE: '提交规范检查未通过（待人工拍板）',
-  PR_REVIEW_REWORK_LIMIT: '外部评审返工已达上限（待人工拍板）',
-  CHECK_RED: '必需 CI 检查未通过',
-  CHECK_TIMEOUT: '等待远端 CI 检查超时',
-  CHECK_NOT_TRIGGERED: '远端 CI 检查尚未触发',
-  MERGE_CONFLICT: 'PR 存在合并冲突',
-  PR_CLOSED_UNMERGED: '远端 PR 已关闭且未合并',
-  PR_MERGED_EVIDENCE_MISSING: '远端 PR 已合并（缺本地 CI 记录）',
-  BUDGET_EXHAUSTED: '已达最大尝试次数上限',
-}
+const RUN_ERROR_LABELS: Readonly<Record<string, string>> = INTERNAL_ERROR_LABELS
 
 const ROLE_LABELS: Readonly<Record<string, string>> = {
   developer: '开发代理',
@@ -247,6 +211,12 @@ const PROGRESS_KIND_LABELS: Readonly<Record<string, string>> = {
   session: '会话',
   message_update: '进度',
   heartbeat: '心跳',
+  ping: '心跳',
+  keepalive: '保活',
+  lease_renewed: '租约续期',
+  spawn: '启动代理',
+  model_stream_meta: '模型流状态',
+  progress: '进展',
   tool_execution_start: '工具开始',
   tool_execution_end: '工具结束',
   tool_execution_update: '工具更新',
@@ -362,15 +332,10 @@ export function humanStatusLabel(
     readonly decisionStatus?: string | null | undefined
   },
 ): string {
-  const key = status.trim()
-  if (!key) return '状态未知'
-  if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'PROCESSING') {
-    return '天问处理中'
-  }
-  if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
-    return '待自动合并'
-  }
-  return MANAGED_STATUS_LABELS[key] ?? meta?.managedStatusLabels?.[key] ?? '状态未知'
+  return sharedHumanStatusLabel(status, {
+    ...opts,
+    fallbackLabels: meta?.managedStatusLabels ?? null,
+  })
 }
 
 export function statusToneOf(
@@ -1000,9 +965,11 @@ function techFieldsFor(
     }
     if (key === 'toolPlan') {
       const plan = recordOf(value) ?? {}
+      const rawRole = textOf(plan.role)
+      const roleLabel = rawRole ? (ROLE_LABELS[rawRole] ?? rawRole) : null
       fields.push({
         label,
-        value: [textOf(plan.role), textOf(plan.harness)].filter(Boolean).join(' · ') || '未记录',
+        value: [roleLabel, textOf(plan.harness)].filter(Boolean).join(' · ') || '未记录',
       })
       continue
     }
@@ -1184,9 +1151,10 @@ export function describeTimelineEvent(
     if (attempt !== null) facts.push({ label: '当前尝试', value: `第 ${attempt} 次` })
     if (files.length > 0) facts.push({ label: '保留改动', value: `${files.length} 个文件` })
     if (textOf(payload.worktreeState)) {
+      const wtState = String(payload.worktreeState)
       facts.push({
         label: '本地代码区',
-        value: payload.worktreeState === 'dirty' ? '有未提交改动' : String(payload.worktreeState),
+        value: wtState === 'dirty' ? '有未提交改动' : wtState === 'clean' ? '工作区干净' : wtState,
       })
     }
     return {
@@ -1310,14 +1278,7 @@ export function enrichTimelineDetails(
 }
 
 export function stageDisplayName(stage: string): string {
-  const map: Readonly<Record<string, string>> = {
-    plan: '计划',
-    execute: '开发',
-    verify: '验证',
-    review: '评审',
-    land: '交付',
-  }
-  return map[stage] ?? stage
+  return MANAGED_STAGE_LABELS[stage] ?? stage
 }
 
 export function stageActorLabel(stage: string | null | undefined): {
@@ -1845,9 +1806,9 @@ export function buildTicketChatMessages(
       )
       const outcomeLabel =
         terminalStatus === 'FAILED'
-          ? '诚实终结 (FAILED)'
+          ? '按失败结束任务'
           : terminalStatus === 'CANCELLED'
-            ? '隔离取消 (CANCELLED)'
+            ? '已隔离并取消任务'
             : outcomeEv !== undefined
               ? outcomeEv.payload?.effective === true
                 ? '确认有效进展'

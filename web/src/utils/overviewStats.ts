@@ -12,6 +12,7 @@ export interface PeriodStats {
   readonly done: number
   readonly cost: number
   readonly costUnknown: boolean
+  readonly hasPartialUnknownCost: boolean
 }
 
 export const OVERVIEW_PERIOD_OPTIONS: readonly { label: string; value: OverviewPeriod }[] = [
@@ -59,6 +60,7 @@ export function sliceStatsForPeriod(
     done: totals.done,
     cost: totals.cost,
     costUnknown: totals.hasUnknown && totals.cost === 0,
+    hasPartialUnknownCost: totals.hasUnknown && totals.cost > 0,
   }
 }
 

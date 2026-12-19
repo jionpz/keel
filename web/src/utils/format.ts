@@ -39,7 +39,7 @@ export function repoBrowserUrl(
   if (url.startsWith('https://') || url.startsWith('http://')) {
     return url.replace(/\.git$/i, '')
   }
-  if (provider === 'github') {
+  if (provider === 'github' || provider === 'gitlab' || !provider) {
     const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(url)
     if (scp !== null) {
       const host = scp[1] as string
@@ -58,28 +58,29 @@ export function repoBrowserUrl(
   return null
 }
 
-/** 由仓库远端 URL 与 `owner/repo#N` 推导原 GitHub Issue 浏览器链接，供工作台与分诊台一键返回原单。 */
+/** 由仓库远端 URL 与 `owner/repo#N` 推导原 Issue 浏览器链接，供工作台与拍板中心一键查看原单。 */
 export function deriveExternalIssueUrl(
   repoUrl: string | null | undefined,
   externalIssue: string | null | undefined,
   provider?: string | null,
 ): string | null {
   const trimmed = externalIssue?.trim() ?? ''
-  const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/.exec(trimmed)
+  const match = /^([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)#([1-9]\d*)$/.exec(trimmed)
   if (!match) return null
-  const extOwner = match[1]
-  const extRepo = match[2]
-  const num = match[3]
+  const repoPath = match[1]
+  const num = match[2]
   const baseRepo = repoBrowserUrl(repoUrl, provider ?? 'github')
+  const isGitLab = provider === 'gitlab'
+  const issueSeg = isGitLab ? '-/issues' : 'issues'
   if (baseRepo) {
     try {
       const origin = new URL(baseRepo).origin
-      return `${origin}/${extOwner}/${extRepo}/issues/${num}`
+      return `${origin}/${repoPath}/${issueSeg}/${num}`
     } catch {
       // 回退默认拼接
     }
   }
-  return `https://github.com/${extOwner}/${extRepo}/issues/${num}`
+  return `https://github.com/${repoPath}/issues/${num}`
 }
 
 export function fmtTime(iso: string | null | undefined): string {

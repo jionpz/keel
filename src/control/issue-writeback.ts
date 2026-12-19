@@ -9,6 +9,7 @@ import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import { asRole } from '../fact/db.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
+import { humanizeErrorText } from '../shared/human-labels.js'
 import { ownerRecoveryChoiceCopy } from '../shared/rescue-causality-labels.js'
 
 export type ManagedWorkflowWritebackEvent =
@@ -22,7 +23,12 @@ export type ManagedWorkflowWritebackEvent =
   | 'cancelled'
 
 export interface ManagedPrGovernanceWritebackContext {
-  readonly tier: 'redline' | 'elevated_review' | 'pr_review_limit' | 'commit_policy'
+  readonly tier:
+    | 'redline'
+    | 'elevated_review'
+    | 'pr_review_limit'
+    | 'spec_supplement_limit'
+    | 'commit_policy'
   readonly prNumber: number
   readonly prUrl: string
   readonly headSha: string
@@ -371,15 +377,17 @@ function managedWritebackDetails(
       if (gov !== undefined) {
         const tierLabel =
           gov.tier === 'redline'
-            ? '红线阻断（`redline`）'
+            ? '安全红线阻断'
             : gov.tier === 'elevated_review'
-              ? '加审门禁（`elevated_review`）'
+              ? '高危文件加审门禁'
               : gov.tier === 'commit_policy'
-                ? '提交规范模板校验失败（`commit_policy`）'
-                : '外部审核返工上限（`pr_review_limit`）'
+                ? '提交规范检查未通过'
+                : gov.tier === 'spec_supplement_limit'
+                  ? '补充需求返工上限'
+                  : '外部评审返工上限'
         govLines.push(
-          `- **触发层级**：${tierLabel}`,
-          `- **关联 PR**：#${gov.prNumber}（${gov.prUrl}）· 提交 \`${gov.headSha}\``,
+          `- **触发原因**：${tierLabel}`,
+          `- **关联 PR**：#${gov.prNumber}（${gov.prUrl}）· 提交 \`${gov.headSha.slice(0, 7)}\``,
         )
         if (gov.reasons.length > 0) {
           govLines.push(`- **命中规则/原因**：${gov.reasons.join('；')}`)
@@ -446,7 +454,7 @@ function managedWritebackDetails(
     }
     case 'paused': {
       const reason = input.reason?.trim()
-      const suffix = reason ? `：${reason}` : '。'
+      const suffix = reason ? `：${humanizeErrorText(reason)}` : '。'
       const reasonHash = sha256Text(`${input.action}:${input.reason ?? ''}`).slice(0, 16)
       return {
         state: input.state ?? 'PAUSED',
@@ -456,7 +464,7 @@ function managedWritebackDetails(
     }
     case 'failed': {
       const reason = input.reason?.trim()
-      const suffix = reason ? `：${reason}` : '。'
+      const suffix = reason ? `：${humanizeErrorText(reason)}` : '。'
       return {
         state: input.state ?? 'FAILED',
         dedupeKey: `managed-issue:${workflowId}:failed:terminal:${externalRef}`,
@@ -465,7 +473,7 @@ function managedWritebackDetails(
     }
     case 'cancelled': {
       const reason = input.reason?.trim()
-      const suffix = reason ? `：${reason}` : '。'
+      const suffix = reason ? `：${humanizeErrorText(reason)}` : '。'
       return {
         state: input.state ?? 'CANCELLED',
         dedupeKey: `managed-issue:${workflowId}:cancelled:terminal:${externalRef}`,

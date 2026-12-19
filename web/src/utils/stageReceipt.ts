@@ -192,7 +192,7 @@ function toneFor(status: TicketStageRecord['status']): StageReceiptTone {
 
 export function receiptFromStage(record: TicketStageRecord): StageReceipt {
   const stageLabel = STAGE_LABELS[record.stage] ?? record.stage
-  const statusLabel = STATUS_LABELS[record.status]
+  const statusLabel = STATUS_LABELS[record.status] ?? record.status
   const result = recordOf(record.result)
   const evidence = recordOf(record.evidence)
   let facts: StageReceiptFact[] = []
@@ -201,7 +201,12 @@ export function receiptFromStage(record: TicketStageRecord): StageReceipt {
     if (record.stage === 'verify') facts = checkFacts(result, evidence)
     if (record.stage === 'review') facts = reviewFacts(result)
     if (record.stage === 'land') facts = landFacts(result)
-    facts = [...facts, ...durationFact(record), ...errorFact(record)].slice(0, 4)
+    const errFacts = errorFact(record)
+    const core = [...facts, ...durationFact(record)]
+    facts =
+      errFacts.length > 0
+        ? [...core.slice(0, Math.max(0, 4 - errFacts.length)), ...errFacts]
+        : core.slice(0, 4)
   }
   return {
     stage: record.stage,

@@ -12,15 +12,24 @@ import {
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Card, Empty, message, Space, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Empty, message, Space, Table, Tag, Tooltip, Typography } from 'antd'
 import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
 import { deriveExternalIssueUrl, shortRepoTitle } from '../utils/format.js'
-import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
+import {
+  humanizeStatusPrefix,
+  workerComponentLabel,
+  workerHealthStatusLabel,
+} from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
 import { buildTriageEntries, type TriageEntry, type TriageLane } from '../utils/triage.js'
-import { recordHasUncertainGateway } from '../utils/workItems.js'
+import {
+  isWorkItemCompleted,
+  recordHasUncertainGateway,
+  recordNeedsHuman,
+  statusDisplayLabel,
+} from '../utils/workItems.js'
 
 interface TriageInboxViewProps {
   readonly items: readonly WorkItem[]
@@ -28,8 +37,12 @@ interface TriageInboxViewProps {
   readonly doctor: DoctorReportResponse | null
   readonly serviceHealth?: readonly WorkerHealthItem[]
   readonly resolvedInSession?: readonly WorkItem[]
+  readonly lane?: TriageLane
+  readonly onChangeLane?: (lane: TriageLane) => void
+  readonly onClearResolvedInSession?: () => void
   readonly onOpenDecisionsDrawer?: (repoId?: string) => void
   readonly onSelectItem: (item: WorkItem) => void
+  readonly onOpenWorkspace?: () => void
   readonly onOpenOverview: () => void
   readonly onActionSuccess: () => void
 }
@@ -40,17 +53,25 @@ export function TriageInboxView({
   doctor,
   serviceHealth = [],
   resolvedInSession = [],
+  lane: controlledLane,
+  onChangeLane,
+  onClearResolvedInSession,
   onOpenDecisionsDrawer,
   onSelectItem,
+  onOpenWorkspace,
   onOpenOverview,
   onActionSuccess,
 }: TriageInboxViewProps) {
-  const [lane, setLane] = useState<TriageLane>('all')
-  const [busyId, setBusyId] = useState<string | null>(null)
-  const [actionFeedback, setActionFeedback] = useState<{
-    kind: 'success' | 'error'
-    text: string
-  } | null>(null)
+  const [localLane, setLocalLane] = useState<TriageLane>('all')
+  const lane = controlledLane ?? localLane
+  const setLane = (next: TriageLane) => {
+    if (onChangeLane) onChangeLane(next)
+    else setLocalLane(next)
+  }
+
+  const [busyByTask, setBusyByTask] = useState<Readonly<Record<string, string>>>({})
+  const [expandedRowKeys, setExpandedRowKeys] = useState<readonly React.Key[]>([])
+  const [errorFeedback, setErrorFeedback] = useState<string | null>(null)
   const [msgApi, contextHolder] = message.useMessage()
 
   const entries = useMemo(() => buildTriageEntries(items, meta), [items, meta])
@@ -69,6 +90,8 @@ export function TriageInboxView({
     return { all: entries.length, redline, human, anomaly, failed }
   }, [entries])
 
+  const hasHumanDecisions = useMemo(() => items.some(recordNeedsHuman), [items])
+
   const visibleEntries = useMemo(
     () => (lane === 'all' ? entries : entries.filter((e) => e.lane === lane)),
     [entries, lane],
@@ -86,25 +109,56 @@ export function TriageInboxView({
     ticketTaskId: string,
     endpoint: 'reconcile-pr' | 'reobserve-checks' | 'supervise',
     successMsg: string,
+    payload: Record<string, unknown> = {},
   ) => {
-    setBusyId(`${ticketTaskId}:${endpoint}`)
-    setActionFeedback(null)
+    const actionKey = `${ticketTaskId}:${endpoint}`
+    setBusyByTask((prev) => ({ ...prev, [ticketTaskId]: actionKey }))
+    setErrorFeedback(null)
     try {
-      const result = await postAction<{ ok?: boolean; error?: string; summary?: string }>(
-        `/api/tickets/${encodeURIComponent(ticketTaskId)}/${endpoint}`,
-        {},
-      )
-      const feedback = endpoint === 'reconcile-pr' ? (result.summary ?? successMsg) : successMsg
-      setActionFeedback({ kind: 'success', text: feedback })
-      msgApi.success(feedback)
+      const result = await postAction<{
+        ok?: boolean
+        error?: string
+        summary?: string
+        worked?: boolean
+        outcome_tone?: 'success' | 'info' | 'warning'
+        result?: { readonly kind?: string } | null
+        message?: string
+      }>(`/api/tickets/${encodeURIComponent(ticketTaskId)}/${endpoint}`, payload)
+      if (endpoint === 'supervise' && result.worked === false) {
+        msgApi.info(result.message ?? '当前未发现可自动救援的停滞或异常，请打开详情排查')
+      } else {
+        const feedback = result.summary ?? result.message ?? successMsg
+        const tone =
+          result.outcome_tone ??
+          (result.result?.kind &&
+          ['budget_exhausted', 'escalated', 'isolated', 'rejected'].includes(result.result.kind)
+            ? 'warning'
+            : result.result?.kind === 'cooldown'
+              ? 'info'
+              : 'success')
+        if (tone === 'warning') msgApi.warning(feedback)
+        else if (tone === 'info') msgApi.info(feedback)
+        else msgApi.success(feedback)
+      }
       onActionSuccess()
     } catch (err) {
-      const errText = err instanceof Error ? err.message : '操作失败'
-      setActionFeedback({ kind: 'error', text: errText })
+      const errText = humanizeStatusPrefix(err instanceof Error ? err.message : '操作失败')
+      setErrorFeedback(errText)
       msgApi.error(errText)
     } finally {
-      setBusyId(null)
+      setBusyByTask((prev) => {
+        if (!(ticketTaskId in prev)) return prev
+        const next = { ...prev }
+        delete next[ticketTaskId]
+        return next
+      })
     }
+  }
+
+  const toggleGroupExpand = (rowKey: React.Key) => {
+    setExpandedRowKeys((prev) =>
+      prev.includes(rowKey) ? prev.filter((k) => k !== rowKey) : [...prev, rowKey],
+    )
   }
 
   const hasInfraAlert = Boolean((doctor && !doctor.ok) || unhealthyWorkers.length > 0)
@@ -113,30 +167,28 @@ export function TriageInboxView({
     <main
       className="keel-scroll-page keel-view-enter"
       data-testid="triage-inbox-view"
-      aria-label="待拍板与异常处理"
+      aria-label="拍板中心"
     >
       {contextHolder}
       <div className="keel-page-inner">
         <div className="keel-page-head">
           <div>
-            <h1 className="keel-page-title">待拍板与异常处理</h1>
+            <h1 className="keel-page-title">拍板中心</h1>
             <div className="keel-page-sub">
-              汇总所有需要人工拍板、触发安全红线或执行异常的任务，其余任务在后台自动推进
+              只列出需要你拍板、命中安全红线或运行异常的任务，其余任务均在后台自动推进
             </div>
           </div>
           <Space size={10} style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
             {onOpenDecisionsDrawer ? (
               <Button size="small" onClick={() => onOpenDecisionsDrawer()}>
-                项目决定台账
+                项目决定
               </Button>
             ) : null}
-            <span>
-              <Typography.Text keyboard>N</Typography.Text> 跳下一待处理
-            </span>
-            <span>
-              <Typography.Text keyboard>J</Typography.Text>/
-              <Typography.Text keyboard>K</Typography.Text> 上下切换
-            </span>
+            {hasHumanDecisions && (
+              <span>
+                <Typography.Text keyboard>N</Typography.Text> 跳下一待拍板
+              </span>
+            )}
           </Space>
         </div>
 
@@ -165,7 +217,7 @@ export function TriageInboxView({
                       {unhealthyWorkers
                         .map(
                           (w) =>
-                            `${workerComponentLabel(w.name)}（${workerHealthStatusLabel(w.status, w.stale)}${w.last_error ? `：${w.last_error}` : ''}）`,
+                            `${workerComponentLabel(w.name)}（${workerHealthStatusLabel(w.status, w.stale)}${w.last_error ? `：${humanizeStatusPrefix(w.last_error)}` : ''}）`,
                         )
                         .join('；')}
                     </div>
@@ -199,7 +251,7 @@ export function TriageInboxView({
               },
               {
                 key: 'human',
-                label: '待人工确认',
+                label: '待你确认',
                 count: counts.human,
                 tone: 'warning',
                 icon: <ExclamationCircleOutlined />,
@@ -231,7 +283,10 @@ export function TriageInboxView({
                 className={`keel-andon-cell ${card.tone}${active ? ' active' : ''}${
                   card.count > 0 ? ' has-items' : ''
                 }`}
-                onClick={() => setLane(card.key)}
+                onClick={() => {
+                  setLane(card.key)
+                  setErrorFeedback(null)
+                }}
               >
                 <span className="keel-andon-label">
                   <span>{card.icon}</span>
@@ -243,13 +298,13 @@ export function TriageInboxView({
           })}
         </div>
 
-        {actionFeedback && (
+        {errorFeedback && (
           <Alert
-            type={actionFeedback.kind}
+            type="error"
             showIcon
             closable
-            onClose={() => setActionFeedback(null)}
-            title={actionFeedback.text}
+            onClose={() => setErrorFeedback(null)}
+            title={errorFeedback}
           />
         )}
 
@@ -258,16 +313,48 @@ export function TriageInboxView({
             size="small"
             data-testid="triage-resolved-in-session"
             title={`本次已处理结论（${resolvedInSession.length}）`}
+            extra={
+              onClearResolvedInSession ? (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                  onClick={onClearResolvedInSession}
+                >
+                  清空记录
+                </Button>
+              ) : null
+            }
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {resolvedInSession.map((item) => {
                 const isCancelled = item.status === 'CANCELLED'
-                const isDone = item.status === 'DONE' || item.status === 'PR_READY'
+                const isFailed = item.status === 'FAILED' || item.status === 'PR_CHECKS_FAILED'
+                const isPaused = item.status === 'PAUSED'
+                const isDone = isWorkItemCompleted(item)
                 const issueHref = deriveExternalIssueUrl(
                   item.repo,
                   item.external_issue ?? item.workflow_external_issue,
                   item.repo_provider,
                 )
+                const tagColor = isCancelled
+                  ? 'default'
+                  : isFailed
+                    ? 'error'
+                    : isPaused
+                      ? 'warning'
+                      : isDone
+                        ? 'green'
+                        : 'processing'
+                const tagText = isCancelled
+                  ? '已停止执行'
+                  : isFailed
+                    ? '已转入失败态'
+                    : isPaused
+                      ? '已暂停'
+                      : isDone
+                        ? '已采纳并完成交付'
+                        : '已采纳·自动续跑中'
                 return (
                   <div
                     key={item.id}
@@ -281,19 +368,12 @@ export function TriageInboxView({
                     }}
                   >
                     <Space size={6} wrap>
-                      <Tag
-                        color={isCancelled ? 'default' : isDone ? 'green' : 'processing'}
-                        className="keel-compact-tag"
-                      >
-                        {isCancelled
-                          ? '已停止执行'
-                          : isDone
-                            ? '已采纳并完成交付'
-                            : '已采纳·自动续跑中'}
+                      <Tag color={tagColor} className="keel-compact-tag">
+                        {tagText}
                       </Tag>
                       <strong>{item.shortRef || item.title}</strong>
                       <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                        {item.title}（{item.status}）
+                        {item.title}（{statusDisplayLabel(item, meta)}）
                       </Typography.Text>
                     </Space>
                     <Space size={6}>
@@ -348,7 +428,7 @@ export function TriageInboxView({
                 lane === 'all' && hasInfraAlert ? (
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--keel-ink)' }}>
-                      当前无待拍板或异常工作项
+                      当前无待拍板或异常任务
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 4 }}>
                       任务队列已清空，但上方存在运行环境或后台服务异常，建议先前往总览排查。
@@ -362,8 +442,22 @@ export function TriageInboxView({
                     <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 4 }}>
                       {lane === 'all'
                         ? '暂无需要你拍板或处理的异常，系统会自动完成剩余工作。'
-                        : '可切换其他分类查看，或返回工作台。'}
+                        : counts.all > 0
+                          ? `其他分类仍有 ${counts.all} 项待处理任务。`
+                          : '暂无待处理任务。'}
                     </div>
+                    <Space size={8} style={{ marginTop: 12 }}>
+                      {lane !== 'all' && counts.all > 0 ? (
+                        <Button size="small" type="primary" onClick={() => setLane('all')}>
+                          查看全部待处理（{counts.all}）
+                        </Button>
+                      ) : null}
+                      {onOpenWorkspace ? (
+                        <Button size="small" onClick={onOpenWorkspace}>
+                          前往工作台
+                        </Button>
+                      ) : null}
+                    </Space>
                   </div>
                 )
               }
@@ -382,7 +476,11 @@ export function TriageInboxView({
                   ? record.item.owner_decision_card.dedup_key
                   : record.item.id
               }
-              expandable={{ expandRowByClick: true }}
+              expandable={{
+                expandRowByClick: true,
+                expandedRowKeys,
+                onExpandedRowsChange: (keys) => setExpandedRowKeys([...keys]),
+              }}
               locale={{ expand: '展开待决请求', collapse: '收起待决请求' }}
               dataSource={visibleEntries}
               onRow={(record) =>
@@ -408,7 +506,7 @@ export function TriageInboxView({
                   ),
                 },
                 {
-                  title: '仓库 / 工作项与阻断原因',
+                  title: '仓库 / 任务与阻断原因',
                   key: 'workitem',
                   render: (_v, r) => (
                     <div
@@ -417,10 +515,10 @@ export function TriageInboxView({
                       <Space size={6} wrap>
                         <span className="keel-meta-pill">{shortRepoTitle(r.item.repo)}</span>
                         <strong className="mono" style={{ fontSize: 12 }}>
-                          {r.children ? `${r.children.length} 个待决请求` : r.item.shortRef}
+                          {r.children ? `${r.children.length} 项同源待拍板` : r.item.shortRef}
                         </strong>
                         <span style={{ fontWeight: 550, color: 'var(--keel-ink)' }}>
-                          {r.children ? '逐项拍板' : r.item.title}
+                          {r.children ? '点击展开逐项处理' : r.item.title}
                         </span>
                         {!r.children && r.item.pr_number != null && (
                           <span className="keel-mono-chip">
@@ -442,20 +540,20 @@ export function TriageInboxView({
                           if (member && member.recommended_option_id !== undefined) {
                             const sourceLabel =
                               member.recommendation_source === 'request_suggested'
-                                ? '请求预设'
-                                : '天问提案'
+                                ? '默认建议'
+                                : '天问推荐'
                             const whyLine =
                               member.why_ai_cannot_proceed &&
                               member.why_ai_cannot_proceed !== r.reasonText ? (
                                 <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                  需人工原因：{member.why_ai_cannot_proceed}
+                                  需人工原因：{humanizeStatusPrefix(member.why_ai_cannot_proceed)}
                                 </Typography.Text>
                               ) : null
                             if (member.recommended_option_id === null) {
                               return (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                                   <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                                    当前请求暂无推荐选项，请根据影响自行选择
+                                    暂无默认建议，请打开详情查看影响后自行选择
                                   </Typography.Text>
                                   {whyLine}
                                 </div>
@@ -465,7 +563,7 @@ export function TriageInboxView({
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                                 <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
                                   <Tag color="green" className="keel-compact-tag">
-                                    推荐 [{member.recommended_option_id}] · {sourceLabel}
+                                    {sourceLabel}
                                   </Tag>
                                   <span>
                                     {member.recommended_option_text ?? member.recommended_option_id}
@@ -487,7 +585,7 @@ export function TriageInboxView({
                           card.why_ai_cannot_proceed &&
                           card.why_ai_cannot_proceed !== r.reasonText ? (
                             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                              需人工原因：{card.why_ai_cannot_proceed}
+                              需人工原因：{humanizeStatusPrefix(card.why_ai_cannot_proceed)}
                             </Typography.Text>
                           ) : null
                         if (!rec) return cardWhyLine
@@ -496,7 +594,7 @@ export function TriageInboxView({
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                               <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
                                 <Tag color="warning" className="keel-compact-tag">
-                                  建议分歧
+                                  建议存在分歧
                                 </Tag>
                                 <span>{rec.summary}</span>
                               </div>
@@ -541,7 +639,7 @@ export function TriageInboxView({
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                               <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
                                 <Tag color="green" className="keel-compact-tag">
-                                  一致建议 [{rec.option_id}]
+                                  一致建议
                                 </Tag>
                                 <span>{rec.option_text ?? rec.summary}</span>
                                 {rationales.length > 0 ? (
@@ -565,7 +663,7 @@ export function TriageInboxView({
                         )
                       })()}
                       {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
-                        <Typography.Text type="secondary">
+                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                           命中规则：
                           {r.item.owner_decision_card?.root_cause?.matched_rules?.join('，')}
                         </Typography.Text>
@@ -589,71 +687,126 @@ export function TriageInboxView({
                 {
                   title: '操作',
                   key: 'actions',
-                  width: 248,
+                  width: 260,
                   align: 'right',
                   render: (_v, r) => {
-                    if (r.children) return null
+                    if (r.children) {
+                      const groupKey = r.item.owner_decision_card?.dedup_key ?? r.item.id
+                      const isExpanded = expandedRowKeys.includes(groupKey)
+                      return (
+                        <Button
+                          size="small"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleGroupExpand(groupKey)
+                          }}
+                        >
+                          {isExpanded ? '收起' : `展开 ${r.children.length} 项`}
+                        </Button>
+                      )
+                    }
                     const { item, lane: itemLane } = r
                     const ticketTaskId = item.ticket_task_id
+                    const activeRowBusy = ticketTaskId ? busyByTask[ticketTaskId] : undefined
+                    const rowDisabled = Boolean(activeRowBusy)
+                    const showReconcilePr =
+                      Boolean(ticketTaskId) &&
+                      (item.can_reconcile_pr !== undefined
+                        ? item.can_reconcile_pr
+                        : recordHasUncertainGateway(item) ||
+                          (Boolean(item.pr_url) && item.status === 'PAUSED'))
+                    const showReobserveChecks =
+                      Boolean(ticketTaskId) &&
+                      (item.can_reobserve_checks !== undefined
+                        ? item.can_reobserve_checks
+                        : item.status === 'PR_CHECKS_FAILED')
+                    const showSupervise =
+                      Boolean(ticketTaskId) &&
+                      (item.can_supervise !== undefined
+                        ? item.can_supervise
+                        : itemLane === 'anomaly' ||
+                          item.status === 'PAUSED' ||
+                          item.status === 'PR_CHECKS_FAILED')
                     return (
                       <Space size={5} wrap style={{ justifyContent: 'flex-end' }}>
                         {item.pr_url ? (
-                          <Button size="small" href={item.pr_url} target="_blank" rel="noreferrer">
+                          <Button
+                            size="small"
+                            href={item.pr_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                          >
                             查看 PR
                           </Button>
                         ) : null}
-                        {ticketTaskId &&
-                        (recordHasUncertainGateway(item) ||
-                          (item.pr_url && item.status === 'WAITING_HUMAN')) ? (
-                          <Button
-                            size="small"
-                            icon={<SyncOutlined />}
-                            loading={busyId === `${ticketTaskId}:reconcile-pr`}
-                            onClick={() =>
-                              void handleQuickAction(
-                                ticketTaskId,
-                                'reconcile-pr',
-                                '已核对远端 PR，未改变 Keel 的工单状态。',
-                              )
-                            }
-                          >
-                            核对远端 PR
-                          </Button>
+                        {ticketTaskId && showReconcilePr ? (
+                          <Tooltip title="只读查询 GitHub PR 最新状态，不会改动当前任务">
+                            <Button
+                              size="small"
+                              icon={<SyncOutlined />}
+                              loading={activeRowBusy === `${ticketTaskId}:reconcile-pr`}
+                              disabled={rowDisabled}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleQuickAction(
+                                  ticketTaskId,
+                                  'reconcile-pr',
+                                  '已完成远端 PR 状态核对',
+                                )
+                              }}
+                            >
+                              核对远端 PR
+                            </Button>
+                          </Tooltip>
                         ) : null}
-                        {ticketTaskId && item.status === 'PR_CHECKS_FAILED' ? (
-                          <Button
-                            size="small"
-                            icon={<ReloadOutlined />}
-                            loading={busyId === `${ticketTaskId}:reobserve-checks`}
-                            onClick={() =>
-                              void handleQuickAction(
-                                ticketTaskId,
-                                'reobserve-checks',
-                                '已重新拉取远端 CI 检查状态',
-                              )
-                            }
-                          >
-                            重新检查 CI
-                          </Button>
+                        {ticketTaskId && showReobserveChecks ? (
+                          <Tooltip title="重新拉取该 PR 最新提交的远端 CI 检查结果">
+                            <Button
+                              size="small"
+                              icon={<ReloadOutlined />}
+                              loading={activeRowBusy === `${ticketTaskId}:reobserve-checks`}
+                              disabled={rowDisabled}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleQuickAction(
+                                  ticketTaskId,
+                                  'reobserve-checks',
+                                  '已发起重新读取远端 CI 检查状态，请稍候查看最新结果',
+                                  {
+                                    ...(item.check_target_id
+                                      ? { target_id: item.check_target_id }
+                                      : {}),
+                                    ...(item.check_head_sha
+                                      ? { head_sha: item.check_head_sha }
+                                      : {}),
+                                  },
+                                )
+                              }}
+                            >
+                              重新检查 CI
+                            </Button>
+                          </Tooltip>
                         ) : null}
-                        {ticketTaskId &&
-                        (itemLane === 'anomaly' ||
-                          item.status === 'PAUSED' ||
-                          item.status === 'PR_CHECKS_FAILED') ? (
-                          <Button
-                            size="small"
-                            icon={<RobotOutlined />}
-                            loading={busyId === `${ticketTaskId}:supervise`}
-                            onClick={() =>
-                              void handleQuickAction(
-                                ticketTaskId,
-                                'supervise',
-                                '已触发天问主动监督诊断与救援',
-                              )
-                            }
-                          >
-                            天问诊断救援
-                          </Button>
+                        {ticketTaskId && showSupervise ? (
+                          <Tooltip title="触发天问自动诊断卡住或异常原因，并在安全范围内尝试恢复">
+                            <Button
+                              size="small"
+                              icon={<RobotOutlined />}
+                              loading={activeRowBusy === `${ticketTaskId}:supervise`}
+                              disabled={rowDisabled}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleQuickAction(
+                                  ticketTaskId,
+                                  'supervise',
+                                  '已完成天问诊断与恢复动作',
+                                )
+                              }}
+                            >
+                              天问诊断救援
+                            </Button>
+                          </Tooltip>
                         ) : null}
                         <Button
                           type={
@@ -661,7 +814,10 @@ export function TriageInboxView({
                           }
                           danger={itemLane === 'redline'}
                           size="small"
-                          onClick={() => onSelectItem(item)}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onSelectItem(item)
+                          }}
                         >
                           {itemLane === 'redline'
                             ? '审阅红线并拍板'

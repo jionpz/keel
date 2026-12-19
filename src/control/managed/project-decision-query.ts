@@ -13,7 +13,7 @@ import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
 import { autoFulfillWaitingSiblingDecisions, getDecisionRequest } from './decision-store.js'
 import { promoteHumanResolutionInTx } from './policy-store.js'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DEFAULT_BUDGET_ENTRIES = 8
 const DEFAULT_BUDGET_TOKENS = 4000
 const MAX_BUDGET_ENTRIES = 64

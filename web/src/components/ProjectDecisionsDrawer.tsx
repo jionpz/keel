@@ -7,15 +7,27 @@ import {
   Drawer,
   Empty,
   Input,
+  Popconfirm,
   Select,
+  Skeleton,
   Space,
   Tag,
   Typography,
 } from 'antd'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchJSON, postAction } from '../api.js'
 import type { ProjectDecisionDetailItem, RepoDecisionsResponse, RepoRecord } from '../types.js'
-import { fmtClock, shortRepoTitle } from '../utils/format.js'
+import { fmtTime, shortRepoTitle } from '../utils/format.js'
+import {
+  actionCategoryLabel,
+  decisionDispositionLabel,
+  decisionKindLabel,
+  environmentLabel,
+  humanStatusLabel,
+  reversibilityLabel,
+} from '../utils/statusText.js'
+
+const QUICK_REVOKE_REASONS = ['需求变化', '策略调整', '仅限历史任务'] as const
 
 interface ProjectDecisionsDrawerProps {
   readonly open: boolean
@@ -49,53 +61,117 @@ export function ProjectDecisionsDrawer({
   const [decisions, setDecisions] = useState<readonly ProjectDecisionDetailItem[]>([])
   const [loading, setLoading] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
-  const [activeOnly, setActiveOnly] = useState(false)
+  const [activeOnly, setActiveOnly] = useState(true)
   const [revokingId, setRevokingId] = useState<string | null>(null)
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
   const [revokeReasonById, setRevokeReasonById] = useState<Record<string, string>>({})
+  const [revokeErrorById, setRevokeErrorById] = useState<Record<string, string>>({})
   const [actionFeedback, setActionFeedback] = useState<{
     readonly kind: 'success' | 'error'
     readonly text: string
   } | null>(null)
+  const loadSeqRef = useRef(0)
 
   const effectiveRepoId = repoId ?? repos[0]?.id ?? null
+  const activeContextRef = useRef({ repoId: effectiveRepoId, activeOnly, open })
+  activeContextRef.current = { repoId: effectiveRepoId, activeOnly, open }
 
   const loadDecisions = useCallback(async () => {
-    if (!effectiveRepoId) {
+    const seq = ++loadSeqRef.current
+    const reqRepoId = effectiveRepoId
+    const reqActiveOnly = activeOnly
+    if (!reqRepoId) {
       setDecisions([])
+      setLoading(false)
       return
     }
     setLoading(true)
     setErrorText(null)
     try {
-      const url = `/api/repos/${encodeURIComponent(effectiveRepoId)}/decisions${
-        activeOnly ? '?activeOnly=1' : ''
+      const url = `/api/repos/${encodeURIComponent(reqRepoId)}/decisions${
+        reqActiveOnly ? '?activeOnly=1' : ''
       }`
       const res = await fetchJSON<RepoDecisionsResponse>(url)
+      if (
+        seq !== loadSeqRef.current ||
+        activeContextRef.current.repoId !== reqRepoId ||
+        activeContextRef.current.activeOnly !== reqActiveOnly
+      ) {
+        return
+      }
       setDecisions(res.decisions ?? [])
     } catch (err) {
+      if (
+        seq !== loadSeqRef.current ||
+        activeContextRef.current.repoId !== reqRepoId ||
+        activeContextRef.current.activeOnly !== reqActiveOnly
+      ) {
+        return
+      }
       setErrorText(err instanceof Error ? err.message : '加载项目决定台账失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [effectiveRepoId, activeOnly])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setActionFeedback(null)
+      setConfirmRevokeId(null)
+      setRevokeErrorById({})
+      return
+    }
     void loadDecisions()
   }, [open, loadDecisions])
 
-  const handleRevoke = async (decisionId: string) => {
-    if (!effectiveRepoId) return
+  const [prevRepoId, setPrevRepoId] = useState<string | null>(effectiveRepoId)
+  if (prevRepoId !== effectiveRepoId) {
+    setPrevRepoId(effectiveRepoId)
+    // 切换仓库立即清空旧仓库列表与反馈，避免跨仓误读
+    setDecisions([])
+    setErrorText(null)
+    setActionFeedback(null)
+    setConfirmRevokeId(null)
+    setRevokeErrorById({})
+  }
+
+  const requestRevokeConfirm = (decisionId: string) => {
     const reason = (revokeReasonById[decisionId] ?? '').trim()
     if (!reason) {
-      setActionFeedback({ kind: 'error', text: '撤销项目决定前必须填写撤销理由' })
+      setRevokeErrorById((prev) => ({
+        ...prev,
+        [decisionId]: '撤销前请先填写撤销理由',
+      }))
+      setConfirmRevokeId(null)
       return
     }
+    setRevokeErrorById((prev) => {
+      if (!(decisionId in prev)) return prev
+      const next = { ...prev }
+      delete next[decisionId]
+      return next
+    })
+    setConfirmRevokeId(decisionId)
+  }
+
+  const handleRevoke = async (decisionId: string) => {
+    const targetRepoId = effectiveRepoId
+    if (!targetRepoId) return
+    const reason = (revokeReasonById[decisionId] ?? '').trim()
+    if (!reason) {
+      setRevokeErrorById((prev) => ({
+        ...prev,
+        [decisionId]: '撤销前请先填写撤销理由',
+      }))
+      setConfirmRevokeId(null)
+      return
+    }
+    setConfirmRevokeId(null)
     setRevokingId(decisionId)
     setActionFeedback(null)
     try {
       await postAction(
-        `/api/repos/${encodeURIComponent(effectiveRepoId)}/decisions/${encodeURIComponent(decisionId)}/revoke`,
+        `/api/repos/${encodeURIComponent(targetRepoId)}/decisions/${encodeURIComponent(decisionId)}/revoke`,
         { reason },
       )
       setRevokeReasonById((prev) => {
@@ -103,16 +179,27 @@ export function ProjectDecisionsDrawer({
         delete next[decisionId]
         return next
       })
-      setActionFeedback({ kind: 'success', text: '已撤销该项目决定，后续同类请求不再沿用。' })
-      await loadDecisions()
-      onDecisionMutated?.()
-    } catch (err) {
-      setActionFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : '撤销失败',
+      setRevokeErrorById((prev) => {
+        if (!(decisionId in prev)) return prev
+        const next = { ...prev }
+        delete next[decisionId]
+        return next
       })
+      onDecisionMutated?.()
+      // 若用户在异步请求期间已切到其他仓库或关闭抽屉，不再用旧仓库闭包污染当前视图
+      if (activeContextRef.current.repoId === targetRepoId && activeContextRef.current.open) {
+        setActionFeedback({ kind: 'success', text: '已撤销该项目决定，后续同类请求不再沿用。' })
+        await loadDecisions()
+      }
+    } catch (err) {
+      if (activeContextRef.current.repoId === targetRepoId && activeContextRef.current.open) {
+        setActionFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '撤销失败，请稍后重试',
+        })
+      }
     } finally {
-      setRevokingId(null)
+      setRevokingId((curr) => (curr === decisionId ? null : curr))
     }
   }
 
@@ -144,7 +231,7 @@ export function ProjectDecisionsDrawer({
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {repos.length > 0 && (
+        {repos.length > 1 && (
           <Space size={8} wrap>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               所属仓库：
@@ -176,10 +263,16 @@ export function ProjectDecisionsDrawer({
 
         {errorText ? (
           <Alert type="error" showIcon title="加载失败" description={errorText} />
+        ) : loading && decisions.length === 0 ? (
+          <Card size="small">
+            <Skeleton active paragraph={{ rows: 3 }} />
+          </Card>
         ) : decisions.length === 0 ? (
           <Empty
             description={
-              activeOnly ? '当前仓库暂无生效中的项目决定' : '当前仓库尚无已确认的项目决定'
+              activeOnly
+                ? '当前仓库暂无生效中的项目决定；可取消勾选「仅看生效中」查看历史记录'
+                : '当前仓库尚无已确认的项目决定'
             }
           />
         ) : (
@@ -188,6 +281,8 @@ export function ProjectDecisionsDrawer({
             const d = item.decision
             const isExclude = item.polarity === 'exclude'
             const reasonValue = revokeReasonById[d.id] ?? ''
+            const inlineError = revokeErrorById[d.id]
+            const targetOptionLabel = item.target_option_text || d.selected_option_id
             return (
               <Card
                 key={d.id}
@@ -201,65 +296,80 @@ export function ProjectDecisionsDrawer({
                     <Tag color={isExclude ? 'warning' : 'processing'} className="keel-compact-tag">
                       {isExclude ? '排除项' : '正向沿用'}
                     </Tag>
-                    <Typography.Text code style={{ fontSize: 11.5 }}>
-                      {d.decision_key} · v{d.version}
-                    </Typography.Text>
+                    <span style={{ fontWeight: 600, fontSize: 12.5 }}>{d.statement}</span>
                   </Space>
                 }
                 extra={
-                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                    引用 {item.citing_resolutions.length} 次
-                  </Typography.Text>
+                  item.citing_resolutions.length > 0 ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                      已沿用 {item.citing_resolutions.length} 次
+                    </Typography.Text>
+                  ) : null
                 }
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
                   <div>
-                    <strong>所有者原话 / 决定声明：</strong>
-                    <span>{d.statement}</span>
-                  </div>
-                  <div>
                     <strong>{isExclude ? '排除选项：' : '生效选择：'}</strong>
-                    <span>
-                      [{d.selected_option_id}] {item.target_option_text}
-                    </span>
+                    <span>{targetOptionLabel}</span>
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     <Tag className="keel-compact-tag">
-                      类型：{d.scope.decision_kinds.join(', ')}
-                    </Tag>
-                    <Tag className="keel-compact-tag">动作：{d.scope.actions.join(', ')}</Tag>
-                    <Tag className="keel-compact-tag">环境：{d.scope.environments.join(', ')}</Tag>
-                    <Tag className="keel-compact-tag">
-                      可逆性：{d.scope.reversibilities.join(', ')}
+                      类型：{d.scope.decision_kinds.map((k) => decisionKindLabel(k)).join('、')}
                     </Tag>
                     <Tag className="keel-compact-tag">
-                      资源：{d.scope.resource_selectors.join(', ')}
+                      动作：{d.scope.actions.map((a) => actionCategoryLabel(a)).join('、')}
                     </Tag>
+                    <Tag className="keel-compact-tag">
+                      环境：{d.scope.environments.map((e) => environmentLabel(e)).join('、')}
+                    </Tag>
+                    <Tag className="keel-compact-tag">
+                      可逆性：
+                      {d.scope.reversibilities.map((r) => reversibilityLabel(r)).join('、')}
+                    </Tag>
+                    {d.scope.resource_selectors.length > 0 && (
+                      <Tag className="keel-compact-tag">
+                        资源：{d.scope.resource_selectors.join(', ')}
+                      </Tag>
+                    )}
                   </div>
 
                   <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                    创建人：{d.created_by} · 生效时间：{fmtClock(d.valid_from)}
-                    {d.valid_until ? ` ～ ${fmtClock(d.valid_until)}` : '（长期有效，未设到期）'}
-                    {item.source_trace.request_id
-                      ? ` · 来源请求 ${item.source_trace.request_id.slice(0, 8)}@r${item.source_trace.request_revision ?? 1}`
-                      : d.source_ref
-                        ? ` · 来源：${d.source_ref}`
-                        : ''}
+                    创建人：{d.created_by} · 生效时间：{fmtTime(d.valid_from)}
+                    {d.valid_until ? ` ～ ${fmtTime(d.valid_until)}` : '（长期有效）'}
+                    {' · 规则键：'}
+                    <span className="mono">
+                      {d.decision_key} (v{d.version})
+                    </span>
                   </Typography.Text>
 
                   {item.source_trace.question ? (
-                    <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                      原问题
-                      {item.source_trace.ticket_id ? `（${item.source_trace.ticket_id}）` : ''}：
-                      {item.source_trace.question}
-                    </Typography.Text>
+                    <Space size={6} wrap style={{ fontSize: 11.5 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                        来源问题
+                        {item.source_trace.ticket_id ? `（${item.source_trace.ticket_id}）` : ''}：
+                        {item.source_trace.question}
+                      </Typography.Text>
+                      {item.source_trace.ticket_task_id && onJumpToTaskId ? (
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                          onClick={() => {
+                            onClose()
+                            onJumpToTaskId(item.source_trace.ticket_task_id as string)
+                          }}
+                        >
+                          查看来源任务
+                        </Button>
+                      ) : null}
+                    </Space>
                   ) : null}
 
                   {d.revoked_at ? (
                     <Alert
                       type="warning"
                       showIcon
-                      title={`已由 ${d.revoked_by ?? 'owner'} 于 ${fmtClock(d.revoked_at)} 撤销`}
+                      title={`已由 ${d.revoked_by ?? '负责人'} 于 ${fmtTime(d.revoked_at)} 撤销`}
                       description={d.revocation_reason ?? '未记录撤销原因'}
                     />
                   ) : null}
@@ -288,14 +398,17 @@ export function ProjectDecisionsDrawer({
                             fontSize: 11.5,
                           }}
                         >
-                          <Tag className="keel-compact-tag">{cit.disposition}</Tag>
+                          <Tag className="keel-compact-tag">
+                            {decisionDispositionLabel(cit.disposition)}
+                          </Tag>
                           <span>
-                            {cit.ticket_id ?? cit.request_id.slice(0, 8)}（r{cit.request_revision}）
+                            {cit.ticket_id ?? cit.request_id.slice(0, 8)}（第 {cit.request_revision}{' '}
+                            版）
                             {cit.answer ? ` → ${cit.answer}` : ''}
                           </span>
                           {cit.task_status ? (
                             <Tag color="default" className="keel-compact-tag">
-                              {cit.task_status}
+                              {humanStatusLabel(cit.task_status)}
                             </Tag>
                           ) : null}
                           {cit.ticket_task_id && onJumpToTaskId ? (
@@ -322,31 +435,88 @@ export function ProjectDecisionsDrawer({
                         borderTop: '1px dashed var(--keel-border-soft)',
                         paddingTop: 6,
                         display: 'flex',
+                        flexDirection: 'column',
                         gap: 6,
-                        alignItems: 'center',
                       }}
                     >
-                      <Input
-                        size="small"
-                        placeholder="输入撤销理由（例如：需求变更，不再沿用此偏好）…"
-                        value={reasonValue}
-                        disabled={revokingId === d.id}
-                        onChange={(e) =>
-                          setRevokeReasonById((prev) => ({
-                            ...prev,
-                            [d.id]: e.target.value,
-                          }))
-                        }
-                      />
-                      <Button
-                        size="small"
-                        danger
-                        icon={<StopOutlined />}
-                        loading={revokingId === d.id}
-                        onClick={() => void handleRevoke(d.id)}
-                      >
-                        撤销决定
-                      </Button>
+                      <Space size={4} wrap>
+                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                          常用理由：
+                        </Typography.Text>
+                        {QUICK_REVOKE_REASONS.map((preset) => (
+                          <Button
+                            key={preset}
+                            size="small"
+                            type="text"
+                            style={{ fontSize: 11, height: 20, paddingInline: 6 }}
+                            disabled={revokingId === d.id}
+                            onClick={() => {
+                              setRevokeReasonById((prev) => ({ ...prev, [d.id]: preset }))
+                              setRevokeErrorById((prev) => {
+                                if (!(d.id in prev)) return prev
+                                const next = { ...prev }
+                                delete next[d.id]
+                                return next
+                              })
+                            }}
+                          >
+                            {preset}
+                          </Button>
+                        ))}
+                      </Space>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <Input
+                          size="small"
+                          status={inlineError ? 'error' : ''}
+                          placeholder="输入撤销理由（例如：需求变更，不再沿用此偏好）…"
+                          value={reasonValue}
+                          disabled={revokingId === d.id}
+                          onPressEnter={() => requestRevokeConfirm(d.id)}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            setRevokeReasonById((prev) => ({
+                              ...prev,
+                              [d.id]: val,
+                            }))
+                            if (val.trim()) {
+                              setRevokeErrorById((prev) => {
+                                if (!(d.id in prev)) return prev
+                                const next = { ...prev }
+                                delete next[d.id]
+                                return next
+                              })
+                            }
+                          }}
+                        />
+                        <Popconfirm
+                          open={confirmRevokeId === d.id}
+                          onOpenChange={(nextOpen) => {
+                            if (!nextOpen) setConfirmRevokeId(null)
+                          }}
+                          title="确认撤销该项目决定？"
+                          description="撤销后后续同类任务将重新向你确认，不再自动沿用此规则。"
+                          okText="确认撤销"
+                          cancelText="先不撤销"
+                          okButtonProps={{ danger: true, loading: revokingId === d.id }}
+                          placement="topRight"
+                          onConfirm={() => void handleRevoke(d.id)}
+                        >
+                          <Button
+                            size="small"
+                            danger
+                            icon={<StopOutlined />}
+                            loading={revokingId === d.id}
+                            onClick={() => requestRevokeConfirm(d.id)}
+                          >
+                            撤销决定
+                          </Button>
+                        </Popconfirm>
+                      </div>
+                      {inlineError ? (
+                        <div style={{ fontSize: 11.5, color: 'var(--keel-red-ink)' }}>
+                          {inlineError}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>

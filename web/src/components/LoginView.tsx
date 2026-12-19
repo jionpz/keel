@@ -1,7 +1,7 @@
 import { MoonOutlined, SunOutlined } from '@ant-design/icons'
 import { Alert, Button, Checkbox, Form, Input, Typography } from 'antd'
 import { useState } from 'react'
-import { readConsoleToken, updateConsoleToken } from '../api.js'
+import { readConsoleToken, resolveSafeNextPath, updateConsoleToken } from '../api.js'
 
 interface LoginViewProps {
   readonly isDark: boolean
@@ -14,7 +14,7 @@ interface LoginFormValues {
   readonly remember?: boolean
 }
 
-function KeelArchitectureDiagram() {
+function KeelFlowDiagram() {
   return (
     <div className="keel-login-diagram" aria-hidden="true">
       <svg
@@ -25,7 +25,6 @@ function KeelArchitectureDiagram() {
         style={{ display: 'block' }}
         aria-hidden="true"
       >
-        {/* 主龙骨基准线 */}
         <line
           x1="18"
           y1="78"
@@ -37,7 +36,7 @@ function KeelArchitectureDiagram() {
         />
         <line x1="40" y1="78" x2="296" y2="78" stroke="var(--keel-emerald)" strokeWidth="2.5" />
 
-        {/* 节点 1：Fact Plane */}
+        {/* 节点 1：需求自动接单 */}
         <rect
           x="18"
           y="20"
@@ -49,23 +48,16 @@ function KeelArchitectureDiagram() {
           strokeWidth="1.2"
         />
         <rect x="18" y="20" width="3.5" height="44" rx="1.5" fill="var(--keel-emerald)" />
-        <text
-          x="30"
-          y="38"
-          fill="var(--keel-ink)"
-          fontSize="11.5"
-          fontWeight="700"
-          fontFamily="var(--keel-mono)"
-        >
-          Fact Plane
+        <text x="30" y="38" fill="var(--keel-ink)" fontSize="12" fontWeight="700">
+          需求自动接单
         </text>
         <text x="30" y="54" fill="var(--keel-ink-3)" fontSize="10.5">
-          PostgreSQL · 私有 Git
+          任务与代码全程留痕
         </text>
         <line x1="80" y1="64" x2="80" y2="78" stroke="var(--keel-emerald)" strokeWidth="1.5" />
         <circle cx="80" cy="78" r="4.5" fill="var(--keel-emerald)" />
 
-        {/* 节点 2：Control Plane */}
+        {/* 节点 2：自动开发与验证 */}
         <rect
           x="168"
           y="20"
@@ -77,23 +69,16 @@ function KeelArchitectureDiagram() {
           strokeWidth="1.4"
         />
         <rect x="168" y="20" width="3.5" height="44" rx="1.5" fill="var(--keel-emerald)" />
-        <text
-          x="180"
-          y="38"
-          fill="var(--keel-ink)"
-          fontSize="11.5"
-          fontWeight="700"
-          fontFamily="var(--keel-mono)"
-        >
-          Control Plane
+        <text x="180" y="38" fill="var(--keel-ink)" fontSize="12" fontWeight="700">
+          自动开发与验证
         </text>
         <text x="180" y="54" fill="var(--keel-ink-3)" fontSize="10.5">
-          状态转移 · 决策接纳
+          测试 · 评审 · 持续推进
         </text>
         <line x1="232" y1="64" x2="232" y2="78" stroke="var(--keel-emerald)" strokeWidth="1.5" />
         <circle cx="232" cy="78" r="4.5" fill="var(--keel-emerald)" />
 
-        {/* 节点 3：受控网关 & 红线拍板 */}
+        {/* 节点 3：安全红线拍板 */}
         <rect
           x="322"
           y="20"
@@ -105,18 +90,11 @@ function KeelArchitectureDiagram() {
           strokeWidth="1.2"
         />
         <rect x="322" y="20" width="3.5" height="44" rx="1.5" fill="var(--keel-red)" />
-        <text
-          x="334"
-          y="38"
-          fill="var(--keel-red-ink)"
-          fontSize="11.5"
-          fontWeight="700"
-          fontFamily="var(--keel-mono)"
-        >
-          Redline Gate
+        <text x="334" y="38" fill="var(--keel-red-ink)" fontSize="12" fontWeight="700">
+          安全红线拍板
         </text>
         <text x="334" y="54" fill="var(--keel-red-ink)" fontSize="10.5">
-          受保护路径人工拍板
+          高危改动人工确认
         </text>
         <line x1="382" y1="64" x2="382" y2="78" stroke="var(--keel-red)" strokeWidth="1.5" />
         <circle
@@ -128,7 +106,7 @@ function KeelArchitectureDiagram() {
           strokeWidth="2"
         />
 
-        {/* 下方 Execution Plane */}
+        {/* 下方 AI 执行层 */}
         <rect
           x="92"
           y="96"
@@ -147,18 +125,11 @@ function KeelArchitectureDiagram() {
           stroke="var(--keel-border-strong)"
           strokeWidth="1.5"
         />
-        <text
-          x="108"
-          y="114"
-          fill="var(--keel-ink)"
-          fontSize="11.5"
-          fontWeight="700"
-          fontFamily="var(--keel-mono)"
-        >
-          Execution Plane
+        <text x="108" y="114" fill="var(--keel-ink)" fontSize="12" fontWeight="700">
+          独立 Git 工作区执行
         </text>
         <text x="108" y="130" fill="var(--keel-ink-3)" fontSize="10.5">
-          宿主直连 omp / pi / claude / codex · 只读回传结构化结果
+          调用本机 AI 编程工具，按项目设置完成验证与交付
         </text>
       </svg>
     </div>
@@ -202,18 +173,21 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
         if (onLoginSuccess) {
           onLoginSuccess()
         } else {
-          window.location.replace('/')
+          window.location.replace(resolveSafeNextPath(window.location.search))
         }
         return
       }
-      let body: { error?: string } | null = null
+      let body: { error?: string; retry_after_sec?: number } | null = null
       try {
-        body = (await res.json()) as { error?: string }
+        body = (await res.json()) as { error?: string; retry_after_sec?: number }
       } catch {
         body = null
       }
       if (res.status === 429) {
-        const retry = res.headers.get('retry-after') ?? '60'
+        const retry =
+          body?.retry_after_sec !== undefined
+            ? String(body.retry_after_sec)
+            : (res.headers.get('retry-after') ?? '60')
         setErrorText(`尝试过多，请 ${retry} 秒后再试`)
       } else {
         setErrorText(body?.error || `登录失败（HTTP ${res.status}）`)
@@ -227,7 +201,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
 
   return (
     <main className="keel-login-shell">
-      <section className="keel-login-poster" aria-label="Keel 系统架构说明">
+      <section className="keel-login-poster" aria-label="Keel 工作流程说明">
         <div className="keel-login-poster-head">
           <span className="keel-login-logo" aria-hidden="true">
             <svg
@@ -247,24 +221,24 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
             </svg>
           </span>
           <div>
-            <div className="keel-login-brand-name">Keel · 龙骨运行层</div>
-            <div className="keel-login-brand-sub">AI 工程研发控制台</div>
+            <div className="keel-login-brand-name">Keel 控制台</div>
+            <div className="keel-login-brand-sub">自动化软件研发驾驶舱</div>
           </div>
         </div>
 
         <div className="keel-login-hero">
-          <h1 className="keel-login-headline">持久推进软件研发流水线，人工仅在安全红线处拍板</h1>
+          <h1 className="keel-login-headline">后台持续推进研发任务，你只需在关键节点拍板</h1>
           <p className="keel-login-lead">
-            由 jstack 固定路线驱动规划、开发、验证、评审与受控 PR
-            交付；所有事实状态落入持久化台账，控制台只做只读投影与受控事务转发。
+            从接手 Issue 到开发、验证、评审与按项目设置交付（本地分支、PR 或自动合并），
+            常规流程由系统自动推进；遇到受保护文件、异常卡顿或需要业务决策时，统一汇总到控制台等你一键确认。
           </p>
-          <KeelArchitectureDiagram />
+          <KeelFlowDiagram />
         </div>
 
         <div className="keel-login-poster-foot">
-          <span className="keel-meta-pill">本机回环校验</span>
-          <span className="keel-meta-pill">零外部 CDN 连接</span>
-          <span className="keel-meta-pill">只读事实投影</span>
+          <span className="keel-meta-pill">本机安全会话</span>
+          <span className="keel-meta-pill">全程可回溯留痕</span>
+          <span className="keel-meta-pill">高危改动人工把关</span>
         </div>
       </section>
 
@@ -275,16 +249,18 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
             size="small"
             icon={isDark ? <SunOutlined /> : <MoonOutlined />}
             onClick={onToggleTheme}
-            aria-label={isDark ? '切换到亮色主题' : '切换到暗色主题'}
+            aria-label={isDark ? '切换为浅色外观' : '切换为深色外观'}
           >
-            {isDark ? '亮色' : '暗色'}
+            {isDark ? '浅色外观' : '深色外观'}
           </Button>
         </div>
 
         <div className="keel-login-panel">
           <div className="keel-login-panel-head">
             <h2 className="keel-login-panel-title">进入 Keel 控制台</h2>
-            <div className="keel-login-panel-sub">输入本机访问口令以建立加密会话</div>
+            <div className="keel-login-panel-sub">
+              输入已配置的访问口令（或启动终端显示的随机口令）即可进入
+            </div>
           </div>
 
           <Form<LoginFormValues>
@@ -304,7 +280,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
                 size="middle"
                 autoFocus
                 autoComplete="current-password"
-                placeholder="输入访问口令（KEEL_CONSOLE_PASSWORD）"
+                placeholder="输入访问口令"
               />
             </Form.Item>
 
@@ -338,8 +314,8 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
             type="secondary"
             style={{ margin: 0, fontSize: 12, lineHeight: 1.55 }}
           >
-            登录状态仅保存在本机浏览器；访问口令可在启动日志中查看，或通过环境变量{' '}
-            <Typography.Text code>KEEL_CONSOLE_PASSWORD</Typography.Text> 指定。
+            登录状态仅保存在当前浏览器；访问口令可在启动终端日志中查看，或通过{' '}
+            <Typography.Text code>KEEL_CONSOLE_PASSWORD</Typography.Text> 固定设置。
           </Typography.Paragraph>
         </div>
       </section>

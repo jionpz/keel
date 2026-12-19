@@ -82,6 +82,9 @@ export async function mcpMain(args: readonly string[], version: string): Promise
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
   try {
+    if (process.stdin.isTTY) {
+      console.error('keel mcp: 正在通过 stdio 等待 MCP 客户端连接（按 Ctrl+C 退出）')
+    }
     await server.connect(transport)
     await stopped
     if (shutdown.signal.reason !== null) throw shutdown.signal.reason

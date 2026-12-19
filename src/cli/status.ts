@@ -172,10 +172,26 @@ export async function statusMain(
   argv: readonly string[],
   deps: StatusMainDeps = {},
 ): Promise<void> {
-  const { positionals, flags } = parseArgs(argv)
+  let parsed: ReturnType<typeof parseArgs>
+  try {
+    parsed = parseArgs(argv, { booleanFlags: ['json'] })
+  } catch (error) {
+    console.error(`status: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+    return
+  }
+  const { positionals, flags, rawFlags } = parsed
   if (flags.help === true) {
     console.log(HELP)
     return
+  }
+
+  for (const key of Object.keys(flags)) {
+    if (!['repo', 'json', 'help'].includes(key)) {
+      console.error(`status: 未知选项 --${key}；运行 keel status --help 查看可用选项`)
+      process.exitCode = 1
+      return
+    }
   }
 
   if (positionals.length > 0) {
@@ -187,6 +203,7 @@ export async function statusMain(
   }
 
   const queryQueue = deps.queryQueue ?? queryRepoQueueStatus
+  void rawFlags
   const listRepos = deps.listRepos ?? defaultListRepos
   const detectOriginUrl = deps.detectOriginUrl ?? defaultDetectOriginUrl
   const evaluateAutonomy =
