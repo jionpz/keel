@@ -79,6 +79,7 @@ it('延迟的旧心跳不吞同时间戳的 401+503，真实恢复扫描才清�
                 )
               )
                 mixedRequested = true
+              if (update.status === 'RUNNING' && update.scanCompleted) healthyScan = true
               return pending ?? Promise.resolve()
             },
           }),
@@ -103,10 +104,6 @@ it('延迟的旧心跳不吞同时间戳的 401+503，真实恢复扫描才清�
         await delayed
       }
       ingressWrites.push(record)
-    },
-    async recordObservation(sample) {
-      if (sample.role === 'ingress' && sample.status === 'RUNNING' && sample.scanCompleted)
-        healthyScan = true
     },
   })
   const mixed = expect.objectContaining({

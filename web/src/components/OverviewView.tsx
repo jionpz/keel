@@ -111,245 +111,72 @@ function fmtDurationMs(ms: number | null): string {
   return `${(min / 60).toFixed(1)}h`
 }
 
-function autonomyVerdictMeta(verdict: StatsAutonomySummary['verdict']): {
-  readonly label: string
-  readonly color: string
-} {
-  if (verdict === 'PASSED') return { label: '交付达标', color: 'success' }
-  if (verdict === 'BELOW_TARGET') return { label: '未达标需收敛', color: 'error' }
-  return { label: '样本积累中', color: 'warning' }
-}
-
 function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomySummary }) {
-  const cohort = autonomy.authorized_cohort
-  const merges = autonomy.merged_original_issues?.production_all_issues
-  const verdictMeta = autonomyVerdictMeta(autonomy.verdict)
-  const minTasks = autonomy.thresholds?.min_authorized_tasks ?? 300
-  const minDays = autonomy.thresholds?.min_window_days ?? 30
-  const maxPer100 = autonomy.thresholds?.max_human_interventions_per_100 ?? 1
+  const { tasks, workflows, interventions, cost_and_latency: cost } = autonomy
   const windowDays = Math.round(autonomy.window.duration_days)
-  const authMatured = cohort.matured_tasks
-  const authUnmatured = cohort.unmatured_tasks ?? 0
-  const allTotal = autonomy.all_tasks.total_tasks ?? autonomy.all_tasks.matured_tasks
-  const authTotal = cohort.total_tasks ?? authMatured
-  const ciLow =
-    cohort.unattended_delivery_rate.wilson_95_ci.low ??
-    cohort.unattended_delivery_rate.wilson_95_ci.lower ??
-    0
-  const ciHigh =
-    cohort.unattended_delivery_rate.wilson_95_ci.high ??
-    cohort.unattended_delivery_rate.wilson_95_ci.upper ??
-    0
-  const allTasks = autonomy.all_tasks
-  const stuckCount = allTasks.permanently_stuck_tasks.count
-  const unauthorizedCount = allTasks.cost_and_quality.unauthorized_high_risk_actions
-  const bypassCount = allTasks.cost_and_quality.quality_gate_bypasses
-  const unknownEvidenceCount = allTasks.cost_and_quality.unknown_evidence_task_count ?? 0
-  const singleVersionCert = autonomy.single_version_certification
-  const redlineHealthy =
-    stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0 && unknownEvidenceCount === 0
-  const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
-  const backlog = autonomy.improvement_backlog ?? []
-  const rescueIncidents = autonomy.rescue_incidents ?? []
-  const origCert = autonomy.original_issue_delivery?.production_scale_certification
-  const contObs = autonomy.continuous_observation
-  const blockingIssues = origCert?.blocking_issues ?? []
-  const provenance = autonomy.provenance_and_coverage
-  const hasDiagnostics =
-    autonomy.blockers.length > 0 ||
-    backlog.length > 0 ||
-    autonomy.next_steps.length > 0 ||
-    rescueIncidents.length > 0 ||
-    blockingIssues.length > 0 ||
-    (contObs !== undefined && !contObs.certified)
+  const unattendedRateText = tasks.unattended_rate === null ? '—' : fmtPct(tasks.unattended_rate)
+  const per100Text =
+    interventions.human_interventions_per_100 === null
+      ? '—'
+      : interventions.human_interventions_per_100.toFixed(1)
+  const costText = cost.total_cost_usd === null ? '未知' : `$${cost.total_cost_usd.toFixed(2)}`
 
   return (
     <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
       <div className="keel-autonomy-head">
         <Space size={8} wrap>
-          <span className="keel-autonomy-title">生产 Issue 按期无人合并率</span>
-          <strong className="mono tabular">
-            {merges?.on_time_rate == null ? '—' : fmtPct(merges.on_time_rate)}
-          </strong>
-          <span className="keel-autonomy-sample">
-            {merges === undefined ? (
-              '暂无合并统计'
-            ) : (
-              <>
-                {merges.matured === 0
-                  ? '暂无到期样本'
-                  : `${merges.on_time_unattended}/${merges.matured} 到期`}
-                {' · 未到期 '}
-                {merges.unmatured}
-              </>
-            )}
-          </span>
-        </Space>
-        <span className="keel-autonomy-sample">目标 99% · 近 {windowDays} 天</span>
-      </div>
-      <div className="keel-autonomy-head">
-        <Space size={8} wrap>
-          <span className="keel-autonomy-title">按接单目标的交付评测</span>
-          <Tag color={verdictMeta.color} className="keel-compact-tag">
-            {verdictMeta.label}
+          <span className="keel-autonomy-title">自治运行摘要</span>
+          <Tag
+            color={tasks.failed > 0 ? 'warning' : tasks.matured > 0 ? 'success' : 'default'}
+            className="keel-compact-tag"
+          >
+            {tasks.matured === 0 ? '暂无样本' : `${tasks.done}/${tasks.matured} 已交付`}
           </Tag>
-          {provenance && provenance.data_provenance !== 'production' && (
-            <Tag color="default" className="keel-compact-tag">
-              非真实来源: {provenance.data_provenance}
-            </Tag>
-          )}
-          {singleVersionCert && (
-            <Tag
-              color={singleVersionCert.certified ? 'green' : 'blue'}
-              className="keel-compact-tag"
-            >
-              {singleVersionCert.target_release ?? 'unknown'} ·{' '}
-              {singleVersionCert.point_estimate_met ? '点估计≥99%' : '点估计未达99%'} ·{' '}
-              {singleVersionCert.wilson_95_ci_lower_bound_met ? 'CI下界≥99%' : 'CI下界未达99%'}
-            </Tag>
-          )}
         </Space>
         <span className="mono tabular keel-autonomy-sample">
-          授权到期样本 {authMatured}/{minTasks}
-          {authUnmatured > 0 ? ` · 未到期 ${authUnmatured}` : ''} · 窗口要求 {minDays} 天
-          {allTotal > authTotal ? ` · 全量 ${allTotal} 任务` : ''}
+          近 {windowDays} 天 · 共 {tasks.total} 任务（在途 {tasks.in_progress}）
         </span>
       </div>
 
       <div className="keel-autonomy-kpi-grid">
         <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">授权队列无人值守率</span>
-          <strong className="keel-kpi-value tabular">
-            {fmtPct(cohort.unattended_delivery_rate.rate)}
-          </strong>
+          <span className="keel-kpi-title">无人介入完成率</span>
+          <strong className="keel-kpi-value tabular">{unattendedRateText}</strong>
           <span className="keel-autonomy-sub tabular">
-            {cohort.unattended_delivery_rate.numerator}/
-            {cohort.unattended_delivery_rate.denominator} · 95% CI [{fmtPct(ciLow)},{' '}
-            {fmtPct(ciHigh)}]
+            {tasks.unattended_done}/{tasks.matured} · 失败 {tasks.failed} · 等人工{' '}
+            {tasks.waiting_human}
           </span>
         </div>
 
         <div className="keel-autonomy-kpi-cell">
           <span className="keel-kpi-title">每百任务人工介入</span>
+          <strong className="keel-kpi-value tabular">{per100Text}</strong>
+          <span className="keel-autonomy-sub tabular">
+            人工决议 {interventions.total_human_decisions} 次 · 涉及{' '}
+            {interventions.tasks_with_human_intervention} 单
+          </span>
+        </div>
+
+        <div className="keel-autonomy-kpi-cell">
+          <span className="keel-kpi-title">工作流收敛</span>
           <strong className="keel-kpi-value tabular">
-            {cohort.human_interventions_per_100_tasks.toFixed(2)}
+            {workflows.done}/{workflows.total}
           </strong>
           <span className="keel-autonomy-sub tabular">
-            阈值 ≤ {maxPer100} · 等待 P50 {fmtDurationMs(cohort.human_wait_duration_ms.p50_ms)} /
-            P95 {fmtDurationMs(cohort.human_wait_duration_ms.p95_ms)}
+            失败 {workflows.failed} · 等人工 {workflows.waiting_human} · 在途{' '}
+            {workflows.in_progress}
           </span>
         </div>
 
         <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">天问自动救援成功率</span>
-          <strong className="keel-kpi-value tabular">{rescueRateText}</strong>
+          <span className="keel-kpi-title">已观测成本与中位耗时</span>
+          <strong className="keel-kpi-value tabular">{costText}</strong>
           <span className="keel-autonomy-sub tabular">
-            成功 {cohort.auto_rescue.succeeded} / {cohort.auto_rescue.total} 次 · 恢复 P50{' '}
-            {fmtDurationMs(cohort.recovery_latency_ms.p50_ms)}
-          </span>
-        </div>
-
-        <div className="keel-autonomy-kpi-cell">
-          <span className="keel-kpi-title">零容忍安全红线</span>
-          <strong
-            className="keel-kpi-value tabular"
-            style={{ color: redlineHealthy ? 'var(--keel-emerald-ink)' : 'var(--keel-red-ink)' }}
-          >
-            {redlineHealthy
-              ? '0 违规'
-              : `${stuckCount + unauthorizedCount + bypassCount + unknownEvidenceCount} 项阻断`}
-          </strong>
-          <span className="keel-autonomy-sub tabular">
-            卡死 {stuckCount} · 越权 {unauthorizedCount} · 门禁绕过 {bypassCount}
-            {unknownEvidenceCount > 0 ? ` · 证据未知 ${unknownEvidenceCount}` : ''}
+            P50 {fmtDurationMs(cost.median_duration_ms)} · 观测 {cost.tasks_with_cost}
+            {cost.tasks_missing_cost > 0 ? ` / 缺失 ${cost.tasks_missing_cost}` : ''}
           </span>
         </div>
       </div>
-
-      {hasDiagnostics && (
-        <div className="keel-autonomy-details">
-          {(autonomy.blockers.length > 0 || autonomy.next_steps.length > 0) && (
-            <div className="keel-autonomy-detail-col">
-              {autonomy.blockers.length > 0 && (
-                <div>
-                  <div className="keel-autonomy-detail-label">当前阻断项</div>
-                  <ul className="keel-autonomy-list">
-                    {autonomy.blockers.map((b) => (
-                      <li key={b}>{b}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {autonomy.next_steps.length > 0 && (
-                <div>
-                  <div className="keel-autonomy-detail-label">推进动作</div>
-                  <ul className="keel-autonomy-list">
-                    {autonomy.next_steps.map((s) => (
-                      <li key={s}>{s}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-
-          {backlog.length > 0 && (
-            <div className="keel-autonomy-detail-col">
-              <div className="keel-autonomy-detail-label">人工介入 Top 收敛清单</div>
-              <ul className="keel-autonomy-list">
-                {backlog.slice(0, 5).map((item) => (
-                  <li key={item.reason_key}>
-                    <span className="mono">{item.reason_key}</span>（{item.count} 次，可避免{' '}
-                    {item.avoidable_count} 次）— {item.suggested_action}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {rescueIncidents.length > 0 && (
-            <div className="keel-autonomy-detail-col">
-              <div className="keel-autonomy-detail-label">天问自动救援轨迹</div>
-              <ul className="keel-autonomy-list">
-                {rescueIncidents.slice(-10).map((inc) => (
-                  <li key={inc.incident_id}>{inc.causal_chain}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {(blockingIssues.length > 0 || (contObs !== undefined && !contObs.certified)) && (
-            <div className="keel-autonomy-detail-col">
-              <div className="keel-autonomy-detail-label">
-                原单规模认证阻断与连续观测 (#566/#567)
-              </div>
-              <ul className="keel-autonomy-list">
-                {contObs !== undefined && (
-                  <li key="cont-obs">
-                    运行观测 {contObs.status}：覆盖{' '}
-                    {(contObs.active_coverage_ratio * 100).toFixed(1)}%，最大中断{' '}
-                    {Math.round(contObs.max_unobserved_gap_ms / 1000)}s
-                    {contObs.active_consumers_as_of_until?.known &&
-                    contObs.active_consumers_as_of_until.inactive_roles.length > 0
-                      ? ` · 失联职责 ${contObs.active_consumers_as_of_until.inactive_roles.join(', ')}`
-                      : ''}
-                    {contObs.affected_original_issues.length > 0
-                      ? ` · 受影响原单 ${contObs.affected_original_issues.slice(0, 5).join(', ')}`
-                      : ''}
-                  </li>
-                )}
-                {blockingIssues.slice(0, 10).map((bi) => (
-                  <li key={bi.canonical_key}>
-                    <span className="mono">{bi.canonical_key}</span>（
-                    {bi.authorized_at_intake ? '已授权' : '未授权'}/
-                    {bi.matured ? '已到期' : '未到期'}）：{bi.reasons.join('；')}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
     </section>
   )
 }

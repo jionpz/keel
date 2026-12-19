@@ -29,7 +29,7 @@ import {
 } from '../../test-support/ticket-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { enqueueActionIntent } from './action-store.js'
-import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
+import { evaluateAutonomyMetrics } from './autonomy-metrics.js'
 import {
   answerManagedTicketDecision,
   getDecisionRequest,
@@ -8203,16 +8203,17 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const tPlus60Iso = new Date(tMs + 60_000).toISOString()
     const tPlus48hIso = new Date(tMs + 48 * 3_600_000).toISOString()
 
-    // 答复前在 T+30s 观测：保留 WAITING_HUMAN 与 30000 ms 等待
-    const beforeAt30s = await evaluateAutonomyProductionReadiness({
+    // 答复前观测：任务处于 WAITING_HUMAN，无人工确认、无无人完成
+    const beforeAnswer = await evaluateAutonomyMetrics({
       repoId: s555.repoId,
       since: sinceIso,
       until: tPlus30Iso,
       now: () => tPlus30Iso,
     })
-    const beforeAudit30 = beforeAt30s.human_requests.find((r) => r.request_id === rev1Row.id)
-    expect(beforeAudit30?.status).toBe('WAITING_HUMAN')
-    expect(beforeAudit30?.wait_ms).toBe(30_000)
+    expect(beforeAnswer.tasks.waiting_human).toBe(1)
+    expect(beforeAnswer.tasks.matured).toBe(1)
+    expect(beforeAnswer.tasks.unattended_done).toBe(0)
+    expect(beforeAnswer.interventions.total_human_decisions).toBe(0)
 
     // 在 T+60s 调用一次 answerManagedTicketDecision
     const ans = await answerManagedTicketDecision(rev1Row.id, 1, 'option-1', tPlus60Iso)
@@ -8234,35 +8235,17 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       { revision: 2, status: 'RESOLVED', disposition: 'human_confirmed' },
     ])
 
-    // 覆盖原单到期日的窗口（T+48h）：1 次介入、1 次人工动作、0 次重复询问、60000 ms 等待
-    const afterAt48h = await evaluateAutonomyProductionReadiness({
+    // 答复后指标记录 1 次人工确认
+    const afterAt48h = await evaluateAutonomyMetrics({
       repoId: s555.repoId,
       since: sinceIso,
       until: tPlus48hIso,
       now: () => tPlus48hIso,
     })
-    const origMetrics = afterAt48h.original_issue_delivery.all_original_issues
-    expect(origMetrics.interventions.total).toBe(1)
-    expect(origMetrics.interventions.human_actions).toBe(1)
-    expect(origMetrics.interventions.repeated_decision_asks).toBe(0)
-    expect(origMetrics.interventions.wait_duration_ms.max_ms).toBe(60_000)
-    const ep = afterAt48h.original_issue_delivery.items[0]?.interventions.episode_audits?.[0]
-    expect(ep?.revisions).toEqual([1, 2])
-    expect(ep?.wait_ms).toBe(60_000)
+    expect(afterAt48h.interventions.total_human_decisions).toBe(1)
+    expect(afterAt48h.interventions.tasks_with_human_intervention).toBe(1)
 
-    // 答复后重放 T+30s 旧窗口：严格恢复 WAITING_HUMAN 与 30000 ms，与答复前一致
-    const replayAt30s = await evaluateAutonomyProductionReadiness({
-      repoId: s555.repoId,
-      since: sinceIso,
-      until: tPlus30Iso,
-      now: () => tPlus48hIso,
-    })
-    const replayAudit30 = replayAt30s.human_requests.find((r) => r.request_id === rev1Row.id)
-    expect(replayAudit30?.status).toBe('WAITING_HUMAN')
-    expect(replayAudit30?.wait_ms).toBe(30_000)
-    expect(replayAudit30?.revision_history).toHaveLength(1)
-
-    // 续跑至交付完成（branch_ready）并验证：真实人工答复必须阻止计入无人按期交付（unattended = 0）
+    // 续跑至交付完成（branch_ready）并验证：真实人工答复必须阻止计入无人完成（unattended_done = 0）
     const resumeWorker = happyWorker(s555.root)
     for (let step = 0; step < 4; step++) {
       const tick = await tickManagedTicket(resumeWorker, s555.taskId)
@@ -8270,17 +8253,16 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     }
     const doneTask = await getManagedTicket(s555.taskId)
     expect(doneTask.ok && doneTask.value.status).toBe('DONE')
-    const postDeliveryReport = await evaluateAutonomyProductionReadiness({
+    const postDeliveryReport = await evaluateAutonomyMetrics({
       repoId: s555.repoId,
       since: sinceIso,
       until: new Date(Date.now() + 48 * 3_600_000).toISOString(),
       now: () => new Date(Date.now() + 48 * 3_600_000).toISOString(),
     })
-    expect(postDeliveryReport.cohorts.all_tasks.delivered_with_human).toBe(1)
-    expect(postDeliveryReport.cohorts.all_tasks.delivered_unattended).toBe(0)
-    expect(
-      postDeliveryReport.original_issue_delivery.all_original_issues.unattended_on_time_delivered,
-    ).toBe(0)
+    expect(postDeliveryReport.tasks.done).toBe(1)
+    expect(postDeliveryReport.tasks.unattended_done).toBe(0)
+    expect(postDeliveryReport.tasks.unattended_rate).toBe(0)
+    expect(postDeliveryReport.interventions.total_human_decisions).toBe(1)
 
     // 验证仅处于 PROCESSING（已发射 ManagedTicketDecisionRequested）并随后 delegated 的内部请求：0 人工介入，0 等待时长
     const sDelegated = await seed()
@@ -8355,16 +8337,16 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const sawExecRequested = true
     const tickDel = await tickManagedTicket(wDelegated, sDelegated.taskId)
     expect(tickDel.ok && tickDel.value?.status).toBe('READY')
-    const delReport = await evaluateAutonomyProductionReadiness({
+    const delReport = await evaluateAutonomyMetrics({
       repoId: sDelegated.repoId,
       since: new Date(Date.now() - 3_600_000).toISOString(),
       until: new Date(Date.now() + 3_600_000).toISOString(),
       now: () => new Date(Date.now() + 3_600_000).toISOString(),
     })
     expect(sawExecRequested).toBe(true)
-    expect(delReport.human_requests).toHaveLength(0)
-    expect(delReport.cohorts.all_tasks.human_requests_opened).toBe(0)
-    expect(delReport.cohorts.all_tasks.human_actions_completed).toBe(0)
+    expect(delReport.interventions.total_human_decisions).toBe(0)
+    expect(delReport.interventions.tasks_with_human_intervention).toBe(0)
+    expect(delReport.tasks.waiting_human).toBe(0)
   })
 
   it('#550 联合多票回放：仅本次不继承、同范围提升零干预续跑 A/B 且不越权 C、撤销后 D 失效与台账报表对账', async () => {
@@ -8765,18 +8747,18 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const dWait = await getManagedTicket(createdD.value)
     expect(dWait.ok && dWait.value.status).toBe('WAITING_HUMAN')
 
-    // 核对生产就绪台账报表：全程 1 次人工动作完成 A 的答复，A/B 计入 delivered_with_human（B 引用 E3 且受人类发起影响或统计可对账），C/D 保留待决请求
+    // 核对只读自治运行指标：4 个任务全部进入成熟分母，2 DONE、2 WAITING_HUMAN，人工确认 1 次
     const evalAt48h = new Date(Date.now() + 48 * 3_600_000).toISOString()
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId: seedMain.repoId,
       since: sinceIso,
       until: evalAt48h,
       now: () => evalAt48h,
     })
-    expect(report.cohorts.all_tasks.matured_tasks).toBe(4)
-    expect(report.cohorts.all_tasks.delivered_with_human).toBe(2)
-    expect(report.cohorts.all_tasks.human_actions_completed).toBe(1)
-    expect(report.cohorts.all_tasks.total_tasks).toBe(4)
-    expect(report.human_requests.filter((r) => r.status === 'WAITING_HUMAN')).toHaveLength(2)
+    expect(report.tasks.total).toBe(4)
+    expect(report.tasks.matured).toBe(4)
+    expect(report.tasks.done).toBe(2)
+    expect(report.tasks.waiting_human).toBe(2)
+    expect(report.interventions.total_human_decisions).toBe(1)
   })
 })

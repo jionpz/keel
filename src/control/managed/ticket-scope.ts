@@ -33,7 +33,7 @@ import type { DecisionOptionControlEffect } from './policy-store.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
 import { inheritWorkflowObligationLedgerInTx } from './requirement-obligations.js'
 import { ticketEvent } from './ticket-store.js'
-import { readParentWorkflowCohortInTx, workflowEvent } from './workflow-store.js'
+import { workflowEvent } from './workflow-store.js'
 
 export type ScopeAuthorityOrigin =
   | 'repo_default_unrestricted'
@@ -934,7 +934,6 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
       JSON.stringify(parentRow.verification_contract ?? null),
     ],
   )
-  const inheritedCohort = await readParentWorkflowCohortInTx(c, parentRow.id, input.task.handoff)
   const parentUsage = await readTaskBudgetUsage(c, input.task.id)
   const parentInheritance = readReplanBudgetInheritance(input.task.handoff)
   const replanBudgetInheritance: ReplanBudgetInheritance = {
@@ -964,7 +963,6 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     parentTaskId: input.task.id,
     scopeExpansionPaths: requestedPaths,
     replanBudgetInheritance,
-    ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
   })
   await inheritWorkflowObligationLedgerInTx(c, {
     parentWorkflowId: parentRow.id,

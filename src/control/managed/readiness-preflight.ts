@@ -31,7 +31,7 @@ import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generate
 import { redactSecretsInText } from '../../shared/redact.js'
 import { type RuntimeManifestStatus, readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { inspectActionPolicyScope } from './action-authorization.js'
-import type { QueryRunner } from './autonomy-evaluation.js'
+import type { QueryRunner } from './autonomy-metrics.js'
 import { hasSupervisorRecoveryPolicyCandidate } from './decision-acceptor.js'
 import { isDelegationPolicyActiveAt } from './decision-applicability.js'
 import { DELEGATION_POLICY_SELECT } from './policy-store.js'

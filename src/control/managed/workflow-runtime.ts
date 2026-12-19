@@ -31,7 +31,6 @@ import {
   type ElevatedReviewMode,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
-import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
@@ -40,7 +39,6 @@ import {
   evaluateOwnerBudgetGate,
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
-import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
 import {
   checkRootBudgetForExplicitResumeInTx,
   readRepoDelegationPoliciesInTx,
@@ -401,24 +399,6 @@ export async function createManagedWorkflow(
               passes: repoPolicyRow.elevated_review_passes,
             }
       const intakeCreatedAt = new Date().toISOString()
-      const validFirstEligibleAt =
-        options.firstEligibleAt !== undefined &&
-        Number.isFinite(Date.parse(options.firstEligibleAt))
-          ? new Date(Date.parse(options.firstEligibleAt)).toISOString()
-          : undefined
-      const runtimeIdentity = readRuntimeIdentity()
-      const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
-        repoId,
-        taskKind: 'managed_workflow',
-        completionTarget: validated.value.package.completion_target,
-        packageDigest: digest,
-        runtimeVersion: runtimeIdentity.version,
-        ...(runtimeIdentity.runtimeDigest === null
-          ? {}
-          : { runtimeDigest: runtimeIdentity.runtimeDigest }),
-        ...(validFirstEligibleAt === undefined ? {} : { firstEligibleAt: validFirstEligibleAt }),
-        now: intakeCreatedAt,
-      })
       await workflowEvent(c, id, 'ManagedWorkflowBound', {
         repoId,
         packageDigest: digest,
@@ -437,7 +417,6 @@ export async function createManagedWorkflow(
           : { ownerAuthorizedScopePaths: options.ownerAuthorizedScopePaths }),
         externalIssue: externalIssue ?? null,
         completionTarget: validated.value.package.completion_target,
-        intakeAutonomyCohort,
         ...(options.operatorRedrive ? { operatorRedrive: true } : {}),
         ...(options.backfillOfMissedIntake === true
           ? { backfillOfMissedIntake: true, backfilledAt: intakeCreatedAt }

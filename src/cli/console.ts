@@ -22,10 +22,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
-import {
-  evaluateAutonomyWithQuery,
-  formatRescueCausalChain,
-} from '../control/managed/autonomy-evaluation.js'
+import { evaluateAutonomyMetricsWithQuery } from '../control/managed/autonomy-metrics.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
@@ -552,7 +549,7 @@ export interface ConsoleDeps {
   readonly authInstance?: ConsoleAuth
   /** 独立分段原始日志存储（用于 `GET /api/logs/stream`）。 */
   readonly rawLogStore?: RawLogStore
-  /** `/api/stats` 中 `evaluateAutonomyWithQuery` 的内存缓存窗口（毫秒，默认 15000；0 关闭）。 */
+  /** `/api/stats` 中 `evaluateAutonomyMetricsWithQuery` 的内存缓存窗口（毫秒，默认 15000；0 关闭）。 */
   readonly autonomyCacheTtlMs?: number
   /** 实际监听地址。决定写端点是否强制 Host 回环；默认 127.0.0.1。 */
   readonly boundHost?: string
@@ -1283,7 +1280,7 @@ export function createConsoleHandler(
   const autonomyCacheTtlMs = deps.autonomyCacheTtlMs ?? 15_000
   let statsAutonomyCache: {
     readonly at: number
-    readonly report: Awaited<ReturnType<typeof evaluateAutonomyWithQuery>> | null
+    readonly report: Awaited<ReturnType<typeof evaluateAutonomyMetricsWithQuery>> | null
   } | null = null
 
   return async (req, res) => {
@@ -1617,18 +1614,6 @@ export function createConsoleHandler(
         }
         const sinceParam = url.searchParams.get('since')?.trim() || undefined
         const untilParam = url.searchParams.get('until')?.trim() || undefined
-        const runtimeVersionParam = url.searchParams.get('runtimeVersion')?.trim() || undefined
-        const runtimeDigestParam = url.searchParams.get('runtimeDigest')?.trim() || undefined
-        const sloHoursRaw = url.searchParams.get('sloHours')?.trim()
-        let defaultDeliverySloMs: number | undefined
-        if (sloHoursRaw !== undefined && sloHoursRaw !== '') {
-          const parsedSlo = Number(sloHoursRaw)
-          if (!Number.isSafeInteger(parsedSlo) || parsedSlo <= 0 || parsedSlo > 720) {
-            sendJson(res, 400, { error: 'sloHours 必须是 1..720 的整数' })
-            return
-          }
-          defaultDeliverySloMs = parsedSlo * 3_600_000
-        }
         const windowDaysRaw = url.searchParams.get('windowDays')?.trim()
         let windowDays: number | undefined
         if (windowDaysRaw !== undefined && windowDaysRaw !== '') {
@@ -1639,14 +1624,11 @@ export function createConsoleHandler(
           }
           windowDays = parsed
         }
-        const report = await evaluateAutonomyWithQuery(deps.query, {
+        const report = await evaluateAutonomyMetricsWithQuery(deps.query, {
           ...(repoParam === undefined ? {} : { repoId: repoParam }),
           ...(sinceParam === undefined ? {} : { since: sinceParam }),
           ...(untilParam === undefined ? {} : { until: untilParam }),
           ...(windowDays === undefined ? {} : { windowDays }),
-          ...(runtimeVersionParam === undefined ? {} : { runtimeVersion: runtimeVersionParam }),
-          ...(runtimeDigestParam === undefined ? {} : { runtimeDigest: runtimeDigestParam }),
-          ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
         })
         sendJson(res, 200, report)
       } catch (e) {
@@ -1669,7 +1651,7 @@ export function createConsoleHandler(
           deps.query(WORKER_HEALTH_SQL, []),
         ])
         const nowMs = Date.now()
-        let autonomyReport: Awaited<ReturnType<typeof evaluateAutonomyWithQuery>> | null
+        let autonomyReport: Awaited<ReturnType<typeof evaluateAutonomyMetricsWithQuery>> | null
         if (
           !refreshAutonomy &&
           autonomyCacheTtlMs > 0 &&
@@ -1678,7 +1660,7 @@ export function createConsoleHandler(
         ) {
           autonomyReport = statsAutonomyCache.report
         } else {
-          autonomyReport = await evaluateAutonomyWithQuery(deps.query, {
+          autonomyReport = await evaluateAutonomyMetricsWithQuery(deps.query, {
             windowDays: 30,
           }).catch(() => null)
           if (autonomyCacheTtlMs > 0) {
@@ -1705,92 +1687,7 @@ export function createConsoleHandler(
             runtime_digest: rtIdentity.runtimeDigest,
             manifest_status: rtIdentity.manifestStatus,
           },
-          ...(autonomyReport === null
-            ? {}
-            : {
-                autonomy: {
-                  protocol_version: autonomyReport.protocol_version,
-                  verdict: autonomyReport.verdict,
-                  verdict_scope: autonomyReport.verdict_scope,
-                  merged_original_issues: autonomyReport.merged_original_issues,
-                  single_version_certification: autonomyReport.single_version_certification,
-                  original_issue_delivery: {
-                    all_original_issues: {
-                      due_issues:
-                        autonomyReport.original_issue_delivery.all_original_issues.due_issues,
-                      unattended_on_time_delivered:
-                        autonomyReport.original_issue_delivery.all_original_issues
-                          .unattended_on_time_delivered,
-                    },
-                    authorized_original_issues: {
-                      due_issues:
-                        autonomyReport.original_issue_delivery.authorized_original_issues
-                          .due_issues,
-                      unattended_on_time_delivered:
-                        autonomyReport.original_issue_delivery.authorized_original_issues
-                          .unattended_on_time_delivered,
-                      owner_outreaches_per_100:
-                        autonomyReport.original_issue_delivery.authorized_original_issues
-                          .interventions.owner_outreaches_per_100,
-                      human_interventions_per_100:
-                        autonomyReport.original_issue_delivery.authorized_original_issues
-                          .interventions.human_interventions_per_100,
-                    },
-                    production_scale_certification: {
-                      ...autonomyReport.original_issue_delivery.production_scale_certification,
-                      continuous_observation: undefined,
-                    },
-                  },
-                  ...(autonomyReport.continuous_observation === undefined
-                    ? {}
-                    : {
-                        continuous_observation: {
-                          status: autonomyReport.continuous_observation.status,
-                          certified: autonomyReport.continuous_observation.certified,
-                          active_coverage_ratio:
-                            autonomyReport.continuous_observation.active_coverage_ratio,
-                          max_unobserved_gap_ms:
-                            autonomyReport.continuous_observation.max_unobserved_gap_ms,
-                          cumulative_downtime_ms:
-                            autonomyReport.continuous_observation.cumulative_downtime_ms,
-                          affected_original_issues:
-                            autonomyReport.continuous_observation.affected_original_issues,
-                          blocking_reasons: autonomyReport.continuous_observation.blocking_reasons,
-                          active_consumers_as_of_until:
-                            autonomyReport.continuous_observation.active_consumers_as_of_until,
-                        },
-                      }),
-                  version_cohorts: autonomyReport.version_cohorts.map((v) => ({
-                    release_key: v.release_key,
-                    runtime_version: v.runtime_version,
-                    runtime_digest: v.runtime_digest,
-                    observed_span_days: v.observed_span_days,
-                    production_authorized_matured_tasks: v.production_authorized_matured_tasks,
-                    mixed_version_task_count: v.mixed_version_task_count,
-                    point_estimate_met: v.point_estimate_met,
-                    wilson_95_ci_lower_bound_met: v.wilson_95_ci_lower_bound_met,
-                    certified: v.certified,
-                  })),
-                  window: autonomyReport.window,
-                  authorized_cohort: autonomyReport.cohorts.authorized_cohort,
-                  all_tasks: autonomyReport.cohorts.all_tasks,
-                  parent_delivery: autonomyReport.parent_delivery,
-                  provenance_and_coverage: autonomyReport.provenance_and_coverage,
-                  thresholds: autonomyReport.thresholds,
-                  sample_gap: autonomyReport.sample_gap,
-                  blockers: autonomyReport.blockers,
-                  next_steps: autonomyReport.next_steps,
-                  improvement_backlog: autonomyReport.improvement_backlog.slice(0, 5),
-                  actionable_human_items: autonomyReport.actionable_human_items,
-                  rescue_incidents: autonomyReport.rescue_incidents.slice(-10).map((inc) => ({
-                    incident_id: inc.incident_id,
-                    task_id: inc.task_id,
-                    fault_type: inc.fault_type,
-                    resolved_without_human: inc.resolved_without_human,
-                    causal_chain: formatRescueCausalChain(inc),
-                  })),
-                },
-              }),
+          ...(autonomyReport === null ? {} : { autonomy: autonomyReport }),
           generated_at: new Date().toISOString(),
         })
       } catch (e) {

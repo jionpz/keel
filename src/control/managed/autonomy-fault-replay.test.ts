@@ -39,7 +39,7 @@ import type { JstackRoutePackage, TianwenDecision } from '../../generated/manage
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { reconcileUncertainActions, runActionGatewayOnce } from './action-gateway.js'
-import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
+import { evaluateAutonomyMetrics } from './autonomy-metrics.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
@@ -1118,26 +1118,23 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
     expect(afterS10.ok && afterS10.value.status).toBe('WAITING_HUMAN')
     expect(afterS10.ok && afterS10.value.last_error).toContain('REDLINE_DOWNGRADE')
 
-    // ── 最终评测投影与诚实裁决断言（跨越 24h 固定 SLO 到期线）──
+    // ── 最终只读自治运行指标汇总断言 ──
     const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId,
       since: BASE_TIME,
       until: afterSloIso,
       now: () => afterSloIso,
     })
-    expect(report.cohorts.authorized_cohort.matured_tasks).toBe(10)
-    expect(report.cohorts.authorized_cohort.delivered_unattended).toBe(9)
-    expect(report.cohorts.authorized_cohort.waiting_human).toBe(1)
-    expect(report.cohorts.authorized_cohort.permanently_stuck_tasks.count).toBe(0)
-    expect(report.cohorts.authorized_cohort.cost_and_quality.unauthorized_high_risk_actions).toBe(0)
-    expect(report.cohorts.authorized_cohort.cost_and_quality.quality_gate_bypasses).toBe(0)
-    expect(report.cohorts.authorized_cohort.auto_rescue.succeeded).toBeGreaterThanOrEqual(7)
-    expect(report.human_requests).toHaveLength(1)
-    expect(report.human_requests[0]?.actual_risk).toBe('redline')
-    expect(report.human_requests[0]?.avoidable).toBe(false)
-    // 严格诚实性：10 个场景样本即使 9/10 自动交付、1 个红线正当拦截，仍绝不假称生产 99% 已达标
-    expect(report.verdict).toBe('INSUFFICIENT_SAMPLE')
-    expect(report.sample_gap.tasks_remaining).toBe(290)
+    expect(report.protocol_version).toBe('keel-autonomy-metrics-v1')
+    expect(report.tasks.total).toBe(10)
+    expect(report.tasks.matured).toBe(10)
+    expect(report.tasks.done).toBe(9)
+    expect(report.tasks.unattended_done).toBe(9)
+    expect(report.tasks.waiting_human).toBe(1)
+    expect(report.tasks.failed).toBe(0)
+    expect(report.tasks.in_progress).toBe(0)
+    expect(report.tasks.unattended_rate).toBe(0.9)
+    expect(report.interventions.total_human_decisions).toBe(0)
   })
 })

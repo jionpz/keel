@@ -30,16 +30,11 @@ import {
   type ElevatedReviewMode,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
-import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import {
   bindProjectVerification,
   projectRuleSections,
   readRepoVerification,
 } from '../project-verification.js'
-import {
-  computeIntakeAutonomyCohortInTx,
-  type IntakeAutonomyCohortSnapshot,
-} from './autonomy-evaluation.js'
 import { buildScopedRepoFileMap } from './repo-file-map.js'
 import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import {
@@ -96,7 +91,6 @@ export interface CreateManagedTicketOptions {
   readonly verificationContract?: RepoVerificationContract | null
   readonly verificationBaselineCommit?: string
   readonly elevatedReviewSnapshot?: RepoElevatedReviewPolicy
-  readonly inheritedCohort?: IntakeAutonomyCohortSnapshot
 }
 
 export interface HumanDecision {
@@ -382,49 +376,6 @@ export async function createManagedTicketTaskFromPackage(
                 passes: repoPolicyRow.elevated_review_passes,
               }
         })())
-      const runtimeIdentity = readRuntimeIdentity()
-      const freshCohort = await computeIntakeAutonomyCohortInTx(c, {
-        repoId,
-        taskKind: 'managed_ticket',
-        completionTarget: worksheetPackage.completion_target,
-        packageDigest: digest,
-        runtimeVersion: runtimeIdentity.version,
-        ...(runtimeIdentity.runtimeDigest === null
-          ? {}
-          : { runtimeDigest: runtimeIdentity.runtimeDigest }),
-        now: new Date().toISOString(),
-      })
-      const inheritedVersion = options.inheritedCohort?.runtime_version
-      const inheritedDigest = options.inheritedCohort?.runtime_digest
-      const currentVersion = runtimeIdentity.version
-      const currentDigest = runtimeIdentity.runtimeDigest
-      const intakeAutonomyCohort: IntakeAutonomyCohortSnapshot =
-        options.inheritedCohort !== undefined
-          ? {
-              ...freshCohort,
-              stamped_at: options.inheritedCohort.stamped_at,
-              cohort_source: options.inheritedCohort.cohort_source,
-              auto_delivery_eligible: options.inheritedCohort.auto_delivery_eligible,
-              active_policy_uuid: options.inheritedCohort.active_policy_uuid,
-              active_policy_id: options.inheritedCohort.active_policy_id,
-              active_policy_version: options.inheritedCohort.active_policy_version,
-              ineligibility_reasons: options.inheritedCohort.ineligibility_reasons,
-              ...(inheritedVersion === undefined ? {} : { runtime_version: inheritedVersion }),
-              ...(inheritedDigest === undefined ? {} : { runtime_digest: inheritedDigest }),
-              ...(options.inheritedCohort.delivery_slo_ms === undefined
-                ? {}
-                : { delivery_slo_ms: options.inheritedCohort.delivery_slo_ms }),
-              ...(options.inheritedCohort.maturity_deadline_at === undefined
-                ? {}
-                : { maturity_deadline_at: options.inheritedCohort.maturity_deadline_at }),
-              ...(inheritedVersion !== undefined && inheritedVersion !== currentVersion
-                ? { execution_runtime_version: currentVersion }
-                : {}),
-              ...(currentDigest !== null && inheritedDigest !== currentDigest
-                ? { execution_runtime_digest: currentDigest }
-                : {}),
-            }
-          : freshCohort
       await c.query(
         `INSERT INTO managed_ticket_task(
           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
@@ -442,7 +393,6 @@ export async function createManagedTicketTaskFromPackage(
           JSON.stringify(verification),
           JSON.stringify({
             elevated_review_snapshot: elevatedSnapshot,
-            intake_autonomy_cohort: intakeAutonomyCohort,
           }),
         ],
       )
@@ -453,7 +403,6 @@ export async function createManagedTicketTaskFromPackage(
         worktreePath: worktree.value.path,
         ticketId: worksheetPackage.ticket.id,
         completionTarget: worksheetPackage.completion_target,
-        intakeAutonomyCohort,
         projectVerificationDigest: verificationDigest ?? null,
         projectVerificationSource:
           verification?.contract == null ? 'unconfigured' : 'repo.verification_contract',

@@ -44,7 +44,7 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
-import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
+import { evaluateAutonomyMetrics } from './autonomy-metrics.js'
 import { buildHighAutonomyDelegationPolicy, publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { decisionRequestDigest, validateTianwenDecision } from './decision-protocol.js'
@@ -1746,16 +1746,17 @@ describe('Human Escalation Last (#374)', () => {
     const driftFail = await tickTianwenSupervisor({ now: currentIso }, { taskId: driftTaskId })
     expect(driftFail.ok && driftFail.value?.status).toBe('FAILED')
 
-    // evaluateAutonomyProductionReadiness preserves all failed tasks in denominator (never cancelled!)
+    // evaluateAutonomyMetrics preserves all failed tasks in denominator (never cancelled!)
     const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
-    const report = await evaluateAutonomyProductionReadiness({
+    const report = await evaluateAutonomyMetrics({
       repoId,
       windowDays: 2,
       until: afterSloIso,
       now: () => afterSloIso,
     })
-    expect(report.cohorts.all_tasks.failed).toBeGreaterThanOrEqual(3)
-    expect(report.cohorts.all_tasks.cancelled).toBe(0)
+    expect(report.tasks.failed).toBeGreaterThanOrEqual(3)
+    expect(report.tasks.cancelled).toBe(0)
+    expect(report.tasks.matured).toBeGreaterThanOrEqual(3)
     expect(workflowId).toBeTruthy()
   })
 

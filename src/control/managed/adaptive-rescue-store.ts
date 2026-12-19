@@ -78,7 +78,6 @@ import {
   assertManagedWorkflowStatusTransition,
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
-  readParentWorkflowCohortInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
   wakeOwnerBudgetExhaustedWorkflowsInTx,
@@ -728,7 +727,6 @@ export async function spawnControlledReplanWorkflowInTx(
       input.now,
     ],
   )
-  const inheritedCohort = await readParentWorkflowCohortInTx(c, parentWf.id, input.task.handoff)
 
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
@@ -743,7 +741,6 @@ export async function spawnControlledReplanWorkflowInTx(
     parentWorkflowId: parentWf.id,
     parentTaskId: input.task.id,
     replanBudgetInheritance: budgetInheritance,
-    ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
   })
 
   const digest = routePlanDigest(planValidated.value.plan)

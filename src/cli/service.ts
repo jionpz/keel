@@ -17,10 +17,6 @@ import {
   tryRecordServiceHealth,
 } from '../control/service/health.js'
 import {
-  closePriorShutdownDowntimeOnStartup,
-  upsertServiceObservationSegment,
-} from '../control/service/observation.js'
-import {
   processSignals,
   runService,
   type ServiceComponent,
@@ -42,7 +38,7 @@ import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { createStopToken, DEFAULT_INTERVAL_MS } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
-import { readRuntimeIdentity, readRuntimeVersion } from '../shared/runtime-version.js'
+import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { resolveOptionalModel } from './harness-options.js'
@@ -512,17 +508,6 @@ export async function serveMain(
     }
 
     if (stop.requested) return
-    const rtId = readRuntimeIdentity({ bypassCache: true })
-    const recoveryBackfillRoles = !lockLost
-      ? await closePriorShutdownDowntimeOnStartup({
-          instanceId,
-          pid: process.pid,
-          roles: ['service', ...components.map((c) => c.name)],
-          runtimeVersion: rtId.version,
-          runtimeDigest: rtId.runtimeDigest,
-          now: now(),
-        }).catch(() => new Set<never>())
-      : new Set<never>()
     startupSignals.off('SIGTERM', onStartupSignal)
     startupSignals.off('SIGINT', onStartupSignal)
     if (stop.requested) return
@@ -530,10 +515,7 @@ export async function serveMain(
       components,
       instanceId,
       externalStop: stop,
-      recoveryBackfillRoles,
       recordHealth: (record) => (lockLost ? Promise.resolve() : recordServiceHealth(record)),
-      recordObservation: (record) =>
-        lockLost ? Promise.resolve() : upsertServiceObservationSegment(record),
       ...(deps.signals === undefined ? {} : { signals: deps.signals }),
       lockBackendPid: serviceLock.backendPid ?? null,
       launchProfile,

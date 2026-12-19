@@ -1660,30 +1660,6 @@ export async function isolateWorkflowNodeOnNonBusinessExitInTx(
   })
 }
 
-export async function readParentWorkflowCohortInTx(
-  c: PoolClient,
-  parentWorkflowId: string,
-  taskHandoff: unknown,
-): Promise<unknown> {
-  const parentBoundRow = (
-    await c.query<{ cohort: unknown }>(
-      `SELECT payload->'intakeAutonomyCohort' AS cohort
-       FROM managed_workflow_event
-       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
-       ORDER BY seq ASC LIMIT 1`,
-      [parentWorkflowId],
-    )
-  ).rows[0]
-  if (parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined) {
-    return parentBoundRow.cohort
-  }
-  if (typeof taskHandoff === 'object' && taskHandoff !== null && !Array.isArray(taskHandoff)) {
-    const raw = (taskHandoff as Record<string, unknown>).intake_autonomy_cohort
-    if (raw !== undefined) return raw
-  }
-  return null
-}
-
 /**
  * 监督器/人工控制面在隔离、取消、升级等人或就绪切换时，原子同步所属工作流节点与父工作流状态，
  * 遵循数据库 `managed_workflow_node_guard`（FAILED 必须先回到 READY 再切目标状态）。

@@ -9,9 +9,9 @@ import {
   type RepoQueueStatus,
 } from '../control/intake-visibility.js'
 import {
-  type AutonomyEvaluationReport,
-  evaluateAutonomyProductionReadiness,
-} from '../control/managed/autonomy-evaluation.js'
+  type AutonomyWindowMetrics,
+  evaluateAutonomyMetrics,
+} from '../control/managed/autonomy-metrics.js'
 import {
   type OwnerAttentionProjection,
   queryOwnerAttentionProjection,
@@ -31,7 +31,7 @@ export interface StatusMainDeps {
   readonly queryQueue?: (repoIdOrUrl: string) => Promise<RepoQueueStatus | null>
   readonly listRepos?: () => Promise<readonly { readonly id: string }[]>
   readonly detectOriginUrl?: () => string | null
-  readonly evaluateAutonomy?: (repoId: string) => Promise<AutonomyEvaluationReport | null>
+  readonly evaluateAutonomy?: (repoId: string) => Promise<AutonomyWindowMetrics | null>
 }
 
 function defaultDetectOriginUrl(): string | null {
@@ -87,7 +87,7 @@ function printActiveItems(
 
 function printRepoQueueStatus(
   queue: RepoQueueStatus,
-  autonomy?: AutonomyEvaluationReport | null,
+  autonomy?: AutonomyWindowMetrics | null,
 ): void {
   console.log(
     `repo ${queue.repo.id}: ${queue.repo.remote_url} label=${queue.repo.issue_label} dep_check=${queue.repo.issue_dependency_check}`,
@@ -99,28 +99,15 @@ function printRepoQueueStatus(
     `  governance_samples: completed_workflows=${queue.governance_samples.completed_workflows} delegated=${queue.governance_samples.delegated_decisions} human_confirmed=${queue.governance_samples.human_confirmed_decisions} uncertain_or_failed=${queue.governance_samples.uncertain_or_failed_actions}`,
   )
   if (autonomy !== undefined && autonomy !== null) {
-    const auth = autonomy.cohorts.authorized_cohort
-    const allStuck = autonomy.cohorts.all_tasks.permanently_stuck_tasks.count
-    const svc = autonomy.single_version_certification
-    const merges = autonomy.merged_original_issues.production_all_issues
-    const mergeRate =
-      merges.on_time_rate === null ? '无到期样本' : `${(merges.on_time_rate * 100).toFixed(1)}%`
-    const origAll = autonomy.original_issue_delivery.all_original_issues
-    const origAuth = autonomy.original_issue_delivery.authorized_original_issues
-    const fmtOrig = (r: { readonly rate: number | null }) =>
-      r.rate === null ? '样本不足' : `${(r.rate * 100).toFixed(1)}%`
+    const t = autonomy.tasks
+    const i = autonomy.interventions
+    const rate = t.unattended_rate === null ? '无样本' : `${(t.unattended_rate * 100).toFixed(1)}%`
     const rtId = readRuntimeIdentity()
     console.log(
       `  runtime: version=${rtId.version} commit=${rtId.sourceCommit?.slice(0, 8) ?? '—'} digest=${rtId.runtimeDigest ?? '—'} manifest=${rtId.manifestStatus}`,
     )
     console.log(
-      `  production_issue_merges: on_time_unattended=${merges.on_time_unattended}/${merges.matured} (${mergeRate}) unmatured=${merges.unmatured}`,
-    )
-    console.log(
-      `  original_issues: all_due=${origAll.due_issues} on_time=${origAll.on_time_delivered}/${origAll.due_issues} (${fmtOrig(origAll.on_time_delivery_rate)}) unattended=${origAll.unattended_on_time_delivered}/${origAll.due_issues} (${fmtOrig(origAll.unattended_on_time_delivery_rate)}) | authorized_due=${origAuth.due_issues} on_time=${origAuth.on_time_delivered}/${origAuth.due_issues} unattended=${origAuth.unattended_on_time_delivered}/${origAuth.due_issues}`,
-    )
-    console.log(
-      `  autonomy: verdict=${autonomy.verdict} scope=${autonomy.verdict_scope} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
+      `  autonomy (${Math.round(autonomy.window.duration_days)}d): unattended=${t.unattended_done}/${t.matured} (${rate}) done=${t.done} failed=${t.failed} waiting_human=${t.waiting_human} human_decisions=${i.total_human_decisions} per_100=${i.human_interventions_per_100 ?? 'n/a'}`,
     )
   }
   printActiveItems('running', queue.running)
@@ -206,7 +193,7 @@ export async function statusMain(
     deps.evaluateAutonomy ??
     (async (repoId: string) => {
       try {
-        return await evaluateAutonomyProductionReadiness({ repoId, windowDays: 30 })
+        return await evaluateAutonomyMetrics({ repoId, windowDays: 30 })
       } catch {
         return null
       }
@@ -291,7 +278,7 @@ export async function statusMain(
     }
 
     const queues: RepoQueueStatus[] = []
-    const autonomies: (AutonomyEvaluationReport | null)[] = []
+    const autonomies: (AutonomyWindowMetrics | null)[] = []
     for (const repo of repos) {
       const q = await queryQueue(repo.id)
       if (q !== null) {
