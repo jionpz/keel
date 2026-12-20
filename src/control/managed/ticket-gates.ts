@@ -735,6 +735,7 @@ export async function recordWorkflowStageEvidence(
         verifications: items,
         stage,
         commitSha: inputCommit,
+        diffDigest: diffDigestValue,
         evidenceDigest,
         evidenceLedgerRevision: ledgerRevision,
         verifiedAt: new Date().toISOString(),

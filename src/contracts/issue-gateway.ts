@@ -38,6 +38,7 @@ export interface IssueBodySnapshot {
   readonly author?: string
   readonly authorAssociation?: string
   readonly updatedAt?: string
+  readonly commentsCount?: number
 }
 
 export interface CreateIssueInput {

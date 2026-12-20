@@ -26,9 +26,11 @@
 
 ## 3. 健康与退避
 
-`service-status` / `service-health` 只读，不认领、调模型或访问 GitHub。运行观测中 `ingress` 是可选接单覆盖，`checks` 的消费证据只来自真正的 CI 观察；读到了 PR 评论不等于 CI 已采样。`service`、`managed`、`outbox`、`checks` 是常规角色。可选接单按当前实例声明判断，关闭后不拿过去的行算故障。
+`service-status` / `service-health` 只读，不认领、调模型或访问 GitHub；6 张队列表状态计数与活跃未读全需求工作流数（`recovery.spec_sync_incomplete`）合并为单次 `UNION ALL` 聚合查询。运行观测中 `ingress` 是可选接单覆盖，`checks` 的消费证据只来自真正的 CI 观察；读到了 PR 评论不等于 CI 已采样。`service`、`managed`、`outbox`、`checks` 是常规角色。可选接单按当前实例声明判断，关闭后不拿过去的行算故障。
 
-检查、PR 评论和 Issue 规范补充的在途读取独立调度。同一域的限流或输入故障记录为可解释的退避；读取不完整不能为相关 PR 放行，也不能挡住其他角色的回写和 ticket。心跳与实际消费分开；写健康记录失败不改变实际业务结果。Manager 的普通合并续办不由检查或 Outbox 调用；监督器的超时/故障恢复仍受同一控制门禁。
+检查、PR 评论和 Issue 规范补充的在途读取独立调度，并共享按主机实时配额水位（`github_quota_hosts`）：触及回执对账保留水位时仅暂缓低优先级 Issue 读扫描，保留配额给 `UNCERTAIN` 对账、CI 观察与合并外写。同一域的限流或输入故障记录为可解释的退避；需求同步逐单持久化 `complete` / `incomplete` / `closed` / `failed` 与到期时间，按变化跳过无变更评论读取并优先处理故障恢复与即将交付的工作流，同时上报 `spec_supplements_oldest_unverified_at` 与 `spec_supplements_apply_latency_p99_ms`；读取不完整严格阻断对应工作流的自动合并与最终 `DONE` 结案，也不能挡住其他角色的回写和 ticket。心跳与实际消费分开；写健康记录失败不改变实际业务结果。Manager 的普通合并续办不由检查或 Outbox 调用；监督器的超时/故障恢复仍受同一控制门禁。
+
+多执行槽（`--workers > 1`）运行时，Manager 内置背压与故障收敛控制器（`slot-governor.ts`）：当下游检验/待合并积压持续超水位或短时间连续基础设施故障集中爆发时，平滑收缩新 ticket 派发槽（保留至少 1 槽与全部协调/监督/交付/Outbox 协程全速运行），待下游消化与冷却期结束后再平滑恢复；当单一仓库短时间内集中爆发同类故障时，仅局部熔断暂停该仓库新派发（`paused_repos`）而不阻塞健康仓库。同仓 `execute` 认领优先错峰派发与当前运行任务窄 `scope_paths` 不重叠的独立任务，在无独立候选时仍放行热点任务以防饥饿。
 
 升级执行器的默认健康探测要求 `keel-service` 锁仍被持有，`service` 心跳在
 最近 30 秒内且处于未排空的 `RUNNING` 状态。升级与重启对账还要核对实载制品

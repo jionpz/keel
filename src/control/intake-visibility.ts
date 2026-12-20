@@ -143,6 +143,22 @@ export async function clearIssueIntakeStatus(
   })
 }
 
+/** 批量清理某仓库内已接单或已存在工作流的 Issue 接入投影，将千单清理事务由 N 次降至 1 次。 */
+export async function clearIssueIntakeStatusesBatch(
+  repoId: string,
+  issueNumbers: readonly number[],
+): Promise<number> {
+  const unique = normalizeBlockerNumbers(issueNumbers)
+  if (unique.length === 0) return 0
+  return asRole('keel_control', async (client) => {
+    const result = await client.query(
+      'DELETE FROM repo_issue_intake_status WHERE repo_id = $1 AND issue_number = ANY($2::int[])',
+      [repoId, [...unique]],
+    )
+    return result.rowCount ?? 0
+  })
+}
+
 /** 每轮扫描完某仓库后，清掉已关闭或已摘除目标 label 的排队/阻塞记录。 */
 export async function pruneClosedOrUnlabeledIntakeStatuses(
   repoId: string,

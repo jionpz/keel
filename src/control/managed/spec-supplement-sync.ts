@@ -5,17 +5,23 @@
 
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import { errorFrom, type KeelError } from '../../contracts/errors.js'
+import { errorFrom, type KeelError, makeError } from '../../contracts/errors.js'
 import type { IssueComment, IssueGateway } from '../../contracts/issue-gateway.js'
-import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type {
+  ManagedTicketTask,
+  ManagedWorkflowSpecSyncState,
+  ManagedWorkflowSpecSyncStatus,
+} from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import { parseRemoteUrl } from '../../fact/github-remote.js'
+import { normalizeRemoteUrl } from '../../fact/remote-url.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { DEFAULT_REVIEW_MAX_ROUNDS } from '../../shared/ids.js'
 import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import {
   isKeelMachineComment,
   isTrustedSpecAuthor,
-  loadKnownBotCommentIds,
+  loadKnownBotCommentIdsBatch,
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
   sanitizeSupplementBody,
@@ -27,6 +33,7 @@ import {
   applySourceRevisionToObligationLedgerInTx,
   applyTrustedCommentToObligationLedgerInTx,
   applyTrustedCommentWithImpactToObligationLedgerInTx,
+  readLatestObligationLedgerInTx,
 } from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
@@ -70,12 +77,288 @@ export interface SpecSupplementFailure {
   readonly workflowId: string
   readonly issueNumber: number
   readonly error: KeelError
+  readonly stage?: 'get_issue' | 'list_comments' | 'apply' | 'domain_backoff'
+  readonly status?: 'incomplete' | 'failed'
+  readonly truncated?: boolean
+  readonly retryAt?: string | null
+}
+
+export interface SpecSupplementWorkflowOutcome {
+  readonly workflowId: string
+  readonly issueNumber: number
+  readonly status: ManagedWorkflowSpecSyncStatus
+  readonly skippedComments?: boolean
+  readonly appliedCount: number
+  readonly lastCompleteSyncedAt: string | null
+  readonly lastSyncedLedgerRevision: number | null
 }
 
 export interface SpecSupplementSyncResult {
   readonly checkedWorkflows: number
   readonly applied: readonly SpecSupplementApplicationItem[]
   readonly failures?: readonly SpecSupplementFailure[]
+  readonly outcomes?: readonly SpecSupplementWorkflowOutcome[]
+  readonly skippedUnchangedComments?: number
+  readonly skippedByDomainBackoff?: number
+  readonly hasMoreDue?: boolean
+  readonly hostRateLimited?: boolean
+  readonly oldestUnverifiedAt?: string | null
+  /** 本轮已生效规范变更的 P99 生效延迟（毫秒）。 */
+  readonly applyLatencyP99Ms?: number | null
+}
+
+export interface WorkflowSpecSyncGateStatus {
+  readonly workflowId: string
+  readonly status: ManagedWorkflowSpecSyncStatus
+  readonly blocking: boolean
+  readonly detail: string | null
+  readonly state: ManagedWorkflowSpecSyncState | null
+}
+
+const DEFAULT_SPEC_SYNC_INTERVAL_MS = 60_000
+const DEFAULT_SPEC_SYNC_FULL_CHECK_INTERVAL_MS = 60 * 60_000
+const DEFAULT_SPEC_SYNC_MAX_IDLE_INTERVAL_MS = 10 * 60_000
+const DEFAULT_SPEC_SYNC_MAX_FAILURE_BACKOFF_MS = 15 * 60_000
+const COMMENT_SINCE_OVERLAP_MS = 60_000
+const CLOSED_SPEC_SYNC_RECHECK_INTERVAL_MS = 30 * 60_000
+
+/** 需求同步处于 `incomplete` 或 `failed` 时，必须阻断自动合并与最终 `DONE` 结案。 */
+export function isSpecSyncBlockingDelivery(
+  status: ManagedWorkflowSpecSyncStatus | string | null | undefined,
+): boolean {
+  return status === 'incomplete' || status === 'failed'
+}
+
+export function parseSpecSyncState(raw: unknown): ManagedWorkflowSpecSyncState | null {
+  const obj = asObject(raw)
+  if (obj === null) return null
+  const status = obj.status
+  if (
+    status !== 'pending' &&
+    status !== 'complete' &&
+    status !== 'incomplete' &&
+    status !== 'closed' &&
+    status !== 'failed'
+  ) {
+    return null
+  }
+  return {
+    status,
+    last_attempted_at: typeof obj.last_attempted_at === 'string' ? obj.last_attempted_at : null,
+    last_synced_at: typeof obj.last_synced_at === 'string' ? obj.last_synced_at : null,
+    last_complete_synced_at:
+      typeof obj.last_complete_synced_at === 'string' ? obj.last_complete_synced_at : null,
+    last_full_check_at: typeof obj.last_full_check_at === 'string' ? obj.last_full_check_at : null,
+    last_remote_updated_at:
+      typeof obj.last_remote_updated_at === 'string' ? obj.last_remote_updated_at : null,
+    last_remote_comments_count:
+      typeof obj.last_remote_comments_count === 'number' &&
+      Number.isInteger(obj.last_remote_comments_count) &&
+      obj.last_remote_comments_count >= 0
+        ? obj.last_remote_comments_count
+        : null,
+    last_comment_synced_at:
+      typeof obj.last_comment_synced_at === 'string' ? obj.last_comment_synced_at : null,
+    last_synced_ledger_revision:
+      typeof obj.last_synced_ledger_revision === 'number' &&
+      Number.isInteger(obj.last_synced_ledger_revision)
+        ? obj.last_synced_ledger_revision
+        : null,
+    consecutive_failures:
+      typeof obj.consecutive_failures === 'number' && Number.isInteger(obj.consecutive_failures)
+        ? obj.consecutive_failures
+        : 0,
+    unchanged_complete_checks:
+      typeof obj.unchanged_complete_checks === 'number' &&
+      Number.isInteger(obj.unchanged_complete_checks)
+        ? obj.unchanged_complete_checks
+        : 0,
+    last_error_kind: typeof obj.last_error_kind === 'string' ? obj.last_error_kind : null,
+    last_error_detail: typeof obj.last_error_detail === 'string' ? obj.last_error_detail : null,
+    incomplete_reason: typeof obj.incomplete_reason === 'string' ? obj.incomplete_reason : null,
+    intake_comments_complete:
+      typeof obj.intake_comments_complete === 'boolean' ? obj.intake_comments_complete : null,
+  }
+}
+
+export function describeSpecSyncBlock(
+  status: ManagedWorkflowSpecSyncStatus,
+  state: ManagedWorkflowSpecSyncState | null,
+): string {
+  if (status === 'incomplete') {
+    const reason = state?.incomplete_reason ?? 'comments_truncated'
+    const detail = state?.last_error_detail
+    return detail
+      ? `工作流需求同步未读全（${reason}）：${detail}`
+      : `工作流需求同步未读全（${reason}），补齐前禁止自动合并与最终结案`
+  }
+  const kind = state?.last_error_kind ?? 'SYNC_FAILED'
+  const detail = state?.last_error_detail
+  return detail
+    ? `工作流需求同步失败（${kind}）：${detail}`
+    : `工作流需求同步失败（${kind}），恢复读全前禁止自动合并与最终结案`
+}
+
+/**
+ * 事务内沿着 `ManagedWorkflowBound.parentWorkflowId` 向上追溯至根工作流，
+ * 校验当前工作流或其任意祖先工作流是否处于需求同步阻断态（防止重规划子工作流绕过根工作流未读全拦截）。
+ */
+export async function readWorkflowSpecSyncGateInTx(
+  client: PoolClient,
+  workflowId: string,
+): Promise<WorkflowSpecSyncGateStatus | null> {
+  const rows = (
+    await client.query<{
+      id: string
+      depth: number
+      spec_sync_status: ManagedWorkflowSpecSyncStatus
+      spec_sync_state: unknown
+    }>(
+      `WITH RECURSIVE lineage AS (
+         SELECT w.id, 0 AS depth, w.spec_sync_status, w.spec_sync_state
+         FROM managed_workflow w
+         WHERE w.id = $1
+         UNION ALL
+         SELECT pw.id, l.depth + 1, pw.spec_sync_status, pw.spec_sync_state
+         FROM lineage l
+         JOIN LATERAL (
+           SELECT NULLIF(b.payload->>'parentWorkflowId', '') AS parent_id
+           FROM managed_workflow_event b
+           WHERE b.workflow_id = l.id AND b.type = 'ManagedWorkflowBound'
+           ORDER BY b.seq ASC
+           LIMIT 1
+         ) bound ON bound.parent_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+         JOIN managed_workflow pw ON pw.id = bound.parent_id::uuid
+         WHERE l.depth < 16 AND pw.id <> l.id
+       )
+       SELECT id, depth, spec_sync_status, spec_sync_state
+       FROM lineage
+       ORDER BY depth ASC`,
+      [workflowId],
+    )
+  ).rows
+  const direct = rows[0]
+  if (direct === undefined) return null
+  const blocked = rows.find((row) => isSpecSyncBlockingDelivery(row.spec_sync_status))
+  const effective = blocked ?? direct
+  const state = parseSpecSyncState(effective.spec_sync_state)
+  const blocking = blocked !== undefined
+  return {
+    workflowId: effective.id,
+    status: effective.spec_sync_status,
+    blocking,
+    detail: blocking ? describeSpecSyncBlock(effective.spec_sync_status, state) : null,
+    state,
+  }
+}
+
+/** 事务内读取指定 ticket task 所属工作流（含重规划父/根工作流链）的需求同步阻断状态。 */
+export async function readTaskWorkflowSpecSyncGateInTx(
+  client: PoolClient,
+  taskId: string,
+): Promise<WorkflowSpecSyncGateStatus | null> {
+  const row = (
+    await client.query<{ workflow_id: string }>(
+      `SELECT n.workflow_id
+       FROM managed_workflow_node n
+       WHERE n.ticket_task_id = $1
+       ORDER BY n.graph_version DESC
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (row === undefined) return null
+  return readWorkflowSpecSyncGateInTx(client, row.workflow_id)
+}
+
+/** 首次接单完成后持久化初始评论同步完整性；未读全或失败时立即置阻断态，禁止在补齐前自动合并或结案。 */
+export async function recordIntakeSpecSyncState(input: {
+  readonly workflowId: string
+  readonly status: 'complete' | 'incomplete' | 'failed'
+  readonly now: string
+  readonly remoteUpdatedAt?: string | null
+  readonly remoteCommentsCount?: number | null
+  readonly lastCommentCreatedAt?: string | null
+  readonly errorKind?: string | null
+  readonly errorDetail?: string | null
+  readonly incompleteReason?: string | null
+  readonly baseIntervalMs?: number
+}): Promise<void> {
+  const nowMs = Date.parse(input.now)
+  const baseIntervalMs = input.baseIntervalMs ?? DEFAULT_SPEC_SYNC_INTERVAL_MS
+  const nextAt =
+    input.status === 'complete' && Number.isFinite(nowMs)
+      ? new Date(nowMs + baseIntervalMs).toISOString()
+      : input.now
+  await asRole('keel_control', async (client) => {
+    const ledger = await readLatestObligationLedgerInTx(client, input.workflowId)
+    const ledgerRevision = ledger?.ledger_revision ?? 1
+    const state: ManagedWorkflowSpecSyncState =
+      input.status === 'complete'
+        ? {
+            status: 'complete',
+            last_attempted_at: input.now,
+            last_synced_at: input.now,
+            last_complete_synced_at: input.now,
+            last_full_check_at: input.now,
+            last_remote_updated_at: input.remoteUpdatedAt ?? null,
+            last_remote_comments_count: input.remoteCommentsCount ?? null,
+            // 仅使用远端服务器时间戳作为增量游标，绝不混用本地时钟，避免时钟偏差导致漏评论
+            last_comment_synced_at: input.lastCommentCreatedAt ?? input.remoteUpdatedAt ?? null,
+            last_synced_ledger_revision: ledgerRevision,
+            consecutive_failures: 0,
+            unchanged_complete_checks: 0,
+            last_error_kind: null,
+            last_error_detail: null,
+            incomplete_reason: null,
+            intake_comments_complete: true,
+          }
+        : {
+            status: input.status,
+            last_attempted_at: input.now,
+            last_synced_at: null,
+            last_complete_synced_at: null,
+            last_full_check_at: null,
+            last_remote_updated_at: input.remoteUpdatedAt ?? null,
+            last_remote_comments_count: input.remoteCommentsCount ?? null,
+            last_comment_synced_at: null,
+            last_synced_ledger_revision: null,
+            consecutive_failures: 1,
+            unchanged_complete_checks: 0,
+            last_error_kind:
+              input.errorKind ?? (input.status === 'incomplete' ? 'WORKSPACE_ERROR' : 'CONFLICT'),
+            last_error_detail: (
+              input.errorDetail ??
+              input.incompleteReason ??
+              '首次接单评论未读全'
+            ).slice(0, 500),
+            incomplete_reason:
+              input.incompleteReason ??
+              (input.status === 'incomplete'
+                ? 'intake_comments_truncated'
+                : 'intake_list_comments_failed'),
+            intake_comments_complete: false,
+          }
+    const updated = await client.query<{ id: string }>(
+      `UPDATE managed_workflow
+       SET spec_sync_status = $2,
+           spec_sync_next_at = $3::timestamptz,
+           spec_sync_state = $4::jsonb
+       WHERE id = $1
+         AND status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+       RETURNING id`,
+      [input.workflowId, input.status, nextAt, JSON.stringify(state)],
+    )
+    if (input.status !== 'complete' && updated.rowCount === 1) {
+      await workflowEvent(client, input.workflowId, 'ManagedWorkflowSpecSyncDegraded', {
+        phase: 'intake',
+        status: input.status,
+        reason: state.incomplete_reason,
+        errorKind: state.last_error_kind,
+        detail: state.last_error_detail,
+      })
+    }
+  })
 }
 
 type SupplementCandidate =
@@ -354,11 +637,104 @@ export function selectTrustedIntakeSupplements(
   return out
 }
 
+function resolveHostKey(remoteUrl: string): string {
+  const parsed = parseRemoteUrl(remoteUrl)
+  if (parsed.ok) return parsed.value.authority ?? parsed.value.host
+  return normalizeRemoteUrl(remoteUrl)
+}
+
+function isHostRateLimitError(error: KeelError): boolean {
+  return error.rateLimit !== undefined || error.operationalFact?.category === 'rate_limited'
+}
+
+function computeFailureRetryAt(
+  nowIso: string,
+  error: KeelError,
+  consecutiveFailures: number,
+  baseIntervalMs: number,
+): string {
+  const nowMs = Date.parse(nowIso)
+  const hintMs = error.rateLimit?.notBeforeMs ?? error.operationalFact?.retryNotBeforeMs
+  if (
+    hintMs !== undefined &&
+    Number.isSafeInteger(hintMs) &&
+    Number.isFinite(nowMs) &&
+    hintMs > nowMs &&
+    hintMs - nowMs <= 24 * 60 * 60_000
+  ) {
+    return new Date(hintMs).toISOString()
+  }
+  const backoffMs = Math.min(
+    DEFAULT_SPEC_SYNC_MAX_FAILURE_BACKOFF_MS,
+    baseIntervalMs * 2 ** Math.min(4, Math.max(0, consecutiveFailures - 1)),
+  )
+  return Number.isFinite(nowMs) ? new Date(nowMs + backoffMs).toISOString() : nowIso
+}
+
+function computeNextCompleteSyncAt(input: {
+  readonly nowIso: string
+  readonly baseIntervalMs: number
+  readonly idleMaxIntervalMs: number
+  readonly nearDelivery: boolean
+  readonly unchangedCompleteChecks: number
+}): string {
+  const nowMs = Date.parse(input.nowIso)
+  if (!Number.isFinite(nowMs)) return input.nowIso
+  if (input.nearDelivery || input.unchangedCompleteChecks <= 0) {
+    return new Date(nowMs + input.baseIntervalMs).toISOString()
+  }
+  const factor = 2 ** Math.min(4, input.unchangedCompleteChecks)
+  const delayMs = Math.min(input.idleMaxIntervalMs, input.baseIntervalMs * factor)
+  return new Date(nowMs + delayMs).toISOString()
+}
+
+function maxIsoTimestamp(timestamps: readonly (string | null | undefined)[]): string | null {
+  let bestMs = Number.NEGATIVE_INFINITY
+  let bestIso: string | null = null
+  for (const ts of timestamps) {
+    if (typeof ts !== 'string' || ts === '') continue
+    const ms = Date.parse(ts)
+    if (Number.isFinite(ms) && ms >= bestMs) {
+      bestMs = ms
+      bestIso = ts
+    }
+  }
+  return bestIso
+}
+
+function buildIncrementalSinceCursor(
+  prevStatus: ManagedWorkflowSpecSyncStatus,
+  prevState: ManagedWorkflowSpecSyncState | null,
+  forceFullCheck: boolean,
+  fullCheckDue: boolean,
+): string | undefined {
+  if (forceFullCheck || fullCheckDue) return undefined
+  if (prevStatus !== 'complete') return undefined
+  if (prevState === null || prevState.intake_comments_complete === false) return undefined
+  const cursor = prevState.last_comment_synced_at
+  if (cursor === null || cursor === undefined) return undefined
+  const cursorMs = Date.parse(cursor)
+  if (!Number.isFinite(cursorMs)) return undefined
+  return new Date(Math.max(0, cursorMs - COMMENT_SINCE_OVERLAP_MS)).toISOString()
+}
+
+interface PendingSpecSyncStateUpdate {
+  readonly workflowId: string
+  readonly issueNumber: number
+  readonly prevStatus: ManagedWorkflowSpecSyncStatus
+  readonly prevErrorKind: string | null
+  readonly prevReason: string | null
+  readonly nextStatus: ManagedWorkflowSpecSyncStatus
+  readonly nextSyncAt: string
+  readonly nextState: ManagedWorkflowSpecSyncState
+}
+
 /**
  * 轮询活动中的 `managed_workflow` 关联 Issue 评论与正文变更，吸收新的受信任维护者规范补充：
- *   - PR 尚未产出时：写入 `managed_spec_supplement`（`pre_pr`），同步节点/ticket 上下文，若 ticket 正处于 `verify/review/land` 就绪态则回拨 `execute`；
- *   - 已有开放 PR 阶段（`CHECKING`/`PR_OPENED`/`PR_READY`/`WAITING_HUMAN`/`WAITING_GATEWAY`/`MERGING`）：取消当前 PR 审批/合并待办，令 verify/review/land 证据失效并触发受控返工重新推送；
- *   - 已终态（`DONE`/`FAILED`/`CANCELLED`）的 ticket 或工作流绝不改写。
+ *   - 逐单持久化完整（`complete`）、未读全（`incomplete`）、已关闭（`closed`）、失败（`failed`）状态与上次完整版本；
+ *   - 正文读取失败、评论读取失败或评论分页截断均精确归因到 `failures` 并保留旧证据，同时阻断对应工作流自动合并与最终结案；
+ *   - 支持 `respectSchedule` 到期调度、即将交付优先、跨仓轮转、按变化跳过无变更评论读取、`since` 增量拉取与低频全量核对；
+ *   - PR 尚未产出时写入 `pre_pr` 并在需要时回拨 `execute`；已有开放 PR 时触发受控返工；已终态绝不改写。
  */
 export async function syncManagedSpecSupplements(
   gateway: Pick<IssueGateway, 'listIssueComments' | 'getIssue'>,
@@ -367,12 +743,49 @@ export async function syncManagedSpecSupplements(
     readonly workflowId?: string
     readonly maxPrReworkRounds?: number
     readonly shouldStop?: () => boolean
+    readonly respectSchedule?: boolean
+    readonly batchSize?: number
+    readonly baseIntervalMs?: number
+    readonly idleMaxIntervalMs?: number
+    readonly fullCheckIntervalMs?: number
+    readonly forceFullCheck?: boolean
+    readonly skipUnchangedComments?: boolean
   } = {},
 ): Promise<SpecSupplementSyncResult> {
   const explicitMaxRounds = options.maxPrReworkRounds !== undefined
   const maxRounds = options.maxPrReworkRounds ?? DEFAULT_REVIEW_MAX_ROUNDS
-  const workflows = await asRole('keel_control', async (client) => {
-    const res = await client.query<{
+  const respectSchedule = options.respectSchedule === true && options.workflowId === undefined
+  const skipUnchangedCommentsEnabled = options.skipUnchangedComments ?? respectSchedule
+  const batchLimit =
+    options.batchSize !== undefined &&
+    Number.isSafeInteger(options.batchSize) &&
+    options.batchSize > 0
+      ? Math.min(options.batchSize, 2000)
+      : null
+  const baseIntervalMs =
+    options.baseIntervalMs !== undefined &&
+    Number.isFinite(options.baseIntervalMs) &&
+    options.baseIntervalMs > 0
+      ? options.baseIntervalMs
+      : DEFAULT_SPEC_SYNC_INTERVAL_MS
+  const idleMaxIntervalMs =
+    options.idleMaxIntervalMs !== undefined &&
+    Number.isFinite(options.idleMaxIntervalMs) &&
+    options.idleMaxIntervalMs >= baseIntervalMs
+      ? options.idleMaxIntervalMs
+      : Math.max(baseIntervalMs, DEFAULT_SPEC_SYNC_MAX_IDLE_INTERVAL_MS)
+  const fullCheckIntervalMs =
+    options.fullCheckIntervalMs !== undefined &&
+    Number.isFinite(options.fullCheckIntervalMs) &&
+    options.fullCheckIntervalMs > 0
+      ? options.fullCheckIntervalMs
+      : DEFAULT_SPEC_SYNC_FULL_CHECK_INTERVAL_MS
+  const forceFullCheck = options.forceFullCheck === true
+  const nowMs = Date.parse(now)
+
+  // 单次受控事务批量筛选到期/活跃工作流并预载所有已有评论、正文修订、账本版本与机器评论 ID，消除千单 N+1 事务。
+  const preloaded = await asRole('keel_control', async (client) => {
+    const workflowsRes = await client.query<{
       workflow_id: string
       repo_id: string
       autonomy_preset: string
@@ -380,64 +793,518 @@ export async function syncManagedSpecSupplements(
       external_issue: string
       intake_issue_body_digest: string | null
       trusted_spec_authors: unknown
+      spec_sync_status: ManagedWorkflowSpecSyncStatus
+      spec_sync_state: unknown
+      near_delivery: boolean
     }>(
-      `SELECT w.id AS workflow_id, w.repo_id, r.autonomy_preset, r.remote_url, w.external_issue,
-              w.intake_issue_body_digest, r.trusted_spec_authors
-       FROM managed_workflow w
-       JOIN repo r ON r.id = w.repo_id
-       WHERE r.provider = 'github'
-         AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
-         AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
-         AND ($1::uuid IS NULL OR w.id = $1)
-       ORDER BY w.updated_at ASC, w.id ASC`,
-      [options.workflowId ?? null],
+      `WITH active AS (
+         SELECT w.id AS workflow_id, w.repo_id, r.autonomy_preset, r.remote_url, w.external_issue,
+                w.intake_issue_body_digest, r.trusted_spec_authors,
+                w.spec_sync_status, w.spec_sync_next_at, w.spec_sync_state, w.updated_at,
+                (
+                  w.status IN ('PR_READY', 'WAITING_GATEWAY')
+                  OR EXISTS (
+                    SELECT 1
+                    FROM managed_workflow_node n
+                    JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+                    WHERE n.workflow_id = w.id
+                      AND n.graph_version = w.current_graph_version
+                      AND t.status IN ('CHECKING', 'PR_OPENED', 'PR_READY', 'MERGING', 'WAITING_GATEWAY')
+                  )
+                ) AS near_delivery
+         FROM managed_workflow w
+         JOIN repo r ON r.id = w.repo_id
+         WHERE r.provider = 'github'
+           AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
+           AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+           AND ($1::uuid IS NULL OR w.id = $1)
+           AND (
+             NOT $2::boolean
+             OR w.spec_sync_next_at IS NULL
+             OR w.spec_sync_next_at <= $3::timestamptz
+           )
+       ),
+       tiered AS (
+         SELECT a.*,
+                CASE
+                  WHEN a.spec_sync_status IN ('incomplete', 'failed') THEN 0
+                  WHEN a.near_delivery THEN 1
+                  WHEN a.spec_sync_status = 'pending' THEN 2
+                  WHEN a.spec_sync_status = 'complete' THEN 3
+                  ELSE 4
+                END AS priority_tier
+         FROM active a
+       ),
+       ranked AS (
+         SELECT t.*,
+                ROW_NUMBER() OVER (
+                  PARTITION BY t.priority_tier, t.repo_id
+                  ORDER BY
+                    COALESCE(t.spec_sync_next_at, '1970-01-01T00:00:00Z'::timestamptz) ASC,
+                    t.updated_at ASC,
+                    t.workflow_id ASC
+                ) AS tier_repo_rank
+         FROM tiered t
+       )
+       SELECT workflow_id, repo_id, autonomy_preset, remote_url, external_issue,
+              intake_issue_body_digest, trusted_spec_authors,
+              spec_sync_status, spec_sync_state, near_delivery
+       FROM ranked
+       ORDER BY
+         CASE WHEN $2::boolean THEN priority_tier ELSE 0 END ASC,
+         CASE WHEN $2::boolean THEN tier_repo_rank ELSE 0 END ASC,
+         CASE WHEN $2::boolean THEN COALESCE(spec_sync_next_at, '1970-01-01T00:00:00Z'::timestamptz) ELSE '1970-01-01T00:00:00Z'::timestamptz END ASC,
+         updated_at ASC,
+         workflow_id ASC
+       LIMIT CASE WHEN $4::int IS NULL THEN 2147483647 ELSE $4::int + 1 END`,
+      [options.workflowId ?? null, respectSchedule, now, batchLimit],
     )
-    return res.rows
+    const hasMoreDue = batchLimit !== null && workflowsRes.rows.length > batchLimit
+    const rows = hasMoreDue ? workflowsRes.rows.slice(0, batchLimit) : workflowsRes.rows
+    const wfIds = rows.map((row) => row.workflow_id)
+    const existingCommentsByWf = new Map<string, Set<number>>()
+    const latestBodyEditByWf = new Map<
+      string,
+      { readonly body_digest: string; readonly revision: number }
+    >()
+    const latestLedgerRevByWf = new Map<string, number>()
+    let botIdsByTarget: ReadonlyMap<string, ReadonlySet<number>> = new Map()
+
+    if (wfIds.length > 0) {
+      const commentRows = await client.query<{ workflow_id: string; comment_id: string }>(
+        `SELECT workflow_id, comment_id::text AS comment_id
+         FROM managed_spec_supplement
+         WHERE workflow_id = ANY($1::uuid[])
+           AND source_kind = 'comment'
+           AND comment_id IS NOT NULL`,
+        [wfIds],
+      )
+      for (const r of commentRows.rows) {
+        const parsed = Number(r.comment_id)
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) continue
+        let set = existingCommentsByWf.get(r.workflow_id)
+        if (set === undefined) {
+          set = new Set<number>()
+          existingCommentsByWf.set(r.workflow_id, set)
+        }
+        set.add(parsed)
+      }
+
+      const bodyRows = await client.query<{
+        workflow_id: string
+        body_digest: string
+        revision: number
+      }>(
+        `SELECT DISTINCT ON (workflow_id) workflow_id, body_digest, revision
+         FROM managed_spec_supplement
+         WHERE workflow_id = ANY($1::uuid[])
+           AND source_kind = 'issue_body_edit'
+         ORDER BY workflow_id, revision DESC`,
+        [wfIds],
+      )
+      for (const r of bodyRows.rows) {
+        latestBodyEditByWf.set(r.workflow_id, {
+          body_digest: r.body_digest,
+          revision: Number(r.revision),
+        })
+      }
+
+      const ledgerRows = await client.query<{ workflow_id: string; rev: string | null }>(
+        `SELECT DISTINCT ON (workflow_id) workflow_id, payload->>'ledger_revision' AS rev
+         FROM managed_workflow_event
+         WHERE workflow_id = ANY($1::uuid[])
+           AND type = 'ManagedWorkflowObligationLedgerUpdated'
+         ORDER BY workflow_id, seq DESC`,
+        [wfIds],
+      )
+      for (const r of ledgerRows.rows) {
+        const parsed = Number(r.rev)
+        if (Number.isInteger(parsed) && parsed >= 1) {
+          latestLedgerRevByWf.set(r.workflow_id, parsed)
+        }
+      }
+
+      const botTargets: { readonly remoteUrl: string; readonly issueNumber: number }[] = []
+      for (const wf of rows) {
+        const issueNumber = parseExternalIssueNumber(wf.external_issue)
+        if (issueNumber !== null) {
+          botTargets.push({ remoteUrl: wf.remote_url, issueNumber })
+        }
+      }
+      botIdsByTarget = await loadKnownBotCommentIdsBatch(client, botTargets)
+    }
+
+    const oldestRow = (
+      await client.query<{ oldest_complete: string | null }>(
+        `SELECT MIN(
+                  COALESCE(
+                    NULLIF(w.spec_sync_state->>'last_complete_synced_at', '')::timestamptz,
+                    w.created_at
+                  )
+                )::text AS oldest_complete
+         FROM managed_workflow w
+         JOIN repo r ON r.id = w.repo_id
+         WHERE r.provider = 'github'
+           AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
+           AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+           AND w.spec_sync_status <> 'closed'
+           AND ($1::uuid IS NULL OR w.id = $1)`,
+        [options.workflowId ?? null],
+      )
+    ).rows[0]
+
+    return {
+      workflows: rows,
+      hasMoreDue,
+      existingCommentsByWf,
+      latestBodyEditByWf,
+      latestLedgerRevByWf,
+      botIdsByTarget,
+      oldestBeforeRound: oldestRow?.oldest_complete ?? null,
+    }
   })
 
+  const workflows = preloaded.workflows
   const applied: SpecSupplementApplicationItem[] = []
+  const appliedLatenciesMs: number[] = []
   const failures: SpecSupplementFailure[] = []
+  const outcomes: SpecSupplementWorkflowOutcome[] = []
+  const pendingUpdates: PendingSpecSyncStateUpdate[] = []
+  const domainBackoffUntil = new Map<
+    string,
+    { readonly retryAt: string; readonly error: KeelError }
+  >()
+  let skippedUnchangedComments = 0
+  let skippedByDomainBackoff = 0
+
+  const queueFailureUpdate = (params: {
+    readonly wf: (typeof workflows)[number]
+    readonly issueNumber: number
+    readonly prevState: ManagedWorkflowSpecSyncState | null
+    readonly stage: NonNullable<SpecSupplementFailure['stage']>
+    readonly nextStatus: 'incomplete' | 'failed'
+    readonly error: KeelError
+    readonly reason: string
+    readonly truncated?: boolean
+    readonly retryAtOverride?: string
+    readonly recordHostBackoff?: boolean
+  }) => {
+    const consecutiveFailures = (params.prevState?.consecutive_failures ?? 0) + 1
+    const retryAt =
+      params.retryAtOverride ??
+      computeFailureRetryAt(now, params.error, consecutiveFailures, baseIntervalMs)
+    if (params.recordHostBackoff === true && isHostRateLimitError(params.error)) {
+      domainBackoffUntil.set(resolveHostKey(params.wf.remote_url), { retryAt, error: params.error })
+    }
+    failures.push({
+      workflowId: params.wf.workflow_id,
+      issueNumber: params.issueNumber,
+      error: params.error,
+      stage: params.stage,
+      status: params.nextStatus,
+      ...(params.truncated === true ? { truncated: true } : {}),
+      retryAt,
+    })
+    const nextState: ManagedWorkflowSpecSyncState = {
+      status: params.nextStatus,
+      last_attempted_at: now,
+      last_synced_at: params.prevState?.last_synced_at ?? null,
+      last_complete_synced_at: params.prevState?.last_complete_synced_at ?? null,
+      last_full_check_at: params.prevState?.last_full_check_at ?? null,
+      last_remote_updated_at: params.prevState?.last_remote_updated_at ?? null,
+      last_remote_comments_count: params.prevState?.last_remote_comments_count ?? null,
+      last_comment_synced_at: params.prevState?.last_comment_synced_at ?? null,
+      last_synced_ledger_revision: params.prevState?.last_synced_ledger_revision ?? null,
+      consecutive_failures: consecutiveFailures,
+      unchanged_complete_checks: 0,
+      last_error_kind: params.error.kind,
+      last_error_detail: params.error.detail.slice(0, 500),
+      incomplete_reason: params.reason,
+      intake_comments_complete: params.prevState?.intake_comments_complete ?? null,
+    }
+    pendingUpdates.push({
+      workflowId: params.wf.workflow_id,
+      issueNumber: params.issueNumber,
+      prevStatus: params.wf.spec_sync_status,
+      prevErrorKind: params.prevState?.last_error_kind ?? null,
+      prevReason: params.prevState?.incomplete_reason ?? null,
+      nextStatus: params.nextStatus,
+      nextSyncAt: retryAt,
+      nextState,
+    })
+    outcomes.push({
+      workflowId: params.wf.workflow_id,
+      issueNumber: params.issueNumber,
+      status: params.nextStatus,
+      appliedCount: 0,
+      lastCompleteSyncedAt: nextState.last_complete_synced_at ?? null,
+      lastSyncedLedgerRevision: nextState.last_synced_ledger_revision ?? null,
+    })
+  }
+
   for (const wf of workflows) {
     if (options.shouldStop?.()) break
     const issueNumber = parseExternalIssueNumber(wf.external_issue)
     if (issueNumber === null) continue
+    const prevState = parseSpecSyncState(wf.spec_sync_state)
+    const hostKey = resolveHostKey(wf.remote_url)
+    const activeBackoff = domainBackoffUntil.get(hostKey)
+    if (activeBackoff !== undefined) {
+      skippedByDomainBackoff += 1
+      // 主机限流退避期间保留原状态与原错误上下文，只顺延重试时间，避免覆盖未读全原因或触发虚假退化事件。
+      const deferredStatus: ManagedWorkflowSpecSyncStatus = wf.spec_sync_status
+      const deferredState: ManagedWorkflowSpecSyncState = {
+        ...(prevState ?? { status: deferredStatus }),
+        status: deferredStatus,
+        last_attempted_at: now,
+      }
+      pendingUpdates.push({
+        workflowId: wf.workflow_id,
+        issueNumber,
+        prevStatus: wf.spec_sync_status,
+        prevErrorKind: prevState?.last_error_kind ?? null,
+        prevReason: prevState?.incomplete_reason ?? null,
+        nextStatus: deferredStatus,
+        nextSyncAt: activeBackoff.retryAt,
+        nextState: deferredState,
+      })
+      outcomes.push({
+        workflowId: wf.workflow_id,
+        issueNumber,
+        status: deferredStatus,
+        skippedComments: true,
+        appliedCount: 0,
+        lastCompleteSyncedAt: deferredState.last_complete_synced_at ?? null,
+        lastSyncedLedgerRevision: deferredState.last_synced_ledger_revision ?? null,
+      })
+      continue
+    }
+
     try {
       const issue =
         gateway.getIssue === undefined ? null : await gateway.getIssue(wf.remote_url, issueNumber)
-      // 已关单的评论是交付记录，不是新需求。远端读失败时等下一轮，不根据旧快照撤销评审。
-      if (
-        issue !== null &&
-        (!issue.ok || issue.value.state !== 'open' || issue.value.number !== issueNumber)
-      )
-        continue
+      if (issue !== null) {
+        if (!issue.ok) {
+          queueFailureUpdate({
+            wf,
+            issueNumber,
+            prevState,
+            stage: 'get_issue',
+            nextStatus: 'failed',
+            error: issue.error,
+            reason: 'get_issue_failed',
+            recordHostBackoff: true,
+          })
+          continue
+        }
+        if (issue.value.number !== issueNumber) {
+          queueFailureUpdate({
+            wf,
+            issueNumber,
+            prevState,
+            stage: 'get_issue',
+            nextStatus: 'failed',
+            error: makeError(
+              'PROTOCOL_ERROR',
+              `读取 Issue #${issueNumber} 返回了不匹配的编号 #${issue.value.number}`,
+            ),
+            reason: 'issue_number_mismatch',
+          })
+          continue
+        }
+        // 已关单的评论是交付记录，不是新需求；但若先前已处于 incomplete/failed 未读全阻断态，
+        // 绝不能仅因关单就抹除阻断或伪造完整同步时间，必须保留阻断并继续在 failures 中可见。
+        if (issue.value.state !== 'open') {
+          if (isSpecSyncBlockingDelivery(wf.spec_sync_status)) {
+            queueFailureUpdate({
+              wf,
+              issueNumber,
+              prevState,
+              stage: 'get_issue',
+              nextStatus: wf.spec_sync_status === 'incomplete' ? 'incomplete' : 'failed',
+              error: makeError(
+                'WORKSPACE_ERROR',
+                `Issue #${issueNumber} 在需求同步未读全/失败期间已关闭，保留阻断直至补齐证据`,
+              ),
+              reason: prevState?.incomplete_reason ?? 'issue_closed_while_sync_incomplete',
+              ...(wf.spec_sync_status === 'incomplete' ? { truncated: true } : {}),
+            })
+            continue
+          }
+          const closedNextAt = Number.isFinite(nowMs)
+            ? new Date(nowMs + CLOSED_SPEC_SYNC_RECHECK_INTERVAL_MS).toISOString()
+            : now
+          const closedState: ManagedWorkflowSpecSyncState = {
+            status: 'closed',
+            last_attempted_at: now,
+            last_synced_at: now,
+            last_complete_synced_at: prevState?.last_complete_synced_at ?? null,
+            last_full_check_at: prevState?.last_full_check_at ?? null,
+            last_remote_updated_at:
+              issue.value.updatedAt ?? prevState?.last_remote_updated_at ?? null,
+            last_remote_comments_count:
+              issue.value.commentsCount ?? prevState?.last_remote_comments_count ?? null,
+            last_comment_synced_at: prevState?.last_comment_synced_at ?? null,
+            last_synced_ledger_revision:
+              prevState?.last_synced_ledger_revision ??
+              preloaded.latestLedgerRevByWf.get(wf.workflow_id) ??
+              null,
+            consecutive_failures: 0,
+            unchanged_complete_checks: 0,
+            last_error_kind: null,
+            last_error_detail: null,
+            incomplete_reason: null,
+            intake_comments_complete: prevState?.intake_comments_complete ?? null,
+          }
+          pendingUpdates.push({
+            workflowId: wf.workflow_id,
+            issueNumber,
+            prevStatus: wf.spec_sync_status,
+            prevErrorKind: prevState?.last_error_kind ?? null,
+            prevReason: prevState?.incomplete_reason ?? null,
+            nextStatus: 'closed',
+            nextSyncAt: closedNextAt,
+            nextState: closedState,
+          })
+          outcomes.push({
+            workflowId: wf.workflow_id,
+            issueNumber,
+            status: 'closed',
+            skippedComments: true,
+            appliedCount: 0,
+            lastCompleteSyncedAt: closedState.last_complete_synced_at ?? null,
+            lastSyncedLedgerRevision: closedState.last_synced_ledger_revision ?? null,
+          })
+          continue
+        }
+      }
 
       const trustedAuthors = normalizeTrustedSpecAuthors(wf.trusted_spec_authors)
-      const { knownBotIds, existingCommentIds, latestBodyEdit } = await asRole(
-        'keel_control',
-        async (client) => {
-          const botIds = await loadKnownBotCommentIds(client, wf.remote_url, issueNumber)
-          const recorded = await client.query<{ comment_id: string }>(
-            `SELECT comment_id::text AS comment_id
-             FROM managed_spec_supplement
-             WHERE workflow_id = $1 AND source_kind = 'comment' AND comment_id IS NOT NULL`,
-            [wf.workflow_id],
-          )
-          const recordedSet = new Set<number>()
-          for (const r of recorded.rows) {
-            const parsed = Number(r.comment_id)
-            if (Number.isSafeInteger(parsed) && parsed > 0) recordedSet.add(parsed)
-          }
-          const bodyEdit = await readLatestBodyEditInTx(client, wf.workflow_id)
-          return {
-            knownBotIds: botIds,
-            existingCommentIds: recordedSet,
-            latestBodyEdit: bodyEdit,
-          }
-        },
-      )
+      const existingCommentIds =
+        preloaded.existingCommentsByWf.get(wf.workflow_id) ?? new Set<number>()
+      const latestBodyEdit = preloaded.latestBodyEditByWf.get(wf.workflow_id) ?? null
+      const knownBotIds =
+        preloaded.botIdsByTarget.get(`${normalizeRemoteUrl(wf.remote_url)}#${issueNumber}`) ??
+        new Set<number>()
 
-      const listed = await gateway.listIssueComments(wf.remote_url, issueNumber)
-      if (listed.ok && !listed.value.truncated) {
+      const lastFullCheckMs =
+        prevState?.last_full_check_at !== null && prevState?.last_full_check_at !== undefined
+          ? Date.parse(prevState.last_full_check_at)
+          : Number.NaN
+      const fullCheckDue =
+        forceFullCheck ||
+        !Number.isFinite(lastFullCheckMs) ||
+        (Number.isFinite(nowMs) && nowMs - lastFullCheckMs >= fullCheckIntervalMs)
+
+      const sanitizedIssueBody =
+        issue?.ok && wf.intake_issue_body_digest !== null
+          ? sanitizeIssueBodyForSpec(issue.value.body)
+          : null
+      const issueBodyDigest = sanitizedIssueBody !== null ? sha256Text(sanitizedIssueBody) : null
+      const prevBodyDigest = latestBodyEdit?.body_digest ?? wf.intake_issue_body_digest
+      const bodyDigestChanged =
+        sanitizedIssueBody !== null &&
+        sanitizedIssueBody !== '' &&
+        issueBodyDigest !== null &&
+        issueBodyDigest !== prevBodyDigest
+
+      const remoteUpdatedAt = issue?.ok ? (issue.value.updatedAt ?? null) : null
+      const remoteCommentsCount = issue?.ok ? (issue.value.commentsCount ?? null) : null
+      // 同时核对远端 updatedAt 与 commentsCount 均已观测且无变化，防止 1 秒精度同秒评论或缺失计数误跳过
+      const commentsCountMatches =
+        remoteCommentsCount !== null &&
+        prevState?.last_remote_comments_count !== null &&
+        prevState?.last_remote_comments_count !== undefined &&
+        prevState.last_remote_comments_count === remoteCommentsCount
+      const canSkipCommentRead =
+        skipUnchangedCommentsEnabled &&
+        !forceFullCheck &&
+        !fullCheckDue &&
+        wf.spec_sync_status === 'complete' &&
+        prevState?.intake_comments_complete !== false &&
+        remoteUpdatedAt !== null &&
+        prevState?.last_remote_updated_at === remoteUpdatedAt &&
+        commentsCountMatches &&
+        !bodyDigestChanged
+
+      let appliedForWorkflow = 0
+      let maxObservedCommentAt = prevState?.last_comment_synced_at ?? null
+      let performedFullCommentRead = false
+      let recordedCommentsCount: number | null =
+        remoteCommentsCount ?? prevState?.last_remote_comments_count ?? null
+
+      if (canSkipCommentRead) {
+        skippedUnchangedComments += 1
+      } else {
+        const sinceCursor = buildIncrementalSinceCursor(
+          wf.spec_sync_status,
+          prevState,
+          forceFullCheck,
+          fullCheckDue,
+        )
+        performedFullCommentRead = sinceCursor === undefined
+        let listed =
+          sinceCursor === undefined
+            ? await gateway.listIssueComments(wf.remote_url, issueNumber)
+            : await gateway.listIssueComments(wf.remote_url, issueNumber, sinceCursor)
+        // 若远端 commentsCount 增加但增量 since 返回空页（时钟偏差或并发写延迟），立即回退全量读取防止漏评论
+        if (
+          listed.ok &&
+          !listed.value.truncated &&
+          sinceCursor !== undefined &&
+          listed.value.comments.length === 0 &&
+          remoteCommentsCount !== null &&
+          prevState?.last_remote_comments_count !== null &&
+          prevState?.last_remote_comments_count !== undefined &&
+          remoteCommentsCount > prevState.last_remote_comments_count
+        ) {
+          performedFullCommentRead = true
+          listed = await gateway.listIssueComments(wf.remote_url, issueNumber)
+        }
+        if (!listed.ok) {
+          queueFailureUpdate({
+            wf,
+            issueNumber,
+            prevState,
+            stage: 'list_comments',
+            nextStatus: 'failed',
+            error: listed.error,
+            reason: 'list_comments_failed',
+            recordHostBackoff: true,
+          })
+          continue
+        }
+        if (listed.value.truncated) {
+          queueFailureUpdate({
+            wf,
+            issueNumber,
+            prevState,
+            stage: 'list_comments',
+            nextStatus: 'incomplete',
+            error: makeError(
+              'WORKSPACE_ERROR',
+              `Issue #${issueNumber} 评论分页被截断，未能读全维护者规范补充`,
+            ),
+            reason: 'comments_truncated',
+            truncated: true,
+          })
+          continue
+        }
+
+        // 若全量读取到的评论数少于 issue 头部宣称的 commentsCount（远端最终一致性延迟），记录实际已观测数量以便下轮重读
+        if (
+          performedFullCommentRead &&
+          remoteCommentsCount !== null &&
+          listed.value.comments.length < remoteCommentsCount
+        ) {
+          recordedCommentsCount = listed.value.comments.length
+        }
+
+        maxObservedCommentAt = maxIsoTimestamp([
+          ...listed.value.comments.map((c) => c.createdAt),
+          prevState?.last_comment_synced_at,
+          remoteUpdatedAt,
+        ])
         const freshComments = listed.value.comments
           .filter((comment) => !existingCommentIds.has(comment.id))
           .filter((comment) => !isKeelMachineComment(comment, knownBotIds))
@@ -468,11 +1335,29 @@ export async function syncManagedSpecSupplements(
               !explicitMaxRounds,
             now,
           })
-          if (item !== null) applied.push(item)
+          if (item !== null) {
+            const commentMs = Date.parse(comment.createdAt)
+            if (
+              item.outcome === 'applied' &&
+              Number.isFinite(nowMs) &&
+              Number.isFinite(commentMs)
+            ) {
+              appliedLatenciesMs.push(Math.max(0, Math.round(nowMs - commentMs)))
+            }
+            applied.push(item)
+            appliedForWorkflow += 1
+            existingCommentIds.add(comment.id)
+          }
         }
       }
 
-      if (issue?.ok && wf.intake_issue_body_digest !== null) {
+      if (
+        issue?.ok &&
+        wf.intake_issue_body_digest !== null &&
+        bodyDigestChanged &&
+        sanitizedIssueBody !== null &&
+        issueBodyDigest !== null
+      ) {
         const issueSnap = issue.value
         if (
           issueSnap.author !== undefined &&
@@ -486,48 +1371,234 @@ export async function syncManagedSpecSupplements(
             trustedAuthors,
           )
         ) {
-          const sanitizedBody = sanitizeIssueBodyForSpec(issueSnap.body)
-          const bodyDigest = sha256Text(sanitizedBody)
-          const prevDigest = latestBodyEdit?.body_digest ?? wf.intake_issue_body_digest
-          if (sanitizedBody !== '' && bodyDigest !== prevDigest) {
-            const item = await applySingleSpecSupplement({
-              workflowId: wf.workflow_id,
-              repoId: wf.repo_id,
-              issueNumber,
-              candidate: {
-                sourceKind: 'issue_body_edit',
-                commentId: null,
-                author: issueSnap.author,
-                ...(issueSnap.authorAssociation === undefined
-                  ? {}
-                  : { authorAssociation: issueSnap.authorAssociation }),
-                createdAt: issueSnap.updatedAt ?? now,
-                sanitizedBody,
-                bodyDigest,
-              },
-              maxRounds,
-              highAutonomyUnlimited:
-                resolveAutonomyRuntimeCapabilities(wf.autonomy_preset).autoReworkAndRootRecovery &&
-                !explicitMaxRounds,
-              now,
-            })
-            if (item !== null) applied.push(item)
+          const item = await applySingleSpecSupplement({
+            workflowId: wf.workflow_id,
+            repoId: wf.repo_id,
+            issueNumber,
+            candidate: {
+              sourceKind: 'issue_body_edit',
+              commentId: null,
+              author: issueSnap.author,
+              ...(issueSnap.authorAssociation === undefined
+                ? {}
+                : { authorAssociation: issueSnap.authorAssociation }),
+              createdAt: issueSnap.updatedAt ?? now,
+              sanitizedBody: sanitizedIssueBody,
+              bodyDigest: issueBodyDigest,
+            },
+            maxRounds,
+            highAutonomyUnlimited:
+              resolveAutonomyRuntimeCapabilities(wf.autonomy_preset).autoReworkAndRootRecovery &&
+              !explicitMaxRounds,
+            now,
+          })
+          if (item !== null) {
+            const editCreatedIso = issueSnap.updatedAt ?? now
+            const editMs = Date.parse(editCreatedIso)
+            if (item.outcome === 'applied' && Number.isFinite(nowMs) && Number.isFinite(editMs)) {
+              appliedLatenciesMs.push(Math.max(0, Math.round(nowMs - editMs)))
+            }
+            applied.push(item)
+            appliedForWorkflow += 1
           }
         }
       }
-    } catch (error) {
-      failures.push({
+
+      const baseLedgerRev = preloaded.latestLedgerRevByWf.get(wf.workflow_id) ?? null
+      const syncedLedgerRevision =
+        appliedForWorkflow > 0
+          ? await asRole('keel_control', async (client) => {
+              const latest = await readLatestObligationLedgerInTx(client, wf.workflow_id)
+              return latest?.ledger_revision ?? baseLedgerRev
+            })
+          : (baseLedgerRev ?? prevState?.last_synced_ledger_revision ?? null)
+
+      const nextUnchanged =
+        appliedForWorkflow > 0 ? 0 : (prevState?.unchanged_complete_checks ?? 0) + 1
+      const nextSyncAt = computeNextCompleteSyncAt({
+        nowIso: now,
+        baseIntervalMs,
+        idleMaxIntervalMs,
+        nearDelivery: wf.near_delivery,
+        unchangedCompleteChecks: nextUnchanged,
+      })
+      const completeState: ManagedWorkflowSpecSyncState = {
+        status: 'complete',
+        last_attempted_at: now,
+        last_synced_at: now,
+        last_complete_synced_at: now,
+        last_full_check_at: performedFullCommentRead ? now : (prevState?.last_full_check_at ?? now),
+        last_remote_updated_at: remoteUpdatedAt ?? prevState?.last_remote_updated_at ?? null,
+        last_remote_comments_count: recordedCommentsCount,
+        last_comment_synced_at: maxObservedCommentAt,
+        last_synced_ledger_revision: syncedLedgerRevision,
+        consecutive_failures: 0,
+        unchanged_complete_checks: nextUnchanged,
+        last_error_kind: null,
+        last_error_detail: null,
+        incomplete_reason: null,
+        intake_comments_complete: true,
+      }
+      pendingUpdates.push({
         workflowId: wf.workflow_id,
         issueNumber,
-        error: errorFrom(error, 'CONFLICT', `同步 Issue #${issueNumber} 规范补充失败`),
+        prevStatus: wf.spec_sync_status,
+        prevErrorKind: prevState?.last_error_kind ?? null,
+        prevReason: prevState?.incomplete_reason ?? null,
+        nextStatus: 'complete',
+        nextSyncAt,
+        nextState: completeState,
+      })
+      outcomes.push({
+        workflowId: wf.workflow_id,
+        issueNumber,
+        status: 'complete',
+        ...(canSkipCommentRead ? { skippedComments: true } : {}),
+        appliedCount: appliedForWorkflow,
+        lastCompleteSyncedAt: now,
+        lastSyncedLedgerRevision: syncedLedgerRevision,
+      })
+    } catch (error) {
+      const keelErr = errorFrom(error, 'CONFLICT', `同步 Issue #${issueNumber} 规范补充失败`)
+      queueFailureUpdate({
+        wf,
+        issueNumber,
+        prevState,
+        stage: 'apply',
+        nextStatus: 'failed',
+        error: keelErr,
+        reason: 'sync_exception',
+        recordHostBackoff: true,
       })
     }
   }
+
+  let oldestUnverifiedAt: string | null = preloaded.oldestBeforeRound
+  if (pendingUpdates.length > 0) {
+    oldestUnverifiedAt = await asRole('keel_control', async (client) => {
+      const updatedRows = await client.query<{ id: string }>(
+        `UPDATE managed_workflow w
+         SET spec_sync_status = u.status,
+             spec_sync_next_at = u.next_at,
+             spec_sync_state = u.state
+         FROM unnest($1::uuid[], $2::text[], $3::timestamptz[], $4::jsonb[])
+           AS u(id, status, next_at, state)
+         WHERE w.id = u.id
+           AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+         RETURNING w.id`,
+        [
+          pendingUpdates.map((item) => item.workflowId),
+          pendingUpdates.map((item) => item.nextStatus),
+          pendingUpdates.map((item) => item.nextSyncAt),
+          pendingUpdates.map((item) => JSON.stringify(item.nextState)),
+        ],
+      )
+      const updatedIdSet = new Set(updatedRows.rows.map((row) => row.id))
+      // 若本轮触发了 GitHub 主机限流，同步顺延同一主机下本批之外其余到期工作流，避免下轮继续盲打限流主机。
+      if (domainBackoffUntil.size > 0) {
+        const repoRows = (
+          await client.query<{ id: string; remote_url: string }>(
+            `SELECT id, remote_url FROM repo WHERE provider = 'github'`,
+          )
+        ).rows
+        const deferredRepoIds: string[] = []
+        const deferredUntil: string[] = []
+        for (const repoRow of repoRows) {
+          const backoff = domainBackoffUntil.get(resolveHostKey(repoRow.remote_url))
+          if (backoff !== undefined) {
+            deferredRepoIds.push(repoRow.id)
+            deferredUntil.push(backoff.retryAt)
+          }
+        }
+        if (deferredRepoIds.length > 0) {
+          await client.query(
+            `UPDATE managed_workflow w
+             SET spec_sync_next_at = GREATEST(
+               COALESCE(w.spec_sync_next_at, u.retry_at),
+               u.retry_at
+             )
+             FROM unnest($1::uuid[], $2::timestamptz[]) AS u(repo_id, retry_at)
+             WHERE w.repo_id = u.repo_id
+               AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
+               AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+               AND (w.spec_sync_next_at IS NULL OR w.spec_sync_next_at <= $3::timestamptz)`,
+            [deferredRepoIds, deferredUntil, now],
+          )
+        }
+      }
+      for (const item of pendingUpdates) {
+        if (!updatedIdSet.has(item.workflowId)) continue
+        const enteredBlocked =
+          isSpecSyncBlockingDelivery(item.nextStatus) &&
+          (!isSpecSyncBlockingDelivery(item.prevStatus) ||
+            item.prevErrorKind !== (item.nextState.last_error_kind ?? null) ||
+            item.prevReason !== (item.nextState.incomplete_reason ?? null))
+        const recoveredFromBlocked =
+          isSpecSyncBlockingDelivery(item.prevStatus) &&
+          !isSpecSyncBlockingDelivery(item.nextStatus)
+        if (enteredBlocked) {
+          await workflowEvent(client, item.workflowId, 'ManagedWorkflowSpecSyncDegraded', {
+            issueNumber: item.issueNumber,
+            status: item.nextStatus,
+            reason: item.nextState.incomplete_reason,
+            errorKind: item.nextState.last_error_kind,
+            detail: item.nextState.last_error_detail,
+            retryAt: item.nextSyncAt,
+          })
+        } else if (recoveredFromBlocked) {
+          await workflowEvent(client, item.workflowId, 'ManagedWorkflowSpecSyncRecovered', {
+            issueNumber: item.issueNumber,
+            previousStatus: item.prevStatus,
+            status: item.nextStatus,
+            lastCompleteSyncedAt: item.nextState.last_complete_synced_at,
+            lastSyncedLedgerRevision: item.nextState.last_synced_ledger_revision,
+          })
+        }
+      }
+      const oldestAfter = (
+        await client.query<{ oldest_complete: string | null }>(
+          `SELECT MIN(
+                    COALESCE(
+                      NULLIF(w.spec_sync_state->>'last_complete_synced_at', '')::timestamptz,
+                      w.created_at
+                    )
+                  )::text AS oldest_complete
+           FROM managed_workflow w
+           JOIN repo r ON r.id = w.repo_id
+           WHERE r.provider = 'github'
+             AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
+             AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+             AND w.spec_sync_status <> 'closed'
+             AND ($1::uuid IS NULL OR w.id = $1)`,
+          [options.workflowId ?? null],
+        )
+      ).rows[0]
+      return oldestAfter?.oldest_complete ?? null
+    })
+  }
+
+  const applyLatencies = [...appliedLatenciesMs].sort((a, b) => a - b)
+  const applyLatencyP99Ms =
+    applyLatencies.length === 0
+      ? null
+      : (applyLatencies[
+          Math.min(
+            applyLatencies.length - 1,
+            Math.max(0, Math.ceil(applyLatencies.length * 0.99) - 1),
+          )
+        ] ?? null)
 
   return {
     checkedWorkflows: workflows.length,
     applied,
     ...(failures.length === 0 ? {} : { failures }),
+    outcomes,
+    skippedUnchangedComments,
+    skippedByDomainBackoff,
+    hasMoreDue: preloaded.hasMoreDue,
+    hostRateLimited: domainBackoffUntil.size > 0,
+    oldestUnverifiedAt,
+    ...(applyLatencyP99Ms === null ? {} : { applyLatencyP99Ms }),
   }
 }
 

@@ -74,6 +74,7 @@ import {
   type RequirementObligationView,
 } from './requirement-obligations.js'
 import { routePlanDigest } from './route-protocol.js'
+import { readWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import {
@@ -1444,6 +1445,15 @@ export async function verifyRootSettlementSnapshotInTx(
   if (lockedWf === undefined) {
     return err(makeError('CONFLICT', 'workflow lease 已失效或已被接管，拒绝写入根验收结算结果'))
   }
+  const specSyncGate = await readWorkflowSpecSyncGateInTx(c, claim.workflow.id)
+  if (specSyncGate?.blocking === true) {
+    return err(
+      makeError(
+        'CONFLICT',
+        specSyncGate.detail ?? '工作流需求同步未读全或失败，禁止写入根验收结算结果',
+      ),
+    )
+  }
   if (
     lockedWf.current_graph_version !== snapshot.graphVersion ||
     lockedWf.completion_target !== snapshot.completionTarget
@@ -2266,6 +2276,17 @@ export async function reconcileWorkflowRootDelivery(
     if (wfRow === undefined) {
       return { skip: false as const, error: makeError('NOT_FOUND', '找不到 managed workflow') }
     }
+    const specSyncGate = await readWorkflowSpecSyncGateInTx(c, workflow.id)
+    if (specSyncGate?.blocking === true) {
+      return {
+        skip: false as const,
+        blocked: {
+          kind: 'blocked' as const,
+          code: 'SPEC_SYNC_INCOMPLETE',
+          detail: specSyncGate.detail ?? '工作流需求同步未读全或失败，补齐前禁止最终结案',
+        },
+      }
+    }
     const pendingRootDecision = await c.query(
       `SELECT 1 FROM managed_decision_request
        WHERE project_id=$1
@@ -2481,19 +2502,23 @@ export async function reconcileWorkflowRootDelivery(
         continue
       }
       const boundNodeEv = nodeEvidenceMap.get(obl.satisfied_by.node_key)
-      const expectedStageDigest =
+      const expectedStageEv =
         obl.satisfied_by.stage === 'review'
-          ? boundNodeEv?.reviewEv.evidence_digest
+          ? boundNodeEv?.reviewEv
           : obl.satisfied_by.stage === 'verify'
-            ? boundNodeEv?.verifyEv.evidence_digest
+            ? boundNodeEv?.verifyEv
             : undefined
+      const expectedStageDigest = expectedStageEv?.evidence_digest
       if (
         boundNodeEv === undefined ||
+        expectedStageEv === undefined ||
         expectedStageDigest === undefined ||
         obl.satisfied_by.evidence_digest !== expectedStageDigest ||
         obl.satisfied_by.ledger_revision < obl.min_valid_ledger_revision ||
         (obl.satisfied_by.commit_sha !== boundNodeEv.outputCommit &&
-          obl.satisfied_by.commit_sha !== boundNodeEv.stageHeadSha)
+          obl.satisfied_by.commit_sha !== boundNodeEv.stageHeadSha) ||
+        (obl.satisfied_by.diff_digest !== undefined &&
+          obl.satisfied_by.diff_digest !== expectedStageEv.diff_digest)
       ) {
         missingOrStale.push(obl)
       }

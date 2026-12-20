@@ -105,6 +105,70 @@ export async function loadKnownBotCommentIds(
   return ids
 }
 
+/** 批量查询多个 `(remoteUrl, issueNumber)` 的已知机器评论 ID，避免千单同步产生 N+1 事务。 */
+export async function loadKnownBotCommentIdsBatch(
+  client: PoolClient,
+  targets: readonly { readonly remoteUrl: string; readonly issueNumber: number }[],
+): Promise<ReadonlyMap<string, ReadonlySet<number>>> {
+  const result = new Map<string, Set<number>>()
+  if (targets.length === 0) return result
+  const uniqueKeys = new Map<
+    string,
+    { readonly normalized: string; readonly issueNumber: number }
+  >()
+  for (const target of targets) {
+    const normalized = normalizeRemoteUrl(target.remoteUrl)
+    const key = `${normalized}#${target.issueNumber}`
+    if (!uniqueKeys.has(key)) {
+      uniqueKeys.set(key, { normalized, issueNumber: target.issueNumber })
+    }
+  }
+  const normalizedUrls: string[] = []
+  const issueNumbers: number[] = []
+  for (const entry of uniqueKeys.values()) {
+    normalizedUrls.push(entry.normalized)
+    issueNumbers.push(entry.issueNumber)
+  }
+  const rows = await client.query<{
+    normalized_url: string
+    issue_number: number
+    comment_id: string
+  }>(
+    `WITH targets AS (
+       SELECT normalized_url, issue_number
+       FROM unnest($1::text[], $2::int[]) AS t(normalized_url, issue_number)
+     )
+     SELECT t.normalized_url, t.issue_number, d.comment_id::text AS comment_id
+     FROM targets t
+     JOIN issue_delivery d
+       ON d.issue_number = t.issue_number
+      AND d.comment_id IS NOT NULL
+      AND regexp_replace(regexp_replace(d.remote_url, '/+$', ''), '\\.git$', '', 'i') = t.normalized_url
+     UNION ALL
+     SELECT t.normalized_url, t.issue_number, s.comment_id::text AS comment_id
+     FROM targets t
+     JOIN repo_issue_intake_status s
+       ON s.issue_number = t.issue_number
+      AND s.comment_id IS NOT NULL
+     JOIN repo r
+       ON r.id = s.repo_id
+      AND regexp_replace(regexp_replace(r.remote_url, '/+$', ''), '\\.git$', '', 'i') = t.normalized_url`,
+    [normalizedUrls, issueNumbers],
+  )
+  for (const row of rows.rows) {
+    const id = Number(row.comment_id)
+    if (!Number.isSafeInteger(id) || id <= 0) continue
+    const key = `${row.normalized_url}#${row.issue_number}`
+    let set = result.get(key)
+    if (set === undefined) {
+      set = new Set<number>()
+      result.set(key, set)
+    }
+    set.add(id)
+  }
+  return result
+}
+
 /**
  * 判断一条 Issue 评论作者是否有权补充/变更任务规范：
  *   - 若仓库配置了非空 `trusted_spec_authors`，按不区分大小写的用户名白名单精确校验；

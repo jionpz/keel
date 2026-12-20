@@ -5,6 +5,8 @@ import { errorFrom, makeError, ok, type Result } from '../../contracts/errors.js
 import type {
   ManagedExecutionProvenance,
   ManagedTicketStageInput,
+  ManagedTicketStageName,
+  ManagedTicketTask,
 } from '../../contracts/managed.js'
 import type { ProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
@@ -164,6 +166,14 @@ export {
   type TicketResumeWorktreeAssessment,
 }
 
+export interface TickManagedTicketObservation {
+  readonly repoId: string
+  readonly taskId: string
+  readonly status: ManagedTicketTask['status'] | 'ERROR'
+  readonly stage: ManagedTicketStageName
+  readonly errorKind?: string
+}
+
 export interface TickManagedTicketOptions {
   /** 仅用于缩时单元测试覆盖心跳刷新间隔；生产按租约 1/3（封顶 30 秒）自动续约。 */
   readonly heartbeatIntervalMs?: number
@@ -171,6 +181,10 @@ export interface TickManagedTicketOptions {
   readonly now?: string
   /** 即使传入定向 `taskId`（如 workflow 内联推进）仍强制遵守 `infra_backoff.retry_after` 冷却窗口。 */
   readonly respectInfraBackoff?: boolean
+  /** 跳过因同类故障局部熔断的仓库列表，避免单仓故障爆发拖累健康仓库。 */
+  readonly excludeRepoIds?: readonly string[]
+  /** 可选观测回调（不改变返回值形态），向执行池上报本次认领所属仓库与结果。 */
+  readonly onTickObserved?: (event: TickManagedTicketObservation) => void
 }
 
 export async function tickManagedTicket(
@@ -192,6 +206,7 @@ export async function tickManagedTicket(
     ...(options.respectInfraBackoff === undefined
       ? {}
       : { respectInfraBackoff: options.respectInfraBackoff }),
+    ...(options.excludeRepoIds === undefined ? {} : { excludeRepoIds: options.excludeRepoIds }),
   })
   if (claim === null) return ok(null)
   const renewIntervalMs =
@@ -214,7 +229,26 @@ export async function tickManagedTicket(
   }, renewIntervalMs)
   renewTimer.unref?.()
   try {
-    return await runClaimedManagedTicket(worker, claim, options.now)
+    const res = await runClaimedManagedTicket(worker, claim, options.now)
+    if (options.onTickObserved !== undefined) {
+      if (!res.ok) {
+        options.onTickObserved({
+          repoId: claim.task.repo_id,
+          taskId: claim.task.id,
+          status: 'ERROR',
+          stage: claim.task.current_stage,
+          errorKind: res.error.kind,
+        })
+      } else if (res.value !== null) {
+        options.onTickObserved({
+          repoId: claim.task.repo_id,
+          taskId: res.value.taskId,
+          status: res.value.status,
+          stage: res.value.stage,
+        })
+      }
+    }
+    return res
   } finally {
     clearInterval(renewTimer)
   }

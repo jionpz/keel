@@ -93,6 +93,8 @@ import {
   classifyMergeConflict,
   verifyOrRenewMergeSlotForExecutionInTx,
 } from './merge-queue-store.js'
+import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
+import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import {
   diffDigest,
   inspectTicketWorktree,
@@ -522,6 +524,15 @@ async function validateMergeIntentEvidence(
   const dbCheck = await asRole(
     'keel_control',
     async (c): Promise<Result<VerifiedMergeEvidence>> => {
+      const specSyncGate = await readTaskWorkflowSpecSyncGateInTx(c, task.id)
+      if (specSyncGate?.blocking === true) {
+        return err(
+          makeError(
+            'STALE_EVIDENCE',
+            specSyncGate.detail ?? '工作流需求同步未读全或失败，禁止签发/执行 merge_pr',
+          ),
+        )
+      }
       const review = await findQualifyingReviewStage(
         c,
         task.id,
@@ -634,6 +645,7 @@ async function validateMergeIntentEvidence(
         )
       }
       let approvedTier: ApprovedPrTier = null
+      let approvedActionCategory: string | null = null
       if (claim.intent.decision !== undefined) {
         const decRow = await c.query<{ action_category: string }>(
           `SELECT r.action_category
@@ -657,12 +669,22 @@ async function validateMergeIntentEvidence(
           ],
         )
         if (decRow.rowCount === 1) {
+          approvedActionCategory = decRow.rows[0]?.action_category ?? null
           approvedTier = readApprovedPrTier(
             task.handoff,
             claim.intent.head_sha,
             claim.intent.decision.resolution_id,
           )
         }
+      }
+      if (approvedActionCategory !== 'merge_pr.spec_supplement_limit') {
+        const obligationCheck = await verifyTaskObligationsForDeliveryInTx(c, {
+          taskId: task.id,
+          headSha: claim.intent.head_sha,
+          diffDigest: diffValue,
+          ...(approvedActionCategory !== null ? { allowHumanApprovedMissingReceipt: true } : {}),
+        })
+        if (!obligationCheck.ok) return obligationCheck
       }
       return ok({ ...review.value, approvedTier })
     },

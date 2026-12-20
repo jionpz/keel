@@ -61,6 +61,10 @@ export interface PollerIntakeVisibilityHooks {
   ) => Promise<void>
   readonly onFilteredOut?: (ctx: IntakeVisibilityIssueContext, reason: string) => Promise<void>
   readonly onAcceptedOrExisting?: (ctx: IntakeVisibilityIssueContext) => Promise<void>
+  readonly onAcceptedOrExistingBatch?: (
+    repoId: string,
+    issueNumbers: readonly number[],
+  ) => Promise<void>
   readonly onWaitingBaselineLock?: (
     ctx: IntakeVisibilityIssueContext,
     detail: string,
@@ -138,6 +142,10 @@ export interface PollerDeps {
   readonly managed: {
     readonly preflight: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
     readonly workflowStatus: (repoId: string, externalRef: string) => Promise<string | undefined>
+    readonly workflowStatuses?: (
+      repoId: string,
+      externalRefs: readonly string[],
+    ) => Promise<ReadonlyMap<string, string>>
     readonly interruptedContinuation?: (
       repoId: string,
       externalRef: string,
@@ -370,6 +378,22 @@ export async function scanOnce(
     })
 
     const repoOpenIssueNumbers: number[] = []
+    const existingIssueNumbersToClear: number[] = []
+    let batchedStatuses: ReadonlyMap<string, string> | undefined
+    if (deps.managed.workflowStatuses !== undefined && !shouldStop()) {
+      const candidateRefs: string[] = []
+      const seenBatchUrls = new Set<string>()
+      for (const issue of collectedIssues) {
+        const issueUrl = issueUrlFor(parsed.value, issue.number)
+        if (claimed.has(issueUrl) || seenBatchUrls.has(issueUrl)) continue
+        seenBatchUrls.add(issueUrl)
+        candidateRefs.push(`${slug}#${issue.number}`)
+      }
+      if (candidateRefs.length > 0) {
+        batchedStatuses = await deps.managed.workflowStatuses(repo.id, candidateRefs)
+      }
+    }
+
     for (const issue of collectedIssues) {
       if (shouldStop()) {
         stopped = true
@@ -391,16 +415,23 @@ export async function scanOnce(
       claimed.add(issueUrl)
 
       let continuation: InterruptedIssueContinuation | undefined
-      const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
+      const existingStatus =
+        batchedStatuses !== undefined
+          ? batchedStatuses.get(externalRef)
+          : await deps.managed.workflowStatus(repo.id, externalRef)
       if (existingStatus !== undefined) {
         if (existingStatus === 'CANCELLED' && deps.managed.interruptedContinuation !== undefined) {
           continuation = await deps.managed.interruptedContinuation(repo.id, externalRef)
         }
         if (continuation === undefined) {
           stats.skipped += 1
-          await safeVisibility(deps, safeDetail, externalRef, () =>
-            deps.intakeVisibility?.onAcceptedOrExisting?.(visibilityCtx),
-          )
+          if (deps.intakeVisibility?.onAcceptedOrExistingBatch !== undefined) {
+            existingIssueNumbersToClear.push(issue.number)
+          } else {
+            await safeVisibility(deps, safeDetail, externalRef, () =>
+              deps.intakeVisibility?.onAcceptedOrExisting?.(visibilityCtx),
+            )
+          }
           continue
         }
       }
@@ -446,6 +477,15 @@ export async function scanOnce(
       }
       driveVisibilityContext.set(driveReq, visibilityCtx)
       drives.push(driveReq)
+    }
+
+    if (
+      existingIssueNumbersToClear.length > 0 &&
+      deps.intakeVisibility?.onAcceptedOrExistingBatch !== undefined
+    ) {
+      await safeVisibility(deps, safeDetail, slug, () =>
+        deps.intakeVisibility?.onAcceptedOrExistingBatch?.(repo.id, existingIssueNumbersToClear),
+      )
     }
 
     if (!stopped && !repoTruncated) {

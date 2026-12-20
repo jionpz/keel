@@ -1,6 +1,7 @@
 import { errorFrom } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { GitHubHostQuotaSnapshot } from '../../fact/github-provider.js'
 import {
   createStopToken,
   interruptibleSleep,
@@ -21,6 +22,8 @@ export interface GitHubReadOptions {
   readonly reviewRework?: ReviewReworkConfig
   readonly checkIntervalMs: number
   readonly issueScanIntervalMs: number
+  /** 可选只读主机配额快照（脱敏，不含凭据），用于健康心跳暴露回执对账预留配额状态。 */
+  readonly hostQuotaSnapshot?: () => readonly GitHubHostQuotaSnapshot[]
   readonly intake?: {
     readonly deps: PollerDeps
     readonly intervalMs: number
@@ -65,20 +68,55 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
       async read(context) {
         const progress = await syncManagedSpecSupplements(options.issues, context.now(), {
           shouldStop: () => context.stop.requested,
+          respectSchedule: true,
+          baseIntervalMs: options.issueScanIntervalMs,
+          batchSize: 128,
           ...(review?.explicitMaxRounds === true ? { maxPrReworkRounds: review.maxRounds } : {}),
         })
         const applied = progress.applied.filter((item) => item.outcome === 'applied').length
         const firstFailure = progress.failures?.[0]
+        const incompleteCount = (progress.failures ?? []).filter(
+          (item) => item.status === 'incomplete' || item.truncated === true,
+        ).length
+        const allFailedOrRateLimited =
+          progress.hostRateLimited === true ||
+          (progress.failures !== undefined &&
+            progress.failures.length > 0 &&
+            progress.checkedWorkflows > 0 &&
+            progress.failures.length >= progress.checkedWorkflows)
         return {
-          worked: applied > 0,
+          worked: applied > 0 || (progress.hasMoreDue === true && !allFailedOrRateLimited),
           ...(firstFailure === undefined
             ? {}
             : { reasonCode: firstFailure.error.kind, detail: firstFailure.error.detail }),
           checkpoint: {
+            spec_supplements_checked: progress.checkedWorkflows ?? 0,
             spec_supplements_applied: applied,
+            ...(progress.hasMoreDue === true ? { spec_supplements_has_more_due: true } : {}),
+            ...(progress.hostRateLimited === true
+              ? { spec_supplements_host_rate_limited: true }
+              : {}),
+            ...(progress.skippedUnchangedComments === undefined
+              ? {}
+              : { spec_supplements_skipped_unchanged: progress.skippedUnchangedComments }),
+            ...(progress.skippedByDomainBackoff === undefined ||
+            progress.skippedByDomainBackoff === 0
+              ? {}
+              : { spec_supplements_domain_backoff: progress.skippedByDomainBackoff }),
+            ...(progress.oldestUnverifiedAt === undefined
+              ? {}
+              : { spec_supplements_oldest_unverified_at: progress.oldestUnverifiedAt }),
+            ...(progress.applyLatencyP99Ms === undefined || progress.applyLatencyP99Ms === null
+              ? {}
+              : { spec_supplements_apply_latency_p99_ms: progress.applyLatencyP99Ms }),
             ...(progress.failures === undefined
               ? {}
-              : { spec_supplements_failed_count: progress.failures.length }),
+              : {
+                  spec_supplements_failed_count: progress.failures.length,
+                  ...(incompleteCount === 0
+                    ? {}
+                    : { spec_supplements_incomplete_count: incompleteCount }),
+                }),
           },
         }
       },
@@ -125,17 +163,30 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
       const publish = (name: ReadLane['name'], outcome: ServiceTickResult): Promise<void> => {
         results.set(name, outcome)
         const failures = [...results].filter(([, result]) => result.reasonCode)
+        const quotaHosts = options.hostQuotaSnapshot?.() ?? []
         const checkpoint = {
           phase: 'github_read',
           read_phase: name,
           ...Object.assign({}, ...[...results.values()].map((result) => result.checkpoint ?? {})),
+          ...(quotaHosts.length === 0
+            ? {}
+            : {
+                github_quota_hosts: quotaHosts.map((q) => ({
+                  host: q.host,
+                  remaining: q.remaining,
+                  limit: q.limit,
+                  reserved: q.reservedForReconciliation,
+                  issue_reads_deferred: q.issueReadsDeferred,
+                  reset_at: q.resetAt,
+                })),
+              }),
           failed_phases: failures.map(([phase]) => phase),
         }
         // 旧观测键区分 CI 和接单：仅 CI 本身采到的结果能作为 checks 消费证据。
         const checked = name === 'checks'
         const worked = checked && outcome.worked
         const status = failures.length === 0 ? 'RUNNING' : 'DEGRADED'
-        const reasonCode = failures[0]?.[1].reasonCode ?? null
+        const reasonCode = outcome.reasonCode ?? failures[0]?.[1].reasonCode ?? null
         const detail =
           failures.length === 0
             ? null
@@ -172,8 +223,24 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
             }
             await publish(lane.name, outcome)
             if (context.stop.requested) break
-            consecutiveFailures = outcome.reasonCode ? consecutiveFailures + 1 : 0
+            const laneSevereFailure =
+              outcome.reasonCode !== undefined &&
+              (lane.name !== 'spec_supplements' ||
+                outcome.checkpoint?.spec_supplements_host_rate_limited === true ||
+                (typeof outcome.checkpoint?.spec_supplements_checked === 'number' &&
+                  outcome.checkpoint.spec_supplements_checked > 0 &&
+                  outcome.checkpoint.spec_supplements_failed_count ===
+                    outcome.checkpoint.spec_supplements_checked))
+            consecutiveFailures = laneSevereFailure ? consecutiveFailures + 1 : 0
             if (lane.name === 'checks' && outcome.worked && !outcome.reasonCode) continue
+            if (
+              lane.name === 'spec_supplements' &&
+              outcome.checkpoint?.spec_supplements_has_more_due === true &&
+              !laneSevereFailure
+            ) {
+              await interruptibleSleep(Math.min(1_000, lane.intervalMs), context.stop)
+              continue
+            }
             const delay = lane.intervalMs * 2 ** Math.min(3, Math.max(0, consecutiveFailures - 1))
             await interruptibleSleep(delay, context.stop)
           }

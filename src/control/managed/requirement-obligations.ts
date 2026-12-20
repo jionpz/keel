@@ -52,11 +52,13 @@ export interface ObligationEvidenceBinding {
   readonly node_key: string
   readonly stage: ManagedWorkflowEvidence['stage']
   readonly commit_sha: string
+  readonly diff_digest?: string
   readonly evidence_digest: string
   readonly ledger_revision: number
   readonly verified_at: string
   readonly basis?: string
   readonly check_commands?: readonly string[]
+  readonly check_ids?: readonly string[]
 }
 
 export interface RequirementObligationEntry {
@@ -1072,6 +1074,81 @@ export interface ValidatedObligationVerificationItem {
   readonly obligationId: string
   readonly basis: string
   readonly checkCommands?: readonly string[]
+  readonly checkIds?: readonly string[]
+}
+
+function normalizeCheckCommand(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * 仅在命令是纯顶层 `&&` 链（不含未加引号的 `||`、`;`、`|`、单 `&` 或前导取反 `!`）时拆分独立命令段，
+ * 防止 `echo ok || pnpm test`、`pnpm test || true`、`pnpm test; echo done`、`pnpm test | tail`
+ * 或引号内伪造 `&&` 文本造成假绿。
+ */
+function splitPureAndChain(command: string): readonly string[] {
+  const trimmed = normalizeCheckCommand(command)
+  if (trimmed === '') return []
+  const segments: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let parenDepth = 0
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (ch === undefined) continue
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (quote !== null) {
+      current += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === '(' || ch === '{') {
+      parenDepth += 1
+      current += ch
+      continue
+    }
+    if (ch === ')' || ch === '}') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      current += ch
+      continue
+    }
+    if (parenDepth === 0) {
+      const next = trimmed[i + 1]
+      if (ch === '&' && next === '&') {
+        const seg = normalizeCheckCommand(current)
+        if (seg === '' || seg.startsWith('! ')) return []
+        segments.push(seg)
+        current = ''
+        i += 1
+        continue
+      }
+      if (ch === ';' || ch === '|' || ch === '&' || ch === '\n') {
+        return []
+      }
+    }
+    current += ch
+  }
+  if (quote !== null || parenDepth !== 0) return []
+  const last = normalizeCheckCommand(current)
+  if (last === '' || last.startsWith('! ')) return []
+  segments.push(last)
+  return segments.length > 1 ? segments : []
 }
 
 export async function validateStageObligationVerifications(input: {
@@ -1102,12 +1179,31 @@ export async function validateStageObligationVerifications(input: {
     (chk) => chk.passed && chk.exit_code === 0,
   )
   const passingProjectChecks = (input.projectResults ?? []).filter((chk) => chk.exit_code === 0)
-  const executedPassingCommands = new Set<string>([
-    ...passingStageChecks.map((chk) => chk.command.trim()),
-    ...passingProjectChecks.map((chk) => chk.id.trim()),
-    ...passingProjectChecks.map((chk) => chk.argv.join(' ').trim()),
-    ...passingProjectChecks.map((chk) => JSON.stringify(chk.argv)),
-  ])
+  const exactPassingCommands = new Set<string>()
+  const projectCheckIdByCommand = new Map<string, string>()
+  for (const chk of passingStageChecks) {
+    const normalized = normalizeCheckCommand(chk.command)
+    if (normalized === '') continue
+    exactPassingCommands.add(normalized)
+    for (const seg of splitPureAndChain(normalized)) {
+      exactPassingCommands.add(seg)
+    }
+  }
+  for (const chk of passingProjectChecks) {
+    const idNorm = normalizeCheckCommand(chk.id)
+    const argvJoined = normalizeCheckCommand(chk.argv.join(' '))
+    const argvJson = normalizeCheckCommand(JSON.stringify(chk.argv))
+    if (idNorm !== '') {
+      exactPassingCommands.add(idNorm)
+      projectCheckIdByCommand.set(idNorm, chk.id)
+    }
+    if (argvJoined !== '') {
+      exactPassingCommands.add(argvJoined)
+      projectCheckIdByCommand.set(argvJoined, chk.id)
+    }
+    exactPassingCommands.add(argvJson)
+    projectCheckIdByCommand.set(argvJson, chk.id)
+  }
 
   const treeFiles = await listCommittedTreeFiles(input.worktreePath, input.afterHead)
 
@@ -1145,8 +1241,9 @@ export async function validateStageObligationVerifications(input: {
       continue
     }
 
+    const matchedCheckIds = new Set<string>()
     if (input.stage === 'verify') {
-      if (executedPassingCommands.size === 0) {
+      if (exactPassingCommands.size === 0) {
         return err(
           makeError(
             'STAGE_GATE_FAILED',
@@ -1156,22 +1253,26 @@ export async function validateStageObligationVerifications(input: {
       }
       if (entry.check_commands !== undefined && entry.check_commands.length > 0) {
         const allMatched = entry.check_commands.every((cmd) => {
-          const trimmed = cmd.trim()
-          if (trimmed === '') return false
-          return (
-            executedPassingCommands.has(trimmed) ||
-            [...executedPassingCommands].some(
-              (execCmd) => execCmd === trimmed || execCmd.includes(trimmed),
-            )
-          )
+          const normalized = normalizeCheckCommand(cmd)
+          if (normalized === '') return false
+          if (exactPassingCommands.has(normalized)) {
+            const checkId = projectCheckIdByCommand.get(normalized)
+            if (checkId !== undefined) matchedCheckIds.add(checkId)
+            return true
+          }
+          return false
         })
         if (!allMatched) {
           return err(
             makeError(
               'STAGE_GATE_FAILED',
-              `需求 ${entry.obligation_id} 声称的验证命令未在本轮真实通过的 checks 中执行`,
+              `需求 ${entry.obligation_id} 声称的验证命令未在本轮真实通过的 checks 中精确匹配执行`,
             ),
           )
+        }
+      } else {
+        for (const chk of passingProjectChecks) {
+          matchedCheckIds.add(chk.id)
         }
       }
     } else if (input.stage === 'review') {
@@ -1210,6 +1311,7 @@ export async function validateStageObligationVerifications(input: {
       obligationId: entry.obligation_id,
       basis: entry.basis,
       ...(entry.check_commands === undefined ? {} : { checkCommands: entry.check_commands }),
+      ...(matchedCheckIds.size === 0 ? {} : { checkIds: [...matchedCheckIds] }),
     })
   }
 
@@ -1478,6 +1580,7 @@ export async function recordObligationEvidenceInTx(
     readonly verifications?: readonly ValidatedObligationVerificationItem[]
     readonly stage: ManagedWorkflowEvidence['stage']
     readonly commitSha: string
+    readonly diffDigest?: string
     readonly evidenceDigest: string
     readonly evidenceLedgerRevision: number
     readonly verifiedAt: string
@@ -1545,11 +1648,13 @@ export async function recordObligationEvidenceInTx(
         node_key: input.nodeKey,
         stage: input.stage,
         commit_sha: input.commitSha,
+        ...(input.diffDigest === undefined ? {} : { diff_digest: input.diffDigest }),
         evidence_digest: input.evidenceDigest,
         ledger_revision: input.evidenceLedgerRevision,
         verified_at: input.verifiedAt,
         basis: item.basis,
         ...(item.checkCommands === undefined ? {} : { check_commands: item.checkCommands }),
+        ...(item.checkIds === undefined ? {} : { check_ids: item.checkIds }),
       },
     }
   })
@@ -1688,6 +1793,124 @@ export async function queryWorkflowObligationLedger(
   workflowId: string,
 ): Promise<Result<WorkflowObligationLedgerQueryResult>> {
   return asRole('keel_control', (c) => queryWorkflowObligationLedgerInTx(c, workflowId))
+}
+
+/**
+ * 合并许可前（merge-controller / action-gateway）最终核对：
+ * 确认当前任务所属节点关联的显式结构化需求义务、任何已绑定证据的需求义务，
+ * 以及所有后续修订新增的需求义务（`min_valid_ledger_revision > 1`）
+ * 均已被当前 `headSha`、`diffDigest` 与最新有效 `ledger_revision` 的有效证据满足。
+ */
+export async function verifyTaskObligationsForDeliveryInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId: string
+    readonly headSha: string
+    readonly diffDigest: string
+    /** 仅当存在针对同一 `headSha` 的已核实人工确认放行决议（`human_confirmed`）时允许跳过缺失的逐条核验回执；仍严格拦截任何已绑定但与当前提交/diff/版本不匹配的过期证据。 */
+    readonly allowHumanApprovedMissingReceipt?: boolean
+  },
+): Promise<Result<null>> {
+  const nodeRow = (
+    await c.query<{
+      id: string
+      workflow_id: string
+      graph_version: number
+      node_key: string
+      graph_node_count: number
+    }>(
+      `SELECT n.id,
+              n.workflow_id,
+              n.graph_version,
+              n.node_key,
+              (
+                SELECT count(*)::int
+                FROM managed_workflow_node wn
+                WHERE wn.workflow_id = n.workflow_id
+                  AND wn.graph_version = n.graph_version
+              ) AS graph_node_count
+       FROM managed_workflow_node n
+       WHERE n.ticket_task_id = $1
+       ORDER BY n.graph_version DESC
+       LIMIT 1`,
+      [input.taskId],
+    )
+  ).rows[0]
+  if (nodeRow === undefined) return ok(null)
+
+  const rawLedger = await readLatestObligationLedgerInTx(c, nodeRow.workflow_id)
+  if (rawLedger === null) return ok(null)
+
+  const queried = await queryWorkflowObligationLedgerInTx(c, nodeRow.workflow_id)
+  if (!queried.ok) return queried
+
+  const validEvidenceRows = (
+    await c.query<{ evidence_digest: string; diff_digest: string }>(
+      `SELECT evidence_digest, diff_digest
+       FROM managed_workflow_evidence
+       WHERE workflow_id = $1 AND node_id = $2 AND status = 'VALID'`,
+      [nodeRow.workflow_id, nodeRow.id],
+    )
+  ).rows
+  const evidenceDiffByDigest = new Map(
+    validEvidenceRows.map((row) => [row.evidence_digest, row.diff_digest]),
+  )
+
+  const missing: RequirementObligationView[] = []
+  for (const obl of queried.value.obligations) {
+    if (obl.status !== 'ACTIVE') continue
+    const assignedToNode =
+      obl.assigned_node_ids.includes(nodeRow.id) ||
+      obl.assigned_node_keys.includes(nodeRow.node_key)
+    const isUnassigned = obl.assigned_node_ids.length === 0 && obl.assigned_node_keys.length === 0
+    const isRevisionRequirement = obl.min_valid_ledger_revision > 1 || obl.source_kind !== 'intake'
+    // 显式结构化验收项（验收章节、需求清单、可信评论补充）在合并许可前必须具备逐项验证绑定；
+    // 无章节无清单的纯单句标题（prose_clause / fallback_title）若未修订且无已绑定过期证据，则交由根验收兜底。
+    const isExplicitStructuredRequirement =
+      obl.origin === 'acceptance_section' ||
+      obl.origin === 'requirements_checklist' ||
+      obl.origin === 'trusted_supplement'
+    const hasBoundEvidenceOnNode =
+      obl.satisfied_by !== null &&
+      (obl.satisfied_by.node_id === nodeRow.id || obl.satisfied_by.node_key === nodeRow.node_key)
+
+    const mustEnforce =
+      hasBoundEvidenceOnNode ||
+      (input.allowHumanApprovedMissingReceipt !== true &&
+        ((assignedToNode && (isExplicitStructuredRequirement || isRevisionRequirement)) ||
+          (isUnassigned &&
+            (isRevisionRequirement ||
+              (isExplicitStructuredRequirement && nodeRow.graph_node_count === 1)))))
+    if (!mustEnforce) continue
+
+    const bound = obl.satisfied_by
+    const boundDiffDigest =
+      bound === null
+        ? undefined
+        : (bound.diff_digest ?? evidenceDiffByDigest.get(bound.evidence_digest))
+    if (
+      obl.coverage_status !== 'SATISFIED' ||
+      bound === null ||
+      bound.ledger_revision < obl.min_valid_ledger_revision ||
+      bound.commit_sha !== input.headSha ||
+      (boundDiffDigest !== undefined && boundDiffDigest !== input.diffDigest)
+    ) {
+      missing.push(obl)
+    }
+  }
+  if (missing.length > 0) {
+    const summary = missing
+      .slice(0, 4)
+      .map((o) => `[${o.obligation_id}] ${o.text}`)
+      .join('；')
+    return err(
+      makeError(
+        'STALE_EVIDENCE',
+        `节点 ${nodeRow.node_key} 存在 ${missing.length} 条未满足或证据与当前提交/需求版本不匹配的需求义务：${summary}`,
+      ),
+    )
+  }
+  return ok(null)
 }
 
 export function summarizeObligationQuery(

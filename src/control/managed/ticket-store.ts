@@ -295,16 +295,35 @@ export async function claimManagedTicketTask(
   now: string,
   taskId?: string,
   leaseSeconds: number = managedExecutionLeaseSeconds(),
-  options: { readonly respectInfraBackoff?: boolean } = {},
+  options: {
+    readonly respectInfraBackoff?: boolean
+    /** 因同类故障局部熔断而暂缓新派发的仓库 UUID 列表（定向 `taskId` 认领不受此过滤影响）。 */
+    readonly excludeRepoIds?: readonly string[]
+  } = {},
 ): Promise<ManagedTicketClaim | null> {
   return asRole('keel_control', async (c) => {
     await wakeOwnerBudgetExhaustedTasksInTx(c, now, ...(taskId === undefined ? [] : [{ taskId }]))
     const respectInfraBackoff = Boolean(options.respectInfraBackoff)
+    const excludedRepos =
+      taskId !== undefined || options.excludeRepoIds === undefined
+        ? []
+        : options.excludeRepoIds.filter((id) =>
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),
+          )
 
     const deferredIds: string[] = []
     for (let skipped = 0; skipped < 64; skipped++) {
       const candidates = await c.query<ManagedTicketTask>(
-        `SELECT t.* FROM managed_ticket_task t
+        `WITH running_scopes AS (
+           SELECT run_t.repo_id, run_t.id AS task_id, rp.path
+           FROM managed_ticket_task run_t
+           JOIN managed_workflow_node run_n ON run_n.ticket_task_id = run_t.id
+           CROSS JOIN LATERAL jsonb_array_elements_text(run_n.scope_paths) AS rp(path)
+           WHERE run_t.status = 'RUNNING'
+             AND run_t.lease_until > clock_timestamp()
+             AND rp.path <> '*'
+         )
+         SELECT t.* FROM managed_ticket_task t
          JOIN (
            SELECT
              cand.id,
@@ -325,12 +344,31 @@ export async function claimManagedTicketTask(
                    END,
                    0
                  ) DESC,
+                 CASE
+                   WHEN cand.current_stage = 'execute' AND EXISTS (
+                     SELECT 1
+                     FROM managed_workflow_node cand_n
+                     CROSS JOIN LATERAL jsonb_array_elements_text(cand_n.scope_paths) AS cp(path)
+                     JOIN running_scopes rs
+                       ON rs.repo_id = cand.repo_id
+                      AND rs.task_id <> cand.id
+                     WHERE cand_n.ticket_task_id = cand.id
+                       AND cp.path <> '*'
+                       AND (
+                         cp.path = rs.path
+                         OR starts_with(cp.path, rs.path || '/')
+                         OR starts_with(rs.path, cp.path || '/')
+                       )
+                   ) THEN 1
+                   ELSE 0
+                 END ASC,
                  cand.updated_at,
                  cand.id
              ) AS repo_rank
            FROM managed_ticket_task cand
            WHERE ($1::uuid IS NULL OR cand.id=$1)
              AND NOT (cand.id = ANY($2::uuid[]))
+             AND ($5::uuid[] = '{}'::uuid[] OR NOT (cand.repo_id = ANY($5::uuid[])))
              AND (
                (
                  cand.status='READY'
@@ -350,6 +388,7 @@ export async function claimManagedTicketTask(
              )
          ) fair ON fair.id=t.id
          WHERE NOT (t.id = ANY($2::uuid[]))
+         AND ($5::uuid[] = '{}'::uuid[] OR NOT (t.repo_id = ANY($5::uuid[])))
          AND (
            (
              t.status='READY'
@@ -379,7 +418,7 @@ export async function claimManagedTicketTask(
            ) DESC,
            t.updated_at,t.id
          FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-        [taskId ?? null, deferredIds, now, respectInfraBackoff],
+        [taskId ?? null, deferredIds, now, respectInfraBackoff, excludedRepos],
       )
       const task = candidates.rows[0]
       if (task === undefined) return null
