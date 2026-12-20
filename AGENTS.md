@@ -3,20 +3,19 @@
 
 ## JStack workflow
 
-For code changes, reviews, debugging, or questions about this repository, load its `route` skill first (or read `.jstack/vendor/plugins/flow/skills/route/SKILL.md`). If `.jstack/vendor/` is missing, run `jstack hydrate`; without `jstack`, reproduce/inspect tests, make the minimal change, verify checks, and stop at PR-ready.
+For code changes, reviews, debugging, or questions about this repository, load its `route` skill first (or read `.jstack/vendor/plugins/flow/skills/route/SKILL.md`), then use the installed `spec` and `pstack` skills directly. If `.jstack/vendor/` is missing, run `jstack hydrate`; without `jstack`, reproduce/inspect tests, make the minimal change, verify checks, and stop at PR-ready.
 
-Skip routing for ordinary conversation or an explicit other workflow entry.
+Skip routing for ordinary conversation or an explicit other workflow entry, while always keeping the repo delivery boundary: verify on the real surface and never merge, enable auto-merge, or push to the default branch unless explicitly named in the current message.
 
 <!-- END jstack:route -->
 
 
 ## 工作流路由
 
-- **所有 harness**：使用 jstack 工作流。入口是 `/flow:route`；澄清与拆票交给 `spec`，单任务实现交给 `flow:execute`，多独立 ticket 或跨日编排交给 `pstack:poteto-mode`，由阶段表决定提供者。
-- **Claude Code / OMP**：直接使用已安装的 jstack 插件。
-- **Codex**：jstack 已支持项目级入口、agents 与 hooks；入口可由 `.agents/skills/route` 指向 `.jstack/vendor/`。有安装时先核对 `.jstack/lock.json` 与 `jstack doctor`，不要把目录存在当成门禁已加载的证据。
-- **DSH 或缺少安装的 harness**：读取 jstack 仓库（`jionpz/jstack`）的 `plugins/flow/skills/route/SKILL.md` 及其 `locate.sh` 定位的提供者，按同一流程工作。
-- 工程流程以核实过的 jstack 版本为准，不能把旧 checkout 或缓存称为“最新”；版本和实际验证写入交付证据。产品运行中的 managed 任务始终使用绑定的固定包，升级工程流程不改写它们。
+- **所有 harness**：使用 JStack v4 精简工作流。入口是 `route`（`.jstack/vendor/plugins/flow/skills/route/SKILL.md`），按需直接调用原生 `spec`（澄清、领域建模、拆票）与 `pstack`（调查、设计、实现、审查）skill，独立验收与收尾交给 `flow:verify` / `flow:archive`。
+- **Claude Code / Pi / OMP / Cursor / Codex**：使用 `.jstack/vendor/` 只读水合与项目级入口（`.claude/skills/`、`.agents/skills/`、agents 与规则文件）；若 `.jstack/vendor/` 缺失，先运行 `jstack hydrate`，并通过 `.jstack/lock.json` 与 `jstack doctor` 核对安装状态。
+- **DSH 或缺少安装的 harness**：读取 jstack 仓库（`jionpz/jstack`）的 `plugins/flow/skills/route/SKILL.md` 及对应 `spec`/`pstack` skill 正文，按同一流程与交付边界工作。
+- 工程流程以核实过的 `.jstack/lock.json` 版本为准，不能把旧 checkout 或缓存称为“最新”；版本和实际验证写入交付证据。产品运行中的 managed 2.0 协议由 `config/jstack-tools.json` 与 `config/jstack-managed-verify.json` 独立固定，升级本仓研发工作流不改写它们。
 - Trellis 已在本仓库退役，不运行 `trellis update`；`.agents/skills/`、`.omp/` 等可能是当前 jstack 安装产物，不能仅按目录名判定为 Trellis 残留。
 
 ## 项目规范（所有 harness）

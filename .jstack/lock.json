@@ -1,15 +1,14 @@
 {
   "version": 2,
-  "entry_mode": "minimal",
+  "entry_mode": "full",
   "vendor_mode": "cas",
   "jstack": {
-    "version": "3.1.0",
-    "commit": "9e750ebdaf65b86b2b92ace4d25ba45b7c0cbb40",
-    "tag": "v3.1.0"
+    "version": "4.0.0",
+    "commit": "0f4c69012a4d645910fd3cdca99fb52ba56ccd7e"
   },
   "vendor": {
-    "tree": "c3c5fef27be32df06f13ad2f225839340b4a5f7f8b8a182f054bd11a6f91bd70",
-    "integrity": "d8fe9a045afa1581b45a383985901c4374106745776a8e143fa0765910f0b83f"
+    "tree": "136a608e527a4cff6f73e3f0d2208f57022c8318b37fbc5d71d30c41385abbef",
+    "integrity": "9bd24f685b1851fae774875fa81c463761aa3ec977487519695ac174a2989b20"
   },
   "upstream": {
     "pstack": "517abfc0311ccf5c1270b638da08229cf3bf140b",
@@ -27,16 +26,32 @@
       "version": "1.3.2+jstack.fb83440"
     },
     "flow": {
-      "version": "3.1.0+jstack.6683517"
+      "version": "4.0.0+jstack.b366600"
     }
   },
   "harnesses": {
     "claude-code": {
       "scope": "project",
       "records": [
+        ".claude/skills/poteto-mode",
+        ".claude/skills/interrogate",
+        ".claude/skills/tdd",
+        ".claude/skills/blast-radius",
+        ".claude/skills/why",
+        ".claude/skills/how",
+        ".claude/skills/figure-it-out",
+        ".claude/skills/grill-with-docs",
+        ".claude/skills/grilling",
+        ".claude/skills/domain-modeling",
+        ".claude/skills/to-spec",
+        ".claude/skills/to-tickets",
+        ".claude/skills/wayfinder",
+        ".claude/skills/handoff",
+        ".claude/skills/setup-matt-pocock-skills",
         ".claude/skills/route",
+        ".claude/skills/verify",
+        ".claude/skills/archive",
         ".claude/rules/jstack-route.md",
-        ".claude/settings.json",
         ".claude/agents/poteto-agent.md",
         ".claude/agents/comment-sicko.md"
       ]
@@ -44,9 +59,25 @@
     "pi": {
       "scope": "project",
       "records": [
+        ".agents/skills/poteto-mode",
+        ".agents/skills/interrogate",
+        ".agents/skills/tdd",
+        ".agents/skills/blast-radius",
+        ".agents/skills/why",
+        ".agents/skills/how",
+        ".agents/skills/figure-it-out",
+        ".agents/skills/grill-with-docs",
+        ".agents/skills/grilling",
+        ".agents/skills/domain-modeling",
+        ".agents/skills/to-spec",
+        ".agents/skills/to-tickets",
+        ".agents/skills/wayfinder",
+        ".agents/skills/handoff",
+        ".agents/skills/setup-matt-pocock-skills",
         ".agents/skills/route",
+        ".agents/skills/verify",
+        ".agents/skills/archive",
         "AGENTS.md",
-        ".pi/extensions/jstack-flow-gates.ts",
         ".agents/agents/poteto-agent.md",
         ".agents/agents/comment-sicko.md"
       ]
@@ -54,9 +85,25 @@
     "omp": {
       "scope": "project",
       "records": [
+        ".agents/skills/poteto-mode",
+        ".agents/skills/interrogate",
+        ".agents/skills/tdd",
+        ".agents/skills/blast-radius",
+        ".agents/skills/why",
+        ".agents/skills/how",
+        ".agents/skills/figure-it-out",
+        ".agents/skills/grill-with-docs",
+        ".agents/skills/grilling",
+        ".agents/skills/domain-modeling",
+        ".agents/skills/to-spec",
+        ".agents/skills/to-tickets",
+        ".agents/skills/wayfinder",
+        ".agents/skills/handoff",
+        ".agents/skills/setup-matt-pocock-skills",
         ".agents/skills/route",
+        ".agents/skills/verify",
+        ".agents/skills/archive",
         "AGENTS.md",
-        ".omp/extensions/jstack-flow-gates.ts",
         ".omp/agents/poteto-agent.md",
         ".omp/agents/comment-sicko.md"
       ]
@@ -64,9 +111,25 @@
     "cursor": {
       "scope": "project",
       "records": [
+        ".agents/skills/poteto-mode",
+        ".agents/skills/interrogate",
+        ".agents/skills/tdd",
+        ".agents/skills/blast-radius",
+        ".agents/skills/why",
+        ".agents/skills/how",
+        ".agents/skills/figure-it-out",
+        ".agents/skills/grill-with-docs",
+        ".agents/skills/grilling",
+        ".agents/skills/domain-modeling",
+        ".agents/skills/to-spec",
+        ".agents/skills/to-tickets",
+        ".agents/skills/wayfinder",
+        ".agents/skills/handoff",
+        ".agents/skills/setup-matt-pocock-skills",
         ".agents/skills/route",
+        ".agents/skills/verify",
+        ".agents/skills/archive",
         "AGENTS.md",
-        ".cursor/hooks.json",
         ".cursor/agents/poteto-agent.md",
         ".cursor/agents/comment-sicko.md"
       ]
@@ -74,9 +137,25 @@
     "codex": {
       "scope": "project",
       "records": [
+        ".agents/skills/poteto-mode",
+        ".agents/skills/interrogate",
+        ".agents/skills/tdd",
+        ".agents/skills/blast-radius",
+        ".agents/skills/why",
+        ".agents/skills/how",
+        ".agents/skills/figure-it-out",
+        ".agents/skills/grill-with-docs",
+        ".agents/skills/grilling",
+        ".agents/skills/domain-modeling",
+        ".agents/skills/to-spec",
+        ".agents/skills/to-tickets",
+        ".agents/skills/wayfinder",
+        ".agents/skills/handoff",
+        ".agents/skills/setup-matt-pocock-skills",
         ".agents/skills/route",
+        ".agents/skills/verify",
+        ".agents/skills/archive",
         "AGENTS.md",
-        ".codex/hooks.json",
         ".codex/agents/poteto-agent.toml",
         ".codex/agents/comment-sicko.toml"
       ]
@@ -94,9 +173,77 @@
       "sha256": "99f7ccba5e381025b48f3c1974c05c98156df4fdff67db0fe35a7977d6748772",
       "executable": false
     },
+    ".agents/skills/archive": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/archive"
+    },
+    ".agents/skills/blast-radius": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/blast-radius"
+    },
+    ".agents/skills/domain-modeling": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/domain-modeling"
+    },
+    ".agents/skills/figure-it-out": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/figure-it-out"
+    },
+    ".agents/skills/grill-with-docs": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/grill-with-docs"
+    },
+    ".agents/skills/grilling": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/productivity/grilling"
+    },
+    ".agents/skills/handoff": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/productivity/handoff"
+    },
+    ".agents/skills/how": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/how"
+    },
+    ".agents/skills/interrogate": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/interrogate"
+    },
+    ".agents/skills/poteto-mode": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/poteto-mode"
+    },
     ".agents/skills/route": {
       "kind": "symlink",
       "target": "../../.jstack/vendor/plugins/flow/skills/route"
+    },
+    ".agents/skills/setup-matt-pocock-skills": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/setup-matt-pocock-skills"
+    },
+    ".agents/skills/tdd": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/tdd"
+    },
+    ".agents/skills/to-spec": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/to-spec"
+    },
+    ".agents/skills/to-tickets": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/to-tickets"
+    },
+    ".agents/skills/verify": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/verify"
+    },
+    ".agents/skills/wayfinder": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/wayfinder"
+    },
+    ".agents/skills/why": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/why"
     },
     ".claude/agents/comment-sicko.md": {
       "kind": "file",
@@ -110,32 +257,80 @@
     },
     ".claude/rules/jstack-route.md": {
       "kind": "file",
-      "sha256": "0838413b6f81baa9364b1c7c870df3498c03eece3b18d77f9be4f04221333366",
+      "sha256": "2bd99658d432d5f877a30b6d4d684c2edd2e7c8ce0718d295427e65fc1b55ea2",
       "executable": false
     },
-    ".claude/settings.json": {
-      "kind": "hooks",
-      "sha256": "8c9daa69508d12265ef9d54c48fa48202d5194971e4075ad488291192a56c466",
-      "fragments": [
-        [
-          "UserPromptSubmit",
-          {},
-          {
-            "type": "command",
-            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
-            "timeout": 10
-          }
-        ]
-      ],
-      "created_file": false,
-      "created_hooks": true,
-      "created_events": [
-        "UserPromptSubmit"
-      ]
+    ".claude/skills/archive": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/archive"
+    },
+    ".claude/skills/blast-radius": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/blast-radius"
+    },
+    ".claude/skills/domain-modeling": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/domain-modeling"
+    },
+    ".claude/skills/figure-it-out": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/figure-it-out"
+    },
+    ".claude/skills/grill-with-docs": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/grill-with-docs"
+    },
+    ".claude/skills/grilling": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/productivity/grilling"
+    },
+    ".claude/skills/handoff": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/productivity/handoff"
+    },
+    ".claude/skills/how": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/how"
+    },
+    ".claude/skills/interrogate": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/interrogate"
+    },
+    ".claude/skills/poteto-mode": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/poteto-mode"
     },
     ".claude/skills/route": {
       "kind": "symlink",
       "target": "../../.jstack/vendor/plugins/flow/skills/route"
+    },
+    ".claude/skills/setup-matt-pocock-skills": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/setup-matt-pocock-skills"
+    },
+    ".claude/skills/tdd": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/tdd"
+    },
+    ".claude/skills/to-spec": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/to-spec"
+    },
+    ".claude/skills/to-tickets": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/to-tickets"
+    },
+    ".claude/skills/verify": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/verify"
+    },
+    ".claude/skills/wayfinder": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/spec/skills/engineering/wayfinder"
+    },
+    ".claude/skills/why": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/pstack/skills/why"
     },
     ".codex/agents/comment-sicko.toml": {
       "kind": "file",
@@ -147,26 +342,6 @@
       "sha256": "57aedf5b6da9ac62401f0ff780a88ec9f09c9ddf360cc8b497896193c5ec4184",
       "executable": false
     },
-    ".codex/hooks.json": {
-      "kind": "hooks",
-      "sha256": "8669a52df7a5063c08860577574c0dd085e812cc6826b4ae0da85daf6d00190a",
-      "fragments": [
-        [
-          "UserPromptSubmit",
-          {},
-          {
-            "type": "command",
-            "command": "input=$(cat); cwd=; if command -v jq >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | jq -r '.cwd // empty' 2>/dev/null || true); elif command -v python3 >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | python3 -IB -c 'import json,sys; print(json.load(sys.stdin).get(\"cwd\") or \"\")' 2>/dev/null || true); fi; d=${cwd:-$PWD}; [ -d \"$d\" ] || d=$PWD; d=$(cd \"$d\" 2>/dev/null && pwd -P) || d=$PWD; r=; c=$d; while :; do [ -x \"$c/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] && { r=$c; break; }; [ \"$c\" = / ] && break; c=$(dirname \"$c\"); done; [ -n \"$r\" ] || r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null || true); [ -n \"$r\" ] && [ -x \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] || exit 0; printf '%s' \"$input\" | exec \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
-            "timeout": 10
-          }
-        ]
-      ],
-      "created_file": true,
-      "created_hooks": true,
-      "created_events": [
-        "UserPromptSubmit"
-      ]
-    },
     ".cursor/agents/comment-sicko.md": {
       "kind": "file",
       "sha256": "087769f8c8aa2e8287f9a1f512145073f5dc3cc78eb1c0801d753fc8fed60a21",
@@ -176,27 +351,6 @@
       "kind": "file",
       "sha256": "3e7c9907b2fa24952761ce325172afba70bc1a8e777dd0d7492ba377125e12f5",
       "executable": false
-    },
-    ".cursor/hooks.json": {
-      "kind": "hooks",
-      "sha256": "99ff586084466369e68a66dc0944b55c6b16b2b419212844fe2ae3cbb0dd6a3c",
-      "fragments": [
-        [
-          "beforeSubmitPrompt",
-          {},
-          {
-            "command": "\"${CURSOR_PROJECT_DIR}/.jstack/vendor/plugins/flow\"/hooks/prompt.sh",
-            "timeout": 10
-          }
-        ]
-      ],
-      "created_file": true,
-      "created_hooks": true,
-      "created_events": [
-        "beforeSubmitPrompt"
-      ],
-      "version": 1,
-      "created_version": true
     },
     ".omp/agents/comment-sicko.md": {
       "kind": "file",
@@ -208,19 +362,9 @@
       "sha256": "d03f2187c66de8800292c5048755a6e818dc87fd46f24b96229f495b0448720a",
       "executable": false
     },
-    ".omp/extensions/jstack-flow-gates.ts": {
-      "kind": "file",
-      "sha256": "3304bff2315baf529998e8d17db14aa9b513acd46f420817bbaa1604cb67d3ea",
-      "executable": false
-    },
-    ".pi/extensions/jstack-flow-gates.ts": {
-      "kind": "file",
-      "sha256": "408ef0ea632b4fa74036508fbadbb8fa0ccd88dc952f1c6413e3ed637484a4c0",
-      "executable": false
-    },
     "AGENTS.md": {
       "kind": "instructions",
-      "sha256": "cd80c8d1827f32e30defd7930599b2fe76e266f4017a9bc2c4c4e60dbc1bc5c0",
+      "sha256": "3a7b83075557e6fcdd7dd39d0ae72283da64b4c10ec754476db91decff67ad56",
       "created_file": false
     }
   }

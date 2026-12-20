@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   buildTicketPackageForNode,
   validateRoutePackage,
@@ -27,8 +27,17 @@ function exported(...args: string[]): unknown {
 }
 
 const projectionPath = 'config/jstack-managed-verify.json'
+const sourceDir = dirname(realpathSync(jstackBin))
 
-function exportVerifyPolicy(expectedCommit: string) {
+function readJstackVersion(dir: string): string {
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+    version: string
+  }
+  assert.match(pkg.version, /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/)
+  return pkg.version
+}
+
+function exportVerifyPolicy(expectedCommit: string, expectedVersion: string) {
   const route = exported(
     'managed-export',
     '--route',
@@ -38,25 +47,33 @@ function exportVerifyPolicy(expectedCommit: string) {
   assert.equal(route.source_commit, expectedCommit)
   const gate = route.obligations.independent_gates.find((item) => item.stage === 'verify')
   assert.ok(gate?.required_reports_by_size !== undefined)
-  return { source_commit: route.source_commit, policy: managedVerifyPolicy(gate) }
+  return {
+    source_version: expectedVersion,
+    source_commit: route.source_commit,
+    policy: managedVerifyPolicy(gate),
+  }
 }
 
 if (process.argv[3] === '--write-verify-policy') {
-  const source = dirname(realpathSync(jstackBin))
   const git = (...args: string[]) =>
-    execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim()
-  const { jstack } = JSON.parse(readFileSync('.jstack/lock.json', 'utf8')) as {
-    jstack: { commit: string }
+    execFileSync('git', ['-C', sourceDir, ...args], { encoding: 'utf8' }).trim()
+  const tools = JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')) as {
+    source_commit: string
   }
-  assert.match(jstack.commit, /^[a-f0-9]{40}$/)
-  assert.equal(git('rev-parse', 'HEAD'), jstack.commit)
+  assert.match(tools.source_commit, /^[a-f0-9]{40}$/)
+  assert.equal(git('rev-parse', 'HEAD'), tools.source_commit)
   assert.equal(git('status', '--porcelain', '--untracked-files=all'), '')
-  writeFileSync(projectionPath, `${JSON.stringify(exportVerifyPolicy(jstack.commit), null, 2)}\n`)
+  const version = readJstackVersion(sourceDir)
+  writeFileSync(
+    projectionPath,
+    `${JSON.stringify(exportVerifyPolicy(tools.source_commit, version), null, 2)}\n`,
+  )
   console.log(`已从锁定 JStack 生成 ${projectionPath}；接着运行 pnpm run generate`)
   process.exit(0)
 }
+assert.equal(readJstackVersion(sourceDir), JSTACK_SOURCE.version)
 assert.deepEqual(
-  exportVerifyPolicy(JSTACK_SOURCE.commit),
+  exportVerifyPolicy(JSTACK_SOURCE.commit, JSTACK_SOURCE.version),
   JSON.parse(readFileSync(projectionPath, 'utf8')),
 )
 
