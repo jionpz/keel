@@ -1230,6 +1230,10 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
     const observeReviewRound = async (now: () => string) => {
       const stop = createStopToken()
       let snapshot: Parameters<NonNullable<ServiceComponentContext['reportHealth']>>[0] | undefined
+      let seenPrReview = false
+      let seenSpecSupplements = false
+      // pr_review 与 spec_supplements 并行共享同一 issues 网关；需等两条读取泳道本轮均落盘再停，
+      // 避免首轮截断写入 spec_sync_status='incomplete' 后、恢复轮尚未同步完成即提前 stop 引发竞态。
       await reader?.run?.({
         ...readContext,
         now,
@@ -1237,6 +1241,12 @@ describe('#544 / #556 PR 外部评审故障隔离、域限流退避与 head_sha 
         async reportHealth(report) {
           if (report.checkpoint?.read_phase === 'pr_review') {
             snapshot = report
+            seenPrReview = true
+          }
+          if (report.checkpoint?.read_phase === 'spec_supplements') {
+            seenSpecSupplements = true
+          }
+          if (seenPrReview && seenSpecSupplements) {
             stop.request()
           }
         },
