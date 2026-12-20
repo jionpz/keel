@@ -109,7 +109,9 @@ export function TeamChatBox({
 
   // head 变化也必须清空选择：旧 head 上的「批准」不能带到新 head 提交
   const gateKey = `${itemId ?? ''}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
-    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+    gate?.kind === 'managed_pr_decision'
+      ? `${gate.headSha ?? ''}${gate.observedHeadSha ? `:${gate.observedHeadSha}` : ''}`
+      : ''
   }`
   const [prevItemId, setPrevItemId] = useState(itemId)
   const [prevRequestId, setPrevRequestId] = useState<string | undefined>(gate?.requestId)
@@ -191,7 +193,8 @@ export function TeamChatBox({
     !canReplyInline ||
     reasonCheck.error !== null ||
     !selectedOption ||
-    (gate?.kind === 'managed_pr_decision' && !gate.headSha)
+    (gate?.kind === 'managed_pr_decision' &&
+      !(selectedOption === 'adopt_head' ? gate.observedHeadSha : gate.headSha))
   const isDestructive =
     (gate?.kind === 'managed_pr_decision' && selectedOption === 'reject') ||
     gate?.isDestructive === true
@@ -238,7 +241,9 @@ export function TeamChatBox({
     >
       {gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
         ? '否决并关闭 PR'
-        : '发送回复'}
+        : gate?.kind === 'managed_pr_decision' && selectedOption === 'adopt_head'
+          ? '采纳当前 head'
+          : '发送回复'}
     </Button>
   )
 

@@ -1,6 +1,7 @@
 import { ok } from '../contracts/errors.js'
 import type { PullRequestMergeGateway } from '../contracts/git-provider.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
+import type { RequiredCheckGateway } from '../contracts/required-checks.js'
 import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
@@ -8,6 +9,7 @@ import { parseRemoteUrl } from '../fact/github-remote.js'
 export interface ResolvedPrGateways {
   readonly mergeGateway?: PullRequestMergeGateway
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly requiredChecks?: RequiredCheckGateway
 }
 
 function buildGitHubPrGateways(provider: GitHubProvider): ResolvedPrGateways {
@@ -32,6 +34,9 @@ function buildGitHubPrGateways(provider: GitHubProvider): ResolvedPrGateways {
               mergeableState: null,
             })
           : provider.getPullRequest(input),
+    },
+    requiredChecks: {
+      observeRequiredChecks: (input) => provider.observeRequiredChecks(input),
     },
   }
 }

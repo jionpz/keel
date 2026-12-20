@@ -221,7 +221,13 @@ export async function tickTianwenSupervisor(
   if (candidates.length === 0) return ok(null)
 
   let deferredPrepError: KeelError | null = null
+  let prSyncProbesInTick = 0
+  const MAX_PR_SYNC_PROBES_PER_TICK = 4
   for (const candidate of candidates) {
+    if (candidate.task.anomaly_bucket === 'waiting_human_pr_sync') {
+      if (prSyncProbesInTick >= MAX_PR_SYNC_PROBES_PER_TICK) continue
+      prSyncProbesInTick += 1
+    }
     const preSupState = readSupervisionState(candidate.task.handoff)
     const effectiveLastError = preSupState.failover?.original_error ?? candidate.task.last_error
     const faultFingerprint = sha256CanonicalJson({

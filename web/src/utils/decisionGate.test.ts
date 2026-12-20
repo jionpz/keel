@@ -7,6 +7,7 @@ const {
   DuplicateDecisionSubmissionError,
   decisionSubmissionCount,
   decisionSubmissionKey,
+  getGateReasonError,
   reconcileDecisionSubmissions,
   resolveDefaultGateOption,
   submitDecisionGateOnce,
@@ -121,10 +122,27 @@ describe('submitDecisionGateOnce 共享提交登记', () => {
     )
   })
 
-  it('PR 决策 head_sha 变化视为新决定', () => {
+  it('PR 决策 head_sha 或 observedHeadSha 变化视为新决定，且 adopt_head 免填理由并提交最新 observedHeadSha', async () => {
     const base = { kind: 'managed_pr_decision', requestId: 'r', revision: 1 }
     expect(decisionSubmissionKey('t1', gate({ ...base, headSha: 'aaa' }))).not.toBe(
       decisionSubmissionKey('t1', gate({ ...base, headSha: 'bbb' })),
     )
+    expect(
+      decisionSubmissionKey('t1', gate({ ...base, headSha: 'aaa', observedHeadSha: 'ccc' })),
+    ).not.toBe(
+      decisionSubmissionKey('t1', gate({ ...base, headSha: 'aaa', observedHeadSha: 'ddd' })),
+    )
+    const g = gate({
+      ...base,
+      headSha: 'a'.repeat(40),
+      observedHeadSha: 'b'.repeat(40),
+    })
+    expect(getGateReasonError(g, 'adopt_head', '')).toEqual({ required: false, error: null })
+    expect(getGateReasonError(g, 'reject', '').error).toBeTruthy()
+    await submitDecisionGateOnce('t-adopt', g, 'adopt_head', '')
+    expect(postAction).toHaveBeenCalledWith('/api/tickets/t-adopt/pr-decision', {
+      decision: 'adopt_head',
+      head_sha: 'b'.repeat(40),
+    })
   })
 })

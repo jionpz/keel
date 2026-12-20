@@ -16,6 +16,7 @@ import {
   type BranchDriftCommitInfo,
   inspectLocalBranchDrift,
   inspectRemoteBranchDrift,
+  rollbackWorktreeHeadToSha,
 } from '../../fact/git-push.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { parseAuthorIdentity } from '../../shared/commit-policy.js'
@@ -70,6 +71,7 @@ import {
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
+  lockWorkflowForTaskResumeInTx,
   type ManagedWorkflowClaim,
   syncManagedWorkflowStatusInTx,
   withManagedWorkflowClaim,
@@ -86,6 +88,7 @@ export type HeadDriftTrigger =
   | 'push_and_pr'
   | 'archive_pr_ready'
   | 'supervisor_cooldown'
+  | 'waiting_human_pr_sync'
   | 'local_stage'
 
 export type HeadDriftRejectionReason =
@@ -159,6 +162,8 @@ function resolveReadyTransitionTrigger(
   from: ManagedTicketStatus,
 ): Parameters<typeof assertManagedTicketStatusTransition>[2] | null {
   switch (from) {
+    case 'WAITING_HUMAN':
+      return 'HeadDriftReverify'
     case 'WAITING_GATEWAY':
       return 'HeadDriftReverify'
     case 'PR_READY':
@@ -225,6 +230,7 @@ function buildHandoffAfterHeadDrift(
   delete base.infra_backoff
   delete base.head_drift_rejection
   delete base.owner_budget_head_drift
+  delete base.live_pr_observation
   if (!('supervision' in patch)) {
     const sup = objectRecord(base.supervision)
     const exit = objectRecord(sup?.non_business_exit)
@@ -755,14 +761,16 @@ async function rejectHeadDriftInTx(input: {
     ])
   ).rows[0]
   if (lockedTask === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-  if (lockedTask.status === 'WAITING_HUMAN' && lockedTask.pending_decision_id !== null) {
-    return ok({
-      outcome: 'rejected_waiting_human',
-      status: 'WAITING_HUMAN',
-      reason: input.reason,
-      detail: input.detail,
-      decisionRequestId: lockedTask.pending_decision_id,
-    })
+  if (lockedTask.status === 'WAITING_HUMAN') {
+    if (lockedTask.pending_decision_id !== null || input.trigger === 'waiting_human_pr_sync') {
+      return ok({
+        outcome: 'rejected_waiting_human',
+        status: 'WAITING_HUMAN',
+        reason: input.reason,
+        detail: input.detail,
+        decisionRequestId: lockedTask.pending_decision_id ?? '',
+      })
+    }
   }
 
   // HEAD_DRIFT_LIMIT（非安全类越权）：开启非业务冷却能力时先冷却 PAUSED，避免无意义阻塞人工
@@ -1008,6 +1016,37 @@ async function adoptHeadDriftCommitsInTx(input: {
     ])
   ).rows[0]
   if (lockedTask === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
+  if (input.trigger === 'waiting_human_pr_sync') {
+    if (lockedTask.control_generation !== input.task.control_generation) {
+      return err(makeError('CONFLICT', 'ticket 控制代次已变化，放弃过期的自动分支头采纳'))
+    }
+    const nowMs = Date.parse(input.now)
+    const leaseUntilMs =
+      lockedTask.lease_until === null ? Number.NaN : Date.parse(String(lockedTask.lease_until))
+    if (
+      lockedTask.lease_token !== null &&
+      (!Number.isFinite(leaseUntilMs) || !Number.isFinite(nowMs) || leaseUntilMs > nowMs)
+    ) {
+      return err(makeError('CONFLICT', 'ticket 当前持有活跃执行租约，暂不自动采纳分支头'))
+    }
+    const inflightOutbox = await c.query(
+      `SELECT 1 FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id = o.action_intent_id
+       WHERE i.task_id=$1 AND o.status IN ('EXECUTING','UNCERTAIN')
+       LIMIT 1`,
+      [lockedTask.id],
+    )
+    if (inflightOutbox.rowCount === 1) {
+      return err(makeError('CONFLICT', '存在执行中或待对账外部动作，暂不自动采纳分支头'))
+    }
+    const runningStage = await c.query(
+      `SELECT 1 FROM managed_ticket_stage WHERE task_id=$1 AND status='RUNNING' LIMIT 1`,
+      [lockedTask.id],
+    )
+    if (runningStage.rowCount === 1) {
+      return err(makeError('CONFLICT', '存在运行中执行阶段，暂不自动采纳分支头'))
+    }
+  }
   if (
     lockedTask.status === 'READY' &&
     objectRecord(lockedTask.handoff)?.head_sha === input.newHeadSha
@@ -1037,6 +1076,16 @@ async function adoptHeadDriftCommitsInTx(input: {
     `PR_HEAD_DRIFT: 分支头已更新至 ${input.newHeadSha}，旧交付动作与许可已失效`,
     input.now,
   )
+  const wasWaitingHuman = lockedTask.status === 'WAITING_HUMAN'
+  if (wasWaitingHuman) {
+    await c.query(
+      `UPDATE managed_decision_request
+       SET status='CANCELLED', updated_at=$2
+       WHERE managed_ticket_task_id=$1
+         AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+      [lockedTask.id, input.now],
+    )
+  }
 
   const backoffPatch =
     input.backoffSeconds > 0
@@ -1086,14 +1135,17 @@ async function adoptHeadDriftCommitsInTx(input: {
       `UPDATE managed_ticket_task
        SET status='READY',
            current_stage='execute',
+           control_generation=control_generation + $4,
            max_attempts=GREATEST(max_attempts, attempts + 4),
            handoff=$2::jsonb,
+           pending_decision_id=NULL,
+           pending_decision_revision=NULL,
            lease_token=NULL,
            lease_until=NULL,
            last_error=NULL,
            updated_at=$3
        WHERE id=$1`,
-      [lockedTask.id, JSON.stringify(handoff), input.now],
+      [lockedTask.id, JSON.stringify(handoff), input.now, wasWaitingHuman ? 1 : 0],
     )
     await ticketEvent(c, lockedTask.id, 'ManagedHeadDriftAdopted', {
       trigger: input.trigger,
@@ -1154,14 +1206,17 @@ async function adoptHeadDriftCommitsInTx(input: {
       `UPDATE managed_ticket_task
        SET status='READY',
            current_stage='verify',
+           control_generation=control_generation + $4,
            max_attempts=GREATEST(max_attempts, attempts + 4),
            handoff=$2::jsonb,
+           pending_decision_id=NULL,
+           pending_decision_revision=NULL,
            lease_token=NULL,
            lease_until=NULL,
            last_error=NULL,
            updated_at=$3
        WHERE id=$1`,
-      [lockedTask.id, JSON.stringify(handoff), input.now],
+      [lockedTask.id, JSON.stringify(handoff), input.now, wasWaitingHuman ? 1 : 0],
     )
   } else {
     if (input.workflowNode !== null) {
@@ -1289,14 +1344,18 @@ async function adoptHeadDriftCommitsInTx(input: {
       `UPDATE managed_ticket_task
        SET status='READY',
            current_stage='verify',
-           max_attempts=GREATEST(max_attempts, attempts + 4),
+           attempts=GREATEST(attempts, $5),
+           control_generation=control_generation + $4,
+           max_attempts=GREATEST(max_attempts, GREATEST(attempts, $5) + 4),
            handoff=$2::jsonb,
+           pending_decision_id=NULL,
+           pending_decision_revision=NULL,
            lease_token=NULL,
            lease_until=NULL,
            last_error=NULL,
            updated_at=$3
        WHERE id=$1`,
-      [lockedTask.id, JSON.stringify(handoff), input.now],
+      [lockedTask.id, JSON.stringify(handoff), input.now, wasWaitingHuman ? 1 : 0, nextAttempt],
     )
   }
 
@@ -1356,7 +1415,12 @@ async function syncWorkflowAfterHeadDriftInTx(
   ).rows[0]
   if (bound === undefined) return
 
-  if (bound.node_status === 'FAILED' || bound.node_status === 'PR_READY') {
+  if (
+    bound.node_status === 'FAILED' ||
+    bound.node_status === 'PR_READY' ||
+    bound.node_status === 'WAITING_HUMAN' ||
+    bound.node_status === 'WAITING_GATEWAY'
+  ) {
     await c.query(
       `UPDATE managed_workflow_node
        SET status='READY', last_error=NULL, updated_at=$2
@@ -1367,9 +1431,12 @@ async function syncWorkflowAfterHeadDriftInTx(
 
   const wfErr = bound.workflow_last_error ?? ''
   if (
-    bound.workflow_status !== 'PAUSED' ||
+    (bound.workflow_status !== 'PAUSED' &&
+      bound.workflow_status !== 'WAITING_HUMAN' &&
+      bound.workflow_status !== 'WAITING_GATEWAY') ||
     wfErr.startsWith('PAUSED_BY_USER') ||
-    wfErr.startsWith('MANUALLY_PAUSED')
+    wfErr.startsWith('MANUALLY_PAUSED') ||
+    wfErr.startsWith('OWNER_BUDGET_EXHAUSTED:')
   ) {
     return
   }
@@ -1386,15 +1453,29 @@ async function syncWorkflowAfterHeadDriftInTx(
       [bound.workflow_id, bound.graph_version],
     )
   ).rows
-  const stillBlocked = siblings.some(
-    (entry) =>
-      entry.status === 'FAILED' ||
-      (entry.status === 'PENDING' && entry.ticket_task_id === null && entry.last_error !== null),
-  )
-  if (stillBlocked) return
+  if (bound.workflow_status === 'PAUSED') {
+    const stillBlocked = siblings.some(
+      (entry) =>
+        entry.status === 'FAILED' ||
+        (entry.status === 'PENDING' && entry.ticket_task_id === null && entry.last_error !== null),
+    )
+    if (stillBlocked) return
+  }
 
-  await syncManagedWorkflowStatusInTx(c, bound.workflow_id, 'READY', 'WorkflowRetry', {
-    expectedFromStatuses: ['PAUSED'],
+  const wfTrigger =
+    bound.workflow_status === 'WAITING_HUMAN'
+      ? 'ResumeReady'
+      : bound.workflow_status === 'WAITING_GATEWAY'
+        ? 'GatewaySettled'
+        : 'WorkflowRetry'
+  const expectedFrom: 'WAITING_HUMAN' | 'WAITING_GATEWAY' | 'PAUSED' =
+    bound.workflow_status === 'WAITING_HUMAN'
+      ? 'WAITING_HUMAN'
+      : bound.workflow_status === 'WAITING_GATEWAY'
+        ? 'WAITING_GATEWAY'
+        : 'PAUSED'
+  await syncManagedWorkflowStatusInTx(c, bound.workflow_id, 'READY', wfTrigger, {
+    expectedFromStatuses: [expectedFrom],
     lastError: null,
     clearLease: true,
     ...(bound.workflow_attempts >= bound.workflow_max_attempts
@@ -1404,12 +1485,67 @@ async function syncWorkflowAfterHeadDriftInTx(
   })
 }
 
+async function lockTaskControlChainInCanonicalOrderInTx(
+  c: PoolClient,
+  taskId: string,
+  options: { readonly skipWorkflowLock: boolean; readonly enforceIdleWorkflow: boolean },
+): Promise<Result<void>> {
+  // 严格遵守全局锁序：managed_workflow -> managed_action_outbox (ASC) -> managed_check_target (ASC) -> managed_ticket_task
+  if (!options.skipWorkflowLock) {
+    if (options.enforceIdleWorkflow) {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+      if (!wfLock.ok) return wfLock
+    } else {
+      await c.query(
+        `SELECT w.id
+         FROM managed_workflow w
+         WHERE w.id = (
+           SELECT n.workflow_id
+           FROM managed_workflow_node n
+           JOIN managed_workflow wf
+             ON wf.id = n.workflow_id AND wf.current_graph_version = n.graph_version
+           WHERE n.ticket_task_id = $1
+           LIMIT 1
+         )
+         FOR UPDATE`,
+        [taskId],
+      )
+    }
+  }
+  await c.query(
+    `SELECT o.id
+     FROM managed_action_outbox o
+     JOIN managed_action_intent i ON i.id = o.action_intent_id
+     WHERE i.task_id = $1
+     ORDER BY o.id ASC
+     FOR UPDATE OF o`,
+    [taskId],
+  )
+  await c.query(
+    `SELECT id
+     FROM managed_check_target
+     WHERE task_id = $1
+     ORDER BY id ASC
+     FOR UPDATE`,
+    [taskId],
+  )
+  return ok(undefined)
+}
+
 async function runLockedWorkflowAction<T>(
-  _taskId: string,
-  _skipWorkflowLock: boolean,
+  taskId: string,
+  skipWorkflowLock: boolean,
   fn: (c: PoolClient) => Promise<Result<T>>,
+  options: { readonly enforceIdleWorkflow?: boolean } = {},
 ): Promise<Result<T>> {
-  return asRole('keel_control', fn)
+  return asRole('keel_control', async (c) => {
+    const locked = await lockTaskControlChainInCanonicalOrderInTx(c, taskId, {
+      skipWorkflowLock,
+      enforceIdleWorkflow: options.enforceIdleWorkflow === true,
+    })
+    if (!locked.ok) return locked
+    return fn(c)
+  })
 }
 
 function runRemoteHeadRejection<T>(
@@ -1883,7 +2019,9 @@ export async function reconcileTicketHeadDrift(
   ): Promise<Result<ReconcileHeadDriftResult>> => {
     const persist = <T>(fn: (c: PoolClient) => Promise<Result<T>>) =>
       client === undefined
-        ? runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, fn)
+        ? runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, fn, {
+            enforceIdleWorkflow: input.trigger === 'waiting_human_pr_sync',
+          })
         : fn(client)
     const applied = await applyVerifiedHeadDriftToWorktree({
       worktreePath: task.worktree_path,
@@ -1902,22 +2040,90 @@ export async function reconcileTicketHeadDrift(
         Math.min(driftStats.count, MANAGED_HEAD_DRIFT_BACKOFF_SECONDS.length - 1)
       ] ?? 0
 
+    const persistWithRollback = async <T>(
+      fn: (c: PoolClient) => Promise<Result<T>>,
+      headMoved: boolean,
+    ): Promise<Result<T>> => {
+      try {
+        const res = await persist(fn)
+        if (!res.ok && headMoved) {
+          await rollbackWorktreeHeadToSha({
+            worktreePath: task.worktree_path,
+            headBranch: input.headBranch,
+            rollbackSha: localHeadSha,
+          })
+        }
+        return res
+      } catch (error) {
+        if (headMoved) {
+          await rollbackWorktreeHeadToSha({
+            worktreePath: task.worktree_path,
+            headBranch: input.headBranch,
+            rollbackSha: localHeadSha,
+          })
+        }
+        throw error
+      }
+    }
+
     if (applied.value.status === 'conflict') {
       const conflictOutcome = applied.value
       const digest = await diffDigest(task.worktree_path, task.baseline_commit, localHeadSha)
       if (!digest.ok) return digest
-      return persist((c) =>
+      return persistWithRollback(
+        (c) =>
+          adoptHeadDriftCommitsInTx({
+            c,
+            task,
+            workflowNode,
+            stages,
+            previousHeadSha: localHeadSha,
+            newHeadSha: localHeadSha,
+            newDiffDigest: digest.value,
+            pureBaseOnly: false,
+            baseBranch: input.baseBranch,
+            syncedBaseSha: conflictOutcome.syncedBaseSha,
+            ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
+            ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+            trigger: input.trigger,
+            round: nextRound,
+            limit: effectiveLimit,
+            backoffSeconds,
+            commits: drift.commits,
+            conflictFiles: conflictOutcome.conflictFiles,
+            now,
+          }),
+        false,
+      )
+    }
+
+    const newHeadSha = applied.value.headSha
+    const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, newHeadSha)
+    if (!newDigest.ok) {
+      await rollbackWorktreeHeadToSha({
+        worktreePath: task.worktree_path,
+        headBranch: input.headBranch,
+        rollbackSha: localHeadSha,
+      })
+      return newDigest
+    }
+
+    return persistWithRollback(
+      (c) =>
         adoptHeadDriftCommitsInTx({
           c,
           task,
           workflowNode,
           stages,
           previousHeadSha: localHeadSha,
-          newHeadSha: localHeadSha,
-          newDiffDigest: digest.value,
-          pureBaseOnly: false,
+          newHeadSha,
+          newDiffDigest: newDigest.value,
+          pureBaseOnly: drift.pureBaseOnly,
           baseBranch: input.baseBranch,
-          syncedBaseSha: conflictOutcome.syncedBaseSha,
+          syncedBaseSha:
+            applied.value.status === 'applied'
+              ? (applied.value.syncedBaseSha ?? drift.remoteBaseSha)
+              : applied.value.syncedBaseSha,
           ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
           ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
           trigger: input.trigger,
@@ -1925,40 +2131,9 @@ export async function reconcileTicketHeadDrift(
           limit: effectiveLimit,
           backoffSeconds,
           commits: drift.commits,
-          conflictFiles: conflictOutcome.conflictFiles,
           now,
         }),
-      )
-    }
-
-    const newHeadSha = applied.value.headSha
-    const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, newHeadSha)
-    if (!newDigest.ok) return newDigest
-
-    return persist((c) =>
-      adoptHeadDriftCommitsInTx({
-        c,
-        task,
-        workflowNode,
-        stages,
-        previousHeadSha: localHeadSha,
-        newHeadSha,
-        newDiffDigest: newDigest.value,
-        pureBaseOnly: drift.pureBaseOnly,
-        baseBranch: input.baseBranch,
-        syncedBaseSha:
-          applied.value.status === 'applied'
-            ? (applied.value.syncedBaseSha ?? drift.remoteBaseSha)
-            : applied.value.syncedBaseSha,
-        ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
-        ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
-        trigger: input.trigger,
-        round: nextRound,
-        limit: effectiveLimit,
-        backoffSeconds,
-        commits: drift.commits,
-        now,
-      }),
+      newHeadSha !== localHeadSha,
     )
   }
   if (input.archiveObservation === undefined) return applyAndPersist()

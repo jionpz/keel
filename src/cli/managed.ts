@@ -80,7 +80,7 @@ import {
   runManagedIssue,
 } from './managed-ingress.js'
 import { createManagedTicketWorker } from './managed-worker.js'
-import { githubPrGatewaysFromEnv } from './pr-gateways.js'
+import { githubPrGatewaysFromEnv, resolveGitHubPrGateways } from './pr-gateways.js'
 import { resolveSupervisorRuntimeConfig } from './supervisor-runtime.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -280,7 +280,7 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
 日常人工拍板与任务控制:
   ticket-answer REQUEST_UUID --revision N --option OPTION_ID [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION_ID] [--statement TEXT] [--valid-until TIME] [--supersedes DECISION_UUID]
   ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
-  ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
+  ticket-pr-decide TASK_UUID --decision approve|reject|rework|adopt_head --head-sha SHA [--feedback TEXT] [--reason TEXT]
   ticket-pause TASK_UUID --reason TEXT
   ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
   ticket-cancel TASK_UUID --reason TEXT
@@ -517,19 +517,43 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
       case 'ticket-pr-decide': {
         if (rest[0]?.startsWith('--'))
           throw new Error(
-            '用法：managed ticket-pr-decide <task UUID> --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]',
+            '用法：managed ticket-pr-decide <task UUID> --decision approve|reject|rework|adopt_head --head-sha SHA [--feedback TEXT] [--reason TEXT]',
           )
         const taskId = uuid(rest[0] ?? '', 'task ID')
         const flags = parseFlags(rest.slice(1), ['decision', 'head-sha', 'feedback', 'reason'])
-        const rawDecision = required(flags, 'decision')
-        if (rawDecision !== 'approve' && rawDecision !== 'reject' && rawDecision !== 'rework') {
-          throw new Error('--decision 必须是 approve | reject | rework')
+        const rawDecisionInput = required(flags, 'decision')
+        const rawDecision = rawDecisionInput === 'adopt-head' ? 'adopt_head' : rawDecisionInput
+        if (
+          rawDecision !== 'approve' &&
+          rawDecision !== 'reject' &&
+          rawDecision !== 'rework' &&
+          rawDecision !== 'adopt_head'
+        ) {
+          throw new Error('--decision 必须是 approve | reject | rework | adopt_head')
         }
         const headSha = required(flags, 'head-sha')
         const feedback = optional(flags, 'feedback')
         const reason = optional(flags, 'reason')
         const reviewRework = parseReviewReworkConfig(process.env)
         if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
+        const remoteUrlRow = await asRole('keel_control', (c) =>
+          c.query<{ remote_url: string }>(
+            `SELECT r.remote_url
+             FROM managed_ticket_task t
+             JOIN repo r ON r.id = t.repo_id
+             WHERE t.id=$1
+             LIMIT 1`,
+            [taskId],
+          ),
+        )
+        const resolvedGateways = await resolveGitHubPrGateways(
+          remoteUrlRow.rows[0]?.remote_url ?? null,
+        )
+        const gateways =
+          resolvedGateways.pullRequestStates !== undefined ||
+          resolvedGateways.mergeGateway !== undefined
+            ? resolvedGateways
+            : githubPrGatewaysFromEnv()
         const result = await resolveManagedPrDecision({
           taskId,
           decision: rawDecision as ManagedPrDecisionKind,
@@ -537,7 +561,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
           ...(feedback === undefined ? {} : { feedback }),
           ...(reason === undefined ? {} : { reason }),
           maxPrReworkRounds: reviewRework.value.maxRounds,
-          ...githubPrGatewaysFromEnv(),
+          ...gateways,
           now: new Date().toISOString(),
         })
         if (!result.ok) throw new Error(result.error.detail)

@@ -14,6 +14,7 @@ import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { DecisionRequest, TianwenProposal } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { readLivePrObservation } from '../../shared/live-pr-observation.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
@@ -50,6 +51,7 @@ import {
   hasActiveDelegatedMergeAuthority,
   MAX_HUMAN_REEVALS_PER_REQUEST,
   type MergeGovernanceReevalFacts,
+  MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS,
   type NonBusinessExitMetadata,
   readHumanReevalState,
   readNonBusinessExitState,
@@ -62,6 +64,7 @@ import {
   findQualifyingReviewStage,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
+import { syncWaitingHumanPrState } from './pr-waiting-human-sync.js'
 import { pauseTaskNonBusinessInTx, settleExpiredRunningLeaseInTx } from './recovery-primitives.js'
 import {
   buildCleanOwnerEscalationSpec,
@@ -704,12 +707,87 @@ export async function loadEscalationContextInTx(
   }
 }
 
+const waitingHumanPrSyncRetryAfterMs = new Map<string, number>()
+
 export async function tryReevaluateWaitingHuman(
   candidate: SelectedAnomalyCandidate,
   deps: TianwenSupervisorDeps,
 ): Promise<TianwenSupervisorTickResult | null> {
   if (candidate.anomaly !== 'recheck_waiting_human') return null
   const nowFn = deps.now ?? (() => new Date().toISOString())
+  const isPrSyncOnly = candidate.task.anomaly_bucket === 'waiting_human_pr_sync'
+  if (deps.pullRequestStates?.getPullRequest !== undefined) {
+    const syncNowIso = nowFn()
+    const syncNowMs = Date.parse(syncNowIso)
+    const retryAfter = waitingHumanPrSyncRetryAfterMs.get(candidate.task.id)
+    const prevObs = readLivePrObservation(candidate.task.handoff)
+    const prevObservedMs = prevObs === null ? Number.NaN : Date.parse(prevObs.observed_at)
+    const obsStillFresh =
+      !isPrSyncOnly &&
+      Number.isFinite(prevObservedMs) &&
+      Number.isFinite(syncNowMs) &&
+      syncNowMs - prevObservedMs < MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS
+    const inErrorCooldown =
+      retryAfter !== undefined && Number.isFinite(syncNowMs) && syncNowMs < retryAfter
+
+    if (inErrorCooldown) {
+      if (isPrSyncOnly) return null
+    } else if (!obsStillFresh) {
+      const prevObservedHead = prevObs?.observed_head_sha
+      const synced = await syncWaitingHumanPrState({
+        taskId: candidate.task.id,
+        pullRequestStates: deps.pullRequestStates,
+        ...(deps.requiredChecks === undefined ? {} : { requiredChecks: deps.requiredChecks }),
+        now: syncNowIso,
+      })
+      if (synced.ok) {
+        waitingHumanPrSyncRetryAfterMs.delete(candidate.task.id)
+        if (synced.value.kind === 'settled_external_merge') {
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: 'settle_external_pr_merge',
+            status: synced.value.status,
+            detail: synced.value.detail,
+          }
+        }
+        if (synced.value.kind === 'auto_adopted') {
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: 'auto_adopt_pr_head',
+            status: 'READY',
+            detail: synced.value.detail,
+          }
+        }
+        if (isPrSyncOnly) {
+          if (
+            synced.value.kind === 'head_updated_waiting_human' &&
+            synced.value.observedHeadSha !== prevObservedHead
+          ) {
+            return {
+              kind: 'deterministic_recovery',
+              taskId: candidate.task.id,
+              action: 'observe_waiting_human_pr_head',
+              status: 'WAITING_HUMAN',
+              detail: synced.value.detail,
+            }
+          }
+          return null
+        }
+      } else {
+        if (Number.isFinite(syncNowMs)) {
+          waitingHumanPrSyncRetryAfterMs.set(
+            candidate.task.id,
+            syncNowMs + MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS,
+          )
+        }
+        if (isPrSyncOnly) return null
+      }
+    }
+  } else if (isPrSyncOnly) {
+    return null
+  }
   if (
     deps.pullRequestStates !== undefined &&
     candidate.task.last_error?.startsWith('CI_REWORK_LIMIT:') === true &&

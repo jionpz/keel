@@ -474,7 +474,9 @@ export function RightInspector({
   )
 
   const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
-    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+    gate?.kind === 'managed_pr_decision'
+      ? `${gate.headSha ?? ''}${gate.observedHeadSha ? `:${gate.observedHeadSha}` : ''}`
+      : ''
   }`
   const [prevItemId, setPrevItemId] = useState(itemId)
   const [prevRequestId, setPrevRequestId] = useState<string | undefined>(gate?.requestId)
@@ -609,6 +611,21 @@ export function RightInspector({
           kind: 'success',
           text: res.summary ?? '已开始重新读取当前提交的检查结果，正在同步…',
         })
+      } else if (action.kind === 'adopt_pr_head') {
+        if (!action.headSha) {
+          throw new Error('缺少远端 PR 最新提交 SHA，请先核对远端 PR 状态')
+        }
+        const res = await postAction<{ summary?: string }>(
+          `/api/tickets/${encodeURIComponent(action.targetId)}/pr-decision`,
+          {
+            decision: 'adopt_head',
+            head_sha: action.headSha,
+          },
+        )
+        setActionMsg({
+          kind: 'success',
+          text: res.summary ?? '已采纳当前 PR head，正在重新验证…',
+        })
       } else if (action.kind === 'retry_workflow') {
         const res = await postAction<{ summary?: string }>(
           `/api/workflows/${encodeURIComponent(action.targetId)}/retry`,
@@ -621,6 +638,9 @@ export function RightInspector({
       }
       onActionSuccess()
     } catch (err) {
+      if (isStaleEvidenceApiError(err) || isConflictApiError(err)) {
+        onActionSuccess()
+      }
       setActionMsg({
         kind: 'error',
         text: err instanceof Error ? err.message : '操作失败',
@@ -903,7 +923,8 @@ export function RightInspector({
       !resolvedExcludedOptionId) ||
     (gate.kind === 'managed_override' && !selectedOption) ||
     (gate.kind === 'managed_decision' && !selectedOption) ||
-    (gate.kind === 'managed_pr_decision' && (!selectedOption || !gate.headSha))
+    (gate.kind === 'managed_pr_decision' &&
+      (!selectedOption || !(selectedOption === 'adopt_head' ? gate.observedHeadSha : gate.headSha)))
 
   const isDestructiveGate =
     (gate?.kind === 'managed_pr_decision' && selectedOption === 'reject') ||
@@ -932,7 +953,10 @@ export function RightInspector({
   const disabledHintText = useMemo(() => {
     if (!isActionableGate || gateAlreadySubmitted || busy) return null
     if (reasonCheck.error) return reasonCheck.error
-    if (gate.kind === 'managed_pr_decision' && !gate.headSha) {
+    if (
+      gate.kind === 'managed_pr_decision' &&
+      !(selectedOption === 'adopt_head' ? gate.observedHeadSha : gate.headSha)
+    ) {
       return 'PR 最新提交尚未同步完成，请先核对远端 PR 状态后再裁决。'
     }
     if (!selectedOption && gate.options.length > 0) {
@@ -1042,13 +1066,15 @@ export function RightInspector({
     gate?.kind === 'managed_override'
       ? '确认覆盖'
       : gate?.kind === 'managed_pr_decision'
-        ? selectedOption === 'approve'
-          ? '批准合并'
-          : selectedOption === 'rework'
-            ? '退回返工'
-            : selectedOption === 'reject'
-              ? '否决并关闭 PR'
-              : '提交决定'
+        ? selectedOption === 'adopt_head'
+          ? '采纳当前 head'
+          : selectedOption === 'approve'
+            ? '批准合并'
+            : selectedOption === 'rework'
+              ? '退回返工'
+              : selectedOption === 'reject'
+                ? '否决并关闭 PR'
+                : '提交决定'
         : '提交决定'
 
   const sendButton = (
@@ -1277,7 +1303,9 @@ export function RightInspector({
                     }
                     if (
                       gate.kind === 'managed_override' ||
-                      (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
+                      (gate.kind === 'managed_pr_decision' &&
+                        opt.id !== 'approve' &&
+                        opt.id !== 'adopt_head')
                     ) {
                       focusNoteInput()
                     }
@@ -1683,7 +1711,11 @@ export function RightInspector({
                   size="small"
                   type="primary"
                   loading={pendingAction === 'inline'}
-                  disabled={busy}
+                  disabled={
+                    busy ||
+                    (inspector.nextStep.inlineAction.kind === 'adopt_pr_head' &&
+                      gateAlreadySubmitted)
+                  }
                   onClick={() => {
                     if (inspector.nextStep.inlineAction) {
                       void handleInlineAction(inspector.nextStep.inlineAction)
@@ -1691,6 +1723,25 @@ export function RightInspector({
                   }}
                 >
                   {inspector.nextStep.inlineAction.label}
+                </Button>
+              )}
+              {inspector.nextStep.inlineAction?.kind === 'adopt_pr_head' && (
+                <Button
+                  size="small"
+                  type="default"
+                  loading={pendingAction === 'inline'}
+                  disabled={busy}
+                  onClick={() => {
+                    if (inspector.nextStep.inlineAction) {
+                      void handleInlineAction({
+                        kind: 'reconcile_pr',
+                        label: '核对远端 PR 状态',
+                        targetId: inspector.nextStep.inlineAction.targetId,
+                      })
+                    }
+                  }}
+                >
+                  核对远端 PR 状态
                 </Button>
               )}
               {inspector.nextStep.href && (

@@ -42,6 +42,7 @@ import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
+import { syncWaitingHumanPrState } from '../control/managed/pr-waiting-human-sync.js'
 import { queryProjectDecisionDetails } from '../control/managed/project-decision-query.js'
 import {
   type CollectAutonomyReadinessOptions,
@@ -775,7 +776,14 @@ const defaultActions: ConsoleActions = {
         body: { ok: false, kind: res.error.kind, error: res.error.detail },
       }
     }
-    return { status: 200, body: { ok: true, ...res.value } }
+    const summary =
+      res.value.decision === 'adopt_head'
+        ? `已采纳 PR #${res.value.prNumber} 最新提交 ${res.value.headSha.slice(0, 8)}，正在重新验证…`
+        : undefined
+    return {
+      status: 200,
+      body: { ok: true, ...(summary === undefined ? {} : { summary }), ...res.value },
+    }
   },
   async reconcilePr(ticketTaskId) {
     const targetCtx = await resolveTicketCheckTargetContext(ticketTaskId)
@@ -794,6 +802,49 @@ const defaultActions: ConsoleActions = {
           kind: 'CAPABILITY_UNSUPPORTED',
           error:
             '未检测到 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login），无法核对远端 PR 状态',
+        },
+      }
+    }
+    const synced = await syncWaitingHumanPrState({
+      taskId: ticketTaskId,
+      pullRequestStates: gateways.pullRequestStates,
+      ...(gateways.requiredChecks === undefined ? {} : { requiredChecks: gateways.requiredChecks }),
+      allowAutoAdopt: false,
+      forceRecheck: true,
+      now: new Date().toISOString(),
+    })
+    if (!synced.ok) {
+      return {
+        status: ACTION_STATUS[synced.error.kind] ?? 400,
+        body: { ok: false, kind: synced.error.kind, error: synced.error.detail },
+      }
+    }
+    if (
+      synced.value.kind === 'settled_external_merge' ||
+      synced.value.kind === 'head_updated_waiting_human'
+    ) {
+      return {
+        status: 200,
+        body: { ok: true, summary: synced.value.detail, ...synced.value },
+      }
+    }
+    if (synced.value.kind === 'unchanged') {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          summary: `远端 PR #${synced.value.prNumber} 仍开放且 head_sha 未变化（${synced.value.observedHeadSha.slice(0, 8)}）。`,
+          ...synced.value,
+        },
+      }
+    }
+    if (synced.value.kind === 'noop' && synced.value.reason === 'pr_closed_unmerged') {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          summary: '远端 PR 已关闭且未合并。',
+          ...synced.value,
         },
       }
     }
@@ -993,7 +1044,12 @@ const defaultActions: ConsoleActions = {
           : provider !== undefined
             ? { pullRequestStates: provider }
             : {}),
-        ...(provider === undefined ? {} : { requiredChecks: provider, issueGateway: provider }),
+        ...(gateways.requiredChecks !== undefined
+          ? { requiredChecks: gateways.requiredChecks }
+          : provider !== undefined
+            ? { requiredChecks: provider }
+            : {}),
+        ...(provider === undefined ? {} : { issueGateway: provider }),
         allowedProfiles,
         runtimeVersion,
         ...(decide === undefined ? {} : { decide }),
@@ -2070,7 +2126,7 @@ async function handleLogout(
 }
 
 const TICKET_CONTROL_ACTIONS = ['pause', 'resume', 'cancel'] as const
-const PR_DECISION_KINDS = ['approve', 'reject', 'rework'] as const
+const PR_DECISION_KINDS = ['approve', 'reject', 'rework', 'adopt_head'] as const
 const HEAD_SHA_RE = /^[a-f0-9]{40}$/
 
 async function handleTicketAction(

@@ -9,6 +9,7 @@ import {
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { parseRemoteUrl } from '../../fact/github-remote.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
@@ -17,6 +18,7 @@ import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-wr
 import { selectLatestValidReviewComment } from '../review-marker.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { syncWaitingHumanPrState } from './pr-waiting-human-sync.js'
 import {
   checkHighAutonomyRootBudgetInTx,
   evaluateExternalPrReviewProgress,
@@ -65,6 +67,7 @@ export interface ManagedPrReviewPollerDeps {
   readonly shouldStop?: () => boolean
   readonly issues: IssueGateway
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly requiredChecks?: RequiredCheckGateway
   readonly reviewRework: ReviewReworkConfig
   readonly now?: () => string
   readonly batchSize?: number
@@ -581,6 +584,41 @@ export async function pollManagedPrReviewReworkDetailedOnce(
           prState.value.state !== 'open' ||
           (prState.value.headSha !== null && prState.value.headSha !== candidate.head_sha)
         ) {
+          if (
+            candidate.status === 'WAITING_HUMAN' &&
+            (prState.value.merged ||
+              (prState.value.state === 'open' &&
+                prState.value.headSha !== null &&
+                prState.value.headSha !== candidate.head_sha))
+          ) {
+            try {
+              const synced = await syncWaitingHumanPrState({
+                taskId: candidate.task_id,
+                pullRequestStates: deps.pullRequestStates,
+                ...(deps.requiredChecks === undefined
+                  ? {}
+                  : { requiredChecks: deps.requiredChecks }),
+                preObservedPr: prState.value,
+                now,
+              })
+              if (!synced.ok && isRateLimitError(synced.error)) {
+                const retryAt = extractRetryAtIso(synced.error.detail, nowMs)
+                prReviewDomainRateLimits.set(domain, Date.parse(retryAt) || nowMs + 60_000)
+                await recordCandidateFailure({
+                  candidate,
+                  domain,
+                  scope: 'domain_rate_limit',
+                  error: synced.error,
+                  retryAt,
+                  truncated: false,
+                  skippedByBackoff: false,
+                  now,
+                })
+              }
+            } catch {
+              // 等待人工 PR 状态同步为尽力而为，不阻断本轮其他候选 PR 轮询
+            }
+          }
           continue
         }
       }

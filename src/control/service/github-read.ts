@@ -130,6 +130,7 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
         const result = await pollManagedPrReviewReworkDetailedOnce({
           issues: options.issues,
           pullRequestStates: options.pullRequestStates,
+          requiredChecks: options.checks.checks,
           reviewRework: review,
           shouldStop: () => context.stop.requested,
           now: context.now,

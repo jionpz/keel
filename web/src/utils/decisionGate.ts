@@ -52,7 +52,9 @@ function nextClientRequestId(scopeKey: string): string {
 
 export function decisionSubmissionKey(itemId: string, gate: ActiveDecisionGate | null): string {
   return `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
-    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+    gate?.kind === 'managed_pr_decision'
+      ? `${gate.headSha ?? ''}${gate.observedHeadSha ? `:${gate.observedHeadSha}` : ''}`
+      : ''
   }`
 }
 
@@ -162,7 +164,11 @@ export function getGateReasonError(
   if (gate.kind === 'managed_override') {
     return { required: true, error: trimmed ? null : '人工覆盖必须填写理由' }
   }
-  if (gate.kind === 'managed_pr_decision' && selectedOption !== 'approve') {
+  if (
+    gate.kind === 'managed_pr_decision' &&
+    selectedOption !== 'approve' &&
+    selectedOption !== 'adopt_head'
+  ) {
     return {
       required: true,
       error: trimmed
@@ -198,14 +204,15 @@ export async function submitDecisionGate(
   const trimmed = note.trim()
 
   if (gate.kind === 'managed_pr_decision') {
-    if (!selectedOption || !gate.headSha) {
+    const effectiveHeadSha = selectedOption === 'adopt_head' ? gate.observedHeadSha : gate.headSha
+    if (!selectedOption || !effectiveHeadSha) {
       throw new Error('缺少 PR 处理选项或最新提交信息，请刷新后重试')
     }
     return postAction<DecisionSubmitResponse>(
       `/api/tickets/${encodeURIComponent(itemId)}/pr-decision`,
       {
         decision: selectedOption,
-        head_sha: gate.headSha,
+        head_sha: effectiveHeadSha,
         ...(selectedOption === 'rework'
           ? { feedback: trimmed }
           : trimmed

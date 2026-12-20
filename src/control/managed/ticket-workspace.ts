@@ -736,30 +736,110 @@ export async function inspectChangedPathsSecurity(
   if (headCommit !== undefined && /^[a-f0-9]{40}$/.test(headCommit)) {
     try {
       const tree = await git(worktreePath, ['ls-tree', '-rz', '--full-tree', headCommit], true)
+      const treeSymlinkBlobs = new Map<string, string>()
+      const treeSymlinkTargets = new Map<string, string>()
       for (const entry of tree.split('\0')) {
         if (entry === '') continue
         const tab = entry.indexOf('\t')
         if (tab <= 0) continue
         const metadata = entry.slice(0, tab)
         const entryPath = entry.slice(tab + 1)
-        const match = /^120000 blob ([a-f0-9]{40})$/.exec(metadata)
-        if (match?.[1] === undefined) continue
         const affectsChanged = changedPaths.some(
-          (changed) => changed === entryPath || changed.startsWith(`${entryPath}/`),
+          (changed) =>
+            changed === entryPath ||
+            changed.startsWith(`${entryPath}/`) ||
+            entryPath.startsWith(`${changed}/`),
         )
-        if (!affectsChanged) continue
-        const rawTarget = await git(worktreePath, ['cat-file', 'blob', match[1]], true)
-        const resolvedTarget = resolveIntraRepoSymlinkTarget(entryPath, rawTarget)
-        if (resolvedTarget === null) {
+        if (/^160000 commit [a-f0-9]{40}$/.test(metadata) && affectsChanged) {
           return err(
             makeError(
               'WORKSPACE_ERROR',
-              `SYMLINK_ESCAPE: 检测到仓外越界或指向 .git 的 Git 符号链接 [${entryPath}]`,
+              `SUBMODULE_FORBIDDEN: 检测到非法 Git 子模块（gitlink 160000）改动 [${entryPath}]`,
             ),
           )
         }
-        targetSet.add(resolvedTarget)
-        effectiveSet.add(resolvedTarget)
+        const match = /^120000 blob ([a-f0-9]{40})$/.exec(metadata)
+        if (match?.[1] !== undefined) {
+          treeSymlinkBlobs.set(entryPath, match[1])
+        } else if (
+          affectsChanged &&
+          changedPaths.includes(entryPath) &&
+          !/^100[67]44 blob [a-f0-9]{40}$/.test(metadata)
+        ) {
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `UNSUPPORTED_TREE_ENTRY: 提交树包含不受支持的文件模式 [${entryPath}: ${metadata}]`,
+            ),
+          )
+        }
+      }
+      for (const filePath of changedPaths) {
+        if (filePath === '.gitmodules' || filePath.endsWith('/.gitmodules')) {
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `SUBMODULE_FORBIDDEN: 拒绝采纳包含 .gitmodules 的变更 [${filePath}]`,
+            ),
+          )
+        }
+      }
+
+      const resolveSymlinkBlob = async (linkPath: string): Promise<string | null> => {
+        const cached = treeSymlinkTargets.get(linkPath)
+        if (cached !== undefined) return cached
+        const blobSha = treeSymlinkBlobs.get(linkPath)
+        if (blobSha === undefined) return null
+        const rawTarget = await git(worktreePath, ['cat-file', 'blob', blobSha], true)
+        const resolved = resolveIntraRepoSymlinkTarget(linkPath, rawTarget)
+        if (resolved === null) return null
+        treeSymlinkTargets.set(linkPath, resolved)
+        return resolved
+      }
+
+      // 沿目标提交树内的所有 120000 符号链接做多跳解析，阻断尚未检出前的链式仓外逃逸或循环链接
+      for (const filePath of changedPaths) {
+        let current = filePath
+        const visited = new Set<string>([current])
+        for (let hop = 0; hop < 16; hop += 1) {
+          const parts = current.split('/')
+          let rewritten: string | null = null
+          for (let i = 1; i <= parts.length; i += 1) {
+            const prefix = parts.slice(0, i).join('/')
+            if (!treeSymlinkBlobs.has(prefix)) continue
+            const target = await resolveSymlinkBlob(prefix)
+            if (target === null) {
+              return err(
+                makeError(
+                  'WORKSPACE_ERROR',
+                  `SYMLINK_ESCAPE: 检测到仓外越界或指向 .git 的 Git 符号链接 [${prefix}]`,
+                ),
+              )
+            }
+            targetSet.add(target)
+            effectiveSet.add(target)
+            const suffix = parts.slice(i).join('/')
+            rewritten = suffix === '' ? target : `${target}/${suffix}`
+            break
+          }
+          if (rewritten === null) break
+          if (visited.has(rewritten)) {
+            return err(
+              makeError('WORKSPACE_ERROR', `SYMLINK_ESCAPE: 检测到符号链接循环解析 [${filePath}]`),
+            )
+          }
+          if (hop === 15) {
+            return err(
+              makeError(
+                'WORKSPACE_ERROR',
+                `SYMLINK_ESCAPE: 符号链接解析超过安全深度上限 [${filePath}]`,
+              ),
+            )
+          }
+          visited.add(rewritten)
+          effectiveSet.add(rewritten)
+          current = rewritten
+        }
       }
     } catch (error) {
       return err(

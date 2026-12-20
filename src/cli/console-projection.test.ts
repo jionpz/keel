@@ -351,6 +351,207 @@ describe('服务端 Ticket 视图模型投影', () => {
       },
     })
 
+    const newHeadSha = 'e'.repeat(40)
+    const updatedHeadPr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: {
+        ...pausedPr.ticket,
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        handoff: {
+          head_sha: 'c'.repeat(40),
+          live_pr_observation: {
+            pr_number: 42,
+            pr_url: 'https://github.com/jionpz/keel/pull/42',
+            bound_head_sha: 'c'.repeat(40),
+            observed_head_sha: newHeadSha,
+            head_changed: true,
+            state: 'open',
+            merged: false,
+            merge_sha: null,
+            checks_status: 'green',
+            checks_summary: '全部必需检查通过（1/1）',
+            auto_adopt_blocked_reason: null,
+            observed_at: BASE_ISO,
+          },
+        },
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'merge-redline',
+          kind: 'approval',
+          question: '命中红线，请确认是否合并',
+          options: [],
+          action_category: 'merge_pr.redline',
+          status: 'WAITING_HUMAN',
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+    })
+    expect(updatedHeadPr.inspector.nextStep).toMatchObject({
+      kind: 'waiting_human',
+      title: expect.stringContaining(newHeadSha.slice(0, 8)),
+      detail: expect.stringContaining('全部必需检查通过'),
+      inlineAction: {
+        kind: 'adopt_pr_head',
+        label: '采纳当前 PR head 继续',
+        targetId: TICKET_ID,
+        headSha: newHeadSha,
+      },
+    })
+    expect(updatedHeadPr.inspector.gate).toMatchObject({
+      kind: 'managed_pr_decision',
+      headSha: 'c'.repeat(40),
+      observedHeadSha: newHeadSha,
+      suggestedOptionId: 'adopt_head',
+    })
+    expect(updatedHeadPr.inspector.gate?.options[0]).toMatchObject({
+      id: 'adopt_head',
+      label: '采纳当前 PR head 继续',
+    })
+
+    // 负向保护 1：陈旧 live_pr_observation（bound_head_sha 不匹配当前 check target）不得泄露采纳入口
+    const staleObsPr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: {
+        ...pausedPr.ticket,
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        handoff: {
+          head_sha: 'c'.repeat(40),
+          live_pr_observation: {
+            pr_number: 42,
+            pr_url: 'https://github.com/jionpz/keel/pull/42',
+            bound_head_sha: '1'.repeat(40),
+            observed_head_sha: newHeadSha,
+            head_changed: true,
+            state: 'open',
+            merged: false,
+            merge_sha: null,
+            checks_status: 'green',
+            checks_summary: '全部必需检查通过（1/1）',
+            auto_adopt_blocked_reason: null,
+            observed_at: BASE_ISO,
+          },
+        },
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'merge-redline',
+          kind: 'approval',
+          question: '命中红线，请确认是否合并',
+          options: [],
+          action_category: 'merge_pr.redline',
+          status: 'WAITING_HUMAN',
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+    })
+    expect(staleObsPr.inspector.nextStep.inlineAction?.kind).not.toBe('adopt_pr_head')
+    expect(staleObsPr.inspector.gate?.options.some((o) => o.id === 'adopt_head')).toBe(false)
+
+    // 负向保护 2：自动采纳被阻断或检查失败的新 head 不得自动设为推荐选项
+    const blockedHeadPr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: {
+        ...pausedPr.ticket,
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        handoff: {
+          head_sha: 'c'.repeat(40),
+          live_pr_observation: {
+            pr_number: 42,
+            pr_url: 'https://github.com/jionpz/keel/pull/42',
+            bound_head_sha: 'c'.repeat(40),
+            observed_head_sha: newHeadSha,
+            head_changed: true,
+            state: 'open',
+            merged: false,
+            merge_sha: null,
+            checks_status: 'failed',
+            checks_summary: '必需检查失败（ci/test）',
+            auto_adopt_blocked_reason: '命中红线路径',
+            observed_at: BASE_ISO,
+          },
+        },
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'merge-redline',
+          kind: 'approval',
+          question: '命中红线，请确认是否合并',
+          options: [],
+          action_category: 'merge_pr.redline',
+          status: 'WAITING_HUMAN',
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+    })
+    expect(blockedHeadPr.inspector.gate?.suggestedOptionId).toBeNull()
+    expect(blockedHeadPr.inspector.gate?.options[0]?.consequence).toContain('自动采纳已阻断')
+
+    // 非 merge_pr.* 门禁（如 head-drift-rejected）在远端 head 匹配当前绑定且已更新时，同样暴露 adopt_pr_head 与 CLI 命令
+    const driftGatePr = projectTicketViewModel({
+      ...pausedPr,
+      ticket: {
+        ...pausedPr.ticket,
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        handoff: {
+          head_sha: 'c'.repeat(40),
+          live_pr_observation: {
+            pr_number: 42,
+            pr_url: 'https://github.com/jionpz/keel/pull/42',
+            bound_head_sha: 'c'.repeat(40),
+            observed_head_sha: newHeadSha,
+            head_changed: true,
+            state: 'open',
+            merged: false,
+            merge_sha: null,
+            checks_status: 'green',
+            checks_summary: '全部必需检查通过（1/1）',
+            auto_adopt_blocked_reason: null,
+            observed_at: BASE_ISO,
+          },
+        },
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'head-drift-hold',
+          kind: 'recovery',
+          question: '分支头变更等待人工核实',
+          options: [{ id: 'option-1', text: '停止并等待人工处理' }],
+          action_category: 'ticket.delivery.head-drift-rejected',
+          status: 'WAITING_HUMAN',
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+    })
+    expect(driftGatePr.inspector.nextStep.inlineAction).toMatchObject({
+      kind: 'adopt_pr_head',
+      headSha: newHeadSha,
+    })
+    expect(driftGatePr.inspector.gate?.observedHeadSha).toBe(newHeadSha)
+    expect(driftGatePr.inspector.gate?.cliCommands[0]).toContain(
+      `--decision adopt_head --head-sha ${newHeadSha}`,
+    )
+
     const failedChecks = makeTicketDetail({
       ticket: { status: 'PR_CHECKS_FAILED', current_stage: 'land' },
       checkTargets: [

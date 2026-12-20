@@ -816,6 +816,29 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'PR_CHECKS_FAILED',
     guardText: '原生合并队列或 merge_group 检查失败/缺失触发器，转入 PR_CHECKS_FAILED 进入受控返工',
   },
+  {
+    id: 'MT-070',
+    from: 'WAITING_HUMAN',
+    trigger: 'HeadDriftReverify',
+    to: 'READY',
+    guardText: '高自治下等待人工期间远端分支头安全变更，取消陈旧决策并失效旧证据后重跑验证门禁',
+  },
+  {
+    id: 'MT-071',
+    from: 'WAITING_HUMAN',
+    trigger: 'ReconcileExternalMerge',
+    to: 'PR_READY',
+    guardText:
+      'pr_ready 目标下等待人工期间观测到远端 PR 已合并且本地必检与阶段证据完整匹配，交归档完成收口',
+  },
+  {
+    id: 'MT-072',
+    from: 'WAITING_HUMAN',
+    trigger: 'ReconcileExternalMerge',
+    to: 'MERGED',
+    guardText:
+      'merged 目标下等待人工期间观测到远端 PR 已合并且存在精确匹配的已成功受控 merge_pr 回执，交归档完成收口',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']
