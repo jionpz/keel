@@ -10,7 +10,7 @@
 |---|---|
 | GitHub 观察 | 接单和关闭对账；在途 CI、受信 PR 审查及需求补充各自在到期后读取。共用已授权的 GitHub Provider，不单独启动一个接单进程。 |
 | Manager | 决策、监督、工作流编排和合并续办各自推进。N 个 ticket 槽独立，等 GitHub 或等合并不占编码槽。 |
-| Outbox | 发送持久待办中的 Git/PR 动作和 Issue 投递，负责过期执行和未知回执的对账，未知不盲重试。监督器不另扫未知回执，Outbox 不选取合并目标。 |
+| Outbox | 发送持久待办中的 Git/PR 动作和 Issue 投递，负责过期执行和未知回执的对账，未知不盲重试；按低频周期对已满保留期（默认 24 小时，`KEEL_WORKTREE_RETENTION_HOURS` 可配置）的终态工作流工作树与 bare mirror 基线引用执行安全 GC。监督器不另扫未知回执，Outbox 不选取合并目标。 |
 
 `--no-ingress` 只停新原单/原单关闭对账；已有任务仍观测检查、审查、需求补充和外部投递。`--workers 0` 只运行协调，ticket 由已有外部 worker 认领。接入的 I/O 并发是 `--ingress-concurrency`（默认 3，1–64），不是执行槽上限。
 

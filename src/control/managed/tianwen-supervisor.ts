@@ -70,7 +70,10 @@ import {
   checkSupervisorRunnableProposalShape,
   executeApprovedSupervisorActionInTx,
 } from './supervisor-actions.js'
-import { tryDeterministicRecovery } from './supervisor-deterministic.js'
+import {
+  tryConvergeClosedUnmergedPrBeforeLlm,
+  tryDeterministicRecovery,
+} from './supervisor-deterministic.js'
 import {
   inferInitialFaultClass,
   mergeSupervisionHandoffJson,
@@ -253,6 +256,11 @@ export async function tickTianwenSupervisor(
 
     // 没有注入 decide 执行器时，跳过需要 LLM 监督诊断的候选项
     if (deps.decide === undefined) continue
+    const closedPrBeforeLlm = await tryConvergeClosedUnmergedPrBeforeLlm(candidate, deps, nowFn())
+    if (closedPrBeforeLlm !== null) {
+      recordLastServedFairness(options, candidate)
+      return ok({ ...closedPrBeforeLlm, scanStats })
+    }
     const decideFn = deps.decide
 
     const prepTime = nowFn()

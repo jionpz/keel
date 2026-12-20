@@ -98,6 +98,7 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
 } from './workflow-store.js'
 
 export async function invalidateNodeEvidenceIfBound(
@@ -1319,13 +1320,17 @@ export async function tryReevaluateWaitingHuman(
         })
         return { kind: 'noop' as const }
       }
-      await moveWorkflowNodeAndSyncInTx(
-        c,
-        locked.id,
-        fulfilled.value.taskStatus,
-        fulfilled.value.taskStatus === 'CANCELLED' ? 'STOPPED_BY_DECISION' : null,
-        now,
-      )
+      if (fulfilled.value.taskStatus === 'CANCELLED') {
+        await syncCancelledNodeAndConvergeWorkflowInTx(
+          c,
+          locked.id,
+          'STOPPED_BY_DECISION',
+          '项目决定自动兑现停止',
+          now,
+        )
+      } else {
+        await moveWorkflowNodeAndSyncInTx(c, locked.id, fulfilled.value.taskStatus, null, now)
+      }
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,
         revision: request.revision,

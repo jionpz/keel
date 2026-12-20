@@ -34,6 +34,7 @@ import { type NonBusinessExitMetadata, readNonBusinessExitState } from './escala
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
+import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import {
   computeNonBusinessCooldownRetryAt,
   pauseTaskNonBusinessInTx,
@@ -57,7 +58,7 @@ export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED' | 'PR_OPENED'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED' | 'PR_OPENED' | 'CANCELLED'
   readonly stage: 'land'
 }
 
@@ -526,22 +527,64 @@ export async function recoverFailedPrChecks(
       let remoteMergeableState: string | null | undefined
       if (previewTarget.reobserve_deadline_at === null) {
         if (options.pullRequestStates !== undefined) {
-          const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates)
+          const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates, {
+            allowClosedUnmergedHeadMismatch: true,
+          })
           if (!remote.ok) return remote
+          if (remote.value.disposition === 'CLOSED_UNMERGED') {
+            const detail = `PR_CLOSED_UNMERGED: PR #${previewTarget.pr_number} 已关闭且未合并`
+            const converged = await convergeClosedUnmergedPrTask({
+              taskId: candidate.task.id,
+              prNumber: previewTarget.pr_number,
+              prUrl: previewTarget.pr_url,
+              detail,
+              source: 'check_rework',
+              now: nowFn(),
+            })
+            if (!converged.ok) return converged
+            if (converged.value.converged || converged.value.taskStatus === 'CANCELLED') {
+              return ok({
+                taskId: candidate.task.id,
+                status: 'CANCELLED',
+                stage: 'land',
+              })
+            }
+            return err(makeError('STALE_EVIDENCE', detail))
+          }
           if (remote.value.disposition !== 'OPEN') {
             return err(
               makeError(
                 'STALE_EVIDENCE',
-                remote.value.disposition === 'MERGED'
-                  ? 'PR_MERGED_EVIDENCE_MISSING: PR 已合并，缺少已接纳的检查证据'
-                  : 'PR_CLOSED_UNMERGED: PR 已关闭且未合并',
+                'PR_MERGED_EVIDENCE_MISSING: PR 已合并，缺少已接纳的检查证据',
               ),
             )
           }
           remoteMergeableState = remote.value.mergeableState
         }
       } else if (options.pullRequestStates !== undefined) {
-        const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates)
+        const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates, {
+          allowClosedUnmergedHeadMismatch: true,
+        })
+        if (remote.ok && remote.value.disposition === 'CLOSED_UNMERGED') {
+          const detail = `PR_CLOSED_UNMERGED: PR #${previewTarget.pr_number} 已关闭且未合并`
+          const converged = await convergeClosedUnmergedPrTask({
+            taskId: candidate.task.id,
+            prNumber: previewTarget.pr_number,
+            prUrl: previewTarget.pr_url,
+            detail,
+            source: 'check_rework',
+            now: nowFn(),
+          })
+          if (!converged.ok) return converged
+          if (converged.value.converged || converged.value.taskStatus === 'CANCELLED') {
+            return ok({
+              taskId: candidate.task.id,
+              status: 'CANCELLED',
+              stage: 'land',
+            })
+          }
+          return err(makeError('STALE_EVIDENCE', detail))
+        }
         if (remote.ok && remote.value.disposition === 'OPEN') {
           remoteMergeableState = remote.value.mergeableState
         }

@@ -165,10 +165,9 @@ review 要求 rework 或 verify 的 check 未通过时，该节点的 verify/rev
   `CANCELLED` ticket 保留原状态；其余未归档节点置为 `CANCELLED`，释放本流程持有
   且不属于归档节点的 `ACTIVE` claim，允许新 workflow 认领。
 
-所有历史 stage、graph、evidence、worktree 与 claim 记录都保留，取消不删除或改写
-历史事实。成功取消的同一 `workflow_id + graph_version` 可幂等重试：再次返回成功，
+所有历史 stage、graph、evidence 与 claim 审计记录都保留，取消不改写历史事实；终态（`DONE` / `CANCELLED` / `FAILED`）工作流的工作树目录与 bare mirror 基线引用在保留期满后（默认 24 小时，可通过 `KEEL_WORKTREE_RETENTION_HOURS` 调整，或手动执行 `keel managed worktree-prune`）按安全边界自动回收，并写入 `ManagedWorkflowWorktreesPruned` 审计事件。若绑定远端 PR 已被关闭且未合并（`closed && !merged`），控制面会在检查/合并/归档/监督路径确定性取消该节点、释放其 `ACTIVE` claim，并在无其他活跃兄弟节点时收敛父工作流为 `CANCELLED`（保持原 GitHub Issue `OPEN`）；人工亦可通过 `workflow-cancel --reconcile-closed-target <TARGET_UUID>` 核对已关闭 PR 并结案。成功取消的同一 `workflow_id + graph_version` 可幂等重试：再次返回成功，
 不重复递增代次，也不释放已转交给新 owner 的 claim。`CANCELLED` workflow 是终态，
-`workflow-retry` 必须拒绝。
+`workflow-retry` 必须拒绝；`FAILED` 与 `CANCELLED` 终态工作流均会释放父流程及未归档节点的 `ACTIVE` claim，并支持经 `keel managed issue-redrive` 重驱。
 
 新基线或新固定包必须创建新 workflow。已执行的图不能 `replan`，旧 workflow 的
 stage/evidence 也不能跨 workflow 冒充新图通过。

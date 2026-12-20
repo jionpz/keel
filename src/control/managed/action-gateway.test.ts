@@ -33,6 +33,7 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitHubProvider } from '../../fact/github-provider.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { rollbackControlProbe } from '../../test-support/control-rollback-probe.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
@@ -4005,20 +4006,22 @@ describe('managed action gateway', () => {
         expect(ctRow).toEqual({ failure_kind: 'CHECK_RED', permit_status: 'CONSUMED' })
       })
 
-      // 4c. 原生队列在途期间远端 PR 被未合并关闭（state=closed, merged=false）-> 不滞留 UNCERTAIN，结算 FAILED 且任务离开 MERGING 转 PAUSED
-      const mergeOutbox3c = await enqueueAndEnterMq('Merge PR #90: closed unmerged while queued')
-      prState = 'closed'
-      const closedUnmerged = await reconcileAction(mergeOutbox3c.outboxId, {
-        push: real,
-        pullRequests: remotePr,
-        pullRequestStates: prStates,
-        pullRequestMerge: mergeGw,
-        now: () => LATER,
+      // 4c. 原生队列在途期间远端 PR 被未合并关闭（state=closed, merged=false）-> 不滞留 UNCERTAIN，结算 FAILED 且任务确定性收敛为终态 CANCELLED
+      await rollbackControlProbe(async () => {
+        const mergeOutbox3c = await enqueueAndEnterMq('Merge PR #90: closed unmerged while queued')
+        prState = 'closed'
+        const closedUnmerged = await reconcileAction(mergeOutbox3c.outboxId, {
+          push: real,
+          pullRequests: remotePr,
+          pullRequestStates: prStates,
+          pullRequestMerge: mergeGw,
+          now: () => LATER,
+        })
+        expect(closedUnmerged.ok && closedUnmerged.value.status).toBe('FAILED')
+        const afterClosedUnmerged = await getManagedActionTask(seed.taskId)
+        expect(afterClosedUnmerged?.status).toBe('CANCELLED')
+        expect(afterClosedUnmerged?.last_error).toContain('PR_CLOSED_UNMERGED:')
       })
-      expect(closedUnmerged.ok && closedUnmerged.value.status).toBe('FAILED')
-      const afterClosedUnmerged = await getManagedActionTask(seed.taskId)
-      expect(afterClosedUnmerged?.status).toBe('PAUSED')
-      expect(afterClosedUnmerged?.last_error).toContain('ACTION_FAILED:')
       prState = 'open'
 
       // 5. 撤权后仍在队但退队确认成功（deq.ok === true）-> outbox FAILED + 记录 dequeued，且 MERGING 必须安全转入 PAUSED

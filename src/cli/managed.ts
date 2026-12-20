@@ -59,6 +59,12 @@ import {
   listManagedWorkflowProjections,
   retryManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
+import {
+  DEFAULT_TERMINAL_WORKTREE_RETENTION_MS,
+  MAX_TERMINAL_WORKTREE_RETENTION_HOURS,
+  pruneTerminalWorkflowWorktrees,
+  resolveWorktreeRetentionMs,
+} from '../control/managed/worktree-gc.js'
 import { asRole } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider, issueUrlFor, parseIssueUrl } from '../fact/github-provider.js'
@@ -288,7 +294,8 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
 工作流与排障自愈:
   workflow-list
   workflow-retry --workflow UUID [--node NODE_KEY]
-  workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID]
+  workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID | --reconcile-closed-target UUID]
+  worktree-prune [--retention-hours N] [--workflow UUID] [--limit N] [--dry-run]
   issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
   ticket-recover [--repo UUID | --task TASK_UUID] [--apply]
   supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
@@ -656,24 +663,72 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
           'graph-version',
           'reason',
           'reconcile-merged-target',
+          'reconcile-closed-target',
         ])
         const version = required(flags, 'graph-version')
         if (!/^(0|[1-9]\d*)$/.test(version)) throw new Error('graph-version 必须是非负整数')
-        const target = optional(flags, 'reconcile-merged-target')
+        const mergedTarget = optional(flags, 'reconcile-merged-target')
+        const closedTarget = optional(flags, 'reconcile-closed-target')
+        if (mergedTarget !== undefined && closedTarget !== undefined) {
+          throw new Error('--reconcile-merged-target 与 --reconcile-closed-target 不能同时指定')
+        }
         const result = await cancelManagedWorkflow(
           uuid(required(flags, 'workflow'), 'workflow ID'),
           Number(version),
           required(flags, 'reason'),
           new Date().toISOString(),
-          target
+          mergedTarget
             ? {
                 reconcileMerged: {
-                  targetId: uuid(target, '检查目标'),
+                  targetId: uuid(mergedTarget, '检查目标'),
                   gateway: new GitHubProvider(),
                 },
               }
-            : {},
+            : closedTarget
+              ? {
+                  reconcileClosed: {
+                    targetId: uuid(closedTarget, '检查目标'),
+                    gateway: new GitHubProvider(),
+                  },
+                }
+              : {},
         )
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
+      case 'worktree-prune': {
+        const flags = parseFlags(
+          rest,
+          ['retention-hours', 'workflow', 'limit', 'dry-run'],
+          ['dry-run'],
+        )
+        const retentionRaw = optional(flags, 'retention-hours')
+        let retentionMs: number
+        if (retentionRaw !== undefined) {
+          const hours = Number(retentionRaw)
+          if (
+            !Number.isFinite(hours) ||
+            hours < 0 ||
+            hours > MAX_TERMINAL_WORKTREE_RETENTION_HOURS
+          ) {
+            throw new Error(
+              `--retention-hours 必须是 0-${MAX_TERMINAL_WORKTREE_RETENTION_HOURS} 之间的有限数字`,
+            )
+          }
+          retentionMs = Math.floor(hours * 60 * 60 * 1000)
+        } else {
+          retentionMs =
+            resolveWorktreeRetentionMs(process.env) ?? DEFAULT_TERMINAL_WORKTREE_RETENTION_MS
+        }
+        const workflowRaw = optional(flags, 'workflow')
+        const limitRaw = optional(flags, 'limit')
+        const result = await pruneTerminalWorkflowWorktrees({
+          retentionMs,
+          ...(workflowRaw === undefined ? {} : { workflowId: uuid(workflowRaw, '--workflow') }),
+          ...(limitRaw === undefined ? {} : { limit: positiveInteger(limitRaw, '--limit') }),
+          dryRun: flags.has('dry-run'),
+        })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
         return
@@ -701,7 +756,11 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         })
         const { repo, externalRef, issueNumber, issueUrl } = target
         const existingStatus = await findManagedIssueWorkflowStatus(repo.id, externalRef)
-        if (existingStatus !== undefined && existingStatus !== 'CANCELLED') {
+        if (
+          existingStatus !== undefined &&
+          existingStatus !== 'CANCELLED' &&
+          existingStatus !== 'FAILED'
+        ) {
           throw new Error(
             `issue ${externalRef} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
           )

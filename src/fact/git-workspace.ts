@@ -139,19 +139,58 @@ export class GitWorkspace {
     return this.withRepoLock(repoId, op, fn)
   }
 
-  /** 尽力删除 bare mirror 中指定 workflow 的基线引用（例如绑定事务失败时回滚）。 */
-  async releaseManagedBaseline(repoId: string, workflowId: string): Promise<void> {
+  /** 检查 bare mirror 中是否存在指定 workflow 的基线引用。 */
+  async hasManagedBaseline(repoId: string, workflowId: string): Promise<boolean> {
     const pinBranch = managedBaselineBranch(workflowId)
-    await this.withRepoLock(repoId, 'managed-baseline-release', async () => {
+    const bare = this.managedMirrorPath(repoId)
+    if (!existsSync(bare)) return false
+    try {
+      await this.execGit(['-C', bare, 'show-ref', '--verify', '--quiet', `refs/heads/${pinBranch}`])
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 在 per-repo 锁内删除 bare mirror 中存在的指定 workflow 基线引用，区分已删 / 不存在 / 失败。 */
+  async releaseManagedBaselineIfPresent(
+    repoId: string,
+    workflowId: string,
+  ): Promise<'released' | 'absent' | 'failed'> {
+    const pinBranch = managedBaselineBranch(workflowId)
+    const released = await this.withRepoLock(repoId, 'managed-baseline-release', async () => {
       const bare = this.managedMirrorPath(repoId)
-      if (!existsSync(bare)) return ok(undefined)
+      if (!existsSync(bare)) return ok<'released' | 'absent' | 'failed'>('absent')
+      try {
+        await this.execGit([
+          '-C',
+          bare,
+          'show-ref',
+          '--verify',
+          '--quiet',
+          `refs/heads/${pinBranch}`,
+        ])
+      } catch (error) {
+        const code =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? (error as { code?: unknown }).code
+            : undefined
+        // git show-ref --verify 返回退出码 1 表示引用不存在；其余错误（权限/损坏/非裸仓）按失败保留重试。
+        return ok<'released' | 'absent' | 'failed'>(code === 1 ? 'absent' : 'failed')
+      }
       try {
         await this.execGit(['-C', bare, 'update-ref', '-d', `refs/heads/${pinBranch}`])
+        return ok<'released' | 'absent' | 'failed'>('released')
       } catch {
-        // 清理失败或引用已不存在时不向上抛错
+        return ok<'released' | 'absent' | 'failed'>('failed')
       }
-      return ok(undefined)
-    }).catch(() => undefined)
+    }).catch(() => ok<'released' | 'absent' | 'failed'>('failed'))
+    return released.ok ? released.value : 'failed'
+  }
+
+  /** 尽力删除 bare mirror 中指定 workflow 的基线引用（例如绑定事务失败时回滚）。 */
+  async releaseManagedBaseline(repoId: string, workflowId: string): Promise<void> {
+    await this.releaseManagedBaselineIfPresent(repoId, workflowId)
   }
 
   private async ensureGitDir(repoId: string, remoteUrl: string): Promise<Result<string>> {
