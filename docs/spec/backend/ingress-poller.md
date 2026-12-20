@@ -6,7 +6,8 @@
 
 - 只扫描已登记的 GitHub 仓库及其 `issue_label`（注册默认 `keel`）；PR 不作为 Issue。当前入口只驱动 managed 仓库。远端 URL、主机和凭据解析见 [GitHub Provider](./github-provider.md)。
 - 认领前检查仓库许可、固定 JStack route 包及 scope、原单与依赖状态；建单读取远端默认分支，确立 `remote_mirror` 基线。入口不把 Issue 或评论中的内容当作授权。
-- 同一来源去重以数据库的工作流和占用为准，轮内去重与并发限额只约束接入准备，不决定任务执行槽。完整扫描才可以清理退出的队列投影；分页、权限或读取不确定时不把缺失当成关闭。
+- 同一来源去重以数据库的工作流和占用为准：扫描阶段按仓批量查询既有工作流/活动占用（`workflowStatuses`）并批量清理已接单投影（`onAcceptedOrExistingBatch`），仅作快速筛选，实际建单仍在 `createManagedWorkflow` 事务内复核唯一占用、标签、依赖与授权。完整扫描才可以清理退出的队列投影；分页截断、权限或读取不确定时不把缺失当成关闭，也不做整仓投影删除。
+- 首次接单若配置了评论读取但遇到读取失败或分页截断，会即时持久化 `spec_sync_status` 为 `failed` / `incomplete`，在后续需求同步补齐读全前阻断对应工作流的自动合并与最终结案。
 - `--ingress-interval` 控制原单与在途规范补充的扫描间隔。`--ingress-concurrency` 控制接单准备的在途上限（1–64，默认 3）；`--workers` 单独约束实际 ticket 执行。`--no-ingress` 不接新单，但在途阶段、证据观察及 Outbox 仍继续。
 
 ## 状态和接续

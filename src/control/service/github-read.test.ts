@@ -171,3 +171,98 @@ it('spec_supplements 单工作流故障隔离后诚实上报 DEGRADED 与失败�
     await running
   }
 })
+
+it('spec_supplements 单个工作流局部失败不触发整条通道 8x 退避，且 hasMoreDue 时按 1s 协作排干', async () => {
+  vi.useFakeTimers()
+  reads.checks.mockReset().mockResolvedValue(ok(null))
+  reads.supplements
+    .mockReset()
+    // 第 1 次：1/128 失败且 hasMoreDue=true → 必须上报 DEGRADED，但 1s 后继续排干剩余到期批次
+    .mockResolvedValueOnce({
+      checkedWorkflows: 128,
+      applied: [],
+      hasMoreDue: true,
+      failures: [
+        {
+          workflowId: 'wf-partial',
+          issueNumber: 1,
+          stage: 'list_comments',
+          status: 'incomplete',
+          truncated: true,
+          error: makeError('CONFLICT', '单工作流截断'),
+        },
+      ],
+    })
+    // 第 2 次：仍局部失败但无更多到期 → 按原定 issueScanIntervalMs(60s) 休眠，绝不指数退避到 120s/480s
+    .mockResolvedValueOnce({
+      checkedWorkflows: 10,
+      applied: [],
+      hasMoreDue: false,
+      failures: [
+        {
+          workflowId: 'wf-partial',
+          issueNumber: 1,
+          stage: 'list_comments',
+          status: 'incomplete',
+          truncated: true,
+          error: makeError('CONFLICT', '单工作流截断'),
+        },
+      ],
+    })
+    // 第 3 次：整主机限流 → 禁止 1s 排干，按退避休眠
+    .mockResolvedValueOnce({
+      checkedWorkflows: 1,
+      applied: [],
+      hasMoreDue: true,
+      hostRateLimited: true,
+      failures: [
+        {
+          workflowId: 'wf-rl',
+          issueNumber: 2,
+          stage: 'get_issue',
+          status: 'failed',
+          error: makeError('HARNESS_UNAVAILABLE', 'GitHub rate limit'),
+        },
+      ],
+    })
+    .mockResolvedValue({ checkedWorkflows: 0, applied: [], hasMoreDue: false })
+
+  const stop = createStopToken()
+  const unavailable = async () => err<never>(makeError('NOT_FOUND', 'fixture'))
+  const [reader] = createGitHubReadComponents({
+    issues: {} as IssueGateway,
+    pullRequestStates: { getPullRequest: unavailable },
+    checks: { checks: { observeRequiredChecks: unavailable } },
+    checkIntervalMs: 5_000,
+    issueScanIntervalMs: 60_000,
+  })
+  const running = reader?.run?.({
+    now: () => new Date().toISOString(),
+    instanceId: 'reader',
+    heartbeat: async () => undefined,
+    stop,
+  })
+  try {
+    // 第 1 次立即执行
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reads.supplements).toHaveBeenCalledTimes(1)
+
+    // hasMoreDue=true 且非整批/主机故障 → 1_000ms 后快速协作排干第 2 次（无需等待 60s）
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(reads.supplements).toHaveBeenCalledTimes(2)
+
+    // 第 2 次局部失败但无更多到期 → 59_999ms 时未触发，60_000ms 时准时触发第 3 次（无 2x/8x 退避）
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(reads.supplements).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads.supplements).toHaveBeenCalledTimes(3)
+
+    // 第 3 次 hostRateLimited=true 即使 hasMoreDue=true 也禁止 1s 排干
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(reads.supplements).toHaveBeenCalledTimes(3)
+  } finally {
+    stop.request()
+    await running
+    vi.useRealTimers()
+  }
+})

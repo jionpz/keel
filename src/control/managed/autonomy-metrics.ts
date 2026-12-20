@@ -8,6 +8,10 @@
  */
 
 import { asRole } from '../../fact/db.js'
+import {
+  evaluateOriginalIssueWindowWithQuery,
+  type OriginalIssueWindowSummary,
+} from './original-issue-metrics.js'
 
 export type QueryRunner = (
   sql: string,
@@ -61,6 +65,7 @@ export interface AutonomyWindowMetrics {
     readonly tasks_missing_cost: number
     readonly median_duration_ms: number | null
   }
+  readonly original_issues?: OriginalIssueWindowSummary
 }
 
 const DEFAULT_WINDOW_DAYS = 30
@@ -204,10 +209,13 @@ export async function evaluateAutonomyMetricsWithQuery(
 ): Promise<AutonomyWindowMetrics> {
   const win = resolveWindow(opts)
   const params: readonly unknown[] = [win.since, win.until, opts.repoId ?? null]
-  const [taskRows, wfRows] = await Promise.all([
-    query(TASK_METRICS_SQL, params),
-    query(WORKFLOW_METRICS_SQL, params),
-  ])
+  const taskRows = await query(TASK_METRICS_SQL, params)
+  const wfRows = await query(WORKFLOW_METRICS_SQL, params)
+  const originalIssues = await evaluateOriginalIssueWindowWithQuery(query, {
+    since: win.since,
+    until: win.until,
+    ...(opts.repoId === undefined ? {} : { repoId: opts.repoId }),
+  })
   const t = taskRows[0] ?? {}
   const w = wfRows[0] ?? {}
 
@@ -267,6 +275,7 @@ export async function evaluateAutonomyMetricsWithQuery(
       tasks_missing_cost: toNumber(t.tasks_missing_cost),
       median_duration_ms: medianDurationMs === null ? null : Math.round(medianDurationMs),
     },
+    ...(originalIssues === undefined ? {} : { original_issues: originalIssues }),
   }
 }
 
@@ -298,6 +307,13 @@ export function formatAutonomyMetricsText(report: AutonomyWindowMetrics): string
     `  human_interventions: decisions=${i.total_human_decisions} tasks=${i.tasks_with_human_intervention} per_100=${i.human_interventions_per_100 ?? 'n/a'}`,
     `  cost_and_latency: total_usd=${c.total_cost_usd === null ? 'unknown' : c.total_cost_usd.toFixed(4)} (observed=${c.tasks_with_cost}, missing=${c.tasks_missing_cost}) median_done_ms=${c.median_duration_ms ?? 'n/a'}`,
   ]
+  if (report.original_issues !== undefined) {
+    const oi = report.original_issues
+    const oc = oi.cost_and_latency
+    lines.push(
+      `  original_issues: delivered=${oi.delivered}/${oi.total} (${pct(oi.delivery_rate)}) [merged=${oi.delivered_by_target.merged} pr_ready=${oi.delivered_by_target.pr_ready} branch_ready=${oi.delivered_by_target.branch_ready}] unattended=${oi.unattended_delivered}/${oi.total} (${pct(oi.unattended_delivery_rate)}) evidence_gaps=${oi.evidence_gaps} spec_sync_incomplete=${oi.spec_sync_incomplete} p95_ms=${oc.p95_duration_ms ?? 'n/a'} max_wait_ms=${oc.max_wait_ms ?? 'n/a'} cost_missing_rate=${pct(oc.cost_missing_rate)}`,
+    )
+  }
   return lines.join('\n')
 }
 
@@ -306,7 +322,7 @@ export function formatAutonomyMetricsMarkdown(report: AutonomyWindowMetrics): st
   const w = report.workflows
   const i = report.interventions
   const c = report.cost_and_latency
-  return [
+  const lines = [
     '# Keel 自治运行指标摘要',
     '',
     `- 统计窗口：\`${report.window.since}\` ～ \`${report.window.until}\`（${report.window.duration_days} 天）`,
@@ -324,5 +340,20 @@ export function formatAutonomyMetricsMarkdown(report: AutonomyWindowMetrics): st
     `- 人工确认决议：${i.total_human_decisions} 次（涉及 ${i.tasks_with_human_intervention} 个任务，每百单 ${i.human_interventions_per_100 ?? 'n/a'} 次）`,
     `- 已观测成本：${c.total_cost_usd === null ? '未知' : `$${c.total_cost_usd.toFixed(4)}`}（已观测 ${c.tasks_with_cost} 单 / 缺省 ${c.tasks_missing_cost} 单）`,
     `- 已完成任务中位耗时：${c.median_duration_ms === null ? 'n/a' : `${Math.round(c.median_duration_ms / 1000)}s`}`,
-  ].join('\n')
+  ]
+  if (report.original_issues !== undefined) {
+    const oi = report.original_issues
+    const oc = oi.cost_and_latency
+    lines.push(
+      '',
+      '## 按原始 Issue 口径（重试与拆单去重，分母含全部原单）',
+      '',
+      `- 原单交付率：**${pct(oi.delivery_rate)}**（${oi.delivered}/${oi.total}；merged=${oi.delivered_by_target.merged} · pr_ready=${oi.delivered_by_target.pr_ready} · branch_ready=${oi.delivered_by_target.branch_ready}）`,
+      `- 原单无人交付率：**${pct(oi.unattended_delivery_rate)}**（${oi.unattended_delivered}/${oi.total}）`,
+      `- 在途/阻塞分布：in_progress=${oi.in_progress} · waiting_human=${oi.waiting_human} · paused=${oi.paused} · failed=${oi.failed} · cancelled=${oi.cancelled} · queued=${oi.queued_capacity} · blocked=${oi.blocked_dependency} · filtered=${oi.filtered_out}`,
+      `- 证据缺口：evidence_gaps=${oi.evidence_gaps} · spec_sync_incomplete=${oi.spec_sync_incomplete}`,
+      `- 原单成本与尾部耗时：总计 ${oc.total_cost_usd === null ? '未知' : `$${oc.total_cost_usd.toFixed(4)}`} · 成本缺失率 ${pct(oc.cost_missing_rate)} · P50=${oc.median_duration_ms ?? 'n/a'}ms · P95=${oc.p95_duration_ms ?? 'n/a'}ms · P99=${oc.p99_duration_ms ?? 'n/a'}ms · 最久等待=${oc.max_wait_ms ?? 'n/a'}ms`,
+    )
+  }
+  return lines.join('\n')
 }

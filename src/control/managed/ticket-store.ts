@@ -304,7 +304,16 @@ export async function claimManagedTicketTask(
     const deferredIds: string[] = []
     for (let skipped = 0; skipped < 64; skipped++) {
       const candidates = await c.query<ManagedTicketTask>(
-        `SELECT t.* FROM managed_ticket_task t
+        `WITH running_scopes AS (
+           SELECT run_t.repo_id, run_t.id AS task_id, rp.path
+           FROM managed_ticket_task run_t
+           JOIN managed_workflow_node run_n ON run_n.ticket_task_id = run_t.id
+           CROSS JOIN LATERAL jsonb_array_elements_text(run_n.scope_paths) AS rp(path)
+           WHERE run_t.status = 'RUNNING'
+             AND run_t.lease_until > clock_timestamp()
+             AND rp.path <> '*'
+         )
+         SELECT t.* FROM managed_ticket_task t
          JOIN (
            SELECT
              cand.id,
@@ -325,6 +334,24 @@ export async function claimManagedTicketTask(
                    END,
                    0
                  ) DESC,
+                 CASE
+                   WHEN cand.current_stage = 'execute' AND EXISTS (
+                     SELECT 1
+                     FROM managed_workflow_node cand_n
+                     CROSS JOIN LATERAL jsonb_array_elements_text(cand_n.scope_paths) AS cp(path)
+                     JOIN running_scopes rs
+                       ON rs.repo_id = cand.repo_id
+                      AND rs.task_id <> cand.id
+                     WHERE cand_n.ticket_task_id = cand.id
+                       AND cp.path <> '*'
+                       AND (
+                         cp.path = rs.path
+                         OR starts_with(cp.path, rs.path || '/')
+                         OR starts_with(rs.path, cp.path || '/')
+                       )
+                   ) THEN 1
+                   ELSE 0
+                 END ASC,
                  cand.updated_at,
                  cand.id
              ) AS repo_rank

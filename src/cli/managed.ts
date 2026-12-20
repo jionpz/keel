@@ -29,6 +29,13 @@ import {
   revokeProjectDecision,
 } from '../control/managed/decision-store.js'
 import {
+  formatOriginalIssueManifestMarkdown,
+  formatOriginalIssueManifestText,
+  type OriginalIssueManifestEntry,
+  type OriginalIssueManifestInput,
+  reconcileOriginalIssueManifest,
+} from '../control/managed/original-issue-metrics.js'
+import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
@@ -302,7 +309,7 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
 
 后台与评测:
   ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex|opencode] [--model ID]
-  autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json] [--markdown]
+  autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--manifest FILE] [--json] [--markdown]
 
 日常接入与自动执行统一由 keel serve 驱动。`
 
@@ -890,9 +897,28 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
       case 'autonomy-report': {
         const flags = parseFlags(
           rest,
-          ['repo', 'since', 'until', 'window-days', 'json', 'markdown'],
+          ['repo', 'since', 'until', 'window-days', 'manifest', 'json', 'markdown'],
           ['json', 'markdown'],
         )
+        const manifestPath = optional(flags, 'manifest')
+        if (manifestPath !== undefined) {
+          for (const incompatible of ['repo', 'since', 'until', 'window-days']) {
+            if (flags.has(incompatible)) {
+              throw new Error(`--manifest 与 --${incompatible} 不能同时使用`)
+            }
+          }
+          const rawManifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+          const parsedManifest = parseOriginalIssueManifestFile(rawManifest)
+          const report = await reconcileOriginalIssueManifest(parsedManifest)
+          if (flags.has('json')) {
+            printJson(report)
+          } else if (flags.has('markdown')) {
+            console.log(formatOriginalIssueManifestMarkdown(report))
+          } else {
+            console.log(formatOriginalIssueManifestText(report))
+          }
+          return
+        }
         const repoRaw = optional(flags, 'repo')
         const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
         const since = optional(flags, 'since')
@@ -923,6 +949,90 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
     }
   } catch (error) {
     reportFailure(error)
+  }
+}
+
+function parseOriginalIssueManifestFile(raw: unknown): OriginalIssueManifestInput {
+  let batchStartedAt: string | undefined
+  let rawEntries: unknown
+  if (Array.isArray(raw)) {
+    rawEntries = raw
+  } else if (typeof raw === 'object' && raw !== null) {
+    const obj = raw as Record<string, unknown>
+    if (typeof obj.batch_started_at === 'string' && obj.batch_started_at.trim() !== '') {
+      batchStartedAt = obj.batch_started_at.trim()
+    }
+    rawEntries = obj.entries
+  } else {
+    throw new Error('--manifest 文件必须是 JSON 数组或包含 entries 数组的对象')
+  }
+  if (!Array.isArray(rawEntries)) {
+    throw new Error('--manifest 缺少合法的 entries 数组')
+  }
+  const entries: OriginalIssueManifestEntry[] = []
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const item = rawEntries[i]
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`--manifest entries[${i}] 必须是对象`)
+    }
+    const rec = item as Record<string, unknown>
+    const externalIssue =
+      typeof rec.external_issue === 'string' && rec.external_issue.trim() !== ''
+        ? rec.external_issue.trim()
+        : undefined
+    let issueNumber: number
+    if (rec.issue_number !== undefined) {
+      if (
+        typeof rec.issue_number !== 'number' ||
+        !Number.isInteger(rec.issue_number) ||
+        rec.issue_number <= 0 ||
+        rec.issue_number > 2_147_483_647
+      ) {
+        throw new Error(`--manifest entries[${i}].issue_number 必须是 1..2147483647 的正整数`)
+      }
+      issueNumber = rec.issue_number
+    } else if (externalIssue !== undefined) {
+      const m = /#([1-9][0-9]{0,8})$/.exec(externalIssue)
+      const parsed = m?.[1] !== undefined ? Number(m[1]) : Number.NaN
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 2_147_483_647) {
+        throw new Error(`--manifest entries[${i}].external_issue 缺少合法正整数编号`)
+      }
+      issueNumber = parsed
+    } else {
+      throw new Error(`--manifest entries[${i}] 必须提供 issue_number 或 external_issue`)
+    }
+    let repoId: string | undefined
+    if (rec.repo_id !== undefined) {
+      if (typeof rec.repo_id !== 'string' || rec.repo_id.trim() === '') {
+        throw new Error(`--manifest entries[${i}].repo_id 必须是非空 UUID`)
+      }
+      repoId = uuid(rec.repo_id.trim(), `--manifest entries[${i}].repo_id`)
+    }
+    const target = rec.expected_completion_target
+    if (
+      target !== undefined &&
+      target !== 'branch_ready' &&
+      target !== 'pr_ready' &&
+      target !== 'merged'
+    ) {
+      throw new Error(`--manifest entries[${i}].expected_completion_target 非法`)
+    }
+    entries.push({
+      issue_number: issueNumber,
+      ...(repoId === undefined ? {} : { repo_id: repoId }),
+      ...(typeof rec.remote_url === 'string' && rec.remote_url.trim() !== ''
+        ? { remote_url: rec.remote_url.trim() }
+        : {}),
+      ...(externalIssue === undefined ? {} : { external_issue: externalIssue }),
+      ...(target === undefined ? {} : { expected_completion_target: target }),
+      ...(typeof rec.first_eligible_at === 'string' && rec.first_eligible_at.trim() !== ''
+        ? { first_eligible_at: rec.first_eligible_at.trim() }
+        : {}),
+    })
+  }
+  return {
+    ...(batchStartedAt === undefined ? {} : { batch_started_at: batchStartedAt }),
+    entries,
   }
 }
 

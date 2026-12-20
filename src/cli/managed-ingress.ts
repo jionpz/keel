@@ -7,6 +7,7 @@ import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import {
   clearIssueIntakeStatus,
+  clearIssueIntakeStatusesBatch,
   type IntakeVisibilityStatus,
   pruneClosedOrUnlabeledIntakeStatuses,
   recordIssueIntakeStatus,
@@ -17,6 +18,7 @@ import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/man
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
   recordIntakeSpecSupplements,
+  recordIntakeSpecSyncState,
   selectTrustedIntakeSupplements,
 } from '../control/managed/spec-supplement-sync.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
@@ -231,6 +233,40 @@ export async function findManagedIssueWorkflowStatus(
     )
     if (claim.rowCount === 1) return 'CLAIMED'
     return undefined
+  })
+}
+
+/**
+ * 按仓库单事务批量查询一批 Issue 的最新工作流或活动占用状态，供 poller 筛选去重；
+ * 仅用于快速筛选，实际建单仍由 `createManagedWorkflow` 在事务内复核唯一占用、标签、依赖与授权。
+ */
+export async function findManagedIssueWorkflowStatuses(
+  repoId: string,
+  externalRefs: readonly string[],
+): Promise<ReadonlyMap<string, string>> {
+  const uniqueRefs = [...new Set(externalRefs)]
+  if (uniqueRefs.length === 0) return new Map()
+  return asRole('keel_control', async (c) => {
+    const rows = await c.query<{ external_issue: string; status: string }>(
+      `WITH latest AS (
+         SELECT DISTINCT ON (external_issue) external_issue, status
+         FROM managed_workflow
+         WHERE repo_id = $1 AND external_issue = ANY($2::text[])
+         ORDER BY external_issue, created_at DESC, id DESC
+       )
+       SELECT external_issue, status FROM latest
+       UNION ALL
+       SELECT issue_ref AS external_issue, 'CLAIMED' AS status
+       FROM managed_issue_claim
+       WHERE repo_id = $1
+         AND status = 'ACTIVE'
+         AND issue_ref = ANY($2::text[])
+         AND NOT EXISTS (
+           SELECT 1 FROM latest WHERE latest.external_issue = managed_issue_claim.issue_ref
+         )`,
+      [repoId, uniqueRefs],
+    )
+    return new Map(rows.rows.map((row) => [row.external_issue, row.status]))
   })
 }
 
@@ -450,27 +486,68 @@ export async function runManagedIssue(
     }
   }
   let intakeSupplements: ReturnType<typeof selectTrustedIntakeSupplements> = []
+  let intakeCommentSync:
+    | {
+        readonly status: 'complete'
+        readonly lastCommentCreatedAt: string | null
+      }
+    | {
+        readonly status: 'incomplete'
+        readonly incompleteReason: string
+      }
+    | {
+        readonly status: 'failed'
+        readonly errorKind: string
+        readonly errorDetail: string
+      }
+    | null = null
   if (deps.listIssueComments !== undefined) {
     const listed = await deps.listIssueComments(m.remoteUrl, m.issueNumber)
-    if (listed.ok && !listed.value.truncated && listed.value.comments.length > 0) {
-      const { trustedAuthors, knownBotIds } = await asRole('keel_control', async (c) => {
-        const repoRow = (
-          await c.query<{ trusted_spec_authors: unknown }>(
-            'SELECT trusted_spec_authors FROM repo WHERE id = $1 LIMIT 1',
-            [input.repoId],
-          )
-        ).rows[0]
-        const botIds = await loadKnownBotCommentIds(c, m.remoteUrl, m.issueNumber)
-        return {
-          trustedAuthors: normalizeTrustedSpecAuthors(repoRow?.trusted_spec_authors),
-          knownBotIds: botIds,
+    if (!listed.ok) {
+      intakeCommentSync = {
+        status: 'failed',
+        errorKind: listed.error.kind,
+        errorDetail: listed.error.detail,
+      }
+    } else if (listed.value.truncated) {
+      intakeCommentSync = {
+        status: 'incomplete',
+        incompleteReason: 'intake_comments_truncated',
+      }
+    } else {
+      let maxCreatedAt: string | null = null
+      let maxMs = Number.NEGATIVE_INFINITY
+      for (const c of listed.value.comments) {
+        const ms = Date.parse(c.createdAt)
+        if (Number.isFinite(ms) && ms >= maxMs) {
+          maxMs = ms
+          maxCreatedAt = c.createdAt
         }
-      })
-      intakeSupplements = selectTrustedIntakeSupplements(
-        listed.value.comments,
-        trustedAuthors,
-        knownBotIds,
-      )
+      }
+      intakeCommentSync = {
+        status: 'complete',
+        lastCommentCreatedAt: maxCreatedAt,
+      }
+      if (listed.value.comments.length > 0) {
+        const { trustedAuthors, knownBotIds } = await asRole('keel_control', async (c) => {
+          const repoRow = (
+            await c.query<{ trusted_spec_authors: unknown }>(
+              'SELECT trusted_spec_authors FROM repo WHERE id = $1 LIMIT 1',
+              [input.repoId],
+            )
+          ).rows[0]
+          const botIds = await loadKnownBotCommentIds(c, m.remoteUrl, m.issueNumber)
+          return {
+            trustedAuthors: normalizeTrustedSpecAuthors(repoRow?.trusted_spec_authors),
+            knownBotIds: botIds,
+          }
+        })
+        intakeSupplements = selectTrustedIntakeSupplements(
+          listed.value.comments,
+          trustedAuthors,
+          knownBotIds,
+        )
+      }
     }
   }
 
@@ -523,6 +600,30 @@ export async function runManagedIssue(
     supplements: intakeSupplements,
     now,
   })
+  if (intakeCommentSync !== null) {
+    await recordIntakeSpecSyncState({
+      workflowId: created.value,
+      now,
+      remoteUpdatedAt: issue.value.updatedAt ?? null,
+      remoteCommentsCount: issue.value.commentsCount ?? null,
+      ...(intakeCommentSync.status === 'complete'
+        ? {
+            status: 'complete' as const,
+            lastCommentCreatedAt: intakeCommentSync.lastCommentCreatedAt,
+          }
+        : intakeCommentSync.status === 'incomplete'
+          ? {
+              status: 'incomplete' as const,
+              incompleteReason: intakeCommentSync.incompleteReason,
+            }
+          : {
+              status: 'failed' as const,
+              errorKind: intakeCommentSync.errorKind,
+              errorDetail: intakeCommentSync.errorDetail,
+              incompleteReason: 'intake_list_comments_failed',
+            }),
+    })
+  }
   return ok({ created: true })
 }
 
@@ -553,6 +654,10 @@ export interface IntakeReadDeps {
     repoId: string,
     externalRef: string,
   ) => Promise<string | undefined>
+  readonly managedWorkflowStatuses?: (
+    repoId: string,
+    externalRefs: readonly string[],
+  ) => Promise<ReadonlyMap<string, string>>
   readonly interruptedContinuation?: (
     repoId: string,
     externalRef: string,
@@ -598,6 +703,11 @@ export function createIntakeDeps(options: {
     managed: {
       preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
       workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,
+      ...(deps.managedWorkflowStatuses !== undefined
+        ? { workflowStatuses: deps.managedWorkflowStatuses }
+        : deps.managedWorkflowStatus === undefined
+          ? { workflowStatuses: findManagedIssueWorkflowStatuses }
+          : {}),
       interruptedContinuation:
         deps.interruptedContinuation ??
         ((repoId, ref) => findInterruptedIssueContinuation(repoId, ref, { gateway: provider })),
@@ -738,6 +848,10 @@ function createDefaultIntakeVisibilityHooks(
     onAcceptedOrExisting: async (ctx) => {
       if (!UUID_RE.test(ctx.repoId)) return
       await clearIssueIntakeStatus(ctx.repoId, ctx.issueNumber)
+    },
+    onAcceptedOrExistingBatch: async (repoId, issueNumbers) => {
+      if (!UUID_RE.test(repoId) || issueNumbers.length === 0) return
+      await clearIssueIntakeStatusesBatch(repoId, issueNumbers)
     },
     onWaitingBaselineLock: async (ctx) => {
       if (!UUID_RE.test(ctx.repoId)) return

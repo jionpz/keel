@@ -65,20 +65,52 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
       async read(context) {
         const progress = await syncManagedSpecSupplements(options.issues, context.now(), {
           shouldStop: () => context.stop.requested,
+          respectSchedule: true,
+          baseIntervalMs: options.issueScanIntervalMs,
+          batchSize: 128,
           ...(review?.explicitMaxRounds === true ? { maxPrReworkRounds: review.maxRounds } : {}),
         })
         const applied = progress.applied.filter((item) => item.outcome === 'applied').length
         const firstFailure = progress.failures?.[0]
+        const incompleteCount = (progress.failures ?? []).filter(
+          (item) => item.status === 'incomplete' || item.truncated === true,
+        ).length
+        const allFailedOrRateLimited =
+          progress.hostRateLimited === true ||
+          (progress.failures !== undefined &&
+            progress.failures.length > 0 &&
+            progress.checkedWorkflows > 0 &&
+            progress.failures.length >= progress.checkedWorkflows)
         return {
-          worked: applied > 0,
+          worked: applied > 0 || (progress.hasMoreDue === true && !allFailedOrRateLimited),
           ...(firstFailure === undefined
             ? {}
             : { reasonCode: firstFailure.error.kind, detail: firstFailure.error.detail }),
           checkpoint: {
+            spec_supplements_checked: progress.checkedWorkflows ?? 0,
             spec_supplements_applied: applied,
+            ...(progress.hasMoreDue === true ? { spec_supplements_has_more_due: true } : {}),
+            ...(progress.hostRateLimited === true
+              ? { spec_supplements_host_rate_limited: true }
+              : {}),
+            ...(progress.skippedUnchangedComments === undefined
+              ? {}
+              : { spec_supplements_skipped_unchanged: progress.skippedUnchangedComments }),
+            ...(progress.skippedByDomainBackoff === undefined ||
+            progress.skippedByDomainBackoff === 0
+              ? {}
+              : { spec_supplements_domain_backoff: progress.skippedByDomainBackoff }),
+            ...(progress.oldestUnverifiedAt === undefined
+              ? {}
+              : { spec_supplements_oldest_unverified_at: progress.oldestUnverifiedAt }),
             ...(progress.failures === undefined
               ? {}
-              : { spec_supplements_failed_count: progress.failures.length }),
+              : {
+                  spec_supplements_failed_count: progress.failures.length,
+                  ...(incompleteCount === 0
+                    ? {}
+                    : { spec_supplements_incomplete_count: incompleteCount }),
+                }),
           },
         }
       },
@@ -135,7 +167,7 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
         const checked = name === 'checks'
         const worked = checked && outcome.worked
         const status = failures.length === 0 ? 'RUNNING' : 'DEGRADED'
-        const reasonCode = failures[0]?.[1].reasonCode ?? null
+        const reasonCode = outcome.reasonCode ?? failures[0]?.[1].reasonCode ?? null
         const detail =
           failures.length === 0
             ? null
@@ -172,8 +204,24 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
             }
             await publish(lane.name, outcome)
             if (context.stop.requested) break
-            consecutiveFailures = outcome.reasonCode ? consecutiveFailures + 1 : 0
+            const laneSevereFailure =
+              outcome.reasonCode !== undefined &&
+              (lane.name !== 'spec_supplements' ||
+                outcome.checkpoint?.spec_supplements_host_rate_limited === true ||
+                (typeof outcome.checkpoint?.spec_supplements_checked === 'number' &&
+                  outcome.checkpoint.spec_supplements_checked > 0 &&
+                  outcome.checkpoint.spec_supplements_failed_count ===
+                    outcome.checkpoint.spec_supplements_checked))
+            consecutiveFailures = laneSevereFailure ? consecutiveFailures + 1 : 0
             if (lane.name === 'checks' && outcome.worked && !outcome.reasonCode) continue
+            if (
+              lane.name === 'spec_supplements' &&
+              outcome.checkpoint?.spec_supplements_has_more_due === true &&
+              !laneSevereFailure
+            ) {
+              await interruptibleSleep(Math.min(1_000, lane.intervalMs), context.stop)
+              continue
+            }
             const delay = lane.intervalMs * 2 ** Math.min(3, Math.max(0, consecutiveFailures - 1))
             await interruptibleSleep(delay, context.stop)
           }

@@ -240,6 +240,31 @@ export type ManagedWorkflowStatus =
   | 'FAILED'
   | 'CANCELLED'
 
+export type ManagedWorkflowSpecSyncStatus =
+  | 'pending'
+  | 'complete'
+  | 'incomplete'
+  | 'closed'
+  | 'failed'
+
+export interface ManagedWorkflowSpecSyncState {
+  readonly status: ManagedWorkflowSpecSyncStatus
+  readonly last_attempted_at?: string | null
+  readonly last_synced_at?: string | null
+  readonly last_complete_synced_at?: string | null
+  readonly last_full_check_at?: string | null
+  readonly last_remote_updated_at?: string | null
+  readonly last_remote_comments_count?: number | null
+  readonly last_comment_synced_at?: string | null
+  readonly last_synced_ledger_revision?: number | null
+  readonly consecutive_failures?: number
+  readonly unchanged_complete_checks?: number
+  readonly last_error_kind?: string | null
+  readonly last_error_detail?: string | null
+  readonly incomplete_reason?: string | null
+  readonly intake_comments_complete?: boolean | null
+}
+
 export interface ManagedWorkflow {
   readonly id: string
   readonly repo_id: string
@@ -251,6 +276,9 @@ export interface ManagedWorkflow {
   readonly worktree_root: string
   readonly request: string
   readonly intake_issue_body_digest?: string | null
+  readonly spec_sync_status?: ManagedWorkflowSpecSyncStatus
+  readonly spec_sync_next_at?: string | null
+  readonly spec_sync_state?: ManagedWorkflowSpecSyncState | null
   readonly scope_paths: readonly string[]
   readonly external_issue: string | null
   readonly completion_target: ManagedCompletionTarget

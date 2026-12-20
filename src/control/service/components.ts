@@ -24,6 +24,13 @@ import {
   type ServiceTickResult,
   serviceReasonCode,
 } from './runtime.js'
+import { createTicketSlotGovernor, type SlotGovernorConfig } from './slot-governor.js'
+
+export interface ManagedPoolBackpressureOptions extends Omit<SlotGovernorConfig, 'maxSlots'> {
+  readonly probeBacklog?: () => Promise<number>
+  readonly probeIntervalMs?: number
+  readonly nowMs?: () => number
+}
 
 export interface ManagedPoolComponentOptions {
   readonly worker: ManagedWorkflowWorker
@@ -38,6 +45,8 @@ export interface ManagedPoolComponentOptions {
   /** 并发 ticket 执行协程数（0 表示仅跑编排协调与收口，由外部 worker 接管 ticket）。 */
   readonly ticketWorkers: number
   readonly intervalMs?: number
+  /** 下游积压与连续故障动态执行槽背压策略（仅影响新 ticket 派发，不阻断协调/恢复/对账）。 */
+  readonly backpressure?: ManagedPoolBackpressureOptions
 }
 
 type ManagedPhase = 'decision' | 'supervise' | 'ticket' | 'workflow' | 'delivery'
@@ -168,6 +177,54 @@ async function attemptManagedPhase(
 export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
   const intervalMs = options.intervalMs ?? 1_000
   const ticketWorkers = Math.max(0, options.ticketWorkers)
+  const nowMsFn = options.backpressure?.nowMs ?? (() => Date.now())
+  const governor = createTicketSlotGovernor({
+    maxSlots: ticketWorkers,
+    ...(options.backpressure?.minSlots === undefined
+      ? {}
+      : { minSlots: options.backpressure.minSlots }),
+    ...(options.backpressure?.highBacklogWatermark === undefined
+      ? {}
+      : { highBacklogWatermark: options.backpressure.highBacklogWatermark }),
+    ...(options.backpressure?.lowBacklogWatermark === undefined
+      ? {}
+      : { lowBacklogWatermark: options.backpressure.lowBacklogWatermark }),
+    ...(options.backpressure?.failureBurstThreshold === undefined
+      ? {}
+      : { failureBurstThreshold: options.backpressure.failureBurstThreshold }),
+    ...(options.backpressure?.failureCooldownMs === undefined
+      ? {}
+      : { failureCooldownMs: options.backpressure.failureCooldownMs }),
+  })
+  const backlogProbeIntervalMs = Math.max(500, options.backpressure?.probeIntervalMs ?? 5_000)
+  let lastBacklogProbeAt = 0
+  let backlogProbeInFlight: Promise<void> | null = null
+  const maybeRefreshBacklog = async (): Promise<void> => {
+    const probe = options.backpressure?.probeBacklog
+    if (probe === undefined || ticketWorkers <= 1) return
+    const nowMs = nowMsFn()
+    if (backlogProbeInFlight !== null || nowMs - lastBacklogProbeAt < backlogProbeIntervalMs) {
+      return
+    }
+    lastBacklogProbeAt = nowMs
+    backlogProbeInFlight = probe()
+      .then((count) => {
+        governor.observeBacklog(count, nowMsFn())
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        backlogProbeInFlight = null
+      })
+    await backlogProbeInFlight
+  }
+  const slotGovernorFields = () => {
+    const snap = governor.snapshot(nowMsFn())
+    return {
+      workers: ticketWorkers,
+      effective_workers: snap.effectiveSlots,
+      ...(snap.mode === 'normal' ? {} : { backpressure_mode: snap.mode }),
+    }
+  }
   const coordinatorPhases: ManagedPhase[] = ['decision', 'supervise', 'workflow']
   if (options.delivery !== undefined) coordinatorPhases.push('delivery')
   const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
@@ -281,22 +338,32 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     let lastIdleReportAt = 0
     while (!context.stop.requested) {
       let didWork = false
+      await maybeRefreshBacklog()
+      if (!governor.canSlotClaim(slot, nowMsFn())) {
+        if (failures.delete(key)) {
+          await syncPoolHealth(context, { phase: 'ticket', slot, ...slotGovernorFields() }, false)
+        }
+        await interruptibleSleep(intervalMs, context.stop)
+        continue
+      }
       try {
         const result = await attemptManagedPhase('ticket', options, () => context.stop.requested)
         if (!result.ok) {
+          governor.recordSlotFailure(nowMsFn())
           await recordSourceFailure(context, key, result.error.kind, result.error.detail, {
             phase: 'ticket',
             slot,
-            workers: ticketWorkers,
+            ...slotGovernorFields(),
           })
         } else {
           const recovered = failures.delete(key)
           if (result.value !== null) {
+            governor.recordSlotSuccess(nowMsFn())
             didWork = true
             lastIdleReportAt = Date.now()
             await syncPoolHealth(
               context,
-              { ...result.value.checkpoint, slot, workers: ticketWorkers },
+              { ...result.value.checkpoint, slot, ...slotGovernorFields() },
               true,
             )
           } else {
@@ -305,7 +372,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
               lastIdleReportAt = nowMs
               await syncPoolHealth(
                 context,
-                { phase: 'ticket', slot, workers: ticketWorkers },
+                { phase: 'ticket', slot, ...slotGovernorFields() },
                 false,
               )
             }
@@ -313,12 +380,13 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
         }
       } catch (error) {
         // 单槽异常只影响当前轮次，等待间隔后继续认领下一个 READY ticket
+        governor.recordSlotFailure(nowMsFn())
         await recordSourceFailure(
           context,
           key,
           serviceReasonCode(error),
           error instanceof Error ? error.message : String(error),
-          { phase: 'ticket', slot, workers: ticketWorkers },
+          { phase: 'ticket', slot, ...slotGovernorFields() },
         )
       }
       if (!didWork && !context.stop.requested) {

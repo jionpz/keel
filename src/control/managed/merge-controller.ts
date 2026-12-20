@@ -42,6 +42,8 @@ import {
   attachMergeQueueIntentInTx,
   releaseMergeQueueSlotInTx,
 } from './merge-queue-store.js'
+import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
+import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   changedFiles,
@@ -762,6 +764,16 @@ async function listReadyMergeCandidates(
          AND t.completion_target='merged'
          AND t.pending_decision_id IS NULL
          AND t.lease_token IS NULL
+         AND (
+           $1::uuid IS NOT NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM managed_workflow_node wn
+             JOIN managed_workflow w ON w.id = wn.workflow_id
+             WHERE wn.ticket_task_id = t.id
+               AND w.spec_sync_status IN ('incomplete', 'failed')
+           )
+         )
          AND NOT EXISTS (
            SELECT 1 FROM managed_action_intent i
            JOIN managed_action_outbox o ON o.action_intent_id=i.id
@@ -834,6 +846,20 @@ export async function evaluateAndQueueMergeForReadyTicket(
           const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
           if (staleTarget !== null) {
             return { task, blocked: staleTarget }
+          }
+          const specSyncGate = await readTaskWorkflowSpecSyncGateInTx(c, task.id)
+          if (specSyncGate?.blocking === true) {
+            return {
+              task,
+              blocked: {
+                taskId: task.id,
+                outcome: 'SKIPPED' as const,
+                reasons: [
+                  'SPEC_SYNC_INCOMPLETE',
+                  ...(specSyncGate.detail === null ? [] : [specSyncGate.detail]),
+                ],
+              },
+            }
           }
           const blocked = await checkExternalPrReviewGateInTx(
             c,
@@ -1122,6 +1148,17 @@ export async function evaluateAndQueueMergeForReadyTicket(
             if (staleTarget !== null) {
               return ok(staleTarget)
             }
+            const specSyncGate = await readTaskWorkflowSpecSyncGateInTx(c, task.id)
+            if (specSyncGate?.blocking === true) {
+              return ok({
+                taskId: task.id,
+                outcome: 'SKIPPED',
+                reasons: [
+                  'SPEC_SYNC_INCOMPLETE',
+                  ...(specSyncGate.detail === null ? [] : [specSyncGate.detail]),
+                ],
+              })
+            }
             const extBlocked = await checkExternalPrReviewGateInTx(
               c,
               task,
@@ -1139,6 +1176,36 @@ export async function evaluateAndQueueMergeForReadyTicket(
               typeof approval.resolution_id === 'string'
                 ? approval
                 : null
+            let approvedActionCategory: string | null = null
+            if (
+              matchingApproval !== null &&
+              typeof matchingApproval.request_id === 'string' &&
+              typeof matchingApproval.request_revision === 'number' &&
+              typeof matchingApproval.resolution_id === 'string'
+            ) {
+              const decCat = (
+                await c.query<{ action_category: string }>(
+                  `SELECT r.action_category
+                   FROM managed_decision_request r
+                   JOIN managed_decision_resolution res
+                     ON res.request_id = r.id AND res.request_revision = r.revision
+                   WHERE r.id = $1
+                     AND r.revision = $2
+                     AND res.id = $3
+                     AND r.managed_ticket_task_id = $4
+                     AND r.status = 'RESOLVED'
+                     AND res.disposition = 'human_confirmed'
+                   LIMIT 1`,
+                  [
+                    matchingApproval.request_id,
+                    matchingApproval.request_revision,
+                    matchingApproval.resolution_id,
+                    task.id,
+                  ],
+                )
+              ).rows[0]?.action_category
+              approvedActionCategory = decCat ?? null
+            }
             const approvedDecision =
               matchingApproval !== null &&
               typeof matchingApproval.request_id === 'string' &&
@@ -1255,6 +1322,24 @@ export async function evaluateAndQueueMergeForReadyTicket(
                   outcome: 'WAITING_HUMAN',
                   decisionRequestId: decisionId.value,
                   reasons: elevatedReasons,
+                })
+              }
+            }
+
+            if (approvedActionCategory !== 'merge_pr.spec_supplement_limit') {
+              const obligationCheck = await verifyTaskObligationsForDeliveryInTx(c, {
+                taskId: task.id,
+                headSha: candidate.head_sha,
+                diffDigest: candidate.diff_digest,
+                ...(approvedActionCategory !== null
+                  ? { allowHumanApprovedMissingReceipt: true }
+                  : {}),
+              })
+              if (!obligationCheck.ok) {
+                return ok({
+                  taskId: task.id,
+                  outcome: 'SKIPPED',
+                  reasons: ['OBLIGATIONS_NOT_SATISFIED', obligationCheck.error.detail],
                 })
               }
             }

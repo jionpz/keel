@@ -30,7 +30,7 @@ import {
   type ModelRoutingSettings,
   preflightModelRouting,
 } from '../execution/model-routing.js'
-import { closePool } from '../fact/db.js'
+import { asRole, closePool } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
@@ -190,6 +190,25 @@ export function buildDefaultComponents(options: {
         worker: options.worker,
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
+        ...(options.ticketWorkers > 1
+          ? {
+              backpressure: {
+                probeIntervalMs: 5_000,
+                probeBacklog: async () =>
+                  asRole('keel_control', async (c) => {
+                    const row = (
+                      await c.query<{ n: number }>(
+                        `SELECT count(*)::int AS n
+                         FROM managed_ticket_task
+                         WHERE status IN ('CHECKING', 'PR_OPENED', 'MERGING', 'WAITING_GATEWAY')
+                            OR (status = 'PR_READY' AND completion_target = 'merged')`,
+                      )
+                    ).rows[0]
+                    return row?.n ?? 0
+                  }),
+              },
+            }
+          : {}),
         delivery: {
           pullRequestStates: provider,
           now: options.now,

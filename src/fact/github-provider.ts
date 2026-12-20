@@ -315,6 +315,7 @@ export interface IssueInfo {
   readonly author?: string
   readonly authorAssociation?: string
   readonly updatedAt?: string
+  readonly commentsCount?: number
 }
 
 /**
@@ -4026,6 +4027,7 @@ export class GitHubProvider
       created_at?: string | null
       closed_at?: string | null
       updated_at?: string | null
+      comments?: number | null
       author_association?: string | null
       user?: { login?: string | null } | null
       labels?: { name: string }[]
@@ -4074,6 +4076,9 @@ export class GitHubProvider
       ...(author === undefined ? {} : { author }),
       ...(authorAssociation === undefined ? {} : { authorAssociation }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
+      ...(typeof raw.comments === 'number' && Number.isInteger(raw.comments) && raw.comments >= 0
+        ? { commentsCount: raw.comments }
+        : {}),
     })
   }
 
