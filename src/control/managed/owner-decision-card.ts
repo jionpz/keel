@@ -14,6 +14,7 @@ import {
 import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
+  projectLegacySupervisoryOwnerOptions,
 } from './supervisor-handoff.js'
 
 export type { OwnerRecommendationSource, ValidatedOptionRecommendation }
@@ -171,9 +172,10 @@ function projectEscalation(item: RawOwnerEscalationInput) {
     : null
   const projectedOptions: OwnerRequest['options'] =
     sanitizedLegacy !== null
-      ? sanitizedLegacy.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
+      ? projectLegacySupervisoryOwnerOptions(request.options, sanitizedLegacy)
       : request.options
   const projectedQuestion = sanitizedLegacy?.question ?? request.question
+  const projectedActionCategory = sanitizedLegacy?.actionCategory ?? request.action_category
   const cause =
     rootCause ??
     (request.action_category.startsWith('merge_pr.')
@@ -237,7 +239,7 @@ function projectEscalation(item: RawOwnerEscalationInput) {
       head_sha: bound && typeof downgrade.head_sha === 'string' ? downgrade.head_sha : null,
       recommended_option_id: memberRecommendation?.option_id ?? null,
       recommended_option_text: ownerRecommendedChoiceLabel(
-        request.action_category,
+        projectedActionCategory,
         projectedOptions,
         memberRecommendation,
       ),

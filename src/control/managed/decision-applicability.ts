@@ -22,6 +22,7 @@ const LEGACY_STOP_OPTION_PATTERNS: readonly RegExp[] = [
   /^拒绝并(?:取消|关闭|停止)/,
   /^放弃并(?:停止|取消)/,
   /^终止(?:$|当前(?:任务|工单)|任务|工单|执行)/,
+  /^(?:isolate_cancel|terminate_failed)\s*[:：]/i,
   /^(?:stop(?:\s+and\s+(?:wait|cancel)|\s+(?:task|ticket|execution))?|cancel(?:\s+(?:task|ticket|execution))?|reject(?:\s+and\s+(?:cancel|stop))?)(?:$|[.,:!(\s])/i,
 ]
 
@@ -37,6 +38,7 @@ export function isStopDecisionOption(text: string): boolean {
 function isContinueDecisionOption(text: string): boolean {
   const normalized = text.trim().toLowerCase()
   if (/^(不|拒绝|deny|refuse|decline|no\b)/.test(normalized)) return false
+  if (/^(?:rework|reverify)\s*[:：]/i.test(normalized)) return true
   return (
     normalized.includes('批准') ||
     normalized.includes('允许') ||

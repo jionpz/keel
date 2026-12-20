@@ -959,11 +959,36 @@ function preserveOrDiffObligations(
   }
 }
 
+const MONOREPO_CONTAINER_DIRS = new Set([
+  'apps',
+  'packages',
+  'services',
+  'libs',
+  'modules',
+  'crates',
+  'clients',
+  'workspaces',
+  'projects',
+  'microapps',
+  'subapps',
+])
+
+const SUBAPP_MANIFEST_FILES = [
+  'package.json',
+  'tsconfig.json',
+  'Cargo.toml',
+  'go.mod',
+  'pyproject.toml',
+] as const
+
 const EXPLICIT_REPO_FILE_REGEX =
-  /(?:^|[\s`"'(（【：:])((?:src|web|scripts|migrations|docs|tests?|app|packages)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?=$|[\s`"',.;:!?)\]}）】])/g
+  /(?:^|[\s`"'(（【：:、，。；])((?:src|web|scripts|migrations|docs|tests?|apps?|packages|services|libs|frontend|backend|server|client|clients|modules|shared|crates|cmd|internal|pkg|tools|configs?|workspaces|projects|microapps|subapps|\.github)\/(?:[A-Za-z0-9._/@-]|\[[A-Za-z0-9._-]+\])+\.[A-Za-z0-9]+)(?=$|[\s`"',.;:!?)\]}）】、，。；])/g
+
+const MONOREPO_SUBAPP_PREFIX_REGEX =
+  /(?:^|[\s`"'(（【：:、，。；])((?:apps|packages|services|libs|modules|crates|clients|workspaces|projects|microapps|subapps)\/[A-Za-z0-9._-]+)(?=\/|$|[\s`"',.;:!?)\]}）】、，。；])/g
 
 /**
- * 从需求/验收条款文本中抽取显式声明的仓库相对文件路径（如 `src/red.txt`），
+ * 从需求/验收条款文本中抽取显式声明的仓库相对文件路径（如 `src/red.txt`、`apps/web3/src/index.ts`），
  * 供执行阶段验收门禁与根验收 Git 内容核查复用。
  */
 export function extractExplicitRepoFilePaths(text: string): readonly string[] {
@@ -980,6 +1005,147 @@ export function extractExplicitRepoFilePaths(text: string): readonly string[] {
     }
   }
   return [...paths]
+}
+
+function normalizeDirPrefix(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/^\/+|\/+$/g, '')
+}
+
+function extractMonorepoRootFromPath(rawPath: string): string | null {
+  const clean = normalizeDirPrefix(rawPath)
+  if (clean === '' || clean === '*') return null
+  const parts = clean.split('/')
+  const first = parts[0]
+  const second = parts[1]
+  if (first !== undefined && second !== undefined && MONOREPO_CONTAINER_DIRS.has(first)) {
+    return `${first}/${second}`
+  }
+  return null
+}
+
+/**
+ * 基于工单 `scope_paths`、需求/工单原文中显式提到的子应用路径与本轮变更文件，
+ * 推断 monorepo 中合法的子应用根前缀（如 `apps/web3`、`packages/sdk`）。
+ * 仅返回在提交文件树 `treeFiles` 中真实存在的子应用目录前缀，防止无依据的跨目录假绿。
+ */
+export function inferMonorepoSubappPrefixes(input: {
+  readonly scopePaths?: readonly string[]
+  readonly contextTexts?: readonly string[]
+  readonly changedFiles?: readonly string[]
+  readonly treeFiles: ReadonlySet<string>
+}): readonly string[] {
+  const candidates = new Set<string>()
+
+  const treeDirs = new Set<string>()
+  for (const filePath of input.treeFiles) {
+    let idx = filePath.indexOf('/')
+    while (idx !== -1) {
+      treeDirs.add(filePath.slice(0, idx))
+      idx = filePath.indexOf('/', idx + 1)
+    }
+  }
+
+  const addIfSubappDirExists = (rawPrefix: string) => {
+    const prefix = normalizeDirPrefix(rawPrefix)
+    if (prefix === '' || prefix === '*' || prefix.includes('..')) return
+    if (!treeDirs.has(prefix)) return
+    candidates.add(prefix)
+  }
+
+  // 1. 最权威来源：节点 / 工作流 scope_paths。
+  // 一旦 scope_paths 已明确限定一个或多个有效子应用前缀，严格以之为权威边界，
+  // 不再用 contextTexts / changedFiles 扩宽到其他兄弟子应用，彻底杜绝跨子应用假绿。
+  for (const scope of input.scopePaths ?? []) {
+    const clean = normalizeDirPrefix(scope)
+    if (clean === '' || clean === '*') continue
+    const monoRoot = extractMonorepoRootFromPath(clean)
+    if (monoRoot !== null) {
+      addIfSubappDirExists(monoRoot)
+    }
+    // 兼顾非标准顶层命名（如 `web3/src/...` 或 `frontend/...`）：向上查找包含子包清单文件的目录前缀
+    const parts = clean.split('/')
+    for (let i = 1; i <= parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/')
+      if (!treeDirs.has(dir)) continue
+      if (SUBAPP_MANIFEST_FILES.some((manifest) => input.treeFiles.has(`${dir}/${manifest}`))) {
+        candidates.add(dir)
+      }
+    }
+  }
+  if (candidates.size > 0) {
+    return [...candidates]
+  }
+
+  // 2. 仅当 scope_paths 为空、通配 `*` 或未命中具体子应用目录时，才回退到条款/工单原文中显式提及的子应用前缀
+  for (const text of input.contextTexts ?? []) {
+    for (const match of text.matchAll(MONOREPO_SUBAPP_PREFIX_REGEX)) {
+      const prefix = match[1]
+      if (prefix !== undefined) addIfSubappDirExists(prefix)
+    }
+  }
+  if (candidates.size > 0) {
+    return [...candidates]
+  }
+
+  // 3. 仍无显式子应用前缀时，若本轮全部变更文件都聚焦于同一个 monorepo 子应用目录，补充该唯一子应用前缀
+  if (input.changedFiles !== undefined && input.changedFiles.length > 0) {
+    const changedRoots = new Set<string>()
+    let allInMonorepoSubapp = true
+    for (const changed of input.changedFiles) {
+      const monoRoot = extractMonorepoRootFromPath(changed)
+      if (monoRoot === null) {
+        allInMonorepoSubapp = false
+        break
+      }
+      changedRoots.add(monoRoot)
+    }
+    if (allInMonorepoSubapp && changedRoots.size === 1) {
+      for (const onlyRoot of changedRoots) addIfSubappDirExists(onlyRoot)
+    }
+  }
+
+  return [...candidates]
+}
+
+/**
+ * 核对条款要求的交付文件是否存在于提交树中：
+ * - 若文件本身已存在于仓库根（`treeFiles.has(file)`）直接通过；
+ * - 若文件已带 monorepo 容器前缀（如 `apps/web3/...`），只做精确匹配，不做二次拼接；
+ * - 若文件为裸子应用路径（如 `src/...`），在合法推断的 monorepo 子应用前缀下检查 `${prefix}/${file}` 是否存在。
+ */
+export function findMissingDeliverableFiles(input: {
+  readonly requiredFiles: readonly string[]
+  readonly treeFiles: ReadonlySet<string>
+  readonly scopePaths?: readonly string[]
+  readonly contextTexts?: readonly string[]
+  readonly changedFiles?: readonly string[]
+}): readonly string[] {
+  if (input.requiredFiles.length === 0) return []
+  const subappPrefixes = inferMonorepoSubappPrefixes({
+    treeFiles: input.treeFiles,
+    ...(input.scopePaths === undefined ? {} : { scopePaths: input.scopePaths }),
+    ...(input.contextTexts === undefined ? {} : { contextTexts: input.contextTexts }),
+    ...(input.changedFiles === undefined ? {} : { changedFiles: input.changedFiles }),
+  })
+  const missing: string[] = []
+  for (const filePath of input.requiredFiles) {
+    if (input.treeFiles.has(filePath)) continue
+    const firstSegment = filePath.split('/')[0] ?? ''
+    if (MONOREPO_CONTAINER_DIRS.has(firstSegment)) {
+      missing.push(filePath)
+      continue
+    }
+    const matchedInSubapp = subappPrefixes.some((prefix) =>
+      input.treeFiles.has(`${prefix}/${filePath}`),
+    )
+    if (!matchedInSubapp) {
+      missing.push(filePath)
+    }
+  }
+  return missing
 }
 
 export async function listCommittedTreeFiles(
@@ -1031,6 +1197,9 @@ export interface StageObligationSnapshot {
     readonly text: string
     readonly min_valid_ledger_revision: number
   }[]
+  readonly scopePaths?: readonly string[]
+  readonly changedFiles?: readonly string[]
+  readonly contextTexts?: readonly string[]
 }
 
 export function extractStageObligationSnapshot(context: Context): StageObligationSnapshot {
@@ -1064,7 +1233,31 @@ export function extractStageObligationSnapshot(context: Context): StageObligatio
         },
       ]
     })
-    return { ledgerRevision: rev, obligations }
+    const wfNode =
+      typeof parsed.workflow_node === 'object' && parsed.workflow_node !== null
+        ? (parsed.workflow_node as Record<string, unknown>)
+        : null
+    const scopePaths = Array.isArray(wfNode?.scope_paths)
+      ? wfNode.scope_paths.filter((item): item is string => typeof item === 'string')
+      : undefined
+    const changedFiles = Array.isArray(parsed.isolated_changed_files)
+      ? parsed.isolated_changed_files.filter((item): item is string => typeof item === 'string')
+      : undefined
+    const ticketRec =
+      typeof parsed.ticket === 'object' && parsed.ticket !== null
+        ? (parsed.ticket as Record<string, unknown>)
+        : null
+    const ticketTexts = [ticketRec?.title, ticketRec?.description].filter(
+      (item): item is string => typeof item === 'string' && item.trim() !== '',
+    )
+    const contextTexts = [...ticketTexts, ...obligations.map((obl) => obl.text)]
+    return {
+      ledgerRevision: rev,
+      obligations,
+      ...(scopePaths === undefined ? {} : { scopePaths }),
+      ...(changedFiles === undefined ? {} : { changedFiles }),
+      ...(contextTexts.length === 0 ? {} : { contextTexts }),
+    }
   } catch {
     return { ledgerRevision: null, obligations: [] }
   }
@@ -1159,6 +1352,8 @@ export async function validateStageObligationVerifications(input: {
   readonly projectResults: readonly ProjectCheckResult[] | null
   readonly snapshot: StageObligationSnapshot
   readonly openReviewFindingsCount?: number
+  readonly scopePaths?: readonly string[]
+  readonly changedFiles?: readonly string[]
 }): Promise<
   Result<{
     readonly satisfied: readonly ValidatedObligationVerificationItem[]
@@ -1296,7 +1491,17 @@ export async function validateStageObligationVerifications(input: {
           ),
         )
       }
-      const missing = requiredFiles.filter((filePath) => !treeFiles.has(filePath))
+      const effectiveScopePaths = input.scopePaths ?? input.snapshot.scopePaths
+      const effectiveChangedFiles = input.changedFiles ?? input.snapshot.changedFiles
+      const effectiveContextTexts =
+        input.snapshot.contextTexts ?? input.snapshot.obligations.map((obl) => obl.text)
+      const missing = findMissingDeliverableFiles({
+        requiredFiles,
+        treeFiles,
+        ...(effectiveScopePaths === undefined ? {} : { scopePaths: effectiveScopePaths }),
+        ...(effectiveChangedFiles === undefined ? {} : { changedFiles: effectiveChangedFiles }),
+        contextTexts: effectiveContextTexts,
+      })
       if (missing.length > 0) {
         return err(
           makeError(

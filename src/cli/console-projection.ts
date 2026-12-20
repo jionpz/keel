@@ -21,8 +21,10 @@ import {
   projectManagedWorkflowLifecycle,
 } from '../control/managed/state-machine.js'
 import {
+  alignOwnerQuestion,
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
+  projectLegacySupervisoryOwnerOptions,
 } from '../control/managed/supervisor-handoff.js'
 import {
   actionCategoryLabel,
@@ -2449,12 +2451,19 @@ export function projectTicketViewModel(
               ...activeDecision,
               question: sanitizedLegacy.question,
               action_category: sanitizedLegacy.actionCategory,
-              options: sanitizedLegacy.options.map((text, index) => ({
-                id: `option-${index + 1}`,
-                text,
-              })),
+              options: projectLegacySupervisoryOwnerOptions(
+                activeDecision.options ?? [],
+                sanitizedLegacy,
+              ),
             }
       const scopePresentation = resolveScopeDecisionPresentation(sanitizedDecision, ticket, node)
+      const alignedTianwenNote =
+        tianwenNote === null
+          ? null
+          : alignOwnerQuestion(
+              tianwenNote,
+              scopePresentation.options.map((opt) => opt.text ?? opt.label ?? ''),
+            )
       const validatedRec = resolveValidatedRecommendedOption({
         sanitizedLegacy: sanitizedLegacy !== null,
         options: scopePresentation.options,
@@ -2497,7 +2506,7 @@ export function projectTicketViewModel(
           mustStopGate,
           sanitizedDecision.action_category,
         ),
-        tianwenNote,
+        tianwenNote: alignedTianwenNote,
         tianwenDetail,
         scopeGuidance: scopePresentation.guidance,
         redlineEvidence,

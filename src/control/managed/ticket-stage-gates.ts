@@ -482,7 +482,11 @@ export async function validateExecuteStageResult(input: {
       (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
     )
     if (outside.length > 0) {
-      const reviewFindingPaths = extractPriorReviewFindingPaths(previous, claim.task.worktree_path)
+      const reviewFindingPaths = extractPriorReviewFindingPaths(
+        previous,
+        claim.task.worktree_path,
+        workflowNode.scope_paths,
+      )
       const protectedPatterns = effectiveProtectedPaths(repoBinding?.protected_paths)
       const allWithinWorkflow = outside.every((path) =>
         workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
@@ -1311,6 +1315,7 @@ export async function validateReviewStageResult(input: {
       projectResults: null,
       snapshot,
       openReviewFindingsCount: openFindingEntries(finalResult).length,
+      ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
     })
     if (!checkedObl.ok) {
       const failed = await failStage(
@@ -1406,7 +1411,11 @@ export async function validateReviewStageResult(input: {
   const reviewScopeDelta =
     rework && workflowNode !== null
       ? filterAutoExpandablePaths(
-          extractReviewFindingPaths(openFindingEntries(finalResult), claim.task.worktree_path),
+          extractReviewFindingPaths(
+            openFindingEntries(finalResult),
+            claim.task.worktree_path,
+            workflowNode.scope_paths,
+          ),
           workflowNode,
           effectiveProtectedPaths(repoBinding?.protected_paths),
         )

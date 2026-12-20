@@ -30,7 +30,7 @@ export async function renewWaitingHumanLease(
   return asRole('keel_control', async (c) => {
     const res = await c.query(
       `UPDATE managed_ticket_task
-       SET lease_until = clock_timestamp() + $3 * interval '1 second'
+       SET lease_until = GREATEST(lease_until, clock_timestamp() + $3 * interval '1 second')
        WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2 AND lease_until > clock_timestamp()`,
       [taskId, attemptId, leaseSeconds],
     )
@@ -87,9 +87,9 @@ export async function runTianwenDecisionWithFailover(
     })
     .map(([route]) => route)
 
-  const renewIntervalMs = Math.max(
-    1_000,
-    Math.floor((input.failoverPolicy.leaseSeconds * 1_000) / 3),
+  const renewIntervalMs = Math.min(
+    30_000,
+    Math.max(1_000, Math.floor((input.failoverPolicy.leaseSeconds * 1_000) / 3)),
   )
   const renewTimer =
     input.enableLeaseRenewal === false
