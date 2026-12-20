@@ -14,7 +14,7 @@ import {
 } from '../managed/action-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/tianwen-supervisor.js'
-import { tickManagedTicket } from '../managed/ticket-runtime.js'
+import { type TickManagedTicketObservation, tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
 import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
 import type { ServiceCheckpoint } from './health.js'
@@ -55,6 +55,10 @@ async function attemptManagedPhase(
   phase: ManagedPhase,
   options: ManagedPoolComponentOptions,
   shouldStop: () => boolean,
+  ticketDispatch?: {
+    readonly excludeRepoIds?: readonly string[]
+    readonly onTickObserved?: (event: TickManagedTicketObservation) => void
+  },
 ): Promise<Result<ServiceTickResult | null>> {
   switch (phase) {
     case 'decision': {
@@ -105,10 +109,20 @@ async function attemptManagedPhase(
     }
     case 'ticket': {
       const nowIso = options.supervisorDeps?.now?.()
+      const excludeRepoIds =
+        ticketDispatch?.excludeRepoIds !== undefined && ticketDispatch.excludeRepoIds.length > 0
+          ? ticketDispatch.excludeRepoIds
+          : undefined
+      const onTickObserved = ticketDispatch?.onTickObserved
+      const tickOpts = {
+        ...(nowIso === undefined ? {} : { now: nowIso }),
+        ...(excludeRepoIds === undefined ? {} : { excludeRepoIds }),
+        ...(onTickObserved === undefined ? {} : { onTickObserved }),
+      }
       const result =
-        nowIso === undefined
+        Object.keys(tickOpts).length === 0
           ? await tickManagedTicket(options.worker, options.ticketTaskId)
-          : await tickManagedTicket(options.worker, options.ticketTaskId, { now: nowIso })
+          : await tickManagedTicket(options.worker, options.ticketTaskId, tickOpts)
       if (!result.ok) return result
       if (result.value === null) return { ok: true, value: null }
       return {
@@ -195,6 +209,15 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     ...(options.backpressure?.failureCooldownMs === undefined
       ? {}
       : { failureCooldownMs: options.backpressure.failureCooldownMs }),
+    ...(options.backpressure?.scopedFailureBurstThreshold === undefined
+      ? {}
+      : { scopedFailureBurstThreshold: options.backpressure.scopedFailureBurstThreshold }),
+    ...(options.backpressure?.scopedFailureWindowMs === undefined
+      ? {}
+      : { scopedFailureWindowMs: options.backpressure.scopedFailureWindowMs }),
+    ...(options.backpressure?.scopedFailureCooldownMs === undefined
+      ? {}
+      : { scopedFailureCooldownMs: options.backpressure.scopedFailureCooldownMs }),
   })
   const backlogProbeIntervalMs = Math.max(500, options.backpressure?.probeIntervalMs ?? 5_000)
   let lastBacklogProbeAt = 0
@@ -223,6 +246,16 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
       workers: ticketWorkers,
       effective_workers: snap.effectiveSlots,
       ...(snap.mode === 'normal' ? {} : { backpressure_mode: snap.mode }),
+      ...(snap.pausedScopes.length === 0
+        ? {}
+        : {
+            paused_repo_count: snap.pausedScopes.length,
+            paused_repos: snap.pausedScopes.map((item) => ({
+              repo_id: item.scope,
+              reason: item.reason,
+              paused_until: new Date(item.pausedUntilMs).toISOString(),
+            })),
+          }),
     }
   }
   const coordinatorPhases: ManagedPhase[] = ['decision', 'supervise', 'workflow']
@@ -347,7 +380,20 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
         continue
       }
       try {
-        const result = await attemptManagedPhase('ticket', options, () => context.stop.requested)
+        const pausedRepos = governor.getPausedScopes(nowMsFn())
+        const result = await attemptManagedPhase('ticket', options, () => context.stop.requested, {
+          ...(pausedRepos.length === 0 ? {} : { excludeRepoIds: pausedRepos }),
+          onTickObserved: (event) => {
+            const obsNow = nowMsFn()
+            if (event.status === 'ERROR') {
+              governor.recordScopedFailure(event.repoId, event.errorKind ?? 'TICKET_ERROR', obsNow)
+            } else if (event.status === 'PAUSED') {
+              governor.recordScopedFailure(event.repoId, `PAUSED:${event.stage}`, obsNow)
+            } else {
+              governor.recordScopedSuccess(event.repoId, obsNow)
+            }
+          },
+        })
         if (!result.ok) {
           governor.recordSlotFailure(nowMsFn())
           await recordSourceFailure(context, key, result.error.kind, result.error.detail, {

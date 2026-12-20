@@ -245,6 +245,7 @@ export function buildDefaultComponents(options: {
       checks: { checks: provider, pollIntervalMs: options.intervals.checks },
       issues: provider,
       pullRequestStates: provider,
+      hostQuotaSnapshot: () => provider.getHostQuotaSnapshot(),
       ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
       checkIntervalMs: options.intervals.checks,
       issueScanIntervalMs: options.intervals.issueScan,

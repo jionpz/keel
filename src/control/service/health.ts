@@ -95,6 +95,7 @@ export interface ServiceRecoverySnapshot {
   readonly executing_actions: number
   readonly uncertain_actions: number
   readonly blocked_actions: number
+  readonly spec_sync_incomplete: number
 }
 
 export interface ServiceStatusSnapshot {
@@ -221,13 +222,61 @@ export async function assertServiceSchema(): Promise<void> {
   })
 }
 
-async function statusCounts(client: PoolClient, table: string): Promise<StatusCounts> {
-  const result = await client.query<{ status: string; count: number }>(
-    `SELECT status, count(*)::int AS count FROM ${table} GROUP BY status ORDER BY status`,
+type QueueBucket = keyof ServiceQueueSnapshot | 'spec_sync_incomplete'
+
+/** 单次 UNION ALL 批量聚合 6 张队列表状态计数与未读全需求工作流数，避免千单规模下多次顺序扫表往返。 */
+async function readAllQueueStatusCounts(client: PoolClient): Promise<{
+  readonly queues: ServiceQueueSnapshot
+  readonly specSyncIncomplete: number
+}> {
+  const result = await client.query<{ bucket: QueueBucket; status: string; count: number }>(
+    `SELECT 'tickets'::text AS bucket, status::text AS status, count(*)::int AS count
+       FROM managed_ticket_task GROUP BY status
+     UNION ALL
+     SELECT 'workflows'::text, status::text, count(*)::int
+       FROM managed_workflow GROUP BY status
+     UNION ALL
+     SELECT 'workflow_nodes'::text, status::text, count(*)::int
+       FROM managed_workflow_node GROUP BY status
+     UNION ALL
+     SELECT 'decisions'::text, status::text, count(*)::int
+       FROM managed_decision_request GROUP BY status
+     UNION ALL
+     SELECT 'outbox'::text, status::text, count(*)::int
+       FROM managed_action_outbox GROUP BY status
+     UNION ALL
+     SELECT 'checks'::text, status::text, count(*)::int
+       FROM managed_check_target GROUP BY status
+     UNION ALL
+     SELECT 'spec_sync_incomplete'::text, 'blocked'::text, count(*)::int
+       FROM managed_workflow
+      WHERE status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+        AND spec_sync_status IN ('incomplete', 'failed')`,
   )
-  return Object.fromEntries(
-    result.rows.map((row) => [String(row.status), Number(row.count)]),
-  ) as StatusCounts
+  const maps: Record<keyof ServiceQueueSnapshot, Record<string, number>> = {
+    tickets: {},
+    workflows: {},
+    workflow_nodes: {},
+    decisions: {},
+    outbox: {},
+    checks: {},
+  }
+  let specSyncIncomplete = 0
+  for (const row of result.rows) {
+    const count = Number(row.count)
+    if (row.bucket === 'spec_sync_incomplete') {
+      specSyncIncomplete = count
+      continue
+    }
+    const target = maps[row.bucket]
+    if (target !== undefined) {
+      target[String(row.status)] = count
+    }
+  }
+  return {
+    queues: maps,
+    specSyncIncomplete,
+  }
 }
 
 async function scalar(client: PoolClient, sql: string, params: unknown[] = []): Promise<number> {
@@ -303,14 +352,7 @@ export async function readServiceStatus(
     const missing = REQUIRED_SERVICE_COMPONENTS.filter((name) => !present.has(name))
     const expected = expectedComponents(healthRows.rows)
 
-    const queues: ServiceQueueSnapshot = {
-      tickets: await statusCounts(c, 'managed_ticket_task'),
-      workflows: await statusCounts(c, 'managed_workflow'),
-      workflow_nodes: await statusCounts(c, 'managed_workflow_node'),
-      decisions: await statusCounts(c, 'managed_decision_request'),
-      outbox: await statusCounts(c, 'managed_action_outbox'),
-      checks: await statusCounts(c, 'managed_check_target'),
-    }
+    const { queues, specSyncIncomplete } = await readAllQueueStatusCounts(c)
     const serviceRow = healthRows.rows.find((row) => row.name === 'service')
     const serviceCp =
       serviceRow?.checkpoint !== null && typeof serviceRow?.checkpoint === 'object'
@@ -399,6 +441,7 @@ export async function readServiceStatus(
       executing_actions: queues.outbox.EXECUTING ?? 0,
       uncertain_actions: queues.outbox.UNCERTAIN ?? 0,
       blocked_actions: activeOutboxProblems.blocked,
+      spec_sync_incomplete: specSyncIncomplete,
     }
 
     const unhealthy =

@@ -211,6 +211,39 @@ const POLL_INTERVAL_MS = 10_000
 const POLL_TIMEOUT_MS = 30 * 60_000
 const EMPTY_SETTLE_MS = 90_000
 const ISSUE_READ_BACKOFF_MS = 60_000
+const DEFAULT_RECONCILE_QUOTA_RESERVE = 200
+
+export interface GitHubHostQuotaSnapshot {
+  readonly host: string
+  readonly limit: number | null
+  readonly remaining: number
+  readonly reservedForReconciliation: number
+  readonly resetAt: string
+  readonly issueReadsDeferred: boolean
+  readonly observedAt: string
+}
+
+interface HostQuotaRecord {
+  readonly host: string
+  readonly limit: number | null
+  readonly remaining: number
+  readonly resetMs: number
+  readonly observedAtMs: number
+}
+
+function parseNonNegativeHeaderInt(raw: string | null): number | null {
+  if (raw === null || !/^\d+$/.test(raw.trim())) return null
+  const n = Number(raw.trim())
+  return Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+function defaultReconcileQuotaReserveFromEnv(): number {
+  const raw = process.env.KEEL_GITHUB_RECONCILE_QUOTA_RESERVE?.trim()
+  if (raw === undefined || raw === '') return DEFAULT_RECONCILE_QUOTA_RESERVE
+  if (!/^\d+$/.test(raw)) return DEFAULT_RECONCILE_QUOTA_RESERVE
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_RECONCILE_QUOTA_RESERVE
+}
 
 type PrCreationDispatchControl = Parameters<PullRequestGateway['createPullRequest']>[1]
 type PrCreationDispatchTarget = Parameters<PrCreationDispatchControl['checkCurrentAuthority']>[0]
@@ -282,6 +315,8 @@ export interface GitHubProviderOptions {
   readonly pollTimeoutMs?: number
   /** 覆盖「无人上报」静默期 —— 测试用毫秒级 */
   readonly emptySettleMs?: number
+  /** 为回执对账、CI 观测与外写操作预留的主机剩余配额水位；触及后暂缓低优先级 Issue 读扫描（默认 200 或 KEEL_GITHUB_RECONCILE_QUOTA_RESERVE）。 */
+  readonly reconcileQuotaReserve?: number
   readonly fetchFn?: typeof fetch
 }
 
@@ -669,6 +704,10 @@ export class GitHubProvider
   /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
   private readonly readLimits = new Map<string, GitHubRateLimitFact>()
+  /** 按 API origin + host + credential 共享实时配额状态（键经 SHA-256 隔离，不含明文凭据）。 */
+  private readonly hostQuotas = new Map<string, HostQuotaRecord>()
+  private readonly explicitReconcileQuotaReserve: number | undefined
+  private readonly defaultReconcileQuotaReserve: number
 
   constructor(opts: GitHubProviderOptions = {}) {
     this.apiRootOverride = opts.apiRoot
@@ -681,6 +720,68 @@ export class GitHubProvider
     this.pollIntervalMs = opts.pollIntervalMs ?? POLL_INTERVAL_MS
     this.pollTimeoutMs = opts.pollTimeoutMs ?? POLL_TIMEOUT_MS
     this.emptySettleMs = opts.emptySettleMs ?? EMPTY_SETTLE_MS
+    this.explicitReconcileQuotaReserve =
+      opts.reconcileQuotaReserve === undefined
+        ? undefined
+        : Math.max(0, Math.floor(opts.reconcileQuotaReserve))
+    this.defaultReconcileQuotaReserve = defaultReconcileQuotaReserveFromEnv()
+  }
+
+  private effectiveQuotaReserve(limit: number | null): number {
+    if (this.explicitReconcileQuotaReserve !== undefined) {
+      return this.explicitReconcileQuotaReserve
+    }
+    if (this.defaultReconcileQuotaReserve <= 0) return 0
+    if (limit !== null && limit > 0) {
+      return Math.min(this.defaultReconcileQuotaReserve, Math.floor(limit * 0.2))
+    }
+    return this.defaultReconcileQuotaReserve
+  }
+
+  private recordQuotaHeaders(
+    quotaKey: string,
+    host: string,
+    headers: Headers,
+    nowMs: number,
+  ): void {
+    const remaining = parseNonNegativeHeaderInt(headers.get('x-ratelimit-remaining'))
+    const resetSec = parseNonNegativeHeaderInt(headers.get('x-ratelimit-reset'))
+    if (remaining === null || resetSec === null) return
+    const resetMs = resetSec * 1000
+    if (!Number.isFinite(resetMs) || resetMs <= nowMs) return
+    const limit = parseNonNegativeHeaderInt(headers.get('x-ratelimit-limit'))
+    for (const [key, entry] of this.hostQuotas) {
+      if (entry.resetMs <= nowMs) this.hostQuotas.delete(key)
+    }
+    this.hostQuotas.set(quotaKey, {
+      host,
+      limit,
+      remaining,
+      resetMs,
+      observedAtMs: nowMs,
+    })
+  }
+
+  /** 返回按主机共享的脱敏 REST 配额快照（不含任何 token 或凭据摘要），供健康心跳与压测观测。 */
+  getHostQuotaSnapshot(nowMs = Date.now()): readonly GitHubHostQuotaSnapshot[] {
+    const out: GitHubHostQuotaSnapshot[] = []
+    for (const [key, entry] of this.hostQuotas) {
+      if (entry.resetMs <= nowMs) {
+        this.hostQuotas.delete(key)
+        continue
+      }
+      const reserve = this.effectiveQuotaReserve(entry.limit)
+      out.push({
+        host: entry.host,
+        limit: entry.limit,
+        remaining: entry.remaining,
+        reservedForReconciliation: reserve,
+        resetAt: new Date(entry.resetMs).toISOString(),
+        issueReadsDeferred: reserve > 0 && entry.remaining <= reserve,
+        observedAt: new Date(entry.observedAtMs).toISOString(),
+      })
+    }
+    return out.sort((a, b) => a.host.localeCompare(b.host))
   }
 
   /**
@@ -879,6 +980,10 @@ export class GitHubProvider
             ? 'issue'
             : undefined
     // 局部缓存按实际 API origin、仓库主机和当前凭据隔离；键不进入错误、存储或日志。
+    const quotaKey = createHash('sha256')
+      .update(`quota\0${rootOrigin}\0${id.tokenKey}\0`)
+      .update(token)
+      .digest('hex')
     const readKey =
       readScope === undefined
         ? undefined
@@ -886,8 +991,9 @@ export class GitHubProvider
             .update(`${readScope}\0${rootOrigin}\0${id.tokenKey}\0`)
             .update(token)
             .digest('hex')
+    const nowBeforeFetch = Date.now()
     const readLimit = readKey === undefined ? undefined : this.readLimits.get(readKey)
-    if (readLimit !== undefined && readLimit.notBeforeMs > Date.now())
+    if (readLimit !== undefined && readLimit.notBeforeMs > nowBeforeFetch)
       return err({
         ...makeError(
           'HARNESS_UNAVAILABLE',
@@ -900,6 +1006,34 @@ export class GitHubProvider
           remoteEffectUnknown: false,
         }),
       })
+    // 按主机共享配额保护：剩余配额跌至回执对账保留水位以下时，暂缓低优先级 Issue 扫描读取，
+    // 确保 UNCERTAIN 回执对账、CI 检查观测与合并/回写动作仍保有充足配额。
+    if (readScope === 'issue') {
+      const hostQuota = this.hostQuotas.get(quotaKey)
+      if (hostQuota !== undefined && hostQuota.resetMs > nowBeforeFetch) {
+        const reserve = this.effectiveQuotaReserve(hostQuota.limit)
+        if (reserve > 0 && hostQuota.remaining <= reserve) {
+          const reserveLimit: GitHubRateLimitFact = {
+            provider: 'github',
+            status: 429,
+            notBeforeMs: hostQuota.resetMs,
+            basis: 'quota_reset',
+          }
+          return err({
+            ...makeError(
+              'HARNESS_UNAVAILABLE',
+              `GitHub 主机 ${id.tokenKey} 剩余配额 ${hostQuota.remaining} 已触及回执对账保留水位（${reserve}），暂缓低优先级 Issue 读取至 ${new Date(hostQuota.resetMs).toISOString()}`,
+            ),
+            rateLimit: reserveLimit,
+            operationalFact: opFact('rate_limited', {
+              httpStatus: 429,
+              retryNotBeforeMs: hostQuota.resetMs,
+              remoteEffectUnknown: false,
+            }),
+          })
+        }
+      }
+    }
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
@@ -1006,6 +1140,8 @@ export class GitHubProvider
         return err(makeError('AUTH_FAILED', 'GitHub API 响应来源与预期 origin 不一致'))
       }
     }
+
+    this.recordQuotaHeaders(quotaKey, id.tokenKey, res.headers, Date.now())
 
     // 先处理明确限流的响应，不能让临时不可查变成「远端能力不支持」。
     if (res.status === 403 || res.status === 429) {

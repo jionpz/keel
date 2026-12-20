@@ -339,4 +339,31 @@ describe('service health', () => {
     expect(degradedStatus.dead_letter.tickets).toBe(1)
     expect(degradedStatus.state).toBe('degraded')
   })
+
+  it('单次 UNION ALL 批量健康统计准确暴露活跃未读全需求工作流数（spec_sync_incomplete）', async () => {
+    await recordRequired()
+    await seedQueues()
+    const repoId = (await asOwner((c) => c.query<{ id: string }>('SELECT id FROM repo LIMIT 1')))
+      .rows[0]?.id as string
+    const pkgDigest = sha256CanonicalJson({})
+
+    await asOwner(async (c) => {
+      // 1 条活跃 incomplete（应计入）+ 1 条活跃 failed（应计入）+ 1 条终态 DONE incomplete（不应计入）
+      await c.query(
+        `INSERT INTO managed_workflow (
+           id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+           request, scope_paths, completion_target, status, spec_sync_status
+         ) VALUES
+           (gen_random_uuid(), $1, $2, $3, $4, '/tmp/h-inc', 'inc', '["*"]'::jsonb, 'merged', 'RUNNING', 'incomplete'),
+           (gen_random_uuid(), $1, $2, $3, $4, '/tmp/h-fail', 'fail', '["*"]'::jsonb, 'merged', 'READY', 'failed'),
+           (gen_random_uuid(), $1, $2, $3, $4, '/tmp/h-done', 'done', '["*"]'::jsonb, 'merged', 'DONE', 'incomplete')`,
+        [repoId, pkgDigest, HASH, 'f'.repeat(40)],
+      )
+    })
+
+    const status = await readServiceStatus({ now: NOW, staleAfterMs: 30_000 })
+    expect(status.recovery.spec_sync_incomplete).toBe(2)
+    expect(status.queues.workflows.RUNNING).toBe(1)
+    expect(status.queues.workflows.DONE).toBe(1)
+  })
 })

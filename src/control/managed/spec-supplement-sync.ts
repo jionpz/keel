@@ -103,6 +103,8 @@ export interface SpecSupplementSyncResult {
   readonly hasMoreDue?: boolean
   readonly hostRateLimited?: boolean
   readonly oldestUnverifiedAt?: string | null
+  /** 本轮已生效规范变更的 P99 生效延迟（毫秒）。 */
+  readonly applyLatencyP99Ms?: number | null
 }
 
 export interface WorkflowSpecSyncGateStatus {
@@ -964,6 +966,7 @@ export async function syncManagedSpecSupplements(
 
   const workflows = preloaded.workflows
   const applied: SpecSupplementApplicationItem[] = []
+  const appliedLatenciesMs: number[] = []
   const failures: SpecSupplementFailure[] = []
   const outcomes: SpecSupplementWorkflowOutcome[] = []
   const pendingUpdates: PendingSpecSyncStateUpdate[] = []
@@ -1333,6 +1336,14 @@ export async function syncManagedSpecSupplements(
             now,
           })
           if (item !== null) {
+            const commentMs = Date.parse(comment.createdAt)
+            if (
+              item.outcome === 'applied' &&
+              Number.isFinite(nowMs) &&
+              Number.isFinite(commentMs)
+            ) {
+              appliedLatenciesMs.push(Math.max(0, Math.round(nowMs - commentMs)))
+            }
             applied.push(item)
             appliedForWorkflow += 1
             existingCommentIds.add(comment.id)
@@ -1382,6 +1393,11 @@ export async function syncManagedSpecSupplements(
             now,
           })
           if (item !== null) {
+            const editCreatedIso = issueSnap.updatedAt ?? now
+            const editMs = Date.parse(editCreatedIso)
+            if (item.outcome === 'applied' && Number.isFinite(nowMs) && Number.isFinite(editMs)) {
+              appliedLatenciesMs.push(Math.max(0, Math.round(nowMs - editMs)))
+            }
             applied.push(item)
             appliedForWorkflow += 1
           }
@@ -1561,6 +1577,17 @@ export async function syncManagedSpecSupplements(
     })
   }
 
+  const applyLatencies = [...appliedLatenciesMs].sort((a, b) => a - b)
+  const applyLatencyP99Ms =
+    applyLatencies.length === 0
+      ? null
+      : (applyLatencies[
+          Math.min(
+            applyLatencies.length - 1,
+            Math.max(0, Math.ceil(applyLatencies.length * 0.99) - 1),
+          )
+        ] ?? null)
+
   return {
     checkedWorkflows: workflows.length,
     applied,
@@ -1571,6 +1598,7 @@ export async function syncManagedSpecSupplements(
     hasMoreDue: preloaded.hasMoreDue,
     hostRateLimited: domainBackoffUntil.size > 0,
     oldestUnverifiedAt,
+    ...(applyLatencyP99Ms === null ? {} : { applyLatencyP99Ms }),
   }
 }
 

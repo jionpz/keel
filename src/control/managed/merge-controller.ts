@@ -674,6 +674,7 @@ export interface EvaluateMergeOptions {
 
 interface ReadyMergeCandidate {
   readonly task_id: string
+  readonly repo_id: string
   readonly target_id: string
   readonly pr_number: number
   readonly pr_url: string
@@ -791,7 +792,7 @@ async function listReadyMergeCandidates(
               ) AS branch_rank
        FROM eligible
      )
-     SELECT task_id, target_id, pr_number, pr_url, head_branch, base_branch,
+     SELECT task_id, repo_id, target_id, pr_number, pr_url, head_branch, base_branch,
             head_sha, base_sha, integration_tree_sha, diff_digest,
             remote_url, check_evidence_digest
      FROM ranked
@@ -831,6 +832,18 @@ export async function evaluateAndQueueMergeForReadyTicket(
     for (const candidate of candidates) {
       if (options.shouldStop?.()) break
       try {
+        // 先命中同仓同分支繁忙缓存，避免繁忙仓库的其余排队候选重复打开预检事务与读取绑定。
+        const candidateBranchKey = `${candidate.repo_id}::${candidate.base_branch}`
+        const earlyBusyReason = busyRepoBranches.get(candidateBranchKey)
+        if (earlyBusyReason !== undefined) {
+          decisions.push({
+            taskId: candidate.task_id,
+            outcome: 'SKIPPED',
+            reasons: [earlyBusyReason],
+          })
+          continue
+        }
+        const precheckNow = nowFn()
         const previewBlock = await asRole('keel_control', async (c) => {
           const row = await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1',
@@ -841,11 +854,18 @@ export async function evaluateAndQueueMergeForReadyTicket(
             return {
               task: null,
               blocked: { taskId: candidate.task_id, outcome: 'SKIPPED' as const },
+              busyReason: null as 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY' | null,
+              repoDefaultBranch: null as string | null,
             }
           }
           const staleTarget = await checkCurrentMergeTargetFreshInTx(c, task, candidate)
           if (staleTarget !== null) {
-            return { task, blocked: staleTarget }
+            return {
+              task,
+              blocked: staleTarget,
+              busyReason: null as 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY' | null,
+              repoDefaultBranch: null as string | null,
+            }
           }
           const specSyncGate = await readTaskWorkflowSpecSyncGateInTx(c, task.id)
           if (specSyncGate?.blocking === true) {
@@ -859,6 +879,8 @@ export async function evaluateAndQueueMergeForReadyTicket(
                   ...(specSyncGate.detail === null ? [] : [specSyncGate.detail]),
                 ],
               },
+              busyReason: null as 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY' | null,
+              repoDefaultBranch: null as string | null,
             }
           }
           const blocked = await checkExternalPrReviewGateInTx(
@@ -867,33 +889,21 @@ export async function evaluateAndQueueMergeForReadyTicket(
             candidate,
             options.reviewRework,
           )
-          return { task, blocked }
-        })
-        if (previewBlock.blocked !== null) {
-          decisions.push(previewBlock.blocked)
-          continue
-        }
-        const taskPreview = previewBlock.task
-        if (taskPreview === null) continue
-        const repo = await getRepoBinding(taskPreview.repo_id)
-        if (repo === null) {
-          const missingRepo = makeError('NOT_FOUND', '找不到 repo 绑定')
-          if (!batchScan) return err(missingRepo)
-          recordCandidateFailure(candidate.task_id, missingRepo)
-          continue
-        }
-        const repoBranchKey = `${taskPreview.repo_id}::${repo.default_branch}`
-        const cachedBusyReason = busyRepoBranches.get(repoBranchKey)
-        if (cachedBusyReason !== undefined) {
-          decisions.push({
-            taskId: candidate.task_id,
-            outcome: 'SKIPPED',
-            reasons: [cachedBusyReason],
-          })
-          continue
-        }
-        const precheckNow = nowFn()
-        const precheckBusyReason = await asRole('keel_control', async (c) => {
+          if (blocked !== null) {
+            return {
+              task,
+              blocked,
+              busyReason: null as 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY' | null,
+              repoDefaultBranch: null as string | null,
+            }
+          }
+          const repoBranchRow = (
+            await c.query<{ default_branch: string }>(
+              'SELECT default_branch FROM repo WHERE id=$1 LIMIT 1',
+              [task.repo_id],
+            )
+          ).rows[0]
+          const targetBranch = repoBranchRow?.default_branch ?? candidate.base_branch
           const sibling = await c.query(
             `SELECT 1
              FROM managed_ticket_task s
@@ -914,9 +924,16 @@ export async function evaluateAndQueueMergeForReadyTicket(
                  $3
                ) = $3
              LIMIT 1`,
-            [taskPreview.id, taskPreview.repo_id, repo.default_branch, precheckNow],
+            [task.id, task.repo_id, targetBranch, precheckNow],
           )
-          if (sibling.rowCount !== 0) return 'MERGE_SYNC_PIPELINE_BUSY' as const
+          if (sibling.rowCount !== 0) {
+            return {
+              task,
+              blocked: null,
+              busyReason: 'MERGE_SYNC_PIPELINE_BUSY' as const,
+              repoDefaultBranch: targetBranch,
+            }
+          }
           const slotBusy = await c.query(
             `SELECT 1
              FROM managed_merge_queue_slot m
@@ -933,17 +950,50 @@ export async function evaluateAndQueueMergeForReadyTicket(
                  )
                )
              LIMIT 1`,
-            [taskPreview.repo_id, repo.default_branch, taskPreview.id, precheckNow],
+            [task.repo_id, targetBranch, task.id, precheckNow],
           )
-          if (slotBusy.rowCount !== 0) return 'MERGE_QUEUE_BUSY' as const
-          return null
+          return {
+            task,
+            blocked: null,
+            busyReason: slotBusy.rowCount !== 0 ? ('MERGE_QUEUE_BUSY' as const) : null,
+            repoDefaultBranch: targetBranch,
+          }
         })
-        if (precheckBusyReason !== null) {
-          busyRepoBranches.set(repoBranchKey, precheckBusyReason)
+        if (previewBlock.blocked !== null) {
+          decisions.push(previewBlock.blocked)
+          continue
+        }
+        const taskPreview = previewBlock.task
+        if (taskPreview === null) continue
+        if (previewBlock.busyReason !== null) {
+          busyRepoBranches.set(candidateBranchKey, previewBlock.busyReason)
+          if (previewBlock.repoDefaultBranch !== null) {
+            busyRepoBranches.set(
+              `${taskPreview.repo_id}::${previewBlock.repoDefaultBranch}`,
+              previewBlock.busyReason,
+            )
+          }
           decisions.push({
             taskId: candidate.task_id,
             outcome: 'SKIPPED',
-            reasons: [precheckBusyReason],
+            reasons: [previewBlock.busyReason],
+          })
+          continue
+        }
+        const repo = await getRepoBinding(taskPreview.repo_id)
+        if (repo === null) {
+          const missingRepo = makeError('NOT_FOUND', '找不到 repo 绑定')
+          if (!batchScan) return err(missingRepo)
+          recordCandidateFailure(candidate.task_id, missingRepo)
+          continue
+        }
+        const repoBranchKey = `${taskPreview.repo_id}::${repo.default_branch}`
+        const cachedBusyReason = busyRepoBranches.get(repoBranchKey)
+        if (cachedBusyReason !== undefined) {
+          decisions.push({
+            taskId: candidate.task_id,
+            outcome: 'SKIPPED',
+            reasons: [cachedBusyReason],
           })
           continue
         }

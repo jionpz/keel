@@ -55,6 +55,17 @@ export interface OriginalIssueCostAndLatency {
   readonly max_wait_ms: number | null
 }
 
+export interface SpecSyncFreshnessSummary {
+  readonly active_tracked_workflows: number
+  readonly incomplete_or_failed_workflows: number
+  readonly oldest_unverified_at: string | null
+  readonly oldest_unverified_age_ms: number | null
+  readonly spec_changes_applied: number
+  readonly spec_change_apply_p50_ms: number | null
+  readonly spec_change_apply_p95_ms: number | null
+  readonly spec_change_apply_p99_ms: number | null
+}
+
 export interface OriginalIssueWindowSummary {
   readonly total: number
   readonly delivered: number
@@ -73,6 +84,7 @@ export interface OriginalIssueWindowSummary {
   readonly evidence_gaps: number
   readonly spec_sync_incomplete: number
   readonly cost_and_latency: OriginalIssueCostAndLatency
+  readonly spec_sync_freshness: SpecSyncFreshnessSummary
 }
 
 export interface OriginalIssueManifestEntry {
@@ -145,6 +157,7 @@ export interface OriginalIssueManifestReport {
     readonly merged_per_hour: number | null
   }
   readonly cost_and_latency: OriginalIssueCostAndLatency
+  readonly spec_sync_freshness: SpecSyncFreshnessSummary
   readonly items: readonly OriginalIssueReconciliationItem[]
 }
 
@@ -385,6 +398,49 @@ const ORIGINAL_ISSUE_ROLLUP_TAIL_SQL = `,
            min(created_at) AS earliest_created_at
     FROM root_workflows
     GROUP BY repo_id, issue_number
+  ),
+  waiting_human_roots AS (
+    SELECT DISTINCT iw_wait.root_workflow_id
+    FROM issue_workflows iw_wait
+    JOIN public.managed_workflow cw ON cw.id = iw_wait.workflow_id
+    LEFT JOIN public.managed_workflow_node wn
+      ON wn.workflow_id = cw.id
+     AND wn.graph_version = cw.current_graph_version
+    LEFT JOIN public.managed_ticket_task tt ON tt.id = wn.ticket_task_id
+    LEFT JOIN public.managed_decision_request dr
+      ON dr.id = tt.pending_decision_id AND dr.revision = tt.pending_decision_revision
+    WHERE cw.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+      AND (
+        cw.status = 'WAITING_HUMAN'
+        OR wn.status = 'WAITING_HUMAN'
+        OR tt.status = 'WAITING_HUMAN'
+        OR dr.status = 'WAITING_HUMAN'
+      )
+  ),
+  latest_node_counts AS (
+    SELECT lw.latest_workflow_id,
+           count(*)::int AS node_count,
+           count(*) FILTER (WHERE wn.status = 'ARCHIVED')::int AS archived_node_count
+    FROM latest_wf lw
+    JOIN public.managed_workflow_node wn
+      ON wn.workflow_id = lw.latest_workflow_id
+     AND wn.graph_version = lw.latest_graph_version
+    GROUP BY lw.latest_workflow_id
+  ),
+  latest_wf_events AS (
+    SELECT e.workflow_id,
+           bool_or(e.type = 'ManagedWorkflowRootVerificationPassed') AS root_verified,
+           (
+             array_agg((e.payload->>'ledger_revision')::int ORDER BY e.seq DESC)
+             FILTER (
+               WHERE e.type = 'ManagedWorkflowObligationLedgerUpdated'
+                 AND (e.payload->>'ledger_revision') ~ '^[0-9]+$'
+             )
+           )[1] AS latest_ledger_revision
+    FROM latest_wf lw
+    JOIN public.managed_workflow_event e ON e.workflow_id = lw.latest_workflow_id
+    WHERE e.type IN ('ManagedWorkflowRootVerificationPassed', 'ManagedWorkflowObligationLedgerUpdated')
+    GROUP BY e.workflow_id
   )
   SELECT lw.repo_id,
          lw.issue_number,
@@ -395,53 +451,11 @@ const ORIGINAL_ISSUE_ROLLUP_TAIL_SQL = `,
          lw.latest_completion_target,
          lw.latest_graph_version,
          lw.latest_spec_sync_status,
-         EXISTS (
-           SELECT 1
-           FROM issue_workflows iw_wait
-           JOIN public.managed_workflow cw ON cw.id = iw_wait.workflow_id
-           LEFT JOIN public.managed_workflow_node wn
-             ON wn.workflow_id = cw.id
-            AND wn.graph_version = cw.current_graph_version
-           LEFT JOIN public.managed_ticket_task tt ON tt.id = wn.ticket_task_id
-           LEFT JOIN public.managed_decision_request dr
-             ON dr.id = tt.pending_decision_id AND dr.revision = tt.pending_decision_revision
-           WHERE iw_wait.root_workflow_id = lw.latest_workflow_id
-             AND cw.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
-             AND (
-               cw.status = 'WAITING_HUMAN'
-               OR wn.status = 'WAITING_HUMAN'
-               OR tt.status = 'WAITING_HUMAN'
-               OR dr.status = 'WAITING_HUMAN'
-             )
-         ) AS latest_has_waiting_human,
-         (
-           SELECT count(*)::int
-           FROM public.managed_workflow_node wn
-           WHERE wn.workflow_id = lw.latest_workflow_id
-             AND wn.graph_version = lw.latest_graph_version
-         ) AS latest_node_count,
-         (
-           SELECT count(*)::int
-           FROM public.managed_workflow_node wn
-           WHERE wn.workflow_id = lw.latest_workflow_id
-             AND wn.graph_version = lw.latest_graph_version
-             AND wn.status = 'ARCHIVED'
-         ) AS latest_archived_node_count,
-         EXISTS (
-           SELECT 1
-           FROM public.managed_workflow_event e
-           WHERE e.workflow_id = lw.latest_workflow_id
-             AND e.type = 'ManagedWorkflowRootVerificationPassed'
-         ) AS latest_root_verified,
-         (
-           SELECT (e.payload->>'ledger_revision')::int
-           FROM public.managed_workflow_event e
-           WHERE e.workflow_id = lw.latest_workflow_id
-             AND e.type = 'ManagedWorkflowObligationLedgerUpdated'
-             AND (e.payload->>'ledger_revision') ~ '^[0-9]+$'
-           ORDER BY e.seq DESC
-           LIMIT 1
-         ) AS latest_ledger_revision,
+         (wh.root_workflow_id IS NOT NULL) AS latest_has_waiting_human,
+         COALESCE(nc.node_count, 0) AS latest_node_count,
+         COALESCE(nc.archived_node_count, 0) AS latest_archived_node_count,
+         COALESCE(we.root_verified, false) AS latest_root_verified,
+         we.latest_ledger_revision,
          ir.earliest_created_at,
          lw.latest_updated_at,
          COALESCE(hb.had_human, false) AS had_human,
@@ -451,6 +465,9 @@ const ORIGINAL_ISSUE_ROLLUP_TAIL_SQL = `,
          COALESCE(mp.merged_pr_numbers, ARRAY[]::int[]) AS merged_pr_numbers
   FROM latest_wf lw
   JOIN issue_rollups ir ON ir.repo_id = lw.repo_id AND ir.issue_number = lw.issue_number
+  LEFT JOIN waiting_human_roots wh ON wh.root_workflow_id = lw.latest_workflow_id
+  LEFT JOIN latest_node_counts nc ON nc.latest_workflow_id = lw.latest_workflow_id
+  LEFT JOIN latest_wf_events we ON we.workflow_id = lw.latest_workflow_id
   LEFT JOIN human_by_issue hb ON hb.repo_id = lw.repo_id AND hb.issue_number = lw.issue_number
   LEFT JOIN cost_by_issue cb ON cb.repo_id = lw.repo_id AND cb.issue_number = lw.issue_number
   LEFT JOIN merged_prs_by_issue mp ON mp.repo_id = lw.repo_id AND mp.issue_number = lw.issue_number`
@@ -493,25 +510,42 @@ const MANIFEST_WORKFLOWS_SQL = `
     SELECT repo_id, issue_number
     FROM unnest($1::uuid[], $2::int[]) AS mk(repo_id, issue_number)
   ),
-  root_workflows AS (
+  manifest_repos AS (
+    SELECT DISTINCT repo_id FROM manifest_keys
+  ),
+  repo_workflows AS MATERIALIZED (
     SELECT mw.id,
            mw.repo_id,
            mw.external_issue,
-           mk.issue_number,
+           substring(mw.external_issue FROM '#([1-9][0-9]{0,8})$')::int AS issue_number,
            mw.status,
            mw.completion_target,
            mw.current_graph_version,
            mw.spec_sync_status,
            mw.created_at,
            mw.updated_at
+    FROM public.managed_workflow mw
+    WHERE mw.repo_id IN (SELECT repo_id FROM manifest_repos)
+      AND mw.external_issue ~ '^[^#]+#[1-9][0-9]{0,8}$'
+  ),
+  root_workflows AS (
+    SELECT rw.id,
+           rw.repo_id,
+           rw.external_issue,
+           rw.issue_number,
+           rw.status,
+           rw.completion_target,
+           rw.current_graph_version,
+           rw.spec_sync_status,
+           rw.created_at,
+           rw.updated_at
     FROM manifest_keys mk
-    JOIN public.managed_workflow mw
-      ON mw.repo_id = mk.repo_id
-     AND mw.external_issue ~ '^[^#]+#[1-9][0-9]{0,8}$'
-     AND substring(mw.external_issue FROM '#([1-9][0-9]{0,8})$')::int = mk.issue_number
+    JOIN repo_workflows rw
+      ON rw.repo_id = mk.repo_id
+     AND rw.issue_number = mk.issue_number
     WHERE NOT EXISTS (
       SELECT 1 FROM public.managed_workflow_event b
-      WHERE b.workflow_id = mw.id
+      WHERE b.workflow_id = rw.id
         AND b.type = 'ManagedWorkflowBound'
         AND NULLIF(b.payload->>'parentWorkflowId', '') IS NOT NULL
     )
@@ -526,6 +560,104 @@ const MANIFEST_INTAKE_SQL = `
   FROM manifest_keys mk
   JOIN public.repo_issue_intake_status ris
     ON ris.repo_id = mk.repo_id AND ris.issue_number = mk.issue_number`
+
+const WINDOW_SPEC_SYNC_FRESHNESS_SQL = `
+  SELECT
+    count(*)::int AS active_tracked_workflows,
+    count(*) FILTER (WHERE w.spec_sync_status IN ('incomplete', 'failed'))::int AS incomplete_or_failed_workflows,
+    MIN(
+      COALESCE(
+        NULLIF(w.spec_sync_state->>'last_complete_synced_at', '')::timestamptz,
+        w.created_at
+      )
+    ) AS oldest_unverified_at
+  FROM public.managed_workflow w
+  JOIN public.repo r ON r.id = w.repo_id
+  WHERE r.provider = 'github'
+    AND w.external_issue ~ '^[^#]+#[1-9][0-9]{0,8}$'
+    AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+    AND w.spec_sync_status <> 'closed'
+    AND ($1::uuid IS NULL OR w.repo_id = $1::uuid)`
+
+const WINDOW_SPEC_CHANGE_LATENCIES_SQL = `
+  SELECT GREATEST(0, EXTRACT(EPOCH FROM (s.applied_at - s.comment_created_at)) * 1000)::double precision AS latency_ms
+  FROM public.managed_spec_supplement s
+  WHERE s.applied_at >= $1::timestamptz
+    AND s.applied_at <= $2::timestamptz
+    AND ($3::uuid IS NULL OR s.repo_id = $3::uuid)`
+
+const MANIFEST_SPEC_SYNC_FRESHNESS_SQL = `
+  WITH manifest_keys AS (
+    SELECT repo_id, issue_number
+    FROM unnest($1::uuid[], $2::int[]) AS mk(repo_id, issue_number)
+  ),
+  manifest_repos AS (
+    SELECT DISTINCT repo_id FROM manifest_keys
+  ),
+  active_repo_workflows AS MATERIALIZED (
+    SELECT w.repo_id,
+           substring(w.external_issue FROM '#([1-9][0-9]{0,8})$')::int AS issue_number,
+           w.spec_sync_status,
+           w.spec_sync_state,
+           w.created_at
+    FROM public.managed_workflow w
+    JOIN public.repo r ON r.id = w.repo_id
+    WHERE w.repo_id IN (SELECT repo_id FROM manifest_repos)
+      AND r.provider = 'github'
+      AND w.external_issue ~ '^[^#]+#[1-9][0-9]{0,8}$'
+      AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+      AND w.spec_sync_status <> 'closed'
+  )
+  SELECT
+    count(*)::int AS active_tracked_workflows,
+    count(*) FILTER (WHERE w.spec_sync_status IN ('incomplete', 'failed'))::int AS incomplete_or_failed_workflows,
+    MIN(
+      COALESCE(
+        NULLIF(w.spec_sync_state->>'last_complete_synced_at', '')::timestamptz,
+        w.created_at
+      )
+    ) AS oldest_unverified_at
+  FROM manifest_keys mk
+  JOIN active_repo_workflows w
+    ON w.repo_id = mk.repo_id
+   AND w.issue_number = mk.issue_number`
+
+const MANIFEST_SPEC_CHANGE_LATENCIES_SQL = `
+  WITH manifest_keys AS (
+    SELECT repo_id, issue_number
+    FROM unnest($1::uuid[], $2::int[]) AS mk(repo_id, issue_number)
+  )
+  SELECT GREATEST(0, EXTRACT(EPOCH FROM (s.applied_at - s.comment_created_at)) * 1000)::double precision AS latency_ms
+  FROM manifest_keys mk
+  JOIN public.managed_spec_supplement s
+    ON s.repo_id = mk.repo_id
+   AND s.issue_number = mk.issue_number`
+
+function buildSpecSyncFreshness(
+  freshnessRow: Record<string, unknown> | undefined,
+  latencyRows: readonly Record<string, unknown>[],
+  referenceMs: number,
+): SpecSyncFreshnessSummary {
+  const oldestUnverifiedAt = toIsoString(freshnessRow?.oldest_unverified_at)
+  const oldestMs = oldestUnverifiedAt === null ? Number.NaN : Date.parse(oldestUnverifiedAt)
+  const oldestAgeMs =
+    Number.isFinite(oldestMs) && Number.isFinite(referenceMs)
+      ? Math.max(0, Math.round(referenceMs - oldestMs))
+      : null
+  const latencies = latencyRows
+    .map((row) => toNullableNumber(row.latency_ms))
+    .filter((v): v is number => v !== null && v >= 0)
+  return {
+    active_tracked_workflows: toNumber(freshnessRow?.active_tracked_workflows),
+    incomplete_or_failed_workflows: toNumber(freshnessRow?.incomplete_or_failed_workflows),
+    oldest_unverified_at: oldestUnverifiedAt,
+    oldest_unverified_age_ms: oldestAgeMs,
+    spec_changes_applied: latencies.length,
+    spec_change_apply_p50_ms: computePercentile(latencies, 0.5),
+    spec_change_apply_p95_ms: computePercentile(latencies, 0.95),
+    spec_change_apply_p99_ms: computePercentile(latencies, 0.99),
+  }
+}
 
 function parseWorkflowAggRow(row: Record<string, unknown>): RawOriginalIssueWorkflowAgg | null {
   if (
@@ -770,6 +902,10 @@ export async function evaluateOriginalIssueWindowWithQuery(
     })
   }
 
+  const freshnessRows = await query(WINDOW_SPEC_SYNC_FRESHNESS_SQL, [opts.repoId ?? null])
+  const latencyRows = await query(WINDOW_SPEC_CHANGE_LATENCIES_SQL, params)
+  const specSyncFreshness = buildSpecSyncFreshness(freshnessRows[0], latencyRows, untilMs)
+
   const total = seenKeys.size
   return {
     total,
@@ -794,6 +930,7 @@ export async function evaluateOriginalIssueWindowWithQuery(
     evidence_gaps: counts.evidence_gaps,
     spec_sync_incomplete: counts.spec_sync_incomplete,
     cost_and_latency: summarizeCostAndLatency(metricRecords),
+    spec_sync_freshness: specSyncFreshness,
   }
 }
 
@@ -952,9 +1089,18 @@ export async function reconcileOriginalIssueManifestWithQuery(
     string,
     { readonly status: string; readonly firstSeenAt: string | null }
   >()
+  let freshnessRow: Record<string, unknown> | undefined
+  let latencyRows: readonly Record<string, unknown>[] = []
   if (queryableRepoIds.length > 0) {
     const wfRows = await query(MANIFEST_WORKFLOWS_SQL, [queryableRepoIds, queryableIssueNumbers])
     const intakeRows = await query(MANIFEST_INTAKE_SQL, [queryableRepoIds, queryableIssueNumbers])
+    freshnessRow = (
+      await query(MANIFEST_SPEC_SYNC_FRESHNESS_SQL, [queryableRepoIds, queryableIssueNumbers])
+    )[0]
+    latencyRows = await query(MANIFEST_SPEC_CHANGE_LATENCIES_SQL, [
+      queryableRepoIds,
+      queryableIssueNumbers,
+    ])
     for (const row of wfRows) {
       const agg = parseWorkflowAggRow(row)
       if (agg !== null) {
@@ -1180,6 +1326,7 @@ export async function reconcileOriginalIssueManifestWithQuery(
           : null,
     },
     cost_and_latency: summarizeCostAndLatency(metricRecords),
+    spec_sync_freshness: buildSpecSyncFreshness(freshnessRow, latencyRows, generatedMs),
     items,
   }
 }
@@ -1206,11 +1353,13 @@ export function formatOriginalIssueManifestText(report: OriginalIssueManifestRep
   const s = report.summary
   const c = report.cost_and_latency
   const tp = report.throughput
+  const sf = report.spec_sync_freshness
   return [
     `original_issue_manifest (${report.generated_at}, total=${report.manifest_total}, dup_ignored=${report.duplicate_manifest_entries_ignored}):`,
     `  delivered: ${s.delivered}/${report.manifest_total} (${pct(s.delivery_rate)}) [merged=${s.delivered_by_target.merged} pr_ready=${s.delivered_by_target.pr_ready} branch_ready=${s.delivered_by_target.branch_ready}] unattended=${s.unattended_delivered}/${report.manifest_total} (${pct(s.unattended_delivery_rate)})`,
     `  funnel: not_ingested=${s.not_ingested} queued=${s.queued_capacity} blocked=${s.blocked_dependency} filtered=${s.filtered_out} in_progress=${s.in_progress} waiting_human=${s.waiting_human} paused=${s.paused} failed=${s.failed} cancelled=${s.cancelled}`,
     `  integrity: evidence_gaps=${s.evidence_gaps} spec_sync_incomplete=${s.spec_sync_incomplete}`,
+    `  spec_freshness: active=${sf.active_tracked_workflows} oldest_unverified=${sf.oldest_unverified_at ?? 'n/a'} oldest_age_ms=${sf.oldest_unverified_age_ms ?? 'n/a'} changes_applied=${sf.spec_changes_applied} apply_p50_ms=${sf.spec_change_apply_p50_ms ?? 'n/a'} apply_p99_ms=${sf.spec_change_apply_p99_ms ?? 'n/a'}`,
     `  throughput: wall_hours=${tp.wall_clock_hours ?? 'n/a'} delivered_per_hour=${tp.delivered_per_hour ?? 'n/a'} merged_per_hour=${tp.merged_per_hour ?? 'n/a'}`,
     `  cost_and_latency: total_usd=${c.total_cost_usd === null ? 'unknown' : c.total_cost_usd.toFixed(4)} avg_delivered_usd=${c.avg_cost_per_delivered_usd === null ? 'unknown' : c.avg_cost_per_delivered_usd.toFixed(4)} missing_rate=${pct(c.cost_missing_rate)} p50_ms=${c.median_duration_ms ?? 'n/a'} p95_ms=${c.p95_duration_ms ?? 'n/a'} p99_ms=${c.p99_duration_ms ?? 'n/a'} max_wait_ms=${c.max_wait_ms ?? 'n/a'}`,
   ].join('\n')
@@ -1220,6 +1369,7 @@ export function formatOriginalIssueManifestMarkdown(report: OriginalIssueManifes
   const s = report.summary
   const c = report.cost_and_latency
   const tp = report.throughput
+  const sf = report.spec_sync_freshness
   return [
     '# Keel 原始 Issue 交付对账报告',
     '',
@@ -1234,6 +1384,7 @@ export function formatOriginalIssueManifestMarkdown(report: OriginalIssueManifes
     `- 无人介入交付：**${s.unattended_delivered}/${report.manifest_total}**（${pct(s.unattended_delivery_rate)}）`,
     `- 漏斗状态：not_ingested=${s.not_ingested} · queued=${s.queued_capacity} · blocked=${s.blocked_dependency} · filtered=${s.filtered_out} · in_progress=${s.in_progress} · waiting_human=${s.waiting_human} · paused=${s.paused} · failed=${s.failed} · cancelled=${s.cancelled}`,
     `- 完整性告警：evidence_gaps=${s.evidence_gaps} · spec_sync_incomplete=${s.spec_sync_incomplete}`,
+    `- 需求新鲜度：活跃追踪 ${sf.active_tracked_workflows} 单 · 最老未核对 \`${sf.oldest_unverified_at ?? 'n/a'}\`（${sf.oldest_unverified_age_ms ?? 'n/a'}ms）· 变更生效 ${sf.spec_changes_applied} 次（P50=${sf.spec_change_apply_p50_ms ?? 'n/a'}ms · P99=${sf.spec_change_apply_p99_ms ?? 'n/a'}ms）`,
     '',
     '## 吞吐、成本与尾部耗时',
     '',

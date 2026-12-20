@@ -295,11 +295,21 @@ export async function claimManagedTicketTask(
   now: string,
   taskId?: string,
   leaseSeconds: number = managedExecutionLeaseSeconds(),
-  options: { readonly respectInfraBackoff?: boolean } = {},
+  options: {
+    readonly respectInfraBackoff?: boolean
+    /** 因同类故障局部熔断而暂缓新派发的仓库 UUID 列表（定向 `taskId` 认领不受此过滤影响）。 */
+    readonly excludeRepoIds?: readonly string[]
+  } = {},
 ): Promise<ManagedTicketClaim | null> {
   return asRole('keel_control', async (c) => {
     await wakeOwnerBudgetExhaustedTasksInTx(c, now, ...(taskId === undefined ? [] : [{ taskId }]))
     const respectInfraBackoff = Boolean(options.respectInfraBackoff)
+    const excludedRepos =
+      taskId !== undefined || options.excludeRepoIds === undefined
+        ? []
+        : options.excludeRepoIds.filter((id) =>
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),
+          )
 
     const deferredIds: string[] = []
     for (let skipped = 0; skipped < 64; skipped++) {
@@ -358,6 +368,7 @@ export async function claimManagedTicketTask(
            FROM managed_ticket_task cand
            WHERE ($1::uuid IS NULL OR cand.id=$1)
              AND NOT (cand.id = ANY($2::uuid[]))
+             AND ($5::uuid[] = '{}'::uuid[] OR NOT (cand.repo_id = ANY($5::uuid[])))
              AND (
                (
                  cand.status='READY'
@@ -377,6 +388,7 @@ export async function claimManagedTicketTask(
              )
          ) fair ON fair.id=t.id
          WHERE NOT (t.id = ANY($2::uuid[]))
+         AND ($5::uuid[] = '{}'::uuid[] OR NOT (t.repo_id = ANY($5::uuid[])))
          AND (
            (
              t.status='READY'
@@ -406,7 +418,7 @@ export async function claimManagedTicketTask(
            ) DESC,
            t.updated_at,t.id
          FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-        [taskId ?? null, deferredIds, now, respectInfraBackoff],
+        [taskId ?? null, deferredIds, now, respectInfraBackoff, excludedRepos],
       )
       const task = candidates.rows[0]
       if (task === undefined) return null

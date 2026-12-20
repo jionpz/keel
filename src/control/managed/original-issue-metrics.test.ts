@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { asOwner, closePool } from '../../fact/db.js'
-import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { evaluateAutonomyMetrics, formatAutonomyMetricsText } from './autonomy-metrics.js'
 import {
   formatOriginalIssueManifestMarkdown,
@@ -496,5 +496,82 @@ describe('按原始 Issue 口径指标与固定清单对账（P0.1）', () => {
       (i) => i.repo_id === null && i.external_issue === 'acme/shared#11',
     )
     expect(ambiguousItem?.disposition).toBe('not_ingested')
+  })
+
+  it('报告需求同步新鲜度：最老未核对时间与变更生效延迟 P50/P95/P99', async () => {
+    const repoId = await seedRepo('https://github.com/acme/freshness.git')
+    const wfOld = await seedWorkflowWithTask({
+      repoId,
+      externalIssue: 'acme/freshness#1',
+      status: 'RUNNING',
+      target: 'merged',
+      specSyncStatus: 'complete',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:30:00.000Z',
+    })
+    const wfRecent = await seedWorkflowWithTask({
+      repoId,
+      externalIssue: 'acme/freshness#2',
+      status: 'RUNNING',
+      target: 'merged',
+      specSyncStatus: 'incomplete',
+      createdAt: '2026-12-10T00:20:00.000Z',
+      updatedAt: '2026-12-10T00:30:00.000Z',
+    })
+
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow
+         SET spec_sync_state = '{"status":"complete","last_complete_synced_at":"2026-12-10T00:10:00.000Z"}'::jsonb
+         WHERE id = $1`,
+        [wfOld],
+      )
+      // 插入 3 条规范变更生效记录，延迟分别为 10s、30s、90s
+      await c.query(
+        `INSERT INTO managed_spec_supplement (
+           id, repo_id, workflow_id, issue_number, source_kind, comment_id,
+           author_login, body, body_digest, comment_created_at, phase_applied, applied_at
+         ) VALUES
+           (gen_random_uuid(), $1, $2, 1, 'comment', 101, 'owner', 'c1', $4, '2026-12-10T00:15:00.000Z', 'pre_pr', '2026-12-10T00:15:10.000Z'),
+           (gen_random_uuid(), $1, $2, 1, 'comment', 102, 'owner', 'c2', $5, '2026-12-10T00:20:00.000Z', 'pre_pr', '2026-12-10T00:20:30.000Z'),
+           (gen_random_uuid(), $1, $3, 2, 'comment', 103, 'owner', 'c3', $6, '2026-12-10T00:25:00.000Z', 'pre_pr', '2026-12-10T00:26:30.000Z')`,
+        [repoId, wfOld, wfRecent, sha256Text('c1'), sha256Text('c2'), sha256Text('c3')],
+      )
+    })
+
+    const report = await reconcileOriginalIssueManifest(
+      {
+        batch_started_at: '2026-12-10T00:00:00.000Z',
+        entries: [
+          { repo_id: repoId, issue_number: 1 },
+          { repo_id: repoId, issue_number: 2 },
+        ],
+      },
+      { now: () => '2026-12-10T01:00:00.000Z' },
+    )
+
+    expect(report.spec_sync_freshness).toEqual({
+      active_tracked_workflows: 2,
+      incomplete_or_failed_workflows: 1,
+      oldest_unverified_at: '2026-12-10T00:10:00.000Z',
+      oldest_unverified_age_ms: 3_000_000,
+      spec_changes_applied: 3,
+      spec_change_apply_p50_ms: 30_000,
+      spec_change_apply_p95_ms: 84_000,
+      spec_change_apply_p99_ms: 88_800,
+    })
+    expect(formatOriginalIssueManifestText(report)).toContain('apply_p99_ms=88800')
+    expect(formatOriginalIssueManifestMarkdown(report)).toContain('P99=88800ms')
+
+    const autonomy = await evaluateAutonomyMetrics({
+      repoId,
+      since: '2026-12-10T00:00:00.000Z',
+      until: '2026-12-10T01:00:00.000Z',
+    })
+    expect(autonomy.original_issues?.spec_sync_freshness.spec_change_apply_p99_ms).toBe(88_800)
+    expect(autonomy.original_issues?.spec_sync_freshness.oldest_unverified_at).toBe(
+      '2026-12-10T00:10:00.000Z',
+    )
+    expect(formatAutonomyMetricsText(autonomy)).toContain('spec_apply_p99_ms=88800')
   })
 })

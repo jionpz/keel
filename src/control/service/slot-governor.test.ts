@@ -188,4 +188,39 @@ describe('createTicketSlotGovernor 动态并发与背压控制', () => {
     }
     expect(claimedSlots.has(0)).toBe(true)
   })
+
+  it('同类故障集中爆发时仅局部熔断暂停受影响仓库，不影响健康仓库并按冷却期自动恢复', () => {
+    const gov = createTicketSlotGovernor({
+      maxSlots: 8,
+      scopedFailureBurstThreshold: 3,
+      scopedFailureWindowMs: 60_000,
+      scopedFailureCooldownMs: 30_000,
+    })
+
+    // 不同故障类型不混算，不会误触发局部熔断
+    gov.recordScopedFailure('repo-a', 'HARNESS_UNAVAILABLE', 10_000)
+    gov.recordScopedFailure('repo-a', 'WORKSPACE_ERROR', 11_000)
+    expect(gov.getPausedScopes(12_000)).toEqual([])
+
+    // 同一仓库同类故障在 60s 窗口内达 3 次 → 仅熔断 repo-a，repo-b 不受影响
+    gov.recordScopedFailure('repo-a', 'HARNESS_UNAVAILABLE', 15_000)
+    const snapped = gov.recordScopedFailure('repo-a', 'HARNESS_UNAVAILABLE', 20_000)
+    expect(gov.getPausedScopes(20_000)).toEqual(['repo-a'])
+    expect(snapped.pausedScopes).toEqual([
+      { scope: 'repo-a', reason: 'HARNESS_UNAVAILABLE', pausedUntilMs: 50_000 },
+    ])
+    // 全局执行槽仍保持 8 槽健康，健康仓库 repo-b 照常满速运行
+    expect(snapped.effectiveSlots).toBe(8)
+    expect(gov.recordScopedSuccess('repo-b', 25_000).pausedScopes).toHaveLength(1)
+
+    // 冷却期未到继续保持暂停，到期（50_000ms）后自动解除恢复派发
+    expect(gov.getPausedScopes(49_999)).toEqual(['repo-a'])
+    expect(gov.getPausedScopes(50_000)).toEqual([])
+
+    // 超出 60s 滑动窗口的旧故障不累计
+    gov.recordScopedFailure('repo-c', 'TIMEOUT', 100_000)
+    gov.recordScopedFailure('repo-c', 'TIMEOUT', 101_000)
+    gov.recordScopedFailure('repo-c', 'TIMEOUT', 170_000)
+    expect(gov.getPausedScopes(170_000)).toEqual([])
+  })
 })

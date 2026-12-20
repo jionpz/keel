@@ -27,7 +27,7 @@ import {
 import { err, makeError, ok, type Result, withOperationalFact } from '../../contracts/errors.js'
 import type { IssueCommentPage, IssueGateway } from '../../contracts/issue-gateway.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
-import type { IssueInfo, ListedIssue } from '../../fact/github-provider.js'
+import { GitHubProvider, type IssueInfo, type ListedIssue } from '../../fact/github-provider.js'
 import { type PollerDeps, type RepoRow, scanOnce } from '../../ingress/poller.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage } from '../../test-support/route-test-utils.js'
@@ -594,6 +594,7 @@ describe('千单交付优化端到端验证（P0–P2）', () => {
     expect(fallbackCalls[1]).toBeUndefined()
     expect(skewRes.applied).toHaveLength(1)
     expect(skewRes.applied[0]?.commentId).toBe(9010)
+    expect(skewRes.applyLatencyP99Ms).toBe(20_000)
 
     // 6) 主机限流退避（含跨批延期）：首个请求返回 GitHub rateLimit 后，同主机剩余单与批外到期单均推迟至 00:10:00Z，窗口内下一轮零 API 消耗
     let rlCalls = 0
@@ -1507,6 +1508,139 @@ describe('千单交付优化端到端验证（P0–P2）', () => {
       return row?.n ?? 0
     })
     expect(backlogCount).toBe(1)
+
+    // 验证按仓库范围同类故障熔断：excludeRepoIds 排除异常仓库后，健康仓库的较晚任务立即被认领，绝不连坐阻塞
+    const healthyRepoId = randomUUID()
+    const badRepoTaskId = randomUUID()
+    const healthyRepoTaskId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo (id, provider, remote_url, default_branch)
+         VALUES ($1, 'local', $2, 'main')`,
+        [healthyRepoId, `file:///tmp/keel-healthy-${healthyRepoId}`],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_task (
+           id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit, worktree_path,
+           current_stage, status, completion_target, updated_at
+         ) VALUES
+           ($1, $2, $3, 'T-BAD-REPO', 'older task on paused repo', $4, '/tmp/wt-bad-repo', 'execute', 'READY', 'branch_ready', '2026-12-20T00:00:01Z'),
+           ($5, $6, $3, 'T-HEALTHY-REPO', 'newer task on healthy repo', $4, '/tmp/wt-healthy-repo', 'execute', 'READY', 'branch_ready', '2026-12-20T00:05:00Z')`,
+        [badRepoTaskId, repoId, PKG_DIGEST, BASE_COMMIT, healthyRepoTaskId, healthyRepoId],
+      )
+    })
+    const scopedClaim = await claimManagedTicketTask('2026-12-20T00:06:00.000Z', undefined, 300, {
+      excludeRepoIds: [repoId],
+    })
+    expect(scopedClaim?.task.id).toBe(healthyRepoTaskId)
+  })
+
+  it('P1.2：按主机共享 GitHub 配额预留水位，剩余配额触底时暂缓低优先级 Issue 读并保留对账与合并配额', async () => {
+    const resetUnixSec = Math.floor(Date.now() / 1000) + 1_800
+    const fetchedPaths: string[] = []
+    const stubFetch: typeof fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      fetchedPaths.push(url.pathname)
+      const commonHeaders = {
+        'content-type': 'application/json',
+        'x-ratelimit-limit': '5000',
+        'x-ratelimit-remaining': '150',
+        'x-ratelimit-reset': String(resetUnixSec),
+      }
+      if (url.pathname.endsWith('/pulls/7/merge')) {
+        return new Response(
+          JSON.stringify({ merged: true, sha: '9'.repeat(40), message: 'Merged' }),
+          { status: 200, headers: commonHeaders },
+        )
+      }
+      if (url.pathname.endsWith('/pulls/7')) {
+        return new Response(
+          JSON.stringify({
+            number: 7,
+            html_url: 'https://github.com/acme/quota/pull/7',
+            state: 'open',
+            merged: false,
+            head: { ref: 'ai/t7', sha: '1'.repeat(40) },
+            base: { ref: 'main', sha: '2'.repeat(40) },
+            mergeable: true,
+            mergeable_state: 'clean',
+          }),
+          { status: 200, headers: commonHeaders },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          number: 7,
+          title: 'Quota issue',
+          body: 'hello',
+          state: 'open',
+          labels: [],
+          user: { login: 'owner1' },
+          author_association: 'OWNER',
+          updated_at: '2026-12-20T00:00:00.000Z',
+          comments: 0,
+        }),
+        { status: 200, headers: commonHeaders },
+      )
+    }
+
+    const provider = new GitHubProvider({
+      token: 'ghp_test_quota_secret_never_exposed',
+      fetchFn: stubFetch,
+      reconcileQuotaReserve: 200,
+    })
+    const remoteUrl = 'https://github.com/acme/quota.git'
+
+    // 1) 首笔请求观测到 x-ratelimit-remaining=150（<= 200 保留水位）
+    const firstIssue = await provider.getIssue(remoteUrl, 7)
+    expect(firstIssue.ok).toBe(true)
+    expect(fetchedPaths).toEqual(['/repos/acme/quota/issues/7'])
+
+    // 2) 后续低优先级 Issue 读扫描（getIssue / listIssueComments）在发 HTTP 前即被短路暂缓
+    const deferredIssue = await provider.getIssue(remoteUrl, 8)
+    expect(deferredIssue.ok).toBe(false)
+    if (!deferredIssue.ok) {
+      expect(deferredIssue.error.rateLimit?.basis).toBe('quota_reset')
+      expect(deferredIssue.error.operationalFact?.category).toBe('rate_limited')
+    }
+    const deferredComments = await provider.listIssueComments(remoteUrl, 7)
+    expect(deferredComments.ok).toBe(false)
+    // 确认这两次低优先级调用均未真正发出 HTTP 请求
+    expect(fetchedPaths).toEqual(['/repos/acme/quota/issues/7'])
+
+    // 3) 关键回执对账（reconciliationObservation=true）与外写合并（mergePullRequest）继续放行，使用预留配额
+    const reconciledPr = await provider.getPullRequest({
+      repoId: randomUUID(),
+      remoteUrl,
+      number: 7,
+      reconciliationObservation: true,
+    })
+    expect(reconciledPr.ok).toBe(true)
+    const merged = await provider.mergePullRequest({
+      repoId: randomUUID(),
+      remoteUrl,
+      prNumber: 7,
+      expectedHeadSha: '1'.repeat(40),
+      mergeMethod: 'squash',
+    })
+    expect(merged.ok).toBe(true)
+    expect(fetchedPaths).toEqual([
+      '/repos/acme/quota/issues/7',
+      '/repos/acme/quota/pulls/7',
+      '/repos/acme/quota/pulls/7/merge',
+    ])
+
+    // 4) 脱敏主机配额快照不泄露任何 token
+    const snapshots = provider.getHostQuotaSnapshot()
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots[0]).toMatchObject({
+      host: 'github.com',
+      limit: 5000,
+      remaining: 150,
+      reservedForReconciliation: 200,
+      issueReadsDeferred: true,
+    })
+    expect(JSON.stringify(snapshots)).not.toContain('ghp_test_quota_secret')
   })
 
   it('P0.1：1,000 张原始 Issue 固定清单全量对账（5 仓混合、零丢单、重试去重与证据缺口精确盘点）', async () => {

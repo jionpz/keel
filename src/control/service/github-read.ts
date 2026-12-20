@@ -1,6 +1,7 @@
 import { errorFrom } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { GitHubHostQuotaSnapshot } from '../../fact/github-provider.js'
 import {
   createStopToken,
   interruptibleSleep,
@@ -21,6 +22,8 @@ export interface GitHubReadOptions {
   readonly reviewRework?: ReviewReworkConfig
   readonly checkIntervalMs: number
   readonly issueScanIntervalMs: number
+  /** 可选只读主机配额快照（脱敏，不含凭据），用于健康心跳暴露回执对账预留配额状态。 */
+  readonly hostQuotaSnapshot?: () => readonly GitHubHostQuotaSnapshot[]
   readonly intake?: {
     readonly deps: PollerDeps
     readonly intervalMs: number
@@ -103,6 +106,9 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
             ...(progress.oldestUnverifiedAt === undefined
               ? {}
               : { spec_supplements_oldest_unverified_at: progress.oldestUnverifiedAt }),
+            ...(progress.applyLatencyP99Ms === undefined || progress.applyLatencyP99Ms === null
+              ? {}
+              : { spec_supplements_apply_latency_p99_ms: progress.applyLatencyP99Ms }),
             ...(progress.failures === undefined
               ? {}
               : {
@@ -157,10 +163,23 @@ function createActiveWorkObserver(options: GitHubReadOptions): ServiceComponent 
       const publish = (name: ReadLane['name'], outcome: ServiceTickResult): Promise<void> => {
         results.set(name, outcome)
         const failures = [...results].filter(([, result]) => result.reasonCode)
+        const quotaHosts = options.hostQuotaSnapshot?.() ?? []
         const checkpoint = {
           phase: 'github_read',
           read_phase: name,
           ...Object.assign({}, ...[...results.values()].map((result) => result.checkpoint ?? {})),
+          ...(quotaHosts.length === 0
+            ? {}
+            : {
+                github_quota_hosts: quotaHosts.map((q) => ({
+                  host: q.host,
+                  remaining: q.remaining,
+                  limit: q.limit,
+                  reserved: q.reservedForReconciliation,
+                  issue_reads_deferred: q.issueReadsDeferred,
+                  reset_at: q.resetAt,
+                })),
+              }),
           failed_phases: failures.map(([phase]) => phase),
         }
         // 旧观测键区分 CI 和接单：仅 CI 本身采到的结果能作为 checks 消费证据。

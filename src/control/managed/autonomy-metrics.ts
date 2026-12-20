@@ -310,8 +310,9 @@ export function formatAutonomyMetricsText(report: AutonomyWindowMetrics): string
   if (report.original_issues !== undefined) {
     const oi = report.original_issues
     const oc = oi.cost_and_latency
+    const sf = oi.spec_sync_freshness
     lines.push(
-      `  original_issues: delivered=${oi.delivered}/${oi.total} (${pct(oi.delivery_rate)}) [merged=${oi.delivered_by_target.merged} pr_ready=${oi.delivered_by_target.pr_ready} branch_ready=${oi.delivered_by_target.branch_ready}] unattended=${oi.unattended_delivered}/${oi.total} (${pct(oi.unattended_delivery_rate)}) evidence_gaps=${oi.evidence_gaps} spec_sync_incomplete=${oi.spec_sync_incomplete} p95_ms=${oc.p95_duration_ms ?? 'n/a'} max_wait_ms=${oc.max_wait_ms ?? 'n/a'} cost_missing_rate=${pct(oc.cost_missing_rate)}`,
+      `  original_issues: delivered=${oi.delivered}/${oi.total} (${pct(oi.delivery_rate)}) [merged=${oi.delivered_by_target.merged} pr_ready=${oi.delivered_by_target.pr_ready} branch_ready=${oi.delivered_by_target.branch_ready}] unattended=${oi.unattended_delivered}/${oi.total} (${pct(oi.unattended_delivery_rate)}) evidence_gaps=${oi.evidence_gaps} spec_sync_incomplete=${oi.spec_sync_incomplete} oldest_unverified=${sf.oldest_unverified_at ?? 'n/a'} spec_apply_p99_ms=${sf.spec_change_apply_p99_ms ?? 'n/a'} p95_ms=${oc.p95_duration_ms ?? 'n/a'} max_wait_ms=${oc.max_wait_ms ?? 'n/a'} cost_missing_rate=${pct(oc.cost_missing_rate)}`,
     )
   }
   return lines.join('\n')
@@ -344,6 +345,7 @@ export function formatAutonomyMetricsMarkdown(report: AutonomyWindowMetrics): st
   if (report.original_issues !== undefined) {
     const oi = report.original_issues
     const oc = oi.cost_and_latency
+    const sf = oi.spec_sync_freshness
     lines.push(
       '',
       '## 按原始 Issue 口径（重试与拆单去重，分母含全部原单）',
@@ -352,6 +354,7 @@ export function formatAutonomyMetricsMarkdown(report: AutonomyWindowMetrics): st
       `- 原单无人交付率：**${pct(oi.unattended_delivery_rate)}**（${oi.unattended_delivered}/${oi.total}）`,
       `- 在途/阻塞分布：in_progress=${oi.in_progress} · waiting_human=${oi.waiting_human} · paused=${oi.paused} · failed=${oi.failed} · cancelled=${oi.cancelled} · queued=${oi.queued_capacity} · blocked=${oi.blocked_dependency} · filtered=${oi.filtered_out}`,
       `- 证据缺口：evidence_gaps=${oi.evidence_gaps} · spec_sync_incomplete=${oi.spec_sync_incomplete}`,
+      `- 需求同步新鲜度：最老未核对 \`${sf.oldest_unverified_at ?? 'n/a'}\`（${sf.oldest_unverified_age_ms ?? 'n/a'}ms）· 变更生效 ${sf.spec_changes_applied} 次（P50=${sf.spec_change_apply_p50_ms ?? 'n/a'}ms · P99=${sf.spec_change_apply_p99_ms ?? 'n/a'}ms）`,
       `- 原单成本与尾部耗时：总计 ${oc.total_cost_usd === null ? '未知' : `$${oc.total_cost_usd.toFixed(4)}`} · 成本缺失率 ${pct(oc.cost_missing_rate)} · P50=${oc.median_duration_ms ?? 'n/a'}ms · P95=${oc.p95_duration_ms ?? 'n/a'}ms · P99=${oc.p99_duration_ms ?? 'n/a'}ms · 最久等待=${oc.max_wait_ms ?? 'n/a'}ms`,
     )
   }
