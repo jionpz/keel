@@ -27,6 +27,7 @@ import {
 } from './check-reconcile.js'
 import { listCheckEvidence, listCheckEvidenceInTx } from './check-store.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
@@ -803,6 +804,7 @@ async function archiveNode(
         return err(makeError('STAGE_GATE_FAILED', 'archive 缺少可用的 PR 只读对账网关'))
       const observed = await observeBoundPullRequest(bound.target, pullRequests, {
         allowMergedHeadMismatch: workflow.completion_target === 'pr_ready',
+        allowClosedUnmergedHeadMismatch: true,
       })
       if (!observed.ok) {
         const isCurrentTarget =
@@ -835,13 +837,23 @@ async function archiveNode(
         }
         return observed
       }
-      if (observed.value.disposition === 'CLOSED_UNMERGED')
-        return err(
-          makeError(
-            'STALE_EVIDENCE',
-            `PR_CLOSED_UNMERGED: PR #${bound.target.pr_number} 已关闭且未合并`,
-          ),
-        )
+      if (observed.value.disposition === 'CLOSED_UNMERGED') {
+        const detail = `PR_CLOSED_UNMERGED: PR #${bound.target.pr_number} 已关闭且未合并`
+        const converged = await convergeClosedUnmergedPrTask({
+          taskId: bound.target.task_id,
+          prNumber: bound.target.pr_number,
+          prUrl: bound.target.pr_url,
+          detail,
+          source: 'workflow_archive',
+          now: new Date().toISOString(),
+          workflowClaim: claim,
+        })
+        if (!converged.ok) return converged
+        if (converged.value.converged || converged.value.taskStatus === 'CANCELLED') {
+          return ok(false)
+        }
+        return err(makeError('STALE_EVIDENCE', detail))
+      }
       if (
         workflow.completion_target === 'merged' &&
         (observed.value.disposition !== 'MERGED' ||

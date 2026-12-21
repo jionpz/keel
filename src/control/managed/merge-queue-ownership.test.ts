@@ -1004,7 +1004,7 @@ describe('#419 合并队列所有权、UNCERTAIN 对账、能力探测与 10 并
             permit_id: newer.permit_id,
           })
           expect(await getExecutionPermit(newer.permit_id)).toMatchObject({ status: 'REVOKED' })
-          expect(task?.status).toBe('PAUSED')
+          expect(task?.status).toBe('CANCELLED')
         }
         expect(await getExecutionPermit(previous.permit_id)).toEqual(oldPermit)
         expect(await getActiveMergeQueueSlot(repo.repoId, 'main', fresh)).toBeNull()

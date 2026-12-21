@@ -950,6 +950,13 @@ export async function claimManagedWorkflow(
              lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
           [workflow.id, now, exhaustedStatus, reason],
         )
+        if (exhaustedStatus === 'FAILED') {
+          const nodesForBudget =
+            workflow.current_graph_version > 0
+              ? await listWorkflowNodesInTx(c, workflow.id, workflow.current_graph_version)
+              : []
+          await releaseWorkflowAndUnarchivedClaimsInTx(c, workflow.id, nodesForBudget, now)
+        }
         await workflowEvent(c, workflow.id, 'ManagedWorkflowBudgetExhausted', {
           attempts: workflow.attempts,
           maxAttempts: workflow.max_attempts,
@@ -1289,7 +1296,7 @@ export async function claimIssue(
       `UPDATE managed_issue_claim claim SET status='RELEASED',released_at=now()
     FROM managed_workflow w WHERE claim.repo_id=$1 AND claim.issue_ref=$2
       AND claim.status='ACTIVE' AND claim.owner_kind='managed_workflow'
-      AND claim.owner_id=w.id AND claim.repo_id=w.repo_id AND w.external_issue=claim.issue_ref AND w.status IN ('DONE','CANCELLED')`,
+      AND claim.owner_id=w.id AND claim.repo_id=w.repo_id AND w.external_issue=claim.issue_ref AND w.status IN ('DONE','CANCELLED','FAILED')`,
       [input.repo_id, input.issue_ref],
     )
   try {
@@ -1832,5 +1839,202 @@ export async function moveWorkflowNodeAndSyncInTx(
         updatedAt: now,
       },
     )
+  }
+}
+
+export interface SyncCancelledNodeWorkflowResult {
+  readonly nodeId: string | null
+  readonly workflowId: string | null
+  readonly workflowConvergedToCancelled: boolean
+  readonly releasedClaimIds: readonly string[]
+}
+
+/**
+ * 将已取消的 ticket 对应的当前图版本工作流节点同步为 `CANCELLED`，释放该节点的 `ACTIVE` issue claim；
+ * 若当前图全部节点均已处于 `CANCELLED`/`ARCHIVED`（无任何仍需推进或待处理的兄弟节点），
+ * 则在同一事务内收敛父工作流为 `CANCELLED`、释放父工作流与未归档节点的 `ACTIVE` claim，
+ * 并排入 `cancelled` 评论回写（不关闭原 GitHub Issue）。
+ */
+export async function syncCancelledNodeAndConvergeWorkflowInTx(
+  c: PoolClient,
+  taskId: string,
+  lastError: string,
+  reason: string,
+  now: string,
+  options: {
+    readonly skipWorkflowStatusSync?: boolean
+    /** 存在 EXECUTING/UNCERTAIN 外部动作时暂不释放 ACTIVE issue claim，待远端结算后再交还。 */
+    readonly preserveClaims?: boolean
+  } = {},
+): Promise<SyncCancelledNodeWorkflowResult> {
+  const workflowHint = (
+    await c.query<{ workflow_id: string }>(
+      `SELECT w.id AS workflow_id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (workflowHint === undefined) {
+    return {
+      nodeId: null,
+      workflowId: null,
+      workflowConvergedToCancelled: false,
+      releasedClaimIds: [],
+    }
+  }
+
+  // 先锁定父工作流行，再重读并锁定当前图版本的节点行，避免陈旧快照触发 managed_workflow_node_guard。
+  const wfRow = (
+    await c.query<{
+      id: string
+      status: ManagedWorkflowStatus
+      last_error: string | null
+      current_graph_version: number
+    }>(
+      `SELECT id, status, last_error, current_graph_version
+       FROM managed_workflow
+       WHERE id=$1
+       FOR UPDATE`,
+      [workflowHint.workflow_id],
+    )
+  ).rows[0]
+  if (wfRow === undefined) {
+    return {
+      nodeId: null,
+      workflowId: workflowHint.workflow_id,
+      workflowConvergedToCancelled: false,
+      releasedClaimIds: [],
+    }
+  }
+
+  const lockedNode = (
+    await c.query<{ id: string; status: string }>(
+      `SELECT id, status
+       FROM managed_workflow_node
+       WHERE workflow_id=$1 AND graph_version=$2 AND ticket_task_id=$3
+       LIMIT 1
+       FOR UPDATE`,
+      [wfRow.id, wfRow.current_graph_version, taskId],
+    )
+  ).rows[0]
+  if (lockedNode === undefined) {
+    return {
+      nodeId: null,
+      workflowId: wfRow.id,
+      workflowConvergedToCancelled: false,
+      releasedClaimIds: [],
+    }
+  }
+
+  if (!['ARCHIVED', 'CANCELLED'].includes(lockedNode.status)) {
+    if (lockedNode.status === 'FAILED') {
+      await c.query(
+        `UPDATE managed_workflow_node
+         SET status='READY', last_error=NULL, updated_at=$2
+         WHERE id=$1 AND status='FAILED'`,
+        [lockedNode.id, now],
+      )
+    }
+    await c.query(
+      `UPDATE managed_workflow_node
+       SET status='CANCELLED', last_error=$2, updated_at=$3
+       WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+      [lockedNode.id, lastError, now],
+    )
+  }
+
+  const releasedClaimIds: string[] =
+    options.preserveClaims === true
+      ? []
+      : [...(await releaseSingleNodeIssueClaimsInTx(c, lockedNode.id, now))]
+
+  if (options.skipWorkflowStatusSync === true || isManagedWorkflowTerminal(wfRow.status)) {
+    return {
+      nodeId: lockedNode.id,
+      workflowId: wfRow.id,
+      workflowConvergedToCancelled: false,
+      releasedClaimIds,
+    }
+  }
+
+  const siblings = await listWorkflowNodesInTx(c, wfRow.id, wfRow.current_graph_version)
+  const allCancelledOrArchived =
+    siblings.length > 0 &&
+    siblings.some((s) => s.status === 'CANCELLED') &&
+    siblings.every((s) => s.status === 'CANCELLED' || s.status === 'ARCHIVED')
+
+  if (allCancelledOrArchived) {
+    const wfTrigger = wfRow.status === 'RUNNING' ? 'AggregateCancelled' : 'WorkflowCancel'
+    await syncManagedWorkflowStatusInTx(c, wfRow.id, 'CANCELLED', wfTrigger, {
+      expectedFromStatuses:
+        wfRow.status === 'RUNNING'
+          ? ['RUNNING']
+          : ['ROUTING', 'READY', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'],
+      lastError,
+      clearLease: true,
+      updatedAt: now,
+    })
+    if (options.preserveClaims !== true) {
+      const wfClaims = await releaseWorkflowAndUnarchivedClaimsInTx(c, wfRow.id, siblings, now)
+      releasedClaimIds.push(...wfClaims)
+    }
+    await workflowEvent(c, wfRow.id, 'ManagedWorkflowStatusChanged', {
+      from: wfRow.status,
+      to: 'CANCELLED',
+      action: 'node_cancelled_convergence',
+      error: lastError,
+      nodeId: lockedNode.id,
+      ticketTaskId: taskId,
+      releasedClaimIds,
+    })
+    await enqueueManagedWorkflowWriteback(c, {
+      workflowId: wfRow.id,
+      event: 'cancelled',
+      state: 'CANCELLED',
+      now,
+      reason,
+    })
+    return {
+      nodeId: lockedNode.id,
+      workflowId: wfRow.id,
+      workflowConvergedToCancelled: true,
+      releasedClaimIds,
+    }
+  }
+
+  const archivedKeys = new Set(
+    siblings.filter((s) => s.status === 'ARCHIVED').map((s) => s.node_key),
+  )
+  const hasRunnableWork = siblings.some(
+    (s) =>
+      ['READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status) ||
+      (s.status === 'PENDING' &&
+        s.ticket_task_id === null &&
+        s.depends_on.every((dep) => archivedKeys.has(dep))),
+  )
+  const hasBlockingFailedOrHuman = siblings.some(
+    (s) => s.status === 'FAILED' || s.status === 'WAITING_HUMAN',
+  )
+  if (
+    wfRow.status === 'PAUSED' &&
+    !isManualPauseError(wfRow.last_error) &&
+    (hasRunnableWork || !hasBlockingFailedOrHuman)
+  ) {
+    await syncManagedWorkflowStatusInTx(c, wfRow.id, 'READY', 'WorkflowRetry', {
+      expectedFromStatuses: ['PAUSED'],
+      lastError: null,
+      clearLease: true,
+      updatedAt: now,
+    })
+  }
+  return {
+    nodeId: lockedNode.id,
+    workflowId: wfRow.id,
+    workflowConvergedToCancelled: false,
+    releasedClaimIds,
   }
 }

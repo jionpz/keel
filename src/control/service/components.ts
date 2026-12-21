@@ -17,6 +17,10 @@ import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/ti
 import { type TickManagedTicketObservation, tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
 import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
+import {
+  DEFAULT_WORKTREE_GC_INTERVAL_MS,
+  pruneTerminalWorkflowWorktrees,
+} from '../managed/worktree-gc.js'
 import type { ServiceCheckpoint } from './health.js'
 import {
   type ServiceComponent,
@@ -462,9 +466,16 @@ export function createOutboxComponent(options: {
   readonly issues?: IssueGateway
   readonly intervalMs?: number
   readonly reconcileIntervalMs?: number
+  readonly worktreeGc?: {
+    readonly retentionMs: number | null
+    readonly intervalMs?: number
+    readonly limit?: number
+  }
 }): ServiceComponent {
   let lastReconcileAt = 0
+  let lastWorktreeGcAt = 0
   const reconcileIntervalMs = options.reconcileIntervalMs ?? MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS
+  const worktreeGcIntervalMs = options.worktreeGc?.intervalMs ?? DEFAULT_WORKTREE_GC_INTERVAL_MS
   return {
     name: 'outbox',
     intervalMs: options.intervalMs ?? 2_000,
@@ -534,7 +545,34 @@ export function createOutboxComponent(options: {
         }
       }
 
-      const worked = actionValue !== null || reconciled > 0 || writebacks > 0
+      let worktreesPruned = 0
+      const gcRetentionMs = options.worktreeGc?.retentionMs
+      if (
+        gcRetentionMs !== undefined &&
+        gcRetentionMs !== null &&
+        !context.stop.requested &&
+        now - lastWorktreeGcAt >= worktreeGcIntervalMs
+      ) {
+        try {
+          const pruned = await pruneTerminalWorkflowWorktrees({
+            retentionMs: gcRetentionMs,
+            ...(options.worktreeGc?.limit === undefined ? {} : { limit: options.worktreeGc.limit }),
+            now: nowIso,
+          })
+          if (!pruned.ok) {
+            recordPhaseFailure('worktree_gc', pruned.error)
+          } else {
+            worktreesPruned = pruned.value.removedPaths
+          }
+        } catch (error) {
+          recordPhaseFailure('worktree_gc', error)
+        } finally {
+          // 无论成功或失败均按低频周期退避，避免单次 I/O 异常导致 2 秒轮询风暴。
+          lastWorktreeGcAt = now
+        }
+      }
+
+      const worked = actionValue !== null || reconciled > 0 || writebacks > 0 || worktreesPruned > 0
       const firstPhaseFailure = phaseFailures[0]
       return {
         worked,
@@ -551,6 +589,7 @@ export function createOutboxComponent(options: {
             ? {}
             : { failed_phases: phaseFailures.map((item) => item.phase) }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
+          ...(worktreesPruned === 0 ? {} : { worktrees_pruned: worktreesPruned }),
           ...(actionValue === null
             ? {}
             : {

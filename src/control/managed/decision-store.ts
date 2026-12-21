@@ -84,7 +84,7 @@ import {
   listWorkflowNodesInTx,
   moveWorkflowNodeAndSyncInTx,
   releaseWorkflowAndUnarchivedClaimsInTx,
-  syncManagedWorkflowStatusInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
   workflowEvent,
 } from './workflow-store.js'
 
@@ -1467,6 +1467,24 @@ async function extendSliceAttemptsOnResumeInTx(
   return nextMax > currentMax ? nextMax : null
 }
 
+/** 遵守全局锁序（managed_workflow -> managed_action_outbox -> managed_ticket_task）：在锁任务前先锁所属当前图工作流。 */
+async function lockBoundWorkflowRowInTx(c: PoolClient, taskId: string): Promise<void> {
+  const bound = (
+    await c.query<{ workflow_id: string }>(
+      `SELECT w.id AS workflow_id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (bound !== undefined) {
+    await c.query('SELECT id FROM managed_workflow WHERE id=$1 FOR UPDATE', [bound.workflow_id])
+  }
+}
+
 async function syncNodeAndCancelWorkflowWritebackInTx(
   c: PoolClient,
   taskId: string,
@@ -1474,58 +1492,11 @@ async function syncNodeAndCancelWorkflowWritebackInTx(
   reason: string,
   now: string,
 ): Promise<void> {
-  await moveWorkflowNodeAndSyncInTx(
-    c,
-    taskId,
-    taskStatus,
-    taskStatus === 'READY' ? null : 'STOPPED_BY_DECISION',
-    now,
-  )
-  if (taskStatus !== 'CANCELLED') return
-  const wfRow = (
-    await c.query<{ workflow_id: string; wf_status: string; graph_version: number }>(
-      `SELECT w.id AS workflow_id, w.status AS wf_status, w.current_graph_version AS graph_version
-       FROM managed_workflow_node n
-       JOIN managed_workflow w
-         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-       WHERE n.ticket_task_id=$1
-       LIMIT 1
-       FOR UPDATE OF w`,
-      [taskId],
-    )
-  ).rows[0]
-  if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.wf_status)) {
+  if (taskStatus === 'READY') {
+    await moveWorkflowNodeAndSyncInTx(c, taskId, 'READY', null, now)
     return
   }
-  const siblings = (
-    await c.query<{ status: string }>(
-      `SELECT status FROM managed_workflow_node
-       WHERE workflow_id=$1 AND graph_version=$2`,
-      [wfRow.workflow_id, wfRow.graph_version],
-    )
-  ).rows
-  if (
-    siblings.length > 0 &&
-    siblings.every((s) => s.status === 'CANCELLED' || s.status === 'ARCHIVED')
-  ) {
-    const wfTrigger = wfRow.wf_status === 'RUNNING' ? 'AggregateCancelled' : 'WorkflowCancel'
-    await syncManagedWorkflowStatusInTx(c, wfRow.workflow_id, 'CANCELLED', wfTrigger, {
-      expectedFromStatuses:
-        wfRow.wf_status === 'RUNNING'
-          ? ['RUNNING']
-          : ['ROUTING', 'READY', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'],
-      lastError: 'STOPPED_BY_DECISION',
-      clearLease: true,
-      updatedAt: now,
-    })
-    await enqueueManagedWorkflowWriteback(c, {
-      workflowId: wfRow.workflow_id,
-      event: 'cancelled',
-      state: 'CANCELLED',
-      now,
-      reason,
-    })
-  }
+  await syncCancelledNodeAndConvergeWorkflowInTx(c, taskId, 'STOPPED_BY_DECISION', reason, now)
 }
 
 async function checkUpfrontPromotionEligibilityInTx(
@@ -1735,6 +1706,7 @@ export async function autoFulfillWaitingSiblingDecisions(
   const resumedTaskIds: string[] = []
   for (const cand of candidates.rows) {
     const resumed = await asRole('keel_control', async (c) => {
+      await lockBoundWorkflowRowInTx(c, cand.task_id)
       const taskRow = (
         await c.query<ManagedTicketTask>(
           'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
@@ -2057,6 +2029,7 @@ export async function answerManagedTicketDecision(
           return err(
             makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`),
           )
+        await lockBoundWorkflowRowInTx(c, request.managed_ticket_task_id)
         const boundary = await blockPendingActionsInTx(
           c,
           request.managed_ticket_task_id,
@@ -2635,6 +2608,7 @@ export async function overrideManagedTicketDecision(
 
       let boundary: Awaited<ReturnType<typeof blockPendingActionsInTx>>
       try {
+        await lockBoundWorkflowRowInTx(c, request.managed_ticket_task_id)
         boundary = await blockPendingActionsInTx(
           c,
           request.managed_ticket_task_id,

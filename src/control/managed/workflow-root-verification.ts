@@ -91,6 +91,7 @@ import {
   assertManagedWorkflowStatusTransition,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
+  releaseWorkflowAndUnarchivedClaimsInTx,
   workflowEvent,
 } from './workflow-store.js'
 
@@ -3154,6 +3155,11 @@ export async function reconcileStalledRootVerificationWithTianwen(
            WHERE id=$1`,
           [locked.id, exhaustedReason, now],
         )
+        const nodesForFail =
+          locked.current_graph_version > 0
+            ? await listWorkflowNodesInTx(c, locked.id, locked.current_graph_version)
+            : []
+        await releaseWorkflowAndUnarchivedClaimsInTx(c, locked.id, nodesForFail, now)
         await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
           from: 'PAUSED',
           to: 'FAILED',
@@ -3433,6 +3439,11 @@ export async function reconcileStalledRootVerificationWithTianwen(
          WHERE id=$1`,
         [locked.id, reason, acceptedAt],
       )
+      const nodesForFail =
+        locked.current_graph_version > 0
+          ? await listWorkflowNodesInTx(c, locked.id, locked.current_graph_version)
+          : []
+      await releaseWorkflowAndUnarchivedClaimsInTx(c, locked.id, nodesForFail, acceptedAt)
       await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
         graphVersion: locked.current_graph_version,
         strategy: 'terminate_failed',

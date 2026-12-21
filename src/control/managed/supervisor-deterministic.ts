@@ -57,6 +57,7 @@ import {
 } from './liveness-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { optionContinues } from './policy-store.js'
+import { convergeClosedUnmergedPrTask, isClosedUnmergedPrError } from './pr-closed-convergence.js'
 import {
   computeNonBusinessCooldownRetryAt,
   lockGuardedTaskForRecoveryInTx,
@@ -101,6 +102,7 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
@@ -983,8 +985,13 @@ async function recoverStalledPrReady(
   ctx: DeterministicRecoveryContext,
 ): Promise<TianwenSupervisorTickResult | null> {
   const { candidate, deps, now } = ctx
-  const pullRequestStates =
+  const rawPrGateway =
     deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
+  const pullRequestStates =
+    rawPrGateway !== undefined &&
+    typeof (rawPrGateway as Partial<PullRequestStateGateway>).getPullRequest === 'function'
+      ? (rawPrGateway as PullRequestStateGateway)
+      : undefined
   const mergeRes = await evaluateAndQueueMergeForReadyTicket({
     taskId: candidate.task.id,
     ...(pullRequestStates === undefined
@@ -1375,7 +1382,7 @@ async function recoverOrphanedWaitingHuman(
          WHERE id=$1`,
         [locked.id, nextGen, cancelReason, now],
       )
-      await moveWorkflowNodeAndSyncInTx(c, locked.id, 'CANCELLED', cancelReason, now)
+      await syncCancelledNodeAndConvergeWorkflowInTx(c, locked.id, cancelReason, cancelReason, now)
       await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
         anomaly: 'orphaned_waiting_human',
         action: 'settle_answered_decision_cancelled',
@@ -1533,8 +1540,13 @@ async function recoverPrChecksFailed(
   ctx: DeterministicRecoveryContext,
 ): Promise<TianwenSupervisorTickResult | null> {
   const { candidate, deps, now } = ctx
-  const pullRequestStates =
+  const rawPrGateway =
     deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
+  const pullRequestStates =
+    rawPrGateway !== undefined &&
+    typeof (rawPrGateway as Partial<PullRequestStateGateway>).getPullRequest === 'function'
+      ? (rawPrGateway as PullRequestStateGateway)
+      : undefined
   const recovered = await recoverFailedPrChecks({
     taskId: candidate.task.id,
     ...(pullRequestStates === undefined
@@ -1552,7 +1564,9 @@ async function recoverPrChecksFailed(
         ? 'auto_reobserve_checks'
         : recovered.value.status === 'READY'
           ? 'auto_ci_rework'
-          : 'ci_escalated',
+          : recovered.value.status === 'CANCELLED'
+            ? 'converge_closed_unmerged_pr'
+            : 'ci_escalated',
     status: recovered.value.status,
     detail: `PR 检查失败走确定性恢复流程进入 ${recovered.value.status}`,
   }
@@ -1983,6 +1997,153 @@ const ANOMALY_RECOVERY_HANDLERS: Partial<Record<LivenessAnomalyKind, AnomalyReco
   pr_checks_failed: recoverPrChecksFailed,
 }
 
+async function tryConvergeClosedUnmergedPrFromError(
+  ctx: DeterministicRecoveryContext,
+): Promise<TianwenSupervisorTickResult | null> {
+  const { candidate, now } = ctx
+  if (
+    !['PR_CHECKS_FAILED', 'PAUSED', 'PR_READY', 'WAITING_HUMAN'].includes(candidate.task.status) ||
+    isManualPauseError(candidate.task.last_error) ||
+    !isClosedUnmergedPrError(candidate.task.last_error)
+  ) {
+    return null
+  }
+  const hasPrEvidence =
+    candidate.task.status === 'PR_CHECKS_FAILED' ||
+    candidate.task.status === 'PR_READY' ||
+    objectRecord(objectRecord(candidate.task.handoff)?.check_gate) !== null ||
+    (await asRole('keel_control', async (c) => {
+      const row = await c.query('SELECT 1 FROM managed_check_target WHERE task_id=$1 LIMIT 1', [
+        candidate.task.id,
+      ])
+      return row.rowCount !== 0
+    }))
+  if (!hasPrEvidence) return null
+
+  const closedDetail = candidate.task.last_error ?? 'PR_CLOSED_UNMERGED: 远端 PR 已关闭且未合并'
+  const converged = await convergeClosedUnmergedPrTask({
+    taskId: candidate.task.id,
+    detail: closedDetail,
+    source: 'supervisor_deterministic',
+    now,
+  })
+  if (!converged.ok) return null
+  if (converged.value.converged) {
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: 'converge_closed_unmerged_pr',
+      status: 'CANCELLED',
+      detail: `远端 PR 已关闭且未合并，已确定性取消任务并释放占用（${converged.value.detail}）`,
+    }
+  }
+  if (converged.value.skippedReason !== undefined) {
+    return {
+      kind: 'cooldown',
+      taskId: candidate.task.id,
+      action: 'defer_closed_unmerged_pr',
+      status: candidate.task.status,
+      detail: `远端 PR 已关闭且未合并，等待在途阶段/动作结算后再收敛（${converged.value.skippedReason}）`,
+    }
+  }
+  return null
+}
+
+/**
+ * 唤醒天问 LLM / 开启 rescue 决策前的只读远端护栏：
+ * 若已绑定 PR 在远端已关闭且未合并（身份与分支精确匹配），直接确定性收敛为 CANCELLED
+ * 或暂缓（在途动作未结算时），绝不开无意义的 rescue 决策。
+ */
+export async function tryConvergeClosedUnmergedPrBeforeLlm(
+  candidate: SelectedAnomalyCandidate,
+  deps: TianwenSupervisorDeps,
+  now: string,
+): Promise<TianwenSupervisorTickResult | null> {
+  if (
+    !['PR_CHECKS_FAILED', 'PAUSED', 'PR_READY', 'WAITING_HUMAN'].includes(candidate.task.status) ||
+    isManualPauseError(candidate.task.last_error)
+  ) {
+    return null
+  }
+  const rawPrGateway =
+    deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
+  const pullRequestStates =
+    rawPrGateway !== undefined &&
+    typeof (rawPrGateway as Partial<PullRequestStateGateway>).getPullRequest === 'function'
+      ? (rawPrGateway as PullRequestStateGateway)
+      : undefined
+  if (pullRequestStates === undefined) return null
+
+  const latestTarget = await asRole('keel_control', async (c) => {
+    const row = await c.query<{
+      repo_id: string
+      remote_url: string
+      pr_number: number
+      pr_url: string
+      head_branch: string
+      base_branch: string
+    }>(
+      `SELECT repo_id, remote_url, pr_number, pr_url, head_branch, base_branch
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [candidate.task.id],
+    )
+    return row.rows[0] ?? null
+  })
+  if (latestTarget === null) return null
+
+  const livePr = await pullRequestStates
+    .getPullRequest({
+      repoId: latestTarget.repo_id,
+      remoteUrl: latestTarget.remote_url,
+      number: latestTarget.pr_number,
+    })
+    .catch(() => null)
+  if (
+    !livePr?.ok ||
+    livePr.value.state !== 'closed' ||
+    livePr.value.merged ||
+    livePr.value.number !== latestTarget.pr_number ||
+    livePr.value.url !== latestTarget.pr_url ||
+    livePr.value.headBranch !== latestTarget.head_branch ||
+    livePr.value.baseBranch !== latestTarget.base_branch
+  ) {
+    return null
+  }
+
+  const closedDetail = `PR_CLOSED_UNMERGED: PR #${latestTarget.pr_number} 已关闭且未合并`
+  const converged = await convergeClosedUnmergedPrTask({
+    taskId: candidate.task.id,
+    prNumber: latestTarget.pr_number,
+    prUrl: latestTarget.pr_url,
+    detail: closedDetail,
+    source: 'supervisor_deterministic',
+    now,
+  })
+  if (!converged.ok) return null
+  if (converged.value.converged) {
+    return {
+      kind: 'deterministic_recovery',
+      taskId: candidate.task.id,
+      action: 'converge_closed_unmerged_pr',
+      status: 'CANCELLED',
+      detail: `远端 PR 已关闭且未合并，已确定性取消任务并释放占用（${converged.value.detail}）`,
+    }
+  }
+  if (converged.value.skippedReason !== undefined) {
+    return {
+      kind: 'cooldown',
+      taskId: candidate.task.id,
+      action: 'defer_closed_unmerged_pr',
+      status: candidate.task.status,
+      detail: `远端 PR 已关闭且未合并，等待在途阶段/动作结算后再收敛（${converged.value.skippedReason}）`,
+    }
+  }
+  return null
+}
+
 export async function tryDeterministicRecovery(
   candidate: SelectedAnomalyCandidate,
   faultFingerprint: string,
@@ -2002,6 +2163,9 @@ export async function tryDeterministicRecovery(
     now,
     thresholds,
   }
+
+  const closedPrConverged = await tryConvergeClosedUnmergedPrFromError(ctx)
+  if (closedPrConverged !== null) return closedPrConverged
 
   const handler = ANOMALY_RECOVERY_HANDLERS[candidate.anomaly]
   if (handler !== undefined) {

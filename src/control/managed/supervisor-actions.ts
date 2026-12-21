@@ -113,6 +113,7 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
@@ -1650,7 +1651,13 @@ export async function executeApprovedSupervisorActionInTx(
               }),
             ],
           )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
+          await syncCancelledNodeAndConvergeWorkflowInTx(
+            c,
+            locked.id,
+            terminalError,
+            terminalError,
+            settleTime,
+          )
         }
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: plan.recommended_action,

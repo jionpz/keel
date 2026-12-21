@@ -1126,6 +1126,16 @@ export async function tickManagedWorkflow(
           reason: error,
         })
       } else if (status === 'FAILED') {
+        const nodesForFail =
+          aggregatedNodes ??
+          (claim.workflow.current_graph_version > 0
+            ? await listWorkflowNodesInTx(
+                c,
+                claim.workflow.id,
+                claim.workflow.current_graph_version,
+              )
+            : [])
+        await releaseWorkflowAndUnarchivedClaimsInTx(c, claim.workflow.id, nodesForFail, finishNow)
         await enqueueManagedWorkflowWriteback(c, {
           workflowId: claim.workflow.id,
           event: 'failed',
