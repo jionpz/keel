@@ -68,6 +68,7 @@ import type { DecisionOptionLike } from './policy-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
   extractExplicitRepoFilePaths,
+  findMissingDeliverableFiles,
   listCommittedTreeFiles,
   type ObligationEvidenceBinding,
   queryWorkflowObligationLedgerInTx,
@@ -90,6 +91,7 @@ import {
   assertManagedWorkflowStatusTransition,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
+  releaseWorkflowAndUnarchivedClaimsInTx,
   workflowEvent,
 } from './workflow-store.js'
 
@@ -2652,9 +2654,22 @@ export async function reconcileWorkflowRootDelivery(
     )
   }
   if (combinedVal.treeFiles !== null) {
+    const workflowAllScopePaths = [
+      ...claim.workflow.scope_paths,
+      ...nodes.flatMap((node) => node.scope_paths),
+    ]
     const missingFilesByObl = obligationsRequiringFiles.flatMap((obl) => {
       const expectedFiles = extractExplicitRepoFilePaths(obl.text)
-      const missing = expectedFiles.filter((filePath) => !combinedVal.treeFiles!.has(filePath))
+      const assignedNodeScopes = nodes
+        .filter((node) => obl.assigned_node_keys.includes(node.node_key))
+        .flatMap((node) => node.scope_paths)
+      const missing = findMissingDeliverableFiles({
+        requiredFiles: expectedFiles,
+        treeFiles: combinedVal.treeFiles!,
+        scopePaths: assignedNodeScopes.length > 0 ? assignedNodeScopes : workflowAllScopePaths,
+        // 仅传入当前义务自身文本，严禁混入兄弟节点条款文本，防止跨子应用假绿。
+        contextTexts: [obl.text],
+      })
       return missing.length === 0 ? [] : [{ obl, missing }]
     })
     if (missingFilesByObl.length > 0) {
@@ -3140,6 +3155,11 @@ export async function reconcileStalledRootVerificationWithTianwen(
            WHERE id=$1`,
           [locked.id, exhaustedReason, now],
         )
+        const nodesForFail =
+          locked.current_graph_version > 0
+            ? await listWorkflowNodesInTx(c, locked.id, locked.current_graph_version)
+            : []
+        await releaseWorkflowAndUnarchivedClaimsInTx(c, locked.id, nodesForFail, now)
         await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
           from: 'PAUSED',
           to: 'FAILED',
@@ -3419,6 +3439,11 @@ export async function reconcileStalledRootVerificationWithTianwen(
          WHERE id=$1`,
         [locked.id, reason, acceptedAt],
       )
+      const nodesForFail =
+        locked.current_graph_version > 0
+          ? await listWorkflowNodesInTx(c, locked.id, locked.current_graph_version)
+          : []
+      await releaseWorkflowAndUnarchivedClaimsInTx(c, locked.id, nodesForFail, acceptedAt)
       await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
         graphVersion: locked.current_graph_version,
         strategy: 'terminate_failed',

@@ -604,7 +604,27 @@ it('无改动恢复点在暂停并恢复后不能复用旧批准', async () => {
   expect(
     await pauseManagedTicket(fixture.taskId, 'revoke old requested-action approval', now()),
   ).toMatchObject({ ok: true })
+  await asOwner((c) =>
+    c.query(
+      `UPDATE managed_ticket_task
+       SET handoff = jsonb_set(COALESCE(handoff, '{}'::jsonb), '{supervision}',
+         COALESCE(handoff->'supervision', '{}'::jsonb) || $2::jsonb) || $3::jsonb
+       WHERE id=$1`,
+      [
+        fixture.taskId,
+        JSON.stringify({ lease_expiry: { count: 2 }, fixture_other_evidence: true }),
+        JSON.stringify({ live_pr_observation: { head_sha: fixture.head } }),
+      ],
+    ),
+  )
   expect(await resumeManagedTicket(fixture.taskId, now())).toMatchObject({ ok: true })
+  const persisted = await asOwner((c) =>
+    c.query('SELECT handoff FROM managed_ticket_task WHERE id=$1', [fixture.taskId]),
+  )
+  const handoff = persisted.rows[0]?.handoff
+  expect(handoff).not.toHaveProperty('live_pr_observation')
+  expect(handoff?.supervision).not.toHaveProperty('lease_expiry')
+  expect(handoff?.supervision?.fixture_other_evidence).toBe(true)
 
   let ran = false
   const outcome = await tickManagedTicket(

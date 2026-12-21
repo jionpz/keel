@@ -23,6 +23,7 @@ import {
   type ManagedCheckObservationDraft,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
+import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedCheckGatewayDeps {
@@ -544,8 +545,32 @@ export async function runCheckGatewayOnce(
     ? snapshotMismatch(claim.target, snapshot.value)
     : snapshot.error
   if (observationError !== null) {
-    const driftedHeadSha = extractDriftedHeadSha(claim.target.head_sha, snapshot, observationError)
     const detail = `${observationError.kind}: ${observationError.detail}`
+    const closedIdentityMatched =
+      snapshot.ok &&
+      snapshot.value.prState === 'closed' &&
+      snapshot.value.prMerged === false &&
+      snapshot.value.prNumber === claim.target.pr_number &&
+      snapshot.value.repoId === claim.target.repo_id &&
+      snapshot.value.remoteUrl === claim.target.remote_url &&
+      snapshot.value.prUrl === claim.target.pr_url &&
+      snapshot.value.headBranch === claim.target.head_branch &&
+      snapshot.value.baseBranch === claim.target.base_branch
+    if (closedIdentityMatched) {
+      const closedDetail = `PR_CLOSED_UNMERGED: PR #${claim.target.pr_number} 已关闭且未合并`
+      const failed = await failClaim(claim, closedDetail, [], checkedAt)
+      if (!failed.ok) return failed
+      await convergeClosedUnmergedPrTask({
+        taskId: claim.task.id,
+        prNumber: claim.target.pr_number,
+        prUrl: claim.target.pr_url,
+        detail: closedDetail,
+        source: 'check_gateway',
+        now: checkedAt,
+      })
+      return failed
+    }
+    const driftedHeadSha = extractDriftedHeadSha(claim.target.head_sha, snapshot, observationError)
     if (driftedHeadSha !== null && claim.target.attempts >= 2) {
       return failClaim(claim, detail, [], checkedAt, {
         failureKind: 'PR_HEAD_DRIFT',

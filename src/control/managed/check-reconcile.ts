@@ -26,6 +26,8 @@ type ObserveBoundPullRequestResult =
 export interface ObserveBoundPullRequestOptions {
   /** `pr_ready` 归档允许 PR 在外部更新分支（例如 Update branch）并已合并时放行。 */
   readonly allowMergedHeadMismatch?: boolean
+  /** 远端 PR 已关闭且未合并时，允许在外部推过提交后再关闭的 PR 仍被识别为 CLOSED_UNMERGED。 */
+  readonly allowClosedUnmergedHeadMismatch?: boolean
 }
 
 export async function observeBoundPullRequest(
@@ -46,7 +48,8 @@ export async function observeBoundPullRequest(
   if (pr.merged && pr.state !== 'closed')
     return err(makeError('PROTOCOL_ERROR', '已合并 PR 的状态必须为 closed'))
   const allowHeadMismatch =
-    options.allowMergedHeadMismatch === true && pr.merged && pr.state === 'closed'
+    (options.allowMergedHeadMismatch === true && pr.merged && pr.state === 'closed') ||
+    (options.allowClosedUnmergedHeadMismatch === true && !pr.merged && pr.state === 'closed')
   if (
     pr.number !== target.pr_number ||
     pr.url !== target.pr_url ||

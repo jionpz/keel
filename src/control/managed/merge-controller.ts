@@ -42,6 +42,7 @@ import {
   attachMergeQueueIntentInTx,
   releaseMergeQueueSlotInTx,
 } from './merge-queue-store.js'
+import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
@@ -1007,6 +1008,36 @@ export async function evaluateAndQueueMergeForReadyTicket(
           })
           if (livePr.ok && livePr.value.baseSha !== undefined && livePr.value.baseSha !== null) {
             livePrBaseSha = livePr.value.baseSha
+          }
+          if (
+            livePr.ok &&
+            livePr.value.state === 'closed' &&
+            !livePr.value.merged &&
+            livePr.value.number === candidate.pr_number &&
+            livePr.value.url === candidate.pr_url &&
+            livePr.value.headBranch === candidate.head_branch &&
+            livePr.value.baseBranch === candidate.base_branch
+          ) {
+            const detail = `PR_CLOSED_UNMERGED: PR #${candidate.pr_number} 已关闭且未合并`
+            const converged = await convergeClosedUnmergedPrTask({
+              taskId: taskPreview.id,
+              prNumber: candidate.pr_number,
+              prUrl: candidate.pr_url,
+              detail,
+              source: 'merge_controller',
+              now: nowFn(),
+            })
+            if (!converged.ok) {
+              if (!batchScan) return converged
+              recordCandidateFailure(candidate.task_id, converged.error)
+              continue
+            }
+            decisions.push({
+              taskId: taskPreview.id,
+              outcome: 'SKIPPED',
+              reasons: [detail],
+            })
+            continue
           }
           if (
             livePr.ok &&

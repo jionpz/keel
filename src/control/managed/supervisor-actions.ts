@@ -113,6 +113,7 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
@@ -354,6 +355,8 @@ export interface ApprovedSupervisorSettlementResult {
   readonly detail: string
   readonly workflowId?: string
   readonly plan?: TianwenDecision['supervision_plan']
+  readonly retryableLockConflict?: boolean
+  readonly releaseToFailoverReason?: string
 }
 
 export async function executeApprovedSupervisorActionInTx(
@@ -389,6 +392,7 @@ export async function executeApprovedSupervisorActionInTx(
       kind: 'rejected',
       status: prepared.task.status,
       detail: wfLock.error.detail,
+      retryableLockConflict: true,
     }
   }
   const locked = (
@@ -439,10 +443,12 @@ export async function executeApprovedSupervisorActionInTx(
     settleTime,
   )
   if (!submitted.ok) {
+    await recordRoundUsageIfNeeded()
     return {
       kind: 'rejected',
       status: locked.status,
       detail: `天问提案入库被拒：${submitted.error.detail}`,
+      releaseToFailoverReason: submitted.error.detail,
     }
   }
 
@@ -644,11 +650,6 @@ export async function executeApprovedSupervisorActionInTx(
   const checkedPlan = readSupervisorActionPlan(currentReq, offeredPlan, resolution.answer_option_id)
   if (!checkedPlan.ok) {
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-    await c.query(
-      `UPDATE managed_ticket_task SET lease_until=LEAST(lease_until,$2::timestamptz)
-       WHERE id=$1 AND lease_token=$3`,
-      [locked.id, settleTime, attemptId],
-    )
     await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
       requestId: currentReq.id,
       revision: currentReq.revision,
@@ -657,7 +658,12 @@ export async function executeApprovedSupervisorActionInTx(
       escalated: false,
     })
     await recordRoundUsageIfNeeded()
-    return { kind: 'rejected', status: locked.status, detail: checkedPlan.error.detail }
+    return {
+      kind: 'rejected',
+      status: locked.status,
+      detail: checkedPlan.error.detail,
+      releaseToFailoverReason: checkedPlan.error.detail,
+    }
   }
   const plan = checkedPlan.value
 
@@ -1645,7 +1651,13 @@ export async function executeApprovedSupervisorActionInTx(
               }),
             ],
           )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
+          await syncCancelledNodeAndConvergeWorkflowInTx(
+            c,
+            locked.id,
+            terminalError,
+            terminalError,
+            settleTime,
+          )
         }
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: plan.recommended_action,

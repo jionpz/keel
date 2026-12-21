@@ -969,15 +969,29 @@ describe('managed workflow runtime', () => {
     const projection = await getManagedWorkflowProjection(seeded.workflowId)
     if (!projection.ok) throw new Error(projection.error.detail)
     const archived = scenario === 'reobserved'
-    expect(result).toMatchObject({ ok: true, value: { status: archived ? 'DONE' : 'PAUSED' } })
-    expect(projection.value.nodes[0]?.status).toBe(archived ? 'ARCHIVED' : 'FAILED')
+    const closedUnmerged = scenario === 'closed_unmerged'
+    expect(result).toMatchObject({
+      ok: true,
+      value: { status: archived ? 'DONE' : closedUnmerged ? 'CANCELLED' : 'PAUSED' },
+    })
+    expect(projection.value.nodes[0]?.status).toBe(
+      archived ? 'ARCHIVED' : closedUnmerged ? 'CANCELLED' : 'FAILED',
+    )
     expect(
       projection.value.evidence.filter((evidence) => evidence.stage === 'archive'),
     ).toHaveLength(Number(archived))
     if (scenario === 'remote_head_changed')
       expect(projection.value.workflow.last_error).toContain('head 已变化')
-    if (scenario === 'closed_unmerged')
+    if (closedUnmerged) {
       expect(projection.value.workflow.last_error).toContain('PR_CLOSED_UNMERGED')
+      const activeClaims = await asOwner((c) =>
+        c.query(
+          `SELECT id FROM managed_issue_claim WHERE owner_kind='managed_workflow' AND owner_id=$1 AND status='ACTIVE'`,
+          [seeded.workflowId],
+        ),
+      )
+      expect(activeClaims.rowCount).toBe(0)
+    }
     if (scenario === 'merged_missing_evidence') {
       expect(projection.value.workflow.last_error).toContain('PR_MERGED_EVIDENCE_MISSING')
       const id = (

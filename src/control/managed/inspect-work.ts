@@ -37,6 +37,7 @@ import {
 import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
+  projectLegacySupervisoryOwnerOptions,
 } from './supervisor-handoff.js'
 
 type ManagedRef = `ticket:${string}` | `workflow:${string}`
@@ -415,7 +416,7 @@ async function ownerDecisions(
         : null
       const sourceOptions =
         sanitized !== null
-          ? sanitized.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
+          ? projectLegacySupervisoryOwnerOptions(row.options, sanitized)
           : row.options
       const options = sourceOptions.slice(0, MAX_OPTIONS).flatMap((option) => {
         if (typeof option?.id !== 'string' || typeof option.text !== 'string') return []

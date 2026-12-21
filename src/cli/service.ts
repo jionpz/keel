@@ -8,6 +8,10 @@ import {
   probeHostGitCapability,
 } from '../control/managed/readiness-preflight.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
+import {
+  DEFAULT_WORKTREE_GC_INTERVAL_MS,
+  resolveWorktreeRetentionMs,
+} from '../control/managed/worktree-gc.js'
 import { createManagedPoolComponent, createOutboxComponent } from '../control/service/components.js'
 import { createGitHubReadComponents } from '../control/service/github-read.js'
 import {
@@ -158,6 +162,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
+  KEEL_WORKTREE_RETENTION_HOURS 配置终态工作流工作树保留时长（小时，缺省 24，设 off 关闭自动清理）。
   同一数据库只允许一个 serve。`
 
 export function buildDefaultComponents(options: {
@@ -239,6 +244,10 @@ export function buildDefaultComponents(options: {
         },
         issues: provider,
         intervalMs: options.intervals.outbox,
+        worktreeGc: {
+          retentionMs: resolveWorktreeRetentionMs(process.env),
+          intervalMs: DEFAULT_WORKTREE_GC_INTERVAL_MS,
+        },
       }),
     },
     ...createGitHubReadComponents({

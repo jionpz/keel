@@ -72,6 +72,7 @@ export interface TianwenSupervisorDeps {
   readonly livenessThresholds?: Partial<LivenessThresholds>
   readonly failoverPolicy?: Partial<TianwenFailoverPolicy>
   readonly adaptiveRescuePolicy?: Partial<AdaptiveRescuePolicyConfig>
+  readonly enableLeaseRenewal?: boolean
   readonly now?: () => string
 }
 
@@ -596,7 +597,13 @@ export async function selectAnomalyCandidates(
               active_request_status = 'PROCESSING'
               AND active_request_category = 'supervisor_recovery'
               AND NOT lease_active
-              AND updated_at <= ref_now - ($10::double precision * interval '1 millisecond')
+              AND (
+                (lease_until IS NOT NULL AND lease_until <= ref_now)
+                OR (
+                  lease_until IS NULL
+                  AND updated_at <= ref_now - ($10::double precision * interval '1 millisecond')
+                )
+              )
             )
           ) THEN 'expired_or_orphaned_decision'
           WHEN status = 'WAITING_HUMAN'

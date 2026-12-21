@@ -93,6 +93,7 @@ import {
   classifyMergeConflict,
   verifyOrRenewMergeSlotForExecutionInTx,
 } from './merge-queue-store.js'
+import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import {
@@ -1241,9 +1242,22 @@ async function executeMergeClaim(
         now,
       )
     if (pr.value.state === 'closed') {
-      const detail = `PR #${prNumber} 已关闭且未合并`
-      const settled = await settleActionFailure(executingClaim, permit, 'FAILED', detail, now)
+      const detail = `PR_CLOSED_UNMERGED: PR #${prNumber} 已关闭且未合并`
+      const settled = await settleActionFailure(executingClaim, permit, 'FAILED', detail, now, {
+        pauseTask: false,
+      })
       if (!settled.ok) return settled
+      const converged = await convergeClosedUnmergedPrTask({
+        taskId: executingClaim.intent.task_id,
+        prNumber,
+        prUrl,
+        detail,
+        source: 'action_gateway',
+        now,
+      })
+      if (!converged.ok || (!converged.value.converged && !converged.value.alreadyTerminal)) {
+        await pauseGatewayTaskFallback(executingClaim.intent.task_id, detail, now)
+      }
       return ok(result(executingClaim, settled.value.status, { error: detail }))
     }
     const targetError = openMergeTargetError(pr.value.baseBranch, claim.intent.base_branch)
@@ -1481,6 +1495,25 @@ async function executeMergeClaim(
           mergeMethod,
           now,
         )
+      if (afterPr.ok && afterPr.value.state === 'closed' && !afterPr.value.merged) {
+        const closeDetail = `PR_CLOSED_UNMERGED: PR #${prNumber} 在合并执行期间已关闭且未合并`
+        const settled = await settleActionFailure(claim, permit, 'FAILED', closeDetail, now, {
+          pauseTask: false,
+        })
+        if (!settled.ok) return settled
+        const converged = await convergeClosedUnmergedPrTask({
+          taskId: claim.intent.task_id,
+          prNumber,
+          prUrl: afterPr.value.url,
+          detail: closeDetail,
+          source: 'action_gateway',
+          now,
+        })
+        if (!converged.ok || (!converged.value.converged && !converged.value.alreadyTerminal)) {
+          await pauseGatewayTaskFallback(claim.intent.task_id, closeDetail, now)
+        }
+        return ok(result(claim, settled.value.status, { error: closeDetail }))
+      }
       if (!afterPr.ok && afterPr.error.kind === 'PROTOCOL_ERROR') {
         const unsettled = await settleActionFailure(
           claim,
@@ -1804,6 +1837,29 @@ async function reconcileMergeClaim(
     )
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { prNumber, prUrl: evidence.url }))
+  }
+  if (pr.value.state === 'closed' && pr.value.merged === false) {
+    const closeDetail = `PR_CLOSED_UNMERGED: 远端 PR #${prNumber} 已关闭且未合并（headSha=${pr.value.headSha ?? '未知'}）`
+    const failed = await markReconciledFailure(claim, closeDetail, now)
+    if (!failed.ok) return failed
+    const converged = await convergeClosedUnmergedPrTask({
+      taskId: claim.intent.task_id,
+      prNumber,
+      prUrl: pr.value.url,
+      detail: closeDetail,
+      source: 'action_gateway',
+      now,
+    })
+    if (!converged.ok || (!converged.value.converged && !converged.value.alreadyTerminal)) {
+      await pauseGatewayTaskFallback(claim.intent.task_id, closeDetail, now)
+    }
+    return ok(
+      result(
+        claim,
+        failed.value.status,
+        failed.value.last_error === null ? {} : { error: failed.value.last_error },
+      ),
+    )
   }
   const targetStillEligible =
     pr.value.state === 'open' &&

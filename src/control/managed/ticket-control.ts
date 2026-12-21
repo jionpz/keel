@@ -24,7 +24,11 @@ import {
   validateManagedTicketStatusTransition,
 } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
-import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
+import {
+  lockWorkflowForTaskResumeInTx,
+  syncCancelledNodeAndConvergeWorkflowInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
 
 export { blockPendingActionsInTx, type ManagedActionControlBoundary }
 
@@ -46,7 +50,7 @@ export interface ResumeManagedTicketOptions {
 }
 
 const RESUME_HANDOFF_CLEANUP_SQL =
-  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
+  "handoff=(((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}'"
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -83,6 +87,10 @@ async function controlTicket(
     )
     if (!transitionCheck.ok) return transitionCheck
 
+    if (target === 'CANCELLED') {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+      if (!wfLock.ok) return wfLock
+    }
     let boundary: ManagedActionControlBoundary
     try {
       boundary = await blockPendingActionsInTx(c, taskId, reason, now, {
@@ -123,6 +131,28 @@ async function controlTicket(
          AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
       [taskId, now],
     )
+    if (target === 'CANCELLED') {
+      const uncertainOutbox = await c.query(
+        `SELECT 1 FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id = o.action_intent_id
+         WHERE i.task_id=$1 AND o.status='UNCERTAIN'
+         LIMIT 1`,
+        [taskId],
+      )
+      const hasInflightExternal =
+        boundary.executingOutboxIds.length > 0 || uncertainOutbox.rowCount !== 0
+      await syncCancelledNodeAndConvergeWorkflowInTx(
+        c,
+        taskId,
+        `CANCELLED: ${reason.trim()}`,
+        reason.trim(),
+        now,
+        {
+          skipWorkflowStatusSync: hasInflightExternal,
+          preserveClaims: hasInflightExternal,
+        },
+      )
+    }
     await ticketEvent(c, taskId, `ManagedTicket${target === 'PAUSED' ? 'Paused' : 'Cancelled'}`, {
       reason: reason.trim(),
       controlGeneration: generation,
