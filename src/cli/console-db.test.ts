@@ -525,7 +525,7 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         run_count: 3,
         stage_status: 'RUNNING',
         last_progress_at: '2026-11-13T02:10:00Z',
-        last_status_event: null,
+        last_status_event: 'ManagedTicketStageStarted',
         ticket_error: '等待核验',
       })
       // ManagedTicketProgress 更新 activity_at，但不得污染 status_updated_at。
