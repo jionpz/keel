@@ -988,6 +988,7 @@ export async function validateVerifyStageResult(input: {
         worktreePath: claim.task.worktree_path,
         projectResults,
         snapshot,
+        ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
       })
       if (!checkedObl.ok) {
         return failStage(

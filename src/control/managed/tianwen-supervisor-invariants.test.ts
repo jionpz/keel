@@ -241,21 +241,31 @@ describe('#393 天问监督器与系统自愈并发锁序及不变量回归', ()
     expect(resWithActiveWfLease.ok && resWithActiveWfLease.value).toBeNull()
     const afterSkipped = await getManagedTicket(fx.taskId)
     expect(afterSkipped.ok && afterSkipped.value.lease_token).toBeNull()
-    expect(afterSkipped.ok && afterSkipped.value.status).toBe('WAITING_HUMAN')
+    // 尊重活跃 workflow 租约不触碰父工作流，同时安全释放自身持有的 PROCESSING 请求退回 PAUSED（保留原始错误），
+    // 不再遗留孤立 WAITING_HUMAN + PROCESSING 诱发 SUPERVISOR_LEASE_EXPIRED 空转。
+    expect(afterSkipped.ok && afterSkipped.value.status).toBe('PAUSED')
+    expect(afterSkipped.ok && afterSkipped.value.pending_decision_id).toBeNull()
+    expect(afterSkipped.ok && afterSkipped.value.last_error).toBe('VERIFY_BUG: semantic test')
+    const wfAfterSkipped = (
+      await asOwner((c) =>
+        c.query<{ lease_token: string | null }>(
+          'SELECT lease_token::text FROM managed_workflow WHERE id=$1',
+          [fx.workflowId],
+        ),
+      )
+    ).rows[0]
+    expect(wfAfterSkipped?.lease_token).toBe(activeWfLease)
 
-    // 清除 workflow 租约并将任务复原为 PAUSED（清理 PROCESSING 请求），与 workflow 状态锁并发压测 -> 零 40P01 死锁
+    // 清除 workflow 租约与短暂冷却并将任务复原为干净 PAUSED，与 workflow 状态锁并发压测 -> 零 40P01 死锁
     await asOwner(async (c) => {
       await c.query(`UPDATE managed_workflow SET lease_token=NULL, lease_until=NULL WHERE id=$1`, [
         fx.workflowId,
       ])
       await c.query(
-        `UPDATE managed_decision_request SET status='CANCELLED' WHERE task_id=$1 AND status='PROCESSING'`,
-        [fx.taskId],
-      )
-      await c.query(
         `UPDATE managed_ticket_task
          SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
-             last_error='VERIFY_BUG: semantic test', lease_token=NULL, lease_until=NULL
+             last_error='VERIFY_BUG: semantic test', lease_token=NULL, lease_until=NULL,
+             handoff='{}'::jsonb
          WHERE id=$1`,
         [fx.taskId],
       )

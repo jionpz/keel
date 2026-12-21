@@ -12,7 +12,7 @@ import type {
   AdaptiveRescueHistoryEntry,
   ProgressEvidenceSnapshot,
 } from './adaptive-rescue-policy.js'
-import { isStopDecisionOption } from './decision-applicability.js'
+import { isStopDecisionOption, optionContinues } from './decision-applicability.js'
 import {
   type HumanEscalationReevalState,
   type NonBusinessExitMetadata,
@@ -68,6 +68,11 @@ export interface SupervisionHandoffState {
     readonly strategy_fingerprint: string
     readonly node_keys: readonly string[]
     readonly outcome?: string
+  }
+  readonly lease_expiry?: {
+    readonly streak: number
+    readonly last_expired_at: string
+    readonly original_error: string | null
   }
 }
 
@@ -174,21 +179,161 @@ export interface CleanOwnerEscalationSpec {
   readonly actionCategory: string
 }
 
-/** 模型建议不授予恢复权限，问题不能指向本次所有者菜单没有的按钮。 */
-function alignOwnerQuestion(question: string, options: readonly string[]): string {
-  const reset = /\breset_worktree\b|重置(?:当前)?工作(?:树|区)/i
-  if (!reset.test(question) || options.some((text) => reset.test(text))) return question
-  const context = question
+const INTERNAL_SUPERVISORY_ACTION_LABELS: readonly {
+  readonly action: SupervisoryOptionAction
+  readonly pattern: RegExp
+  readonly label: string
+}[] = [
+  { action: 'reobserve_checks', pattern: /\breobserve_checks\b/i, label: 'reobserve_checks' },
+  { action: 'reverify', pattern: /\breverify\b/i, label: 'reverify' },
+  { action: 'rework', pattern: /\brework\b/i, label: 'rework' },
+  { action: 'adopt_commit', pattern: /\badopt_commit\b/i, label: 'adopt_commit' },
+  {
+    action: 'reset_worktree',
+    pattern: /\breset_worktree\b|重置(?:当前)?工作(?:树|区)/i,
+    label: 'reset_worktree',
+  },
+  { action: 'expand_scope', pattern: /\bexpand_scope\b/i, label: 'expand_scope' },
+  {
+    action: 'switch_diagnostic_profile',
+    pattern: /\bswitch_diagnostic_profile\b/i,
+    label: 'switch_diagnostic_profile',
+  },
+  {
+    action: 'targeted_investigate',
+    pattern: /\btargeted_investigate\b/i,
+    label: 'targeted_investigate',
+  },
+  {
+    action: 'cooldown_reschedule',
+    pattern: /\bcooldown_reschedule\b/i,
+    label: 'cooldown_reschedule',
+  },
+  {
+    action: 'coordinate_dependency',
+    pattern: /\bcoordinate_dependency\b/i,
+    label: 'coordinate_dependency',
+  },
+  { action: 'revise_plan_split', pattern: /\brevise_plan_split\b/i, label: 'revise_plan_split' },
+  { action: 'isolate_cancel', pattern: /\bisolate_cancel\b/i, label: 'isolate_cancel' },
+  { action: 'terminate_failed', pattern: /\bterminate_failed\b/i, label: 'terminate_failed' },
+  { action: 'escalate_human', pattern: /\bescalate_human\b/i, label: 'escalate_human' },
+]
+
+const LEGACY_OPTION_ID_REF_REGEX = /\s*[（(]option-\d+[）)]/gi
+
+/** 模型建议不授予恢复权限，问题与摘要不能指向本次所有者菜单没有的按钮。 */
+export function alignOwnerQuestion(question: string, options: readonly string[]): string {
+  const missingActions = INTERNAL_SUPERVISORY_ACTION_LABELS.filter(
+    (entry) => entry.pattern.test(question) && !options.some((text) => entry.pattern.test(text)),
+  )
+  const hasOptionRefMismatch = LEGACY_OPTION_ID_REF_REGEX.test(question)
+  LEGACY_OPTION_ID_REF_REGEX.lastIndex = 0
+  if (missingActions.length === 0 && !hasOptionRefMismatch) return question
+
+  const strippedSentences = question
     .split(/(?<=[。！？；])|\n/)
-    .filter((s) => !reset.test(s))
-    .join('')
-    .trim()
-  return [
-    context,
-    '本轮没有“备份并重置工作区”这个选项，不会执行重置。请选择下面实际可用的处理方式。',
-  ]
-    .filter(Boolean)
-    .join(' ')
+    .map((s) => s.replace(LEGACY_OPTION_ID_REF_REGEX, '').trim())
+    .filter((s) => s !== '' && !missingActions.some((entry) => entry.pattern.test(s)))
+  const context = strippedSentences.join(' ').trim()
+
+  const hasMissingReset = missingActions.some((entry) => entry.action === 'reset_worktree')
+  const otherMissingLabels = missingActions
+    .filter((entry) => entry.action !== 'reset_worktree')
+    .map((entry) => entry.label)
+
+  const notices: string[] = []
+  if (hasMissingReset) {
+    notices.push('本轮没有“备份并重置工作区”这个选项，不会执行重置。')
+  }
+  if (otherMissingLabels.length > 0) {
+    notices.push(
+      `本轮未提供内部恢复动作（${otherMissingLabels.join(' / ')}）的可执行选项，不会自动执行。`,
+    )
+  }
+  if (notices.length > 0) {
+    notices.push('请选择下面实际可用的处理方式。')
+  }
+  return [context, notices.join('')].filter(Boolean).join(' ')
+}
+
+/**
+ * 将存量未 supersede 的 14 项 `SUPERVISORY_OPTIONS` 清洗投影为面向所有者的选项，
+ * 同时保留与数据库底层选项控制语义（继续 vs 停止）精确一致的真实 `option.id`，
+ * 避免展示层重编 `option-2` 命中 DB 中 `reverify` 导致“点击取消反而继续”的语义反转。
+ */
+export function projectLegacySupervisoryOwnerOptions(
+  dbOptions: readonly { readonly id: string; readonly text?: string; readonly label?: string }[],
+  cleanSpec: CleanOwnerEscalationSpec,
+): {
+  id: string
+  text: string
+  control_effect: CleanOwnerOptionSpec['control_effect']
+}[] {
+  const usedIds = new Set<string>()
+  const textOfOption = (opt: { readonly text?: string; readonly label?: string }): string =>
+    (opt.text ?? opt.label ?? '').trim()
+  const pickStopId = (): string => {
+    const preferred =
+      dbOptions.find(
+        (opt) => !usedIds.has(opt.id) && textOfOption(opt).startsWith('isolate_cancel:'),
+      ) ??
+      dbOptions.find(
+        (opt) => !usedIds.has(opt.id) && textOfOption(opt).startsWith('terminate_failed:'),
+      ) ??
+      dbOptions.find((opt) => !usedIds.has(opt.id) && isStopDecisionOption(textOfOption(opt)))
+    if (preferred !== undefined) {
+      usedIds.add(preferred.id)
+      return preferred.id
+    }
+    const fallback = dbOptions.find((opt) => !usedIds.has(opt.id))
+    const id = fallback?.id ?? 'option-12'
+    usedIds.add(id)
+    return id
+  }
+  const pickContinueId = (): string => {
+    const isNonStopOption = (opt: {
+      readonly id: string
+      readonly text?: string
+      readonly label?: string
+    }) => {
+      const txt = textOfOption(opt)
+      return (
+        !usedIds.has(opt.id) &&
+        !txt.startsWith('isolate_cancel:') &&
+        !txt.startsWith('terminate_failed:') &&
+        !isStopDecisionOption(txt)
+      )
+    }
+    // 优先选择 rework:（绝不选 expand_scope:，避免触发扩圈路径解析误拒），
+    // 且 rework: 在 mustStop=true 与 mustStop=false 下双向均判定继续。
+    const preferred =
+      dbOptions.find((opt) => isNonStopOption(opt) && textOfOption(opt).startsWith('rework:')) ??
+      dbOptions.find(
+        (opt) =>
+          isNonStopOption(opt) &&
+          !textOfOption(opt).startsWith('expand_scope:') &&
+          optionContinues({ text: textOfOption(opt) }, true),
+      ) ??
+      dbOptions.find(
+        (opt) => isNonStopOption(opt) && !textOfOption(opt).startsWith('expand_scope:'),
+      ) ??
+      dbOptions.find(isNonStopOption)
+    if (preferred !== undefined) {
+      usedIds.add(preferred.id)
+      return preferred.id
+    }
+    const fallback = dbOptions.find((opt) => !usedIds.has(opt.id))
+    const id = fallback?.id ?? 'option-1'
+    usedIds.add(id)
+    return id
+  }
+
+  return cleanSpec.optionSpecs.map((spec) => ({
+    id: spec.control_effect === 'stop_and_wait' ? pickStopId() : pickContinueId(),
+    text: spec.text,
+    control_effect: spec.control_effect,
+  }))
 }
 
 function isNewOwnerOptionText(text: string): boolean {
@@ -345,6 +490,7 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
   const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
   const rawDepWait = asObjectRecord(raw.dependency_wait)
   const rawReplanFollowup = asObjectRecord(raw.replan_followup)
+  const rawLeaseExpiry = asObjectRecord(raw.lease_expiry)
   return {
     ...(asObjectRecord(raw.active_rescue) !== null
       ? { active_rescue: raw.active_rescue as unknown as ActiveRescueSnapshot }
@@ -434,6 +580,18 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
           },
         }
       : {}),
+    ...(rawLeaseExpiry !== null && typeof rawLeaseExpiry.streak === 'number'
+      ? {
+          lease_expiry: {
+            streak: Math.max(0, Math.trunc(rawLeaseExpiry.streak)),
+            last_expired_at: String(rawLeaseExpiry.last_expired_at ?? ''),
+            original_error:
+              typeof rawLeaseExpiry.original_error === 'string'
+                ? rawLeaseExpiry.original_error
+                : null,
+          },
+        }
+      : {}),
   }
 }
 
@@ -464,6 +622,12 @@ export interface SupervisionHandoffPatch {
   readonly clearActiveWriter?: boolean
   readonly elevatedReviewSnapshot?: Record<string, unknown>
   readonly clearRepeatedFailure?: boolean
+  readonly leaseExpiry?: {
+    readonly streak: number
+    readonly last_expired_at: string
+    readonly original_error: string | null
+  }
+  readonly clearLeaseExpiry?: boolean
 }
 
 export function mergeSupervisionHandoffJson(
@@ -512,6 +676,13 @@ export function mergeSupervisionHandoffJson(
   if (patch.clearScopeFollowup === true) delete sup.scope_followup
   if (patch.clearAdaptiveCooldown === true) delete sup.adaptive_cooldown
   if (patch.clearDependencyWait === true) delete sup.dependency_wait
+  if (
+    patch.clearLeaseExpiry === true ||
+    patch.activeRescue !== undefined ||
+    patch.nonBusinessExit !== undefined
+  ) {
+    delete sup.lease_expiry
+  }
   if (patch.activeRescue !== undefined) sup.active_rescue = patch.activeRescue
   if (patch.rescueHistory !== undefined) sup.rescue_history = patch.rescueHistory
   if (patch.deterministicFingerprints !== undefined) {
@@ -524,6 +695,7 @@ export function mergeSupervisionHandoffJson(
   if (patch.adaptiveCooldown !== undefined) sup.adaptive_cooldown = patch.adaptiveCooldown
   if (patch.dependencyWait !== undefined) sup.dependency_wait = patch.dependencyWait
   if (patch.replanFollowup !== undefined) sup.replan_followup = patch.replanFollowup
+  if (patch.leaseExpiry !== undefined) sup.lease_expiry = patch.leaseExpiry
   base.supervision = sup
   return JSON.stringify(base)
 }

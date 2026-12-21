@@ -21,6 +21,7 @@ import {
   checkHighAutonomyRootBudgetInTx,
   evaluateExternalPrReviewProgress,
 } from './rework-progress.js'
+import { isInternalSupervisoryMenuOptions } from './supervisor-handoff.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
@@ -1104,6 +1105,24 @@ export async function pollManagedPrReviewReworkDetailedOnce(
                 }),
               ],
             )
+            const pendingReq =
+              task.pending_decision_id !== null
+                ? (
+                    await c.query<{ options: ReadonlyArray<{ readonly text?: string }> }>(
+                      `SELECT options FROM managed_decision_request
+                       WHERE id=$1 AND revision=$2`,
+                      [task.pending_decision_id, task.pending_decision_revision ?? 1],
+                    )
+                  ).rows[0]
+                : undefined
+            const writebackOptions =
+              pendingReq !== undefined &&
+              Array.isArray(pendingReq.options) &&
+              !isInternalSupervisoryMenuOptions(pendingReq.options)
+                ? pendingReq.options
+                    .map((opt) => opt.text)
+                    .filter((t): t is string => typeof t === 'string' && t.trim() !== '')
+                : []
             await enqueueManagedTicketWriteback(c, {
               ticketTaskId: task.id,
               event: 'waiting_human',
@@ -1111,7 +1130,14 @@ export async function pollManagedPrReviewReworkDetailedOnce(
               requestId: `${task.pending_decision_id}:pr-rework-limit-${currentRound}`,
               revision: task.pending_decision_revision ?? 1,
               question: `PR #${candidate.pr_number}（${selected.sha.slice(0, 8)}）再次收到 ${selected.author} 的 review:v1 verdict=changes，${limitMessage}。`,
-              options: ['批准合并当前 PR（走受控 merge_pr）', '否决并关闭 PR / 取消任务'],
+              options:
+                writebackOptions.length > 0
+                  ? writebackOptions
+                  : [
+                      '批准合并当前 PR（走受控 merge_pr）',
+                      '继续返工修复（带最新评审意见回 execute）',
+                      '否决并关闭 PR / 取消任务',
+                    ],
               rationale: limitMessage,
             })
           }
