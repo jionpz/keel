@@ -579,7 +579,7 @@ export async function enqueueMergeActionIntent(
   const extraHandoff = input.extraHandoff ?? {}
   const setClauses = [
     `status='MERGING'`,
-    `handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb`,
+    `handoff=(COALESCE(handoff,'{}'::jsonb) - 'live_pr_observation') || $2::jsonb`,
     ...(input.clearPendingDecision === true
       ? ['pending_decision_id=NULL', 'pending_decision_revision=NULL']
       : []),
@@ -802,8 +802,8 @@ export async function listKnownBranchPushHeadShas(
   client?: PoolClient,
 ): Promise<readonly string[]> {
   const run = async (c: PoolClient): Promise<readonly string[]> => {
-    const outboxRows = await c.query<{ head_sha: string }>(
-      `SELECT i.head_sha
+    const outboxRows = await c.query<{ head_sha: string; ts: string | Date | null }>(
+      `SELECT i.head_sha, COALESCE(o.updated_at, o.created_at) AS ts
        FROM managed_action_outbox o
        JOIN managed_action_intent i ON i.id=o.action_intent_id
        WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2
@@ -815,21 +815,30 @@ export async function listKnownBranchPushHeadShas(
        ORDER BY o.updated_at DESC, o.created_at DESC`,
       [taskId, headBranch, excludeIntentId],
     )
-    const driftRows = await c.query<{ adopted_head: string | null }>(
-      `SELECT payload->>'adoptedHeadSha' AS adopted_head
+    const driftRows = await c.query<{ adopted_head: string | null; ts: string | Date | null }>(
+      `SELECT payload->>'adoptedHeadSha' AS adopted_head, occurred_at AS ts
        FROM managed_ticket_event
-       WHERE task_id=$1 AND type='ManagedHeadDriftAdopted'
+       WHERE task_id=$1 AND type IN ('ManagedHeadDriftAdopted', 'ManagedPrHeadAdopted')
        ORDER BY seq DESC`,
       [taskId],
     )
-    const seen = new Set<string>()
+    const entries: Array<{ readonly sha: string; readonly tsMs: number }> = []
     for (const row of outboxRows.rows) {
-      if (VALID_HEX_SHA40.test(row.head_sha)) seen.add(row.head_sha)
+      if (VALID_HEX_SHA40.test(row.head_sha)) {
+        const ms = row.ts === null ? 0 : Date.parse(String(row.ts))
+        entries.push({ sha: row.head_sha, tsMs: Number.isFinite(ms) ? ms : 0 })
+      }
     }
     for (const row of driftRows.rows) {
       if (typeof row.adopted_head === 'string' && VALID_HEX_SHA40.test(row.adopted_head)) {
-        seen.add(row.adopted_head)
+        const ms = row.ts === null ? 0 : Date.parse(String(row.ts))
+        entries.push({ sha: row.adopted_head, tsMs: Number.isFinite(ms) ? ms : 0 })
       }
+    }
+    entries.sort((left, right) => right.tsMs - left.tsMs)
+    const seen = new Set<string>()
+    for (const entry of entries) {
+      seen.add(entry.sha)
     }
     return [...seen]
   }

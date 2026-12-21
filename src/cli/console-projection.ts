@@ -37,6 +37,7 @@ import {
   isRedlineCategory,
   reversibilityLabel,
 } from '../shared/human-labels.js'
+import { describeLivePrChecksStatus, readLivePrObservation } from '../shared/live-pr-observation.js'
 import {
   ownerRecommendedChoiceLabel,
   ownerRecoveryChoiceCopy,
@@ -658,6 +659,9 @@ function managedEventSummary(
     ManagedTicketDecisionDelegated: '决策已委托天问',
     ManagedCheckAutoReobserved: 'CI 自动重新观测',
     ManagedHeadDriftAdopted: '分支头变更已重验采纳',
+    ManagedPrHeadAdopted: '已人工采纳远端 PR 最新提交',
+    ManagedWaitingHumanPrHeadObserved: '观测到远端 PR 新提交',
+    ManagedTicketExternalMergeSettled: '远端 PR 已合并自动收口',
     ManagedHeadDriftRejected: '分支头变更升级人工确认',
     ManagedSupervisorStarted: '天问主动监督诊断开始',
     ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
@@ -2092,6 +2096,16 @@ export function projectTicketViewModel(
       linkLabel: null,
     }
   } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
+    const livePr = readLivePrObservation(ticket.handoff)
+    const currentBoundHeadSha = latestCt?.head_sha ?? textOf(ticket.handoff?.head_sha)
+    const hasUpdatedPrHead =
+      ticket.status === 'WAITING_HUMAN' &&
+      livePr !== null &&
+      livePr.head_changed &&
+      livePr.observed_head_sha !== null &&
+      currentBoundHeadSha !== null &&
+      livePr.bound_head_sha === currentBoundHeadSha &&
+      livePr.observed_head_sha !== currentBoundHeadSha
     const conflictTarget =
       ticket.last_error?.startsWith('CI_REWORK_LIMIT:') === true &&
       activeDecision?.action_category === 'ticket.ci.rework-limit' &&
@@ -2100,11 +2114,27 @@ export function projectTicketViewModel(
       !latestCt.reobserve_deadline_at
         ? latestCt
         : null
+    const updatedHeadDetail =
+      hasUpdatedPrHead && livePr !== null && livePr.observed_head_sha !== null
+        ? `远端 PR #${livePr.pr_number} 已推进至 ${livePr.observed_head_sha.slice(0, 8)}（原绑定 ${livePr.bound_head_sha.slice(0, 8)}），${
+            livePr.checks_summary ?? describeLivePrChecksStatus(livePr.checks_status)
+          }${
+            livePr.auto_adopt_blocked_reason
+              ? `；自动采纳已阻断（${livePr.auto_adopt_blocked_reason}）`
+              : ''
+          }。可采纳当前 PR head 同步工作树并重跑验证。`
+        : null
     nextStep = {
       kind: 'waiting_human',
-      title: redlineEvidence ? '触发红线门禁，等待你拍板' : '等待你确认后继续',
+      title:
+        hasUpdatedPrHead && livePr !== null && livePr.observed_head_sha !== null
+          ? `远端 PR #${livePr.pr_number} 已更新至 ${livePr.observed_head_sha.slice(0, 8)}`
+          : redlineEvidence
+            ? '触发红线门禁，等待你拍板'
+            : '等待你确认后继续',
       detail:
-        conflictTarget !== null
+        updatedHeadDetail ??
+        (conflictTarget !== null
           ? '如果 GitHub 上的冲突已修好，可以重读当前提交的必需检查。不必重跑开发，也不会批准合并。'
           : activeDecision
             ? redlineEvidence
@@ -2112,28 +2142,37 @@ export function projectTicketViewModel(
               : '请查看下方选项并确认下一步处理方案。'
             : hasBoundPr
               ? '没有可作答的请求。先核对 GitHub 上的 PR 状态，避免重复操作。'
-              : '当前没有有效的待办选项。请查看任务详情中的阻塞原因。',
+              : '当前没有有效的待办选项。请查看任务详情中的阻塞原因。'),
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
-      ...(conflictTarget !== null
+      ...(hasUpdatedPrHead && livePr !== null && livePr.observed_head_sha !== null
         ? {
             inlineAction: {
-              kind: 'reobserve_checks',
-              label: '冲突修复后复查',
+              kind: 'adopt_pr_head' as const,
+              label: '采纳当前 PR head 继续',
               targetId: ticket.id,
-              checkTargetId: conflictTarget.id,
-              headSha: conflictTarget.head_sha,
+              headSha: livePr.observed_head_sha,
             },
           }
-        : hasBoundPr && (!activeDecision || hasUncertainOutbox)
+        : conflictTarget !== null
           ? {
               inlineAction: {
-                kind: 'reconcile_pr',
-                label: '核对远端 PR 状态',
+                kind: 'reobserve_checks' as const,
+                label: '冲突修复后复查',
                 targetId: ticket.id,
+                checkTargetId: conflictTarget.id,
+                headSha: conflictTarget.head_sha,
               },
             }
-          : {}),
+          : hasBoundPr && (!activeDecision || hasUncertainOutbox)
+            ? {
+                inlineAction: {
+                  kind: 'reconcile_pr' as const,
+                  label: '核对远端 PR 状态',
+                  targetId: ticket.id,
+                },
+              }
+            : {}),
     }
   } else if (ticket.status === 'PAUSED') {
     nextStep = hasBoundPr
@@ -2368,46 +2407,100 @@ export function projectTicketViewModel(
     if (activeDecision.action_category?.startsWith('merge_pr.')) {
       const binding = resolvePrDecisionBinding(checkTargets, ticket.handoff, activeDecision)
       const prHeadSha = binding?.head_sha ?? null
+      const livePr = readLivePrObservation(ticket.handoff)
+      const updatedObservedSha =
+        livePr?.head_changed &&
+        livePr.observed_head_sha !== null &&
+        prHeadSha !== null &&
+        livePr.bound_head_sha === prHeadSha &&
+        livePr.observed_head_sha !== prHeadSha
+          ? livePr.observed_head_sha
+          : null
+      const adoptHeadSafeToRecommend =
+        updatedObservedSha !== null &&
+        livePr !== null &&
+        livePr.auto_adopt_blocked_reason === null &&
+        livePr.checks_status !== 'failed'
+      const adoptHeadOption =
+        updatedObservedSha !== null
+          ? [
+              {
+                id: 'adopt_head',
+                label: '采纳当前 PR head 继续',
+                consequence:
+                  `同步工作树至远端最新提交 ${updatedObservedSha.slice(0, 8)}（${
+                    livePr?.checks_summary ??
+                    describeLivePrChecksStatus(livePr?.checks_status ?? 'unknown')
+                  }），失效旧证据并重跑验证与评审` +
+                  `${livePr?.auto_adopt_blocked_reason ? `；注意：自动采纳已阻断（${livePr.auto_adopt_blocked_reason}），请先人工核实该提交` : ''}。`,
+              },
+            ]
+          : []
       gate = {
         kind: 'managed_pr_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
         actionCategory: activeDecision.action_category,
         headSha: prHeadSha,
-        prNumber: binding?.pr_number ?? null,
+        ...(updatedObservedSha === null ? {} : { observedHeadSha: updatedObservedSha }),
+        prNumber: binding?.pr_number ?? livePr?.pr_number ?? null,
         question: activeDecision.question,
-        suggestedOptionId: null,
-        options: prHeadSha
-          ? [
-              {
-                id: 'approve',
-                label: '批准合并当前 PR',
-                consequence: `批准后系统将自动合并提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
-              },
-              {
-                id: 'rework',
-                label: '带修改意见退回返工',
-                consequence: '退回开发阶段按意见修改，并重新运行验证与代码评审（意见必填）。',
-              },
-              {
-                id: 'reject',
-                label: '否决并关闭 PR',
-                consequence: '关闭远端 PR 并取消此任务，取消后不可恢复（理由必填）。',
-              },
-            ]
-          : [],
+        suggestedOptionId: adoptHeadSafeToRecommend ? 'adopt_head' : null,
+        options:
+          prHeadSha || updatedObservedSha
+            ? [
+                ...adoptHeadOption,
+                ...(prHeadSha
+                  ? [
+                      {
+                        id: 'approve',
+                        label: '批准合并当前 PR',
+                        consequence: `批准后系统将自动合并提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
+                      },
+                      {
+                        id: 'rework',
+                        label: '带修改意见退回返工',
+                        consequence:
+                          '退回开发阶段按意见修改，并重新运行验证与代码评审（意见必填）。',
+                      },
+                      {
+                        id: 'reject',
+                        label: '否决并关闭 PR',
+                        consequence: '关闭远端 PR 并取消此任务，取消后不可恢复（理由必填）。',
+                      },
+                    ]
+                  : []),
+              ]
+            : [],
         tianwenNote,
         tianwenDetail,
         redlineEvidence,
-        cliCommands: prHeadSha
-          ? [
-              `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
-              `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
-            ]
-          : [],
+        cliCommands: [
+          ...(updatedObservedSha !== null
+            ? [
+                `pnpm keel managed ticket-pr-decide ${ticket.id} --decision adopt_head --head-sha ${updatedObservedSha}`,
+              ]
+            : []),
+          ...(prHeadSha
+            ? [
+                `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
+                `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
+              ]
+            : []),
+        ],
       }
     } else if (activeDecision.action_category === 'check_reobservation') {
       const targetIdForCli = latestCt?.id ?? '<target-id>'
+      const livePr = readLivePrObservation(ticket.handoff)
+      const currentBoundSha = latestCt?.head_sha ?? textOf(ticket.handoff?.head_sha)
+      const updatedObservedSha =
+        livePr?.head_changed &&
+        livePr.observed_head_sha !== null &&
+        currentBoundSha !== null &&
+        livePr.bound_head_sha === currentBoundSha &&
+        livePr.observed_head_sha !== currentBoundSha
+          ? livePr.observed_head_sha
+          : null
       const checkOptions = activeDecision.options ?? []
       const validatedRec = resolveValidatedRecommendedOption({
         sanitizedLegacy: false,
@@ -2426,12 +2519,18 @@ export function projectTicketViewModel(
         requestId: activeDecision.id,
         revision: activeDecision.revision,
         actionCategory: activeDecision.action_category,
+        ...(updatedObservedSha === null ? {} : { observedHeadSha: updatedObservedSha }),
         question: activeDecision.question,
         suggestedOptionId: validatedRec?.option_id ?? null,
         options: checkOptions,
         tianwenNote,
         tianwenDetail,
         cliCommands: [
+          ...(updatedObservedSha !== null
+            ? [
+                `pnpm keel managed ticket-pr-decide ${ticket.id} --decision adopt_head --head-sha ${updatedObservedSha}`,
+              ]
+            : []),
           `pnpm keel managed action-check-reobserve --target ${targetIdForCli} --request ${activeDecision.id} --revision ${activeDecision.revision} --option option-1`,
         ],
       }
@@ -2486,6 +2585,16 @@ export function projectTicketViewModel(
         ticket.protected_paths ?? null,
       )
       const extIssueRef = node?.workflow_external_issue ?? node?.external_issue ?? null
+      const livePr = readLivePrObservation(ticket.handoff)
+      const currentBoundSha = latestCt?.head_sha ?? textOf(ticket.handoff?.head_sha)
+      const updatedObservedSha =
+        livePr?.head_changed &&
+        livePr.observed_head_sha !== null &&
+        currentBoundSha !== null &&
+        livePr.bound_head_sha === currentBoundSha &&
+        livePr.observed_head_sha !== currentBoundSha
+          ? livePr.observed_head_sha
+          : null
       gate = {
         kind: 'managed_decision',
         requestId: sanitizedDecision.id,
@@ -2499,6 +2608,7 @@ export function projectTicketViewModel(
         promotable: reqEligibility.promotable,
         unpromotableReason: reqEligibility.reason,
         outreach: computeGateOutreach(data, sanitizedDecision.id, extIssueRef),
+        ...(updatedObservedSha === null ? {} : { observedHeadSha: updatedObservedSha }),
         question: sanitizedDecision.question,
         suggestedOptionId: validatedRec?.option_id ?? null,
         options: enrichDecisionOptionsForGate(
@@ -2511,6 +2621,11 @@ export function projectTicketViewModel(
         scopeGuidance: scopePresentation.guidance,
         redlineEvidence,
         cliCommands: [
+          ...(updatedObservedSha !== null
+            ? [
+                `pnpm keel managed ticket-pr-decide ${ticket.id} --decision adopt_head --head-sha ${updatedObservedSha}`,
+              ]
+            : []),
           `pnpm keel managed ticket-answer ${sanitizedDecision.id} --revision ${sanitizedDecision.revision} --option <option_id>`,
           ...scopePresentation.commands,
         ],

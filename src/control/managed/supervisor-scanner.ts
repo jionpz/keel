@@ -650,6 +650,15 @@ export async function selectAnomalyCandidates(
                 AND (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
               )
             ) THEN 'waiting_human_reeval'
+          WHEN $18::boolean
+            AND status = 'WAITING_HUMAN'
+            AND active_request_status = 'WAITING_HUMAN'
+            AND NOT lease_active
+            AND latest_check_target_id IS NOT NULL
+            AND (
+              NULLIF(handoff->'live_pr_observation'->>'observed_at', '') IS NULL
+              OR (handoff->'live_pr_observation'->>'observed_at')::timestamptz <= ref_now - ($17::double precision * interval '1 millisecond')
+            ) THEN 'waiting_human_pr_sync'
           WHEN status = 'RUNNING' AND (
             NOT lease_active
             OR ${runningProgressDueSql('last_meaningful_progress_at', 'ref_now', '$4', 'local_verification_deadline_at')}
@@ -723,6 +732,7 @@ export async function selectAnomalyCandidates(
     MAX_HUMAN_REEVALS_PER_REQUEST,
     MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST,
     MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS,
+    deps.pullRequestStates?.getPullRequest !== undefined,
   ]
 
   // 1. 跨仓库 × 跨故障类别公平探测（受 pageSize/4 上限约束，按上轮服务对象轮转）
@@ -740,10 +750,10 @@ export async function selectAnomalyCandidates(
              )
              SELECT * FROM fair_heads
              ORDER BY
-               CASE WHEN $18::uuid IS NOT NULL AND repo_id = $18 THEN 1 ELSE 0 END ASC,
-               CASE WHEN $19::text IS NOT NULL AND anomaly_bucket = $19 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $19::uuid IS NOT NULL AND repo_id = $19 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $20::text IS NOT NULL AND anomaly_bucket = $20 THEN 1 ELSE 0 END ASC,
                updated_at ASC, id ASC
-             LIMIT $20`,
+             LIMIT $21`,
             [...baseParams, lastServed?.repoId ?? null, lastServed?.bucket ?? null, probeLimit],
           )
         ).rows
@@ -755,9 +765,9 @@ export async function selectAnomalyCandidates(
     await c.query<CandidateTaskRow>(
       `${ctePrefix}
        SELECT * FROM anomalies
-       WHERE ($18::timestamptz IS NULL OR (updated_at, id) > ($18::timestamptz, $19::uuid))
+       WHERE ($19::timestamptz IS NULL OR (updated_at, id) > ($19::timestamptz, $20::uuid))
        ORDER BY updated_at ASC, id ASC
-       LIMIT $20`,
+       LIMIT $21`,
       [...baseParams, activeCursor?.updatedAt ?? null, activeCursor?.taskId ?? null, seqLimit],
     )
   ).rows
@@ -772,9 +782,9 @@ export async function selectAnomalyCandidates(
         await c.query<CandidateTaskRow>(
           `${ctePrefix}
            SELECT * FROM anomalies
-           WHERE (updated_at, id) <= ($18::timestamptz, $19::uuid)
+           WHERE (updated_at, id) <= ($19::timestamptz, $20::uuid)
            ORDER BY updated_at ASC, id ASC
-           LIMIT $20`,
+           LIMIT $21`,
           [...baseParams, activeCursor.updatedAt, activeCursor.taskId, remaining],
         )
       ).rows
@@ -891,7 +901,9 @@ export async function selectAnomalyCandidates(
         worktreeAnomalyKind,
         recentFailedStageCount,
         controlGeneration: Number(row.control_generation),
-        waitingHumanReevalEligible: row.anomaly_bucket === 'waiting_human_reeval',
+        waitingHumanReevalEligible:
+          row.anomaly_bucket === 'waiting_human_reeval' ||
+          row.anomaly_bucket === 'waiting_human_pr_sync',
       },
       refNowIso,
       thresholds,

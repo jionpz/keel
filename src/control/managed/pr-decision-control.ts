@@ -23,6 +23,7 @@ import {
 import { isManualPauseError } from './liveness-policy.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { acquireMergeQueueSlotInTx, attachMergeQueueIntentInTx } from './merge-queue-store.js'
+import { adoptCurrentPrHeadForWaitingHuman } from './pr-waiting-human-sync.js'
 import { isManagedWorkflowTerminal, resolveWorkflowTransition } from './state-machine.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
@@ -40,7 +41,7 @@ import {
 
 const GIT_SHA = /^[a-f0-9]{40}$/
 
-export type ManagedPrDecisionKind = 'approve' | 'reject' | 'rework'
+export type ManagedPrDecisionKind = 'approve' | 'reject' | 'rework' | 'adopt_head'
 
 export interface ResolveManagedPrDecisionInput {
   readonly taskId: string
@@ -336,7 +337,7 @@ async function convergeParentWorkflowOnRejectInTx(
   }
 }
 
-function optionIndexForDecision(decision: ManagedPrDecisionKind): number {
+function optionIndexForDecision(decision: Exclude<ManagedPrDecisionKind, 'adopt_head'>): number {
   switch (decision) {
     case 'approve':
       return 0
@@ -378,6 +379,34 @@ export async function resolveManagedPrDecision(
   if (input.decision === 'rework' && rawFeedback === '') {
     return err(makeError('SCHEMA_VIOLATION', '退回返工必须填写 feedback 修改意见'))
   }
+  if (input.decision === 'adopt_head') {
+    const adopted = await adoptCurrentPrHeadForWaitingHuman({
+      taskId: input.taskId,
+      headSha: input.headSha,
+      ...(input.expectedRequestId === undefined
+        ? {}
+        : { expectedRequestId: input.expectedRequestId }),
+      actorId,
+      ...(reasonText === '' ? {} : { reason: reasonText }),
+      ...(input.pullRequestStates === undefined
+        ? {}
+        : { pullRequestStates: input.pullRequestStates }),
+      now: input.now,
+    })
+    if (!adopted.ok) return adopted
+    return ok({
+      taskId: adopted.value.taskId,
+      decision: 'adopt_head',
+      status: 'READY',
+      prNumber: adopted.value.prNumber,
+      headSha: adopted.value.headSha,
+      prClosed: false,
+      controlGeneration: adopted.value.controlGeneration,
+      prReworkCount: adopted.value.prReworkCount,
+    })
+  }
+
+  const prDecisionKind: Exclude<ManagedPrDecisionKind, 'adopt_head'> = input.decision
   const maxRounds = input.maxPrReworkRounds ?? DEFAULT_REVIEW_MAX_ROUNDS
   if (!Number.isSafeInteger(maxRounds) || maxRounds < 0 || maxRounds > 20) {
     return err(makeError('SCHEMA_VIOLATION', 'maxPrReworkRounds 必须是 0..20 的整数'))
@@ -733,7 +762,7 @@ export async function resolveManagedPrDecision(
         const resolution = await resolveDecisionRequestByHumanInTx(c, {
           requestId: targetRequestId,
           revision: targetRequestRevision,
-          optionIndex: optionIndexForDecision(input.decision),
+          optionIndex: optionIndexForDecision(prDecisionKind),
           rationale,
           actorId,
           now: input.now,
@@ -1074,7 +1103,7 @@ export async function resolveManagedPrDecision(
              lease_token=NULL,
              lease_until=NULL,
              last_error=NULL,
-             handoff=(COALESCE(handoff,'{}'::jsonb) - 'pr_decision_approval' - 'external_pr_review') || $4::jsonb,
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'pr_decision_approval' - 'external_pr_review' - 'live_pr_observation') || $4::jsonb,
              updated_at=$5
          WHERE id=$1`,
           [

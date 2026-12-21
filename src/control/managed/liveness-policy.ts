@@ -275,6 +275,7 @@ export const MEANINGFUL_PROGRESS_EVENT_TYPES = [
   'ManagedCiReworkRequested',
   'ManagedPrReworkRequested',
   'ManagedHeadDriftAdopted',
+  'ManagedPrHeadAdopted',
   'ManagedSupervisorDeterministicRecovery',
   'ManagedSupervisorActionExecuted',
   'ManagedSupervisorSystemicIssueReconciled',

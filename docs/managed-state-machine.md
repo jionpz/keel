@@ -152,10 +152,11 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
   - 若开启仓库加审（`elevated_review = 'on'`）且改动命中 `elevated_paths`（且未命中红线），阶段执行按 workflow 创建时快照在普通 `review` 0 findings 后追加独立加审（绑定 `reviewed_commit`、`diff_digest` 与遍数）；`merge_pr` 签发 `ExecutionPermit` 前重读实时 `repo` 配置，若缺有效加审证据或加审不可用则自动降级为 `PR_READY + WAITING_HUMAN`（`merge_pr.elevated_review`）；
 - `DelegationPolicyVersion` 对 `merge_pr` 声明了精确匹配（非通配符）的 `resource_selectors`、`environments`、`reversibility` 与 `required_checks`；策略撤销或分支 `behind` 会在 `acquireExecutingPermit` / `executeMergeClaim` 阶段重新校验并阻断或同步返工。
 - PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中一个推断另一个成功。
-- 停留在 `WAITING_HUMAN`（如 `merge_pr.redline` / `merge_pr.elevated_review` / `merge_pr.review_rework_limit`）或 `PR_READY` 的 PR 任务，除了触发包含降级原因、命中路径、PR 链接与 `head_sha` 的丰富 GitHub `waiting_human` 回写外，也可由控制台会话 API 或本机 CLI 经 `pr-decision-control.ts` 严格校验 `head_sha` 后提供三类受控处置：
+- 停留在 `WAITING_HUMAN`（如 `merge_pr.redline` / `merge_pr.elevated_review` / `merge_pr.review_rework_limit` / `check_reobservation` / `head_drift_rejected`）或 `PR_READY` 的 PR 任务，除了触发包含降级原因、命中路径、PR 链接与 `head_sha` 的丰富 GitHub `waiting_human` 回写外，后台轮询与监督器还会持续跟随远端 PR 最新状态（远端已合并时按本地证据完整性自动收口并释放占用，远端开放 PR head 已更新时刷新 `live_pr_observation`，高自治满足安全门禁时自动重验），并由控制台会话 API 或本机 CLI 经 `pr-decision-control.ts` 严格校验 `head_sha` 后提供四类受控处置：
   - `approve`：记录 `human_confirmed` 决议并入队绑定当前 `head_sha` 与 `decision` 的 `merge_pr` 意图进入 `MERGING`（已批准对应层级的门禁不再重复降级）；
   - `reject`：记录决议、关闭远端 PR 并取消任务与工作流节点（`CANCELLED`），递增 `control_generation` 并回写取消原因；
-  - `rework`（及受信外部 `review:v1 verdict=changes` 轮询 `pr-review-poller.ts`）：在 `pr_rework_count` 未超限时记录 `managed_pr_review_revision`、失效 `verify`/`review`/`land` 证据，带意见回到 `execute` 生成新提交重走完整门禁与 PR 更新，超限则停在 `WAITING_HUMAN` 并回写。
+  - `rework`（及受信外部 `review:v1 verdict=changes` 轮询 `pr-review-poller.ts`）：在 `pr_rework_count` 未超限时记录 `managed_pr_review_revision`、失效 `verify`/`review`/`land` 证据，带意见回到 `execute` 生成新提交重走完整门禁与 PR 更新，超限则停在 `WAITING_HUMAN` 并回写；
+  - `adopt_head`：当远端开放 PR head 已更新而任务仍绑定旧提交时，先核验远端当前 `head_sha` 与变更路径安全、留存本地备份 ref 并将工作树同步至该 `head_sha`，取消旧待决请求并失效旧阶段与检查证据，从 `verify` 重新验证并继续交付。
 
 `PR_CHECKS_FAILED` 的检查红灯与观测超时可以请求人工 `DecisionRequest`。若绑定的 PR
 仍开放，且原授权、控制代次、分支、提交和 diff 全部通过复核，可由操作员答复精确
@@ -225,7 +226,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 | `MW-035` | `PAUSED` | `SupervisorWorkflowFailed` | `FAILED` | 自治监督确认工作流规划或系统级故障不可恢复并安全终结 |
 
-### Ticket 状态转移表（MT-001 ~ MT-069）
+### Ticket 状态转移表（MT-001 ~ MT-072）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -298,9 +299,12 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-067` | `PAUSED` | `ReconcilePrReady` | `PR_READY` | 暂态远端读取或门禁恢复且当前提交 READY 检查与授权绑定仍有效，恢复 PR_READY 重走合并门禁 |
 | `MT-068` | `MERGING` | `MergeQueueEvictedRequeue` | `PR_READY` | 原生合并队列组移出但本 PR head_sha 未变、检查与授权仍有效，不重写代码直接回 PR_READY 重新评估入队 |
 | `MT-069` | `MERGING` | `MergeQueueChecksFailed` | `PR_CHECKS_FAILED` | 原生合并队列或 merge_group 检查失败/缺失触发器，转入 PR_CHECKS_FAILED 进入受控返工 |
+| `MT-070` | `WAITING_HUMAN` | `HeadDriftReverify` | `READY` | 高自治下等待人工期间远端分支头安全变更，取消陈旧决策并失效旧证据后重跑验证门禁 |
+| `MT-071` | `WAITING_HUMAN` | `ReconcileExternalMerge` | `PR_READY` | pr_ready 目标下等待人工期间观测到远端 PR 已合并且本地必检与阶段证据完整匹配，交归档完成收口 |
+| `MT-072` | `WAITING_HUMAN` | `ReconcileExternalMerge` | `MERGED` | merged 目标下等待人工期间观测到远端 PR 已合并且存在精确匹配的已成功受控 merge_pr 回执，交归档完成收口 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-069`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-072`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)（历史方案与迁移过程文档已归档于 Git annotated tag `archive/legacy-v01-final`）。

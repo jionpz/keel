@@ -712,6 +712,7 @@ export async function syncNodeFromTicket(
                    'ManagedCiReworkRequested',
                    'ManagedCiReworkEscalated',
                    'ManagedHeadDriftAdopted',
+                   'ManagedPrHeadAdopted',
                    'ManagedHeadDriftRejected',
                    'ManagedBranchSyncReverifyRequested'
                  )

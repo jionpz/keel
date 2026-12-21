@@ -189,6 +189,7 @@ export interface ActiveDecisionGate {
   readonly unpromotableReason?: string | null
   readonly outreach?: DecisionGateOutreach | null
   readonly headSha?: string | null
+  readonly observedHeadSha?: string | null
   readonly prNumber?: number | null
   readonly question?: string
   readonly suggestedOptionId?: string | null
@@ -213,7 +214,7 @@ export interface LatestResolutionSummary {
 }
 
 export interface NextStepInlineAction {
-  readonly kind: 'reconcile_pr' | 'reobserve_checks' | 'retry_workflow'
+  readonly kind: 'reconcile_pr' | 'reobserve_checks' | 'retry_workflow' | 'adopt_pr_head'
   readonly label: string
   readonly targetId: string
   readonly checkTargetId?: string

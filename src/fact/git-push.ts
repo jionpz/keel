@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -1393,6 +1394,293 @@ export async function fetchMergedBaseIntoWorktree(input: FetchMergedBaseInput): 
       })
     }
     return true
+  } catch {
+    return false
+  }
+}
+
+export interface FetchRemotePrHeadForAdoptionInput {
+  readonly worktreePath: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+  readonly headBranch: string
+  readonly localHeadSha: string
+  readonly expectedRemoteHeadSha: string
+  readonly token?: string | null
+}
+
+export interface FetchRemotePrHeadForAdoptionResult {
+  readonly remoteHeadSha: string
+  readonly remoteBaseSha: string
+  readonly fastForward: boolean
+}
+
+/**
+ * 人工显式采纳当前远端 PR head 前的只读预拉取：仅 fetch 到私有临时 ref，
+ * 校验远端分支头精确等于操作员确认的 SHA，不修改工作树 HEAD 或索引。
+ */
+export async function fetchRemotePrHeadForAdoption(
+  input: FetchRemotePrHeadForAdoptionInput,
+): Promise<Result<FetchRemotePrHeadForAdoptionResult>> {
+  if (!validBranch(input.headBranch)) {
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 head 分支：${input.headBranch}`))
+  }
+  if (!validBaseBranch(input.baseBranch)) {
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 base 分支：${input.baseBranch}`))
+  }
+  if (!/^[a-f0-9]{40}$/.test(input.localHeadSha)) {
+    return err(
+      makeError('SCHEMA_VIOLATION', `localHeadSha 必须是 40 位 SHA：${input.localHeadSha}`),
+    )
+  }
+  if (!/^[a-f0-9]{40}$/.test(input.expectedRemoteHeadSha)) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `expectedRemoteHeadSha 必须是 40 位 SHA：${input.expectedRemoteHeadSha}`,
+      ),
+    )
+  }
+
+  let token: string | undefined
+  if (input.token !== undefined) {
+    token = input.token ?? undefined
+  } else if (!input.remoteUrl.startsWith('/') && !input.remoteUrl.startsWith('file://')) {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    const tokenHostKey = parsed.ok
+      ? parsed.value.port !== undefined && parsed.value.authority !== undefined
+        ? parsed.value.authority
+        : parsed.value.host
+      : null
+    token = tokenHostKey === null ? undefined : await resolveGitHubToken(tokenHostKey)
+  }
+
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'submodule.recurse=false',
+    '-C',
+    input.worktreePath,
+  ]
+  const env = {
+    ...gitEnv(input.remoteUrl, token),
+    GIT_ALLOW_PROTOCOL: 'http:https:ssh:file',
+  }
+  const nonce = randomUUID().slice(0, 12)
+  const headTempRef = `refs/keel/inspect/adopt-head-${nonce}`
+  const baseTempRef = `refs/keel/inspect/adopt-base-${nonce}`
+
+  try {
+    try {
+      await run(
+        'git',
+        [
+          ...safeArgs,
+          'fetch',
+          '--no-tags',
+          '--no-recurse-submodules',
+          '--',
+          input.remoteUrl,
+          `+refs/heads/${input.headBranch}:${headTempRef}`,
+          `+refs/heads/${input.baseBranch}:${baseTempRef}`,
+        ],
+        {
+          encoding: 'utf8',
+          env,
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 60_000,
+        },
+      )
+    } catch (error) {
+      return failure(error, token, 'git fetch 远端 PR 分支头失败')
+    }
+
+    const remoteBaseSha = await resolveGitRefSha(safeArgs, baseTempRef)
+    if (remoteBaseSha === null) {
+      return err(makeError('PROTOCOL_ERROR', '无法解析远端 base 分支 SHA'))
+    }
+    const remoteHeadSha = await resolveGitRefSha(safeArgs, headTempRef)
+    if (remoteHeadSha === null) {
+      return err(makeError('PROTOCOL_ERROR', '无法解析远端 PR head 分支 SHA'))
+    }
+    if (remoteHeadSha !== input.expectedRemoteHeadSha) {
+      return err(
+        makeError(
+          'STALE_EVIDENCE',
+          `远端分支 ${input.headBranch} 当前提交 (${remoteHeadSha.slice(0, 8)}) 与请求采纳的 (${input.expectedRemoteHeadSha.slice(0, 8)}) 不一致，请刷新后重试`,
+        ),
+      )
+    }
+    const fastForward = await isGitAncestor(safeArgs, input.localHeadSha, remoteHeadSha)
+    return ok({ remoteHeadSha, remoteBaseSha, fastForward })
+  } finally {
+    await run('git', [...safeArgs, 'update-ref', '-d', headTempRef], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 5_000,
+    }).catch(() => undefined)
+    await run('git', [...safeArgs, 'update-ref', '-d', baseTempRef], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 5_000,
+    }).catch(() => undefined)
+  }
+}
+
+export interface ApplyHumanConfirmedPrHeadInput {
+  readonly worktreePath: string
+  readonly headBranch: string
+  readonly localHeadSha: string
+  readonly targetHeadSha: string
+  readonly fastForward: boolean
+  readonly backupTag: string
+}
+
+export interface ApplyHumanConfirmedPrHeadResult {
+  readonly headSha: string
+  readonly backupRef: string
+  readonly fastForward: boolean
+}
+
+/**
+ * 人工显式确认「采纳当前 PR head 继续」并通过路径安全校验后，
+ * 先写入唯一本地备份 ref 保留原提交历史，再将干净工作树推进或切换至已核实的远端 PR head。
+ */
+export async function applyHumanConfirmedPrHeadToWorktree(
+  input: ApplyHumanConfirmedPrHeadInput,
+): Promise<Result<ApplyHumanConfirmedPrHeadResult>> {
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'submodule.recurse=false',
+    '-C',
+    input.worktreePath,
+  ]
+  const currentHead = await resolveGitRefSha(safeArgs, 'HEAD')
+  if (currentHead !== input.localHeadSha) {
+    return err(
+      makeError(
+        'CONFLICT',
+        `采纳远端 PR head 前工作树 HEAD (${currentHead ?? '未知'}) 与预期 (${input.localHeadSha}) 不一致`,
+      ),
+    )
+  }
+  let currentBranch: string
+  let dirty: string
+  try {
+    currentBranch = (
+      await run('git', [...safeArgs, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+    dirty = (
+      await run('git', [...safeArgs, 'status', '--porcelain', '--untracked-files=normal'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+  } catch (error) {
+    return failure(error, undefined, '检查本地工作树状态失败')
+  }
+  if (currentBranch !== input.headBranch) {
+    return err(
+      makeError('CONFLICT', `工作树分支 ${currentBranch} 与预期 ${input.headBranch} 不一致`),
+    )
+  }
+  if (dirty !== '') {
+    return err(makeError('WORKSPACE_ERROR', '本地工作树存在未提交改动，拒绝覆盖以采纳远端 PR head'))
+  }
+
+  const safeTag = input.backupTag.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 48) || 'head'
+  const uniqueSuffix = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
+  const backupRef = `refs/keel-backup/adopt-head-${safeTag}-${uniqueSuffix}`
+  try {
+    await run('git', [...safeArgs, 'update-ref', backupRef, input.localHeadSha], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+  } catch (error) {
+    return failure(error, undefined, '采纳远端 PR head 前写入本地备份引用失败')
+  }
+
+  if (input.localHeadSha === input.targetHeadSha) {
+    return ok({ headSha: input.targetHeadSha, backupRef, fastForward: true })
+  }
+
+  try {
+    if (input.fastForward) {
+      await run('git', [...safeArgs, 'merge', '--ff-only', input.targetHeadSha], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 30_000,
+      })
+    } else {
+      await run('git', [...safeArgs, 'reset', '--hard', input.targetHeadSha], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 30_000,
+      })
+    }
+  } catch (error) {
+    return failure(error, undefined, '将本地工作树同步至远端 PR head 失败')
+  }
+
+  const updatedHead = await resolveGitRefSha(safeArgs, 'HEAD')
+  if (updatedHead !== input.targetHeadSha) {
+    return err(
+      makeError(
+        'PROTOCOL_ERROR',
+        `同步后工作树 HEAD (${updatedHead ?? '未知'}) 与目标 ${input.targetHeadSha} 不一致`,
+      ),
+    )
+  }
+  return ok({ headSha: updatedHead, backupRef, fastForward: input.fastForward })
+}
+
+/**
+ * 数据库事务落盘失败或回滚时，尽力将已移动的工作树 HEAD 恢复至变更前提交，避免磁盘与数据库分裂。
+ */
+export async function rollbackWorktreeHeadToSha(input: {
+  readonly worktreePath: string
+  readonly headBranch: string
+  readonly rollbackSha: string
+}): Promise<boolean> {
+  if (!/^[a-f0-9]{40}$/.test(input.rollbackSha)) return false
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'submodule.recurse=false',
+    '-C',
+    input.worktreePath,
+  ]
+  try {
+    const branch = (
+      await run('git', [...safeArgs, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+    if (branch !== input.headBranch) return false
+    await run('git', [...safeArgs, 'reset', '--hard', input.rollbackSha], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 30_000,
+    })
+    return (await resolveGitRefSha(safeArgs, 'HEAD')) === input.rollbackSha
   } catch {
     return false
   }
