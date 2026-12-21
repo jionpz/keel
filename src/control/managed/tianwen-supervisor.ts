@@ -148,6 +148,197 @@ export {
   type TianwenSupervisorTickResult,
 }
 
+const WORKFLOW_LOCK_RETRY_DELAYS_MS: readonly number[] = [50, 100, 200]
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * 结算阶段因持续工作流锁冲突或提案格式异常未能常规提交时，在 task 行锁内释放自己仍持有的
+ * `PROCESSING` 请求与租约并退回 `PAUSED`（保留原始错误、按退避安排冷却），杜绝遗留孤立
+ * `WAITING_HUMAN + PROCESSING` 诱发假性 `SUPERVISOR_LEASE_EXPIRED` 空转。
+ */
+async function releaseUnsettledSupervisorProcessing(input: {
+  readonly taskId: string
+  readonly requestId: string
+  readonly revision: number
+  readonly attemptId: string
+  readonly expectedControlGeneration: number
+  readonly originalError: string | null
+  readonly failoverIdempotencyKey: string
+  readonly prevFailover: import('./tianwen-failover-policy.js').TianwenFailoverState | null
+  readonly failoverPolicy: TianwenFailoverPolicy
+  readonly runtimeCapabilityTag: string
+  readonly category: import('./tianwen-failover-policy.js').TianwenFailureCategory
+  readonly detail: string
+  readonly now: string
+  readonly lockConflictShortCooldownMs?: number
+}): Promise<{
+  readonly settled: boolean
+  readonly kind: 'cooldown' | 'isolated'
+  readonly nextRetryAt: string | null
+  readonly isolatedReason: string | null
+}> {
+  return asRole('keel_control', async (c) => {
+    // 严格遵守 #393 锁序（workflow -> task）：
+    // 若非短冷却单表释放路径（可能触发 isolateWorkflowNodeOnNonBusinessExitInTx 写父 workflow），
+    // 必须先以 lockWorkflowForTaskResumeInTx 校验并获取父工作流锁；遇工作流活跃租约/锁冲突时
+    // 自动降级为单表短冷却释放，绝不反序加锁或覆盖运行中的工作流租约。
+    let effectiveShortCooldownMs = input.lockConflictShortCooldownMs
+    if (effectiveShortCooldownMs === undefined) {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, input.taskId)
+      if (!wfLock.ok) {
+        effectiveShortCooldownMs = 5_000
+      }
+    }
+    const locked = (
+      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+        input.taskId,
+      ])
+    ).rows[0]
+    if (
+      locked === undefined ||
+      locked.status !== 'WAITING_HUMAN' ||
+      locked.pending_decision_id !== input.requestId ||
+      locked.pending_decision_revision !== input.revision ||
+      locked.lease_token !== input.attemptId ||
+      Number(locked.control_generation) !== input.expectedControlGeneration
+    ) {
+      return { settled: false, kind: 'cooldown', nextRetryAt: null, isolatedReason: null }
+    }
+
+    await c.query(
+      `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+       WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+      [input.requestId, input.revision, input.now],
+    )
+    assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+    const nextGen = Number(locked.control_generation) + 1
+
+    if (effectiveShortCooldownMs !== undefined) {
+      const nowMs = Date.parse(input.now) || Date.now()
+      const nextRetryAt = new Date(nowMs + effectiveShortCooldownMs).toISOString()
+      const baseFailover = input.prevFailover ?? {
+        idempotency_key: input.failoverIdempotencyKey,
+        attempt_count: 0,
+        format_retry_count: 0,
+        total_cost_usd: 0,
+        last_failure_category: null,
+        last_error: null,
+        last_failed_at: null,
+        next_retry_at: null,
+        cooldown_until_by_route: {},
+        attempted_routes: [],
+        original_error: input.originalError,
+        isolated_reason: null,
+        isolated_at: null,
+      }
+      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        failover: {
+          ...baseFailover,
+          last_error: sanitizeSupervisionText(input.detail, 400),
+          last_failed_at: input.now,
+          next_retry_at: nextRetryAt,
+          original_error: baseFailover.original_error ?? input.originalError,
+        },
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, handoff=$4::jsonb, updated_at=$5
+         WHERE id=$1`,
+        [locked.id, nextGen, input.originalError, nextHandoff, input.now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+        requestId: input.requestId,
+        revision: input.revision,
+        category: input.category,
+        detail: sanitizeSupervisionText(input.detail, 400),
+        nextRetryAt,
+        backoffMs: effectiveShortCooldownMs,
+        source: 'supervisor_workflow_lock_conflict',
+      })
+      return { settled: true, kind: 'cooldown', nextRetryAt, isolatedReason: null }
+    }
+
+    const decision = decideFailoverAction({
+      previousState: input.prevFailover,
+      idempotencyKey: input.failoverIdempotencyKey,
+      category: input.category,
+      detail: input.detail,
+      roundCostUsd: 0,
+      failedRoutes: ['supervisor_settle'],
+      originalError: input.originalError,
+      nowIso: input.now,
+      policy: input.failoverPolicy,
+    })
+    if (decision.decision === 'retry_after_cooldown') {
+      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        failover: decision.nextState,
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, handoff=$4::jsonb, updated_at=$5
+         WHERE id=$1`,
+        [locked.id, nextGen, input.originalError, nextHandoff, input.now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+        requestId: input.requestId,
+        revision: input.revision,
+        category: input.category,
+        detail: sanitizeSupervisionText(input.detail, 400),
+        attemptCount: decision.nextState.attempt_count,
+        formatRetryCount: decision.nextState.format_retry_count,
+        nextRetryAt: decision.nextRetryAt,
+        backoffMs: decision.backoffMs,
+        source: 'supervisor_unsettled_release',
+      })
+      return {
+        settled: true,
+        kind: 'cooldown',
+        nextRetryAt: decision.nextRetryAt,
+        isolatedReason: null,
+      }
+    }
+
+    const reasonCode =
+      decision.decision === 'isolate_permanent_or_exhausted'
+        ? decision.reasonCode
+        : 'TIANWEN_FAILOVER_EXHAUSTED'
+    const isolatedSqlEpochTag = await computeSqlEpochTagInTx(
+      c,
+      locked.id,
+      input.runtimeCapabilityTag,
+    )
+    const isolatedError = sanitizeSupervisionText(`${reasonCode}: ${input.detail}`, 1000)
+    const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+      failover: { ...decision.nextState, isolated_sql_epoch_tag: isolatedSqlEpochTag },
+    })
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+           control_generation=$2, lease_token=NULL, lease_until=NULL,
+           last_error=$3, handoff=$4::jsonb, updated_at=$5
+       WHERE id=$1`,
+      [locked.id, nextGen, isolatedError, nextHandoff, input.now],
+    )
+    await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, isolatedError, input.now)
+    await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
+      requestId: input.requestId,
+      revision: input.revision,
+      category: input.category,
+      reasonCode,
+      detail: sanitizeSupervisionText(input.detail, 400),
+      source: 'supervisor_unsettled_release',
+    })
+    return { settled: true, kind: 'isolated', nextRetryAt: null, isolatedReason: reasonCode }
+  })
+}
+
 export async function tickTianwenSupervisor(
   deps: TianwenSupervisorDeps,
   options: TianwenSupervisorOptions = {},
@@ -226,7 +417,16 @@ export async function tickTianwenSupervisor(
   let deferredPrepError: KeelError | null = null
   for (const candidate of candidates) {
     const preSupState = readSupervisionState(candidate.task.handoff)
-    const effectiveLastError = preSupState.failover?.original_error ?? candidate.task.last_error
+    const candidateNonExpiryError =
+      candidate.task.last_error !== null &&
+      !candidate.task.last_error.startsWith('SUPERVISOR_LEASE_EXPIRED:')
+        ? candidate.task.last_error
+        : null
+    const effectiveLastError =
+      preSupState.failover?.original_error ??
+      candidateNonExpiryError ??
+      preSupState.lease_expiry?.original_error ??
+      candidate.task.last_error
     const faultFingerprint = sha256CanonicalJson({
       repo_id: candidate.task.repo_id,
       anomaly: candidate.anomaly,
@@ -328,10 +528,12 @@ export async function tickTianwenSupervisor(
         isolatedEpochChanged = true
       }
       const prevFailover = isolatedEpochChanged ? null : prevFailoverRaw
+      const activeFailoverCooldownAt = isolatedEpochChanged
+        ? null
+        : (supervision0.failover?.next_retry_at ?? null)
       if (
-        prevFailover !== null &&
-        prevFailover.next_retry_at !== null &&
-        Date.parse(prevFailover.next_retry_at) > Date.parse(prepTime)
+        activeFailoverCooldownAt !== null &&
+        Date.parse(activeFailoverCooldownAt) > Date.parse(prepTime)
       ) {
         return { kind: 'skip' as const }
       }
@@ -354,14 +556,20 @@ export async function tickTianwenSupervisor(
         ...(deps.adaptiveRescuePolicy ?? {}),
       }
       const currentProgress = await computeRichProgressSnapshotInTx(c, task)
+      const currentNonExpiryErr =
+        task.last_error !== null && !task.last_error.startsWith('SUPERVISOR_LEASE_EXPIRED:')
+          ? task.last_error
+          : null
+      const effectiveErrorForFingerprint =
+        prevFailover?.original_error ??
+        currentNonExpiryErr ??
+        supervision0.lease_expiry?.original_error ??
+        task.last_error
       const stableFaultFingerprint = computeStableFaultFingerprint({
         anomaly: candidate.anomaly,
-        errorCode:
-          currentProgress.error_code ??
-          normalizedErrorCode(prevFailover?.original_error ?? task.last_error),
+        errorCode: currentProgress.error_code ?? normalizedErrorCode(effectiveErrorForFingerprint),
         errorSignature:
-          currentProgress.error_signature ??
-          normalizeErrorSignature(prevFailover?.original_error ?? task.last_error),
+          currentProgress.error_signature ?? normalizeErrorSignature(effectiveErrorForFingerprint),
         stage: task.current_stage,
       })
       const supervision = readSupervisionState(task.handoff)
@@ -757,8 +965,16 @@ export async function tickTianwenSupervisor(
         currentStatus = 'PAUSED'
       }
 
+      const nonLeaseExpiryTaskError =
+        task.last_error !== null && !task.last_error.startsWith('SUPERVISOR_LEASE_EXPIRED:')
+          ? task.last_error
+          : null
       const originalError =
-        prevFailoverRaw?.original_error ?? supervision0.failover?.original_error ?? task.last_error
+        prevFailoverRaw?.original_error ??
+        supervision0.failover?.original_error ??
+        nonLeaseExpiryTaskError ??
+        supervision0.lease_expiry?.original_error ??
+        task.last_error
       const leaseUntil = new Date(
         (Date.parse(prepTime) || Date.now()) + failoverPolicy.leaseSeconds * 1000,
       ).toISOString()
@@ -986,7 +1202,7 @@ export async function tickTianwenSupervisor(
         ? {}
         : { priorCostUsd: prepared.prevFailover.total_cost_usd }),
       failoverPolicy: prepared.failoverPolicy,
-      enableLeaseRenewal: deps.now === undefined,
+      enableLeaseRenewal: deps.enableLeaseRenewal ?? true,
       feedbackSourceRef: 'control:tianwen-supervisor:validation-feedback',
       checkDecisionShape: (decision) =>
         checkSupervisorRunnableProposalShape(prepared.request, decision),
@@ -1025,78 +1241,98 @@ export async function tickTianwenSupervisor(
 
       if (failureCategory === 'semantic_or_authority_violation') {
         let settledConflict = false
-        await asRole('keel_control', async (c) => {
-          const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
-          if (!wfLock.ok) {
+        let semanticLockConflict = false
+        for (let attempt = 0; attempt <= WORKFLOW_LOCK_RETRY_DELAYS_MS.length; attempt++) {
+          semanticLockConflict = false
+          await asRole('keel_control', async (c) => {
+            const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
+            if (!wfLock.ok) {
+              semanticLockConflict = true
+              return
+            }
+            const locked = (
+              await c.query<ManagedTicketTask>(
+                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+                [prepared.task.id],
+              )
+            ).rows[0]
+            if (
+              locked === undefined ||
+              locked.lease_token !== attemptId ||
+              Number(locked.control_generation) !== prepared.controlGeneration
+            ) {
+              return
+            }
+            settledConflict = true
+            const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
+              request: prepared.request,
+              reason: `天问监督语义/授权冲突：${failureError.detail}`,
+              operatorSummary: failureError.detail,
+              now: settleTime,
+            })
             await c.query(
               `UPDATE managed_ticket_task
-               SET lease_token=NULL, lease_until=NULL, updated_at=$2
+               SET pending_decision_id=$4, pending_decision_revision=$5,
+                   lease_token=NULL, lease_until=NULL, updated_at=$2
                WHERE id=$1 AND lease_token=$3`,
-              [prepared.task.id, settleTime, attemptId],
+              [
+                locked.id,
+                settleTime,
+                attemptId,
+                cleanEscalation.request.id,
+                cleanEscalation.request.revision,
+              ],
             )
-            return
-          }
-          const locked = (
-            await c.query<ManagedTicketTask>(
-              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-              [prepared.task.id],
-            )
-          ).rows[0]
-          if (
-            locked === undefined ||
-            locked.lease_token !== attemptId ||
-            Number(locked.control_generation) !== prepared.controlGeneration
-          ) {
-            return
-          }
-          settledConflict = true
-          const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
-            request: prepared.request,
-            reason: `天问监督语义/授权冲突：${failureError.detail}`,
-            operatorSummary: failureError.detail,
-            now: settleTime,
-          })
-          await c.query(
-            `UPDATE managed_ticket_task
-             SET pending_decision_id=$4, pending_decision_revision=$5,
-                 lease_token=NULL, lease_until=NULL, updated_at=$2
-             WHERE id=$1 AND lease_token=$3`,
-            [
+            await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
+              request: cleanEscalation.request,
+              sqlEpochTag: candidate.task.reeval_epoch_tag,
+              attribution: 'missing_or_denied_authority',
+              reasonCode: 'semantic_or_authority_violation',
+              operatorSummary: failureError.detail,
+              now: settleTime,
+            })
+            await moveWorkflowNodeAndSyncInTx(
+              c,
               locked.id,
+              'WAITING_HUMAN',
+              failureError.detail,
               settleTime,
+            )
+            await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
               attemptId,
-              cleanEscalation.request.id,
-              cleanEscalation.request.revision,
-            ],
-          )
-          await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
-            request: cleanEscalation.request,
-            sqlEpochTag: candidate.task.reeval_epoch_tag,
-            attribution: 'missing_or_denied_authority',
-            reasonCode: 'semantic_or_authority_violation',
-            operatorSummary: failureError.detail,
-            now: settleTime,
+              requestId: cleanEscalation.request.id,
+              usage: roundUsage,
+            })
+            await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
+              requestId: cleanEscalation.request.id,
+              revision: cleanEscalation.request.revision,
+              reason: failureError.detail,
+              escalated: cleanEscalation.escalated,
+            })
           })
-          await moveWorkflowNodeAndSyncInTx(
-            c,
-            locked.id,
-            'WAITING_HUMAN',
-            failureError.detail,
-            settleTime,
-          )
-          await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
-            attemptId,
-            requestId: cleanEscalation.request.id,
-            usage: roundUsage,
-          })
-          await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
-            requestId: cleanEscalation.request.id,
-            revision: cleanEscalation.request.revision,
-            reason: failureError.detail,
-            escalated: cleanEscalation.escalated,
-          })
-        })
+          if (!semanticLockConflict) break
+          const delayMs = WORKFLOW_LOCK_RETRY_DELAYS_MS[attempt]
+          if (delayMs !== undefined) await sleepMs(delayMs)
+        }
         if (!settledConflict) {
+          if (semanticLockConflict) {
+            await releaseUnsettledSupervisorProcessing({
+              taskId: prepared.task.id,
+              requestId: prepared.request.id,
+              revision: prepared.request.revision,
+              attemptId,
+              expectedControlGeneration: prepared.controlGeneration,
+              originalError: prepared.originalError,
+              failoverIdempotencyKey,
+              prevFailover: prepared.prevFailover,
+              failoverPolicy: prepared.failoverPolicy,
+              runtimeCapabilityTag,
+              category: 'transient_network',
+              detail: '监督语义冲突结算时工作流持锁繁忙，已释放 PROCESSING 请求等待重排',
+              now: settleTime,
+              lockConflictShortCooldownMs: 5_000,
+            })
+          }
           return ok(null)
         }
         recordLastServedFairness(options, candidate)
@@ -1125,123 +1361,172 @@ export async function tickTianwenSupervisor(
         policy: prepared.failoverPolicy,
       })
 
-      const settledFailover = await asRole('keel_control', async (c) => {
-        const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
-        if (!wfLock.ok) return null
-        const locked = (
-          await c.query<ManagedTicketTask>(
-            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-            [prepared.task.id],
+      let failoverLockConflict = false
+      let settledFailover: {
+        readonly kind: 'cooldown' | 'isolated'
+        readonly action: string
+        readonly nextRetryAt: string | null
+        readonly isolatedReason: string | null
+      } | null = null
+      for (let attempt = 0; attempt <= WORKFLOW_LOCK_RETRY_DELAYS_MS.length; attempt++) {
+        failoverLockConflict = false
+        settledFailover = await asRole('keel_control', async (c) => {
+          const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
+          if (!wfLock.ok) {
+            failoverLockConflict = true
+            return null
+          }
+          const locked = (
+            await c.query<ManagedTicketTask>(
+              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+              [prepared.task.id],
+            )
+          ).rows[0]
+          if (
+            locked === undefined ||
+            locked.lease_token !== attemptId ||
+            Number(locked.control_generation) !== prepared.controlGeneration
+          ) {
+            return null
+          }
+
+          await c.query(
+            `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+             WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+            [prepared.request.id, prepared.request.revision, settleTime],
           )
-        ).rows[0]
-        if (
-          locked === undefined ||
-          locked.lease_token !== attemptId ||
-          Number(locked.control_generation) !== prepared.controlGeneration
-        ) {
-          return null
-        }
+          assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+          const nextGen = Number(locked.control_generation) + 1
+          const isolatedSqlEpochTag =
+            failoverDecision.decision === 'retry_after_cooldown'
+              ? null
+              : await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
+          const settledFailoverState =
+            failoverDecision.decision === 'retry_after_cooldown'
+              ? failoverDecision.nextState
+              : {
+                  ...failoverDecision.nextState,
+                  isolated_sql_epoch_tag: isolatedSqlEpochTag,
+                }
+          const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+            failover: settledFailoverState,
+          })
 
-        await c.query(
-          `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
-           WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-          [prepared.request.id, prepared.request.revision, settleTime],
-        )
-        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
-        const nextGen = Number(locked.control_generation) + 1
-        const isolatedSqlEpochTag =
-          failoverDecision.decision === 'retry_after_cooldown'
-            ? null
-            : await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
-        const settledFailoverState =
-          failoverDecision.decision === 'retry_after_cooldown'
-            ? failoverDecision.nextState
-            : {
-                ...failoverDecision.nextState,
-                isolated_sql_epoch_tag: isolatedSqlEpochTag,
-              }
-        const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
-          failover: settledFailoverState,
-        })
+          if (failoverDecision.decision === 'retry_after_cooldown') {
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL,
+                   last_error=$3, handoff=$4::jsonb, updated_at=$5
+               WHERE id=$1`,
+              [locked.id, nextGen, prepared.originalError, nextHandoff, settleTime],
+            )
+            await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+              requestId: prepared.request.id,
+              revision: prepared.request.revision,
+              category: failureCategory,
+              detail: sanitizeSupervisionText(failureError.detail, 400),
+              attemptCount: failoverDecision.nextState.attempt_count,
+              formatRetryCount: failoverDecision.nextState.format_retry_count,
+              nextRetryAt: failoverDecision.nextRetryAt,
+              backoffMs: failoverDecision.backoffMs,
+              costUsd: failoverDecision.nextState.total_cost_usd,
+              switchedFrom: switchedFromSet,
+            })
+            if (
+              roundCostUsd > 0 ||
+              (roundUsage.tokens_in ?? 0) + (roundUsage.tokens_out ?? 0) > 0
+            ) {
+              await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+                attemptId,
+                requestId: prepared.request.id,
+                usage: roundUsage,
+                source: 'supervisor_failover_cooldown',
+              })
+            }
+            return {
+              kind: 'cooldown' as const,
+              action: 'supervisor_failover_cooldown',
+              nextRetryAt: failoverDecision.nextRetryAt,
+              isolatedReason: null,
+            }
+          }
 
-        if (failoverDecision.decision === 'retry_after_cooldown') {
+          const reasonCode =
+            failoverDecision.decision === 'isolate_permanent_or_exhausted'
+              ? failoverDecision.reasonCode
+              : 'TIANWEN_FAILOVER_EXHAUSTED'
+          const isolatedError = sanitizeSupervisionText(
+            `${reasonCode}: ${failureError.detail}`,
+            1000,
+          )
           await c.query(
             `UPDATE managed_ticket_task
              SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL,
                  last_error=$3, handoff=$4::jsonb, updated_at=$5
              WHERE id=$1`,
-            [locked.id, nextGen, prepared.originalError, nextHandoff, settleTime],
+            [locked.id, nextGen, isolatedError, nextHandoff, settleTime],
           )
-          await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+          await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, isolatedError, settleTime)
+          await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
             requestId: prepared.request.id,
             revision: prepared.request.revision,
             category: failureCategory,
+            reasonCode,
             detail: sanitizeSupervisionText(failureError.detail, 400),
             attemptCount: failoverDecision.nextState.attempt_count,
-            formatRetryCount: failoverDecision.nextState.format_retry_count,
-            nextRetryAt: failoverDecision.nextRetryAt,
-            backoffMs: failoverDecision.backoffMs,
             costUsd: failoverDecision.nextState.total_cost_usd,
-            switchedFrom: switchedFromSet,
           })
-          if (roundCostUsd > 0 || (roundUsage.tokens_in ?? 0) + (roundUsage.tokens_out ?? 0) > 0) {
-            await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
-              attemptId,
-              requestId: prepared.request.id,
-              usage: roundUsage,
-              source: 'supervisor_failover_cooldown',
-            })
-          }
+          await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+            attemptId,
+            requestId: prepared.request.id,
+            usage: roundUsage,
+          })
+          await ticketEvent(c, locked.id, 'ManagedTicketTianwenUnavailable', {
+            requestId: prepared.request.id,
+            requestRevision: prepared.request.revision,
+            reason: isolatedError,
+            source: 'supervisor_failover_isolated',
+          })
           return {
-            kind: 'cooldown' as const,
-            action: 'supervisor_failover_cooldown',
-            nextRetryAt: failoverDecision.nextRetryAt,
-            isolatedReason: null,
+            kind: 'isolated' as const,
+            action: reasonCode.toLowerCase(),
+            nextRetryAt: null,
+            isolatedReason: reasonCode,
           }
-        }
+        })
+        if (!failoverLockConflict) break
+        const delayMs = WORKFLOW_LOCK_RETRY_DELAYS_MS[attempt]
+        if (delayMs !== undefined) await sleepMs(delayMs)
+      }
 
-        const reasonCode =
-          failoverDecision.decision === 'isolate_permanent_or_exhausted'
-            ? failoverDecision.reasonCode
-            : 'TIANWEN_FAILOVER_EXHAUSTED'
-        const isolatedError = sanitizeSupervisionText(`${reasonCode}: ${failureError.detail}`, 1000)
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
-               control_generation=$2, lease_token=NULL, lease_until=NULL,
-               last_error=$3, handoff=$4::jsonb, updated_at=$5
-           WHERE id=$1`,
-          [locked.id, nextGen, isolatedError, nextHandoff, settleTime],
-        )
-        await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, isolatedError, settleTime)
-        await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
+      if (settledFailover === null && failoverLockConflict) {
+        const released = await releaseUnsettledSupervisorProcessing({
+          taskId: prepared.task.id,
           requestId: prepared.request.id,
           revision: prepared.request.revision,
-          category: failureCategory,
-          reasonCode,
-          detail: sanitizeSupervisionText(failureError.detail, 400),
-          attemptCount: failoverDecision.nextState.attempt_count,
-          costUsd: failoverDecision.nextState.total_cost_usd,
-        })
-        await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
           attemptId,
-          requestId: prepared.request.id,
-          usage: roundUsage,
+          expectedControlGeneration: prepared.controlGeneration,
+          originalError: prepared.originalError,
+          failoverIdempotencyKey,
+          prevFailover: prepared.prevFailover,
+          failoverPolicy: prepared.failoverPolicy,
+          runtimeCapabilityTag,
+          category: failureCategory,
+          detail: failureError.detail,
+          now: settleTime,
+          lockConflictShortCooldownMs: 5_000,
         })
-        await ticketEvent(c, locked.id, 'ManagedTicketTianwenUnavailable', {
-          requestId: prepared.request.id,
-          requestRevision: prepared.request.revision,
-          reason: isolatedError,
-          source: 'supervisor_failover_isolated',
-        })
-        return {
-          kind: 'isolated' as const,
-          action: reasonCode.toLowerCase(),
-          nextRetryAt: null,
-          isolatedReason: reasonCode,
+        if (released.settled) {
+          settledFailover = {
+            kind: released.kind,
+            action: 'supervisor_failover_cooldown',
+            nextRetryAt: released.nextRetryAt,
+            isolatedReason: released.isolatedReason,
+          }
         }
-      })
+      }
 
       recordLastServedFairness(options, candidate)
       if (settledFailover === null) {
@@ -1279,8 +1564,8 @@ export async function tickTianwenSupervisor(
 
     const decision = validDecision
 
-    // Step F: Phase 3 Control Plane 校验并执行
-    const settled = await asRole('keel_control', (c) =>
+    // Step F: Phase 3 Control Plane 校验并执行（遇工作流瞬时锁冲突先短暂重试，避免丢弃有效诊断并遗留孤立 PROCESSING）
+    let settled = await asRole('keel_control', (c) =>
       executeApprovedSupervisorActionInTx(c, {
         candidate,
         prepared,
@@ -1293,9 +1578,104 @@ export async function tickTianwenSupervisor(
         roundUsage,
       }),
     )
+    for (
+      let attempt = 0;
+      settled?.retryableLockConflict === true && attempt < WORKFLOW_LOCK_RETRY_DELAYS_MS.length;
+      attempt++
+    ) {
+      const delayMs = WORKFLOW_LOCK_RETRY_DELAYS_MS[attempt]
+      if (delayMs !== undefined) await sleepMs(delayMs)
+      settled = await asRole('keel_control', (c) =>
+        executeApprovedSupervisorActionInTx(c, {
+          candidate,
+          prepared,
+          attemptId,
+          decision,
+          faultFingerprint,
+          allowedProfiles,
+          settleTime,
+          failoverSummaryBase,
+          roundUsage,
+        }),
+      )
+    }
 
     if (settled === undefined) {
       return err(makeError('PROTOCOL_ERROR', '监督决策结算结果为空'))
+    }
+
+    if (settled.retryableLockConflict === true) {
+      const released = await releaseUnsettledSupervisorProcessing({
+        taskId: prepared.task.id,
+        requestId: prepared.request.id,
+        revision: prepared.request.revision,
+        attemptId,
+        expectedControlGeneration: prepared.controlGeneration,
+        originalError: prepared.originalError,
+        failoverIdempotencyKey,
+        prevFailover: prepared.prevFailover,
+        failoverPolicy: prepared.failoverPolicy,
+        runtimeCapabilityTag,
+        category: 'transient_network',
+        detail: `监督动作结算遇工作流锁冲突（${settled.detail}），已释放 PROCESSING 请求等待重排`,
+        now: settleTime,
+        lockConflictShortCooldownMs: 5_000,
+      })
+      if (released.settled) {
+        recordLastServedFairness(options, candidate)
+        return ok({
+          kind: released.kind,
+          taskId: prepared.task.id,
+          requestId: prepared.request.id,
+          revision: prepared.request.revision,
+          action: 'supervisor_lock_conflict_cooldown',
+          status: 'PAUSED',
+          detail: `工作流持锁繁忙，已释放监督 PROCESSING 请求并安排冷却至 ${released.nextRetryAt} 后重试`,
+          scanStats,
+          failover: { ...failoverSummaryBase, nextRetryAt: released.nextRetryAt },
+        })
+      }
+    } else if (settled.releaseToFailoverReason !== undefined) {
+      const released = await releaseUnsettledSupervisorProcessing({
+        taskId: prepared.task.id,
+        requestId: prepared.request.id,
+        revision: prepared.request.revision,
+        attemptId,
+        expectedControlGeneration: prepared.controlGeneration,
+        originalError: prepared.originalError,
+        failoverIdempotencyKey,
+        prevFailover: prepared.prevFailover,
+        failoverPolicy: prepared.failoverPolicy,
+        runtimeCapabilityTag,
+        category: 'format_or_schema_invalid',
+        detail: settled.releaseToFailoverReason,
+        now: settleTime,
+      })
+      if (released.settled) {
+        recordLastServedFairness(options, candidate)
+        return ok({
+          kind: released.kind,
+          taskId: prepared.task.id,
+          requestId: prepared.request.id,
+          revision: prepared.request.revision,
+          action:
+            released.kind === 'isolated'
+              ? (released.isolatedReason ?? 'TIANWEN_FAILOVER_EXHAUSTED').toLowerCase()
+              : 'supervisor_failover_cooldown',
+          status: 'PAUSED',
+          detail:
+            released.kind === 'cooldown'
+              ? `监督提案校验失败（${settled.detail}），已释放 PROCESSING 请求并安排冷却至 ${released.nextRetryAt} 后重排`
+              : `监督提案反复校验失败，已按 ${released.isolatedReason} 隔离等待检查`,
+          scanStats,
+          failover: {
+            ...failoverSummaryBase,
+            failureCategory: 'format_or_schema_invalid',
+            nextRetryAt: released.nextRetryAt,
+            isolatedReason: released.isolatedReason,
+          },
+        })
+      }
     }
 
     recordLastServedFairness(options, candidate)

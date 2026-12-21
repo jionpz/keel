@@ -729,6 +729,30 @@ export async function recoverFailedPrChecks(
                     nowIso: checkedAt,
                   })
                 : undefined
+              const canStillReobserve = activeTarget.reobserve_deadline_at === null
+              const optionSpecs = canStillReobserve
+                ? ([
+                    {
+                      text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                      control_effect: 'business_choice',
+                    },
+                    {
+                      text: '确认授权已恢复后重新观测当前 PR checks',
+                      control_effect: 'approve_once',
+                    },
+                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+                  ] as const)
+                : ([
+                    {
+                      text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                      control_effect: 'business_choice',
+                    },
+                    {
+                      text: '重新触发 land 校验并继续当前交付',
+                      control_effect: 'approve_once',
+                    },
+                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+                  ] as const)
               const opened = await openDecisionRequestForTicket(
                 {
                   task_id: task.id,
@@ -742,11 +766,8 @@ export async function recoverFailedPrChecks(
                       0,
                       15000,
                     ),
-                  options: ['人工确认后继续或重观测 checks', '停止并保留检查失败现场'],
-                  option_specs: [
-                    { text: '人工确认后继续或重观测 checks', control_effect: 'approve_once' },
-                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
-                  ],
+                  options: optionSpecs.map((item) => item.text),
+                  option_specs: optionSpecs,
                   action_category: 'ticket.check.reobserve-exhausted',
                   impact: {
                     environment: 'local',
@@ -879,6 +900,30 @@ export async function recoverFailedPrChecks(
             decisionKey: escalationDecisionKey(task, target),
             nowIso: checkedAt,
           })
+          const canStillReobserve = target.reobserve_deadline_at === null
+          const optionSpecs = canStillReobserve
+            ? ([
+                {
+                  text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                  control_effect: 'business_choice',
+                },
+                {
+                  text: '确认授权已恢复后重新观测当前 PR checks',
+                  control_effect: 'approve_once',
+                },
+                { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+              ] as const)
+            : ([
+                {
+                  text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                  control_effect: 'business_choice',
+                },
+                {
+                  text: '重新触发 land 校验并继续当前交付',
+                  control_effect: 'approve_once',
+                },
+                { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+              ] as const)
           const opened = await openDecisionRequestForTicket(
             {
               task_id: task.id,
@@ -892,11 +937,8 @@ export async function recoverFailedPrChecks(
                   0,
                   15000,
                 ),
-              options: ['人工确认后继续或重观测 checks', '停止并保留检查失败现场'],
-              option_specs: [
-                { text: '人工确认后继续或重观测 checks', control_effect: 'approve_once' },
-                { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
-              ],
+              options: optionSpecs.map((item) => item.text),
+              option_specs: optionSpecs,
               action_category: 'ticket.check.reobserve-exhausted',
               impact: {
                 environment: 'local',

@@ -583,10 +583,13 @@ export function evaluateTicketLiveness(
         const leaseMs = parseMs(facts.leaseUntil)
         const leaseActive = facts.leaseToken !== null && leaseMs !== null && leaseMs > nowMs
         const isSupervisorReq = facts.activeDecisionCategory === 'supervisor_recovery'
+        const leaseExpiredWithExplicitLease = leaseMs !== null && leaseMs <= nowMs
+        const legacyProcessingGraceExpired =
+          leaseMs === null && updatedMs + thresholds.decisionProcessingGraceMs <= nowMs
         if (
           isSupervisorReq &&
           !leaseActive &&
-          updatedMs + thresholds.decisionProcessingGraceMs <= nowMs
+          (leaseExpiredWithExplicitLease || legacyProcessingGraceExpired)
         ) {
           return {
             status: facts.status,

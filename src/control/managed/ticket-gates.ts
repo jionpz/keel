@@ -375,24 +375,86 @@ function extractRelativePathsFromText(text: string): readonly string[] {
   return out
 }
 
+const MONOREPO_SUBAPP_CONTAINERS = new Set([
+  'apps',
+  'packages',
+  'services',
+  'libs',
+  'modules',
+  'crates',
+  'clients',
+  'workspaces',
+  'projects',
+  'microapps',
+  'subapps',
+])
+
+function inferSubappPrefixesFromScopes(scopePaths?: readonly string[]): readonly string[] {
+  if (scopePaths === undefined || scopePaths.length === 0) return []
+  const prefixes = new Set<string>()
+  for (const raw of scopePaths) {
+    const clean = stripScopePathTrailingSlashes(raw.trim().replace(/^\.\//, ''))
+    if (clean === '' || clean === '*') continue
+    const parts = clean.split('/')
+    const first = parts[0]
+    const second = parts[1]
+    if (first !== undefined && second !== undefined && MONOREPO_SUBAPP_CONTAINERS.has(first)) {
+      prefixes.add(`${first}/${second}`)
+    }
+  }
+  return [...prefixes]
+}
+
 export function extractReviewFindingPaths(
   findings: readonly { readonly summary?: string; readonly reason?: string }[],
   worktreePath: string,
+  scopePaths?: readonly string[],
 ): readonly string[] {
   const out: string[] = []
   const seen = new Set<string>()
+  const subappPrefixes = inferSubappPrefixesFromScopes(scopePaths)
+  const exactFileExists = (relPath: string): boolean => existsSync(join(worktreePath, relPath))
+  const dirOrSupportExists = (relPath: string): boolean => {
+    const topDir = relPath.split('/')[0] ?? ''
+    return (
+      existsSync(join(worktreePath, dirname(relPath))) ||
+      (isSupportingOnlyPath(relPath) && topDir !== '' && existsSync(join(worktreePath, topDir)))
+    )
+  }
   for (const finding of findings) {
     const combined = `${finding.summary ?? ''} ${finding.reason ?? ''}`
     for (const candidate of extractRelativePathsFromText(combined)) {
-      if (seen.has(candidate)) continue
-      const topDir = candidate.split('/')[0] ?? ''
-      const existsInRepo =
-        existsSync(join(worktreePath, candidate)) ||
-        existsSync(join(worktreePath, dirname(candidate))) ||
-        (isSupportingOnlyPath(candidate) && topDir !== '' && existsSync(join(worktreePath, topDir)))
-      if (!existsInRepo) continue
-      seen.add(candidate)
-      out.push(candidate)
+      const firstSeg = candidate.split('/')[0] ?? ''
+      const canTrySubapp = !MONOREPO_SUBAPP_CONTAINERS.has(firstSeg) && subappPrefixes.length > 0
+      let resolved: string | null = null
+      // 1. 优先精确文件存在匹配（仓库根 -> 授权子应用），防止仓库根存在同名空目录（如 src/）误吃子应用真实文件。
+      if (exactFileExists(candidate)) {
+        resolved = candidate
+      } else if (canTrySubapp) {
+        for (const prefix of subappPrefixes) {
+          const prefixed = `${prefix}/${candidate}`
+          if (exactFileExists(prefixed)) {
+            resolved = prefixed
+            break
+          }
+        }
+      }
+      // 2. 文件尚未创建（例如 finding 要求新建测试/模块）时再按目录存在性匹配，且有子应用前缀时优先子应用目录。
+      if (resolved === null && canTrySubapp) {
+        for (const prefix of subappPrefixes) {
+          const prefixed = `${prefix}/${candidate}`
+          if (dirOrSupportExists(prefixed)) {
+            resolved = prefixed
+            break
+          }
+        }
+      }
+      if (resolved === null && dirOrSupportExists(candidate)) {
+        resolved = candidate
+      }
+      if (resolved === null || seen.has(resolved)) continue
+      seen.add(resolved)
+      out.push(resolved)
     }
   }
   return out
@@ -401,11 +463,12 @@ export function extractReviewFindingPaths(
 export function extractPriorReviewFindingPaths(
   previous: readonly ManagedTicketStageRecord[],
   worktreePath: string,
+  scopePaths?: readonly string[],
 ): readonly string[] {
   const findings = previous
     .filter((record) => record.stage === 'review' && record.status === 'REWORK')
     .flatMap((record) => openFindingEntries(record.result))
-  return extractReviewFindingPaths(findings, worktreePath)
+  return extractReviewFindingPaths(findings, worktreePath, scopePaths)
 }
 
 export function filterAutoExpandablePaths(

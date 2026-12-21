@@ -68,6 +68,7 @@ import type { DecisionOptionLike } from './policy-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
   extractExplicitRepoFilePaths,
+  findMissingDeliverableFiles,
   listCommittedTreeFiles,
   type ObligationEvidenceBinding,
   queryWorkflowObligationLedgerInTx,
@@ -2653,9 +2654,22 @@ export async function reconcileWorkflowRootDelivery(
     )
   }
   if (combinedVal.treeFiles !== null) {
+    const workflowAllScopePaths = [
+      ...claim.workflow.scope_paths,
+      ...nodes.flatMap((node) => node.scope_paths),
+    ]
     const missingFilesByObl = obligationsRequiringFiles.flatMap((obl) => {
       const expectedFiles = extractExplicitRepoFilePaths(obl.text)
-      const missing = expectedFiles.filter((filePath) => !combinedVal.treeFiles!.has(filePath))
+      const assignedNodeScopes = nodes
+        .filter((node) => obl.assigned_node_keys.includes(node.node_key))
+        .flatMap((node) => node.scope_paths)
+      const missing = findMissingDeliverableFiles({
+        requiredFiles: expectedFiles,
+        treeFiles: combinedVal.treeFiles!,
+        scopePaths: assignedNodeScopes.length > 0 ? assignedNodeScopes : workflowAllScopePaths,
+        // 仅传入当前义务自身文本，严禁混入兄弟节点条款文本，防止跨子应用假绿。
+        contextTexts: [obl.text],
+      })
       return missing.length === 0 ? [] : [{ obl, missing }]
     })
     if (missingFilesByObl.length > 0) {

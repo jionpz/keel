@@ -15,7 +15,9 @@ import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
-import { canonicalJson } from '../../shared/canonical-json.js'
+import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
+import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import {
   deriveRepoExplicitMaxAttempts,
   deriveRepoOwnerBudgetCaps,
@@ -75,6 +77,7 @@ import {
   tryReobserveDueHeadDriftCooldown,
 } from './supervisor-paused-recovery.js'
 import {
+  computeSqlEpochTagInTx,
   readHeartbeatStallForFenceInTx,
   type SelectedAnomalyCandidate,
   SUPERVISOR_ACTION_CATEGORY,
@@ -82,6 +85,11 @@ import {
   type TianwenSupervisorDeps,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
+import {
+  DEFAULT_TIANWEN_FAILOVER_POLICY,
+  decideFailoverAction,
+  type TianwenFailoverPolicy,
+} from './tianwen-failover-policy.js'
 import { assessTicketResumeWorktree } from './ticket-resume.js'
 import {
   assertManagedTicketStatusTransition,
@@ -91,6 +99,7 @@ import {
 } from './ticket-store.js'
 import { type ActiveWriterProcessInfo, confirmWriterProcessExited } from './ticket-workspace.js'
 import {
+  isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
   syncCancelledNodeAndConvergeWorkflowInTx,
@@ -1061,7 +1070,13 @@ async function recoverStalledPrReady(
 async function recoverExpiredDecisionWait(
   ctx: DeterministicRecoveryContext,
 ): Promise<TianwenSupervisorTickResult | null> {
-  const { candidate, now } = ctx
+  const { candidate, deps, now } = ctx
+  const gitCap =
+    candidate.anomaly === 'expired_supervisor_decision'
+      ? await probeGitMergeProofCapability()
+      : null
+  const runtimeCapabilityTag =
+    gitCap === null ? null : `${deps.runtimeVersion ?? readRuntimeVersion()}:${gitCap.fingerprint}`
   const released = await asRole('keel_control', async (c) => {
     const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
     if (!wfLock.ok) return null
@@ -1122,14 +1137,157 @@ async function recoverExpiredDecisionWait(
       candidate.anomaly === 'expired_decision_wait'
         ? `决策请求 ${req.id}@${req.revision} 已过 expires_at，已释放并等待重新评估`
         : `监督诊断请求 ${req.id}@${req.revision} 短租约过期，已释放等待重排`
+
+    // 针对 SUPERVISOR_LEASE_EXPIRED：保留原始根因错误并对连续无产出过期施加指数退避与熔断隔离，
+    // 首轮单次崩溃仍允许立即重排恢复，连续第 2 次及以上按 failover 策略冷却，达到阈值后隔离防无限空转。
+    let nextHandoffJson: string | null = null
+    let persistedLastError = `${code}: ${detail}`
+    let leaseExpiryAction: 'recover' | 'cooldown' | 'isolated' = 'recover'
+    let nextRetryAt: string | null = null
+    let isolatedReason: string | null = null
+    if (code === 'SUPERVISOR_LEASE_EXPIRED') {
+      const supState = readSupervisionState(locked.handoff)
+      const currentNonExpiryError =
+        locked.last_error !== null && !locked.last_error.startsWith('SUPERVISOR_LEASE_EXPIRED:')
+          ? locked.last_error
+          : null
+      const priorLeaseOrig = supState.lease_expiry?.original_error ?? null
+      // 若任务当前带着与上次 lease_expiry 不同的真实新故障，重置历史连续计数并采用当前新故障，防止旧故障残留污染。
+      const isNewFault =
+        currentNonExpiryError !== null &&
+        priorLeaseOrig !== null &&
+        currentNonExpiryError !== priorLeaseOrig
+      const prevStreak = isNewFault ? 0 : (supState.lease_expiry?.streak ?? 0)
+      const nextStreak = prevStreak + 1
+      const preservedOriginalError = isNewFault
+        ? currentNonExpiryError
+        : (currentNonExpiryError ?? priorLeaseOrig ?? supState.failover?.original_error ?? null)
+      const leaseExpiryMeta = {
+        streak: nextStreak,
+        last_expired_at: now,
+        original_error: preservedOriginalError,
+      }
+
+      if (nextStreak >= 2) {
+        const leaseExpiryKey = sha256CanonicalJson({
+          kind: 'supervisor_lease_expiry',
+          task_id: locked.id,
+          stage: locked.current_stage,
+          original_error: preservedOriginalError,
+        })
+        const prevFailoverMatched =
+          supState.failover?.idempotency_key === leaseExpiryKey ? supState.failover : null
+        const basePolicy: TianwenFailoverPolicy = {
+          ...DEFAULT_TIANWEN_FAILOVER_POLICY,
+          ...(deps.failoverPolicy ?? {}),
+        }
+        // 连续无产出租约过期固定设置有限上限，防止 high_autonomy 无上限空转；
+        // 同时将 nextStreak 映射为下界尝试次数，防止期间夹杂锁冲突或单槽 failover 覆写重置计数绕过隔离。
+        const maxLeaseExpiryAttempts = Math.min(basePolicy.maxTransientAttempts ?? 3, 3)
+        const expiryPolicy: TianwenFailoverPolicy = {
+          ...basePolicy,
+          maxTransientAttempts: maxLeaseExpiryAttempts,
+        }
+        const effectivePriorAttempts = Math.max(
+          prevFailoverMatched?.attempt_count ?? 0,
+          Math.max(0, nextStreak - 2),
+        )
+        const syntheticPriorFailover =
+          prevFailoverMatched !== null
+            ? { ...prevFailoverMatched, attempt_count: effectivePriorAttempts }
+            : effectivePriorAttempts > 0
+              ? {
+                  idempotency_key: leaseExpiryKey,
+                  attempt_count: effectivePriorAttempts,
+                  format_retry_count: 0,
+                  total_cost_usd: 0,
+                  last_failure_category: 'timeout' as const,
+                  last_error: null,
+                  last_failed_at: null,
+                  next_retry_at: null,
+                  cooldown_until_by_route: {},
+                  attempted_routes: ['supervisor_lease'],
+                  original_error: preservedOriginalError,
+                  isolated_reason: null,
+                  isolated_at: null,
+                }
+              : null
+        const decision = decideFailoverAction({
+          previousState: syntheticPriorFailover,
+          idempotencyKey: leaseExpiryKey,
+          category: 'timeout',
+          detail: `${code}: 连续第 ${nextStreak} 次监督诊断租约过期无产出（${detail}）`,
+          roundCostUsd: 0,
+          failedRoutes: ['supervisor_lease'],
+          originalError: preservedOriginalError,
+          nowIso: now,
+          policy: expiryPolicy,
+        })
+        if (decision.decision === 'retry_after_cooldown') {
+          leaseExpiryAction = 'cooldown'
+          nextRetryAt = decision.nextRetryAt
+          nextHandoffJson = mergeSupervisionHandoffJson(locked.handoff, {
+            leaseExpiry: leaseExpiryMeta,
+            failover: decision.nextState,
+          })
+          persistedLastError = preservedOriginalError ?? `${code}: ${detail}`
+        } else {
+          leaseExpiryAction = 'isolated'
+          isolatedReason =
+            decision.decision === 'isolate_permanent_or_exhausted'
+              ? decision.reasonCode
+              : 'TIANWEN_FAILOVER_EXHAUSTED'
+          const isolatedSqlEpochTag =
+            runtimeCapabilityTag === null
+              ? null
+              : await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
+          nextHandoffJson = mergeSupervisionHandoffJson(locked.handoff, {
+            leaseExpiry: leaseExpiryMeta,
+            failover: {
+              ...decision.nextState,
+              isolated_sql_epoch_tag: isolatedSqlEpochTag,
+            },
+          })
+          persistedLastError = sanitizeSupervisionText(
+            `${isolatedReason}: 连续 ${nextStreak} 次监督诊断租约过期无产出，已隔离等待人工检查（原始故障：${preservedOriginalError ?? detail}）`,
+            1000,
+          )
+        }
+      } else {
+        nextHandoffJson = mergeSupervisionHandoffJson(locked.handoff, {
+          leaseExpiry: leaseExpiryMeta,
+        })
+      }
+    }
+
     await c.query(
       `UPDATE managed_ticket_task
        SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
            control_generation=$2, lease_token=NULL, lease_until=NULL,
-           last_error=$3, updated_at=$4
+           last_error=$3, handoff=COALESCE($5::jsonb, handoff), updated_at=$4
        WHERE id=$1`,
-      [locked.id, nextGen, `${code}: ${detail}`, now],
+      [locked.id, nextGen, persistedLastError, now, nextHandoffJson],
     )
+    if (leaseExpiryAction === 'isolated') {
+      await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, persistedLastError, now)
+      await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
+        requestId: req.id,
+        revision: req.revision,
+        category: 'timeout',
+        reasonCode: isolatedReason ?? 'TIANWEN_FAILOVER_EXHAUSTED',
+        detail: persistedLastError,
+        source: 'supervisor_lease_expired_streak',
+      })
+    } else if (leaseExpiryAction === 'cooldown') {
+      await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+        requestId: req.id,
+        revision: req.revision,
+        category: 'timeout',
+        detail: `${code}: ${detail}`,
+        nextRetryAt,
+        source: 'supervisor_lease_expired_streak',
+      })
+    }
     await ticketEvent(c, locked.id, 'ManagedTicketPaused', { code, detail })
     await ticketEvent(c, locked.id, 'ManagedDecisionExpired', {
       requestId: req.id,
@@ -1141,18 +1299,36 @@ async function recoverExpiredDecisionWait(
       requestId: req.id,
       controlGeneration: nextGen,
     })
-    return code
+    return { code, leaseExpiryAction, nextRetryAt, isolatedReason }
   })
   if (released === null) return null
+  if (released.leaseExpiryAction === 'isolated') {
+    return {
+      kind: 'isolated',
+      taskId: candidate.task.id,
+      action: 'recover_expired_supervisor_decision',
+      status: 'PAUSED',
+      detail: `连续监督诊断租约过期无产出（${released.code}），已按 ${released.isolatedReason} 隔离停止空转`,
+    }
+  }
+  if (released.leaseExpiryAction === 'cooldown') {
+    return {
+      kind: 'cooldown',
+      taskId: candidate.task.id,
+      action: 'recover_expired_supervisor_decision',
+      status: 'PAUSED',
+      detail: `连续监督诊断租约过期无产出（${released.code}），已保留原始故障并安排冷却至 ${released.nextRetryAt} 后重试`,
+    }
+  }
   return {
     kind: 'deterministic_recovery',
     taskId: candidate.task.id,
     action:
-      released === 'DECISION_EXPIRED'
+      released.code === 'DECISION_EXPIRED'
         ? 'expire_stale_decision_request'
         : 'recover_expired_supervisor_decision',
     status: 'PAUSED',
-    detail: `已释放过期决策等待（${released}）并转为 PAUSED 等待重排`,
+    detail: `已释放过期决策等待（${released.code}）并转为 PAUSED 等待重排`,
   }
 }
 
@@ -1585,6 +1761,30 @@ async function recoverDueNonBusinessCooldown(
       if (!authValid || target === null) {
         const reasonPrefix =
           'AUTHORIZATION_UNAVAILABLE: 冷却到期后原 PR 绑定或委托授权已失效，无法自动重观测'
+        const canStillReobserve = target !== null && target.reobserve_deadline_at === null
+        const cooldownOptionSpecs = canStillReobserve
+          ? ([
+              {
+                text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                control_effect: 'business_choice',
+              },
+              {
+                text: '确认授权已恢复后重新观测当前 PR checks',
+                control_effect: 'approve_once',
+              },
+              { text: '停止并保留现场', control_effect: 'stop_and_wait' },
+            ] as const)
+          : ([
+              {
+                text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
+                control_effect: 'business_choice',
+              },
+              {
+                text: '人工确认授权或重建 PR 后继续',
+                control_effect: 'approve_once',
+              },
+              { text: '停止并保留现场', control_effect: 'stop_and_wait' },
+            ] as const)
         const opened = await openDecisionRequestForTicket(
           {
             task_id: locked.id,
@@ -1594,11 +1794,8 @@ async function recoverDueNonBusinessCooldown(
             decision_key: `check-reobserve-cooldown-auth.${locked.id}.${locked.control_generation}`,
             kind: 'recovery',
             question: `${reasonPrefix}：${lockedExit.reason}`.slice(0, 15000),
-            options: ['人工确认授权或重建 PR 后继续', '停止并保留现场'],
-            option_specs: [
-              { text: '人工确认授权或重建 PR 后继续', control_effect: 'approve_once' },
-              { text: '停止并保留现场', control_effect: 'stop_and_wait' },
-            ],
+            options: cooldownOptionSpecs.map((item) => item.text),
+            option_specs: cooldownOptionSpecs,
             action_category: 'ticket.check.reobserve-exhausted',
             impact: {
               environment: 'local',

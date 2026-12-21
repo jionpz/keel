@@ -63,7 +63,7 @@ export const DEFAULT_TIANWEN_FAILOVER_POLICY: TianwenFailoverPolicy = {
   maxExplicitRetryAfterMs: HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS,
   sameFormatErrorLimit: null,
   routeCooldownMs: 60_000,
-  leaseSeconds: 180,
+  leaseSeconds: 300,
 }
 
 /**
@@ -90,7 +90,7 @@ export function buildHighAutonomyTianwenFailoverPolicy(
     maxExplicitRetryAfterMs: HIGH_AUTONOMY_EXPLICIT_RETRY_AFTER_CAP_MS,
     sameFormatErrorLimit: Math.max(3, allowedCount + 2),
     routeCooldownMs: 60_000,
-    leaseSeconds: 180,
+    leaseSeconds: 300,
   }
 }
 
