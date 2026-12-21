@@ -619,13 +619,21 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       const ticketsPrefix = ['', 'api', 'tickets'].join('/')
       const prUrl = ['https:', '', 'example.org', 'pull', '350'].join('/')
       const logUrl = ['https:', '', 'example.org', 'runs', '1'].join('/')
-      const shortCircuit = (await (
+      const usageRefresh = (await (
         await api(`${workflowsEndpoint}?since=${encodeURIComponent(wm)}`)
+      ).json()) as { watermark: string; unchanged?: boolean; work_items: Record<string, unknown>[] }
+      expect(usageRefresh.unchanged).not.toBe(true)
+      expect(usageRefresh.watermark).not.toBe(wm)
+      expect(
+        Number(usageRefresh.work_items.find((item) => item.id === ticketId)?.reported_tokens),
+      ).toBe(1000)
+      const shortCircuit = (await (
+        await api(`${workflowsEndpoint}?since=${encodeURIComponent(usageRefresh.watermark)}`)
       ).json()) as { unchanged?: boolean; watermark?: string }
       expect(shortCircuit).toEqual({
         projection: 'jstack-managed-v1',
         unchanged: true,
-        watermark: wm,
+        watermark: usageRefresh.watermark,
       })
 
       const prReadyTaskId = randomUUID()
