@@ -28,6 +28,7 @@ import {
   STATUS_TRANSITION_WINDOW_MS,
 } from '../utils/statusTransitions.js'
 import {
+  formatReportedTokens,
   groupWorkItems,
   isTerminalWorkItem,
   parseSubTicketRef,
@@ -36,7 +37,8 @@ import {
   recordIsRedline,
   recordKind,
   recordNeedsHuman,
-  statusDisplayLabel,
+  sumGroupReportedTokens,
+  taskDirectoryStatus,
 } from '../utils/workItems.js'
 import { SmoothCollapse } from './SmoothCollapse.js'
 
@@ -57,7 +59,7 @@ interface ProjectSidebarProps {
 type SidebarFilter = 'all' | 'recent' | 'needs' | 'active' | 'pr' | 'bad'
 
 const VIRTUAL_GROUP_THRESHOLD = 60
-const VIRTUAL_ROW_ESTIMATE_PX = 46
+const VIRTUAL_ROW_ESTIMATE_PX = 62
 const VIRTUAL_VIEWPORT_FALLBACK_PX = 680
 const VIRTUAL_OVERSCAN = 10
 
@@ -142,6 +144,54 @@ function renderItemInlineBadges(item: WorkItem) {
   )
 }
 
+function TaskRowFacts({
+  item,
+  at = item.status_updated_at,
+  childRef,
+  rootEvent,
+  tokens = formatReportedTokens(item.reported_tokens, item.token_usage_partial),
+}: {
+  readonly item: WorkItem
+  readonly at?: string | null | undefined
+  readonly childRef?: string | undefined
+  readonly rootEvent?: string | null
+  readonly tokens?: string
+}) {
+  const millis = Date.parse(at ?? '')
+  const time = Number.isFinite(millis)
+    ? new Intl.DateTimeFormat(undefined, {
+        month: 'numeric',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }).format(millis)
+    : null
+  const reason =
+    time === null
+      ? null
+      : rootEvent === 'ManagedWorkflowRootVerificationPassed'
+        ? '根任务验收通过'
+        : rootEvent === 'ManagedWorkflowRootVerificationFailed'
+          ? '根任务验收未通过'
+          : rootEvent
+            ? '工作流状态变更'
+            : (item.last_status_event_label ?? taskDirectoryStatus(item))
+  return (
+    <span className="keel-task-row-facts">
+      {time !== null ? (
+        <time dateTime={at ?? undefined} title={at ?? undefined}>
+          {time} · {childRef ? `子任务 ${childRef}：` : ''}
+          {reason}
+        </time>
+      ) : (
+        <span>变更时间未知</span>
+      )}
+      <span>{tokens}</span>
+    </span>
+  )
+}
+
 export function ProjectSidebar({
   project,
   items,
@@ -173,10 +223,6 @@ export function ProjectSidebar({
     () => recentUpdates.some((u) => u.isTransition),
     [recentUpdates],
   )
-  const liveTransitionItemIds = useMemo(
-    () => new Set(recentUpdates.filter((u) => u.isTransition).map((u) => u.itemId)),
-    [recentUpdates],
-  )
   const showRecentSection = recentUpdates.length > 0 && hasLiveTransitions
 
   const filterCounts = useMemo(() => {
@@ -191,7 +237,7 @@ export function ProjectSidebar({
       if (
         g.children.some(
           (it) =>
-            recordKind(it, meta) === 'bad' ||
+            (it.status !== 'CANCELLED' && recordKind(it, meta) === 'bad') ||
             recordHasUncertainGateway(it) ||
             it.liveness_tone === 'stuck',
         )
@@ -217,7 +263,7 @@ export function ProjectSidebar({
       base = groups.filter((g) =>
         g.children.some(
           (it) =>
-            recordKind(it, meta) === 'bad' ||
+            (it.status !== 'CANCELLED' && recordKind(it, meta) === 'bad') ||
             recordHasUncertainGateway(it) ||
             it.liveness_tone === 'stuck',
         ),
@@ -225,20 +271,9 @@ export function ProjectSidebar({
     } else if (effectiveFilter === 'recent') {
       const nowMs = Date.now()
       const cutoff = nowMs - STATUS_TRANSITION_WINDOW_MS
-      const recentMatched = groups.filter((g) => {
-        if (g.children.some((c) => liveTransitionItemIds.has(c.id))) return true
-        const ts = g.statusUpdatedAt ?? g.updatedAt
-        if (!ts) return false
-        const ms = Date.parse(ts)
+      base = groups.filter((g) => {
+        const ms = Date.parse(g.statusUpdatedAt ?? '')
         return Number.isFinite(ms) && ms >= cutoff
-      })
-      base = [...recentMatched].sort((a, b) => {
-        const aTrans = a.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
-        const bTrans = b.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
-        if (bTrans !== aTrans) return bTrans - aTrans
-        const aMs = Date.parse(a.statusUpdatedAt ?? a.updatedAt ?? '') || 0
-        const bMs = Date.parse(b.statusUpdatedAt ?? b.updatedAt ?? '') || 0
-        return bMs - aMs
       })
     }
 
@@ -253,7 +288,7 @@ export function ProjectSidebar({
           (c.pr_number != null && `#${c.pr_number}`.includes(q)),
       )
     })
-  }, [groups, effectiveFilter, meta, liveTransitionItemIds, quickQuery])
+  }, [groups, effectiveFilter, meta, quickQuery])
 
   const visibleGroups = showFilters ? filteredGroups : groups
 
@@ -287,7 +322,7 @@ export function ProjectSidebar({
       return (
         group.children.find(
           (it) =>
-            recordKind(it, meta) === 'bad' ||
+            (it.status !== 'CANCELLED' && recordKind(it, meta) === 'bad') ||
             recordHasUncertainGateway(it) ||
             it.liveness_tone === 'stuck',
         ) ?? group.primary
@@ -610,13 +645,13 @@ export function ProjectSidebar({
               [
                 { key: 'all', label: '全部', count: null },
                 { key: 'recent', label: '最近变更', count: null },
-                { key: 'needs', label: '待处理', count: filterCounts.needs },
+                { key: 'needs', label: '待你处理', count: filterCounts.needs },
                 { key: 'active', label: '进行中', count: filterCounts.active },
                 ...(filterCounts.pr > 0 || effectiveFilter === 'pr'
-                  ? ([{ key: 'pr', label: 'PR/CI', count: filterCounts.pr }] as const)
+                  ? ([{ key: 'pr', label: 'PR 与检查', count: filterCounts.pr }] as const)
                   : []),
                 ...(filterCounts.bad > 0 || effectiveFilter === 'bad'
-                  ? ([{ key: 'bad', label: '异常', count: filterCounts.bad }] as const)
+                  ? ([{ key: 'bad', label: '需关注', count: filterCounts.bad }] as const)
                   : []),
               ] as const
             ).map((opt) => {
@@ -710,7 +745,7 @@ export function ProjectSidebar({
                   ? '红线待批'
                   : anySubNeedsHuman
                     ? '待你处理'
-                    : statusDisplayLabel(parentTarget, meta)
+                    : taskDirectoryStatus(parentTarget, meta)
                 const parentTone = statusToneOf(parentTarget.status, {
                   needsHuman: anySubNeedsHuman || recordNeedsHuman(parentTarget),
                   decisionStatus: parentTarget.decision_status ?? null,
@@ -760,6 +795,17 @@ export function ProjectSidebar({
                                 {parentStatusText}
                               </span>
                             )}
+                            <TaskRowFacts
+                              item={group.lastChangedItem ?? parentTarget}
+                              at={group.statusUpdatedAt}
+                              rootEvent={group.lastRootEvent}
+                              childRef={
+                                group.lastChangedItem
+                                  ? subTicketBadge(group.lastChangedItem)
+                                  : undefined
+                              }
+                              tokens={sumGroupReportedTokens(group.subTickets)}
+                            />
                           </span>
                         </span>
                       </button>
@@ -782,7 +828,7 @@ export function ProjectSidebar({
                       <div className="keel-tree-children">
                         {group.subTickets.map((item) => {
                           const active = item.id === activeItemId
-                          const childStatus = statusDisplayLabel(item, meta)
+                          const childStatus = taskDirectoryStatus(item, meta)
                           const childTone = statusToneOf(item.status, {
                             needsHuman: recordNeedsHuman(item),
                             decisionStatus: item.decision_status ?? null,
@@ -816,6 +862,7 @@ export function ProjectSidebar({
                                     {childStatus}
                                   </span>
                                   {renderItemInlineBadges(item)}
+                                  <TaskRowFacts item={item} />
                                 </span>
                               </span>
                             </button>
@@ -850,7 +897,7 @@ export function ProjectSidebar({
                                           key={item.id}
                                           className={`keel-issue-child${active ? ' active' : ''}`}
                                           onClick={() => onSelectItem(item)}
-                                          title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
+                                          title={`${item.shortRef} ${item.title}（${taskDirectoryStatus(item, meta)}）`}
                                         >
                                           <span
                                             className={`keel-status-dot ${histTone}`}
@@ -868,7 +915,7 @@ export function ProjectSidebar({
                                             </span>
                                             <span className="keel-issue-meta">
                                               <span className={`keel-issue-status ${histTone}`}>
-                                                {statusDisplayLabel(item, meta)}
+                                                {taskDirectoryStatus(item, meta)}
                                               </span>
                                             </span>
                                           </span>
@@ -889,7 +936,7 @@ export function ProjectSidebar({
 
               const groupActive = group.children.some((item) => item.id === activeItemId)
               const displayItem = pickDisplayItem(group)
-              const primaryStatus = statusDisplayLabel(displayItem, meta)
+              const primaryStatus = taskDirectoryStatus(displayItem, meta)
               const primaryTone = statusToneOf(displayItem.status, {
                 needsHuman: recordNeedsHuman(displayItem),
                 decisionStatus: displayItem.decision_status ?? null,
@@ -921,6 +968,15 @@ export function ProjectSidebar({
                             {primaryStatus}
                           </span>
                           {renderItemInlineBadges(displayItem)}
+                          <TaskRowFacts
+                            item={group.lastChangedItem ?? displayItem}
+                            at={group.statusUpdatedAt}
+                            rootEvent={group.lastRootEvent}
+                            tokens={formatReportedTokens(
+                              displayItem.reported_tokens,
+                              displayItem.token_usage_partial,
+                            )}
+                          />
                         </span>
                       </span>
                     </button>
@@ -958,7 +1014,7 @@ export function ProjectSidebar({
                               key={item.id}
                               className={`keel-issue-child${active ? ' active' : ''}`}
                               onClick={() => onSelectItem(item)}
-                              title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
+                              title={`${item.shortRef} ${item.title}（${taskDirectoryStatus(item, meta)}）`}
                             >
                               <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
                               <span className="keel-issue-body">
@@ -970,7 +1026,7 @@ export function ProjectSidebar({
                                 </span>
                                 <span className="keel-issue-meta">
                                   <span className={`keel-issue-status ${childTone}`}>
-                                    {statusDisplayLabel(item, meta)}
+                                    {taskDirectoryStatus(item, meta)}
                                   </span>
                                 </span>
                               </span>

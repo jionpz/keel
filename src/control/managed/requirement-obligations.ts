@@ -200,7 +200,7 @@ function parseLinesWithSections(text: string): readonly ParsedSectionLine[] {
   const out: ParsedSectionLine[] = []
   let currentHeading: string | null = null
   let currentRole: SectionRole = 'general'
-  let inFence = false
+  let fence: string | null = null
   let offset = 0
 
   for (let i = 0; i < rawLines.length; i++) {
@@ -210,10 +210,23 @@ function parseLinesWithSections(text: string): readonly ParsedSectionLine[] {
     offset = charEnd + 1
 
     const trimmed = rawLine.trim()
-    if (/^(?:```|~~~)/.test(trimmed)) {
-      inFence = !inFence
+    const marker = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
+    const markerText = marker?.[1]
+    const wasFenced = fence !== null
+    if (fence === null && marker !== null) {
+      fence = markerText ?? null
+    } else if (
+      fence !== null &&
+      marker !== null &&
+      markerText !== undefined &&
+      markerText[0] === fence[0] &&
+      markerText.length >= fence.length &&
+      marker[2]?.trim() === ''
+    ) {
+      fence = null
     }
-    const headingMatch = !inFence ? /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed) : null
+    const fenced = wasFenced || marker !== null
+    const headingMatch = !fenced ? /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed) : null
     if (headingMatch !== null) {
       currentHeading = (headingMatch[2] ?? '').trim()
       currentRole = classifyHeadingRole(currentHeading)
@@ -223,7 +236,8 @@ function parseLinesWithSections(text: string): readonly ParsedSectionLine[] {
       lineNumber: i + 1,
       charStart,
       charEnd,
-      rawLine,
+      // 围栏内的字面示例不进入验收；空行同时保留段落分隔与偏移。
+      rawLine: fenced && currentRole === 'acceptance' ? '' : rawLine,
       heading: currentHeading,
       role: currentRole,
     })
@@ -451,10 +465,9 @@ export function extractRequirementObligations(input: {
   })
 
   // 按优先级提取真实交付义务（绝不把 background 或 non_goal 清单混为交付义务，绝不在 15 项或 2000 字符处截断）
-  const acceptanceBullets = blocks.filter((b) => b.role === 'acceptance' && b.isBulletOrChecklist)
-  const acceptanceProse = blocks
-    .filter((b) => b.role === 'acceptance' && !b.isBulletOrChecklist)
-    .flatMap(splitProseIntoClauses)
+  const acceptanceBlocks = blocks
+    .filter((b) => b.role === 'acceptance')
+    .flatMap((block) => (block.isBulletOrChecklist ? [block] : splitProseIntoClauses(block)))
   const generalBullets = blocks.filter((b) => b.role === 'general' && b.isBulletOrChecklist)
   const generalProse = blocks
     .filter((b) => b.role === 'general' && !b.isBulletOrChecklist)
@@ -462,13 +475,8 @@ export function extractRequirementObligations(input: {
 
   let selected: readonly { readonly block: ExtractedBlock; readonly origin: ObligationOrigin }[] =
     []
-  if (acceptanceBullets.length > 0) {
-    selected = acceptanceBullets.map((block) => ({
-      block,
-      origin: input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'acceptance_section',
-    }))
-  } else if (acceptanceProse.length > 0) {
-    selected = acceptanceProse.map((block) => ({
+  if (acceptanceBlocks.length > 0) {
+    selected = acceptanceBlocks.map((block) => ({
       block,
       origin: input.sourceKind === 'trusted_comment' ? 'trusted_supplement' : 'acceptance_section',
     }))

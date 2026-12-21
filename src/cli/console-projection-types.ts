@@ -88,6 +88,8 @@ export interface WorkflowNodeSummary {
   readonly stage_ended_at?: string | null
   readonly last_progress_at?: string | null
   readonly status_updated_at?: string | null
+  readonly reported_tokens?: string | number | null
+  readonly token_usage_partial?: boolean
   readonly last_status_event?: string | null
   readonly activity_at?: string | null
   readonly updated_at?: string | null
@@ -118,6 +120,9 @@ export interface WorkflowRecord {
   readonly last_error?: string | null
   readonly created_at?: string | null
   readonly updated_at?: string | null
+  readonly own_status_updated_at?: string | null
+  readonly status_updated_at?: string | null
+  readonly last_status_event?: string | null
   readonly activity_at?: string | null
   readonly node_count?: number
   readonly archived_count?: number
@@ -177,6 +182,8 @@ export interface WorkItem {
   readonly total_cost_usd?: string | number | null
   readonly updated_at: string | null
   readonly status_updated_at?: string | null
+  readonly reported_tokens?: string | number | null
+  readonly token_usage_partial?: boolean
   readonly last_status_event?: string | null
   readonly last_status_event_label?: string | null
   readonly last_progress_at?: string | null

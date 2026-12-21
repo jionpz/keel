@@ -406,8 +406,9 @@ export function projectWorkItems(
         external_issue: wf.external_issue ?? null,
         run_count: wf.run_count ?? null,
         updated_at: isoText(wf.activity_at) ?? wfUpdated,
-        status_updated_at: wfUpdated,
-        last_status_event: null,
+        status_updated_at: isoText(wf.status_updated_at),
+        last_status_event: wf.last_status_event ?? null,
+        last_status_event_label: EVENT_LABELS[wf.last_status_event ?? ''] ?? null,
         ...(wfLifecycle === null
           ? {}
           : {
@@ -571,11 +572,9 @@ export function projectWorkItems(
         updated_at:
           laterTimestamp(isoText(node.activity_at) ?? isoText(node.updated_at), wf.updated_at) ??
           isoText(wf.created_at),
-        status_updated_at:
-          laterTimestamp(
-            isoText(node.status_updated_at) ?? isoText(node.updated_at),
-            wf.updated_at,
-          ) ?? isoText(wf.created_at),
+        status_updated_at: isoText(node.status_updated_at),
+        reported_tokens: node.reported_tokens ?? null,
+        token_usage_partial: node.token_usage_partial === true,
         last_status_event: node.last_status_event ?? null,
         last_status_event_label: lastEventLabel,
         last_progress_at: progressIso,
@@ -592,9 +591,13 @@ export function projectWorkItems(
   }
 
   out.sort((a, b) => {
-    const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
-    const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
-    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    const aMs = a.status_updated_at ? Date.parse(a.status_updated_at) : 0
+    const bMs = b.status_updated_at ? Date.parse(b.status_updated_at) : 0
+    return (
+      (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0) ||
+      (a.workflow_id ?? a.id).localeCompare(b.workflow_id ?? b.id) ||
+      a.id.localeCompare(b.id)
+    )
   })
   return out
 }

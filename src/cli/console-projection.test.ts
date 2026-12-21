@@ -203,8 +203,8 @@ describe('服务端工作项列表投影（ADR-0013）', () => {
     }
 
     const items = projectWorkItems([wf])
-    expect(items[0]?.decision_status).toBe('PROCESSING')
-    expect(items[1]?.decision_status).toBe('WAITING_HUMAN')
+    expect(items.find((item) => item.id === 't-proc')?.decision_status).toBe('PROCESSING')
+    expect(items.find((item) => item.id === 't-human')?.decision_status).toBe('WAITING_HUMAN')
   })
 })
 

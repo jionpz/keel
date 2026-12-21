@@ -153,9 +153,10 @@ const WORKFLOW_NODE_SELECT = `
          ls.local_verification_deadline_at AS control_local_verification_deadline_at,
          (t.lease_token IS NOT NULL) AS control_has_lease, t.lease_until AS control_lease_until,
          ls.outbox_preempts AS control_outbox_preempts, mc.payload AS control_model_event,
-         GREATEST(n.updated_at, t.updated_at, d.updated_at, ct.updated_at,
-                  ao.outbox_updated_at, le.occurred_at) AS status_updated_at,
-         le.type AS last_status_event,
+         GREATEST(le.occurred_at, ne.occurred_at) AS status_updated_at,
+         s.reported_tokens, COALESCE(s.token_usage_partial, false) AS token_usage_partial,
+         CASE WHEN ne.occurred_at IS NOT NULL AND (le.occurred_at IS NULL OR ne.occurred_at > le.occurred_at)
+              THEN ne.type ELSE le.type END AS last_status_event,
          GREATEST(n.updated_at, t.updated_at, d.updated_at, ct.updated_at,
                   ao.outbox_updated_at, s.started_at, s.ended_at, p.occurred_at) AS activity_at
   FROM managed_workflow_node n
@@ -180,9 +181,26 @@ const WORKFLOW_NODE_SELECT = `
     LIMIT 1
   ) ao ON true
   LEFT JOIN LATERAL (
-    SELECT count(*) OVER () AS run_count, id, stage, status, attempt, error, started_at, ended_at
-    FROM managed_ticket_stage
-    WHERE task_id = t.id
+    SELECT count(*) OVER () AS run_count, id, stage, status, attempt, error, started_at, ended_at,
+           sum(reported_token_count) OVER () AS reported_tokens,
+           bool_or(usage_incomplete AND status <> 'REUSED') OVER () AS token_usage_partial
+    FROM (
+      SELECT id, stage, status, attempt, error, started_at, ended_at,
+             CASE WHEN status <> 'REUSED' AND (tokens_in IS NOT NULL OR tokens_out IS NOT NULL)
+                  THEN COALESCE(tokens_in, 0) + COALESCE(tokens_out, 0)
+             END AS reported_token_count,
+             (tokens_in IS NULL OR tokens_out IS NULL) AS usage_incomplete
+      FROM (
+        SELECT id, stage, status, attempt, error, started_at, ended_at,
+               CASE WHEN jsonb_typeof(usage->'tokens_in') = 'number'
+                    THEN CASE WHEN (usage->>'tokens_in')::numeric >= 0 THEN (usage->>'tokens_in')::numeric END
+               END AS tokens_in,
+               CASE WHEN jsonb_typeof(usage->'tokens_out') = 'number'
+                    THEN CASE WHEN (usage->>'tokens_out')::numeric >= 0 THEN (usage->>'tokens_out')::numeric END
+               END AS tokens_out
+        FROM managed_ticket_stage WHERE task_id = t.id
+      ) measured
+    ) usage_by_stage
     ORDER BY started_at DESC, attempt DESC, id
     LIMIT 1
   ) s ON true
@@ -198,10 +216,25 @@ const WORKFLOW_NODE_SELECT = `
   LEFT JOIN LATERAL (
     SELECT type, occurred_at
     FROM managed_ticket_event
-    WHERE task_id = t.id AND type <> 'ManagedTicketProgress'
+    WHERE task_id = t.id AND type IN (
+      'ManagedTicketBound', 'ManagedTicketAttemptStarted', 'ManagedTicketStageStarted',
+      'ManagedTicketDecisionRequested', 'ManagedTicketDecisionAnswered', 'ManagedTicketPaused',
+      'ManagedTicketCancelled', 'ManagedTicketResumed', 'ManagedTicketCompleted',
+      'ManagedChecksStarted', 'ManagedChecksPassed', 'ManagedChecksFailed',
+      'ManagedActionSucceeded', 'ManagedMergeQueued', 'ManagedMergeSucceeded', 'ManagedMergeReconciledSuccess',
+      'ManagedTicketExternalMergeSettled', 'ManagedTicketReworkRequested'
+    )
     ORDER BY seq DESC
     LIMIT 1
-  ) le ON true`
+  ) le ON true
+  LEFT JOIN LATERAL (
+    SELECT type, occurred_at FROM managed_workflow_event
+    WHERE workflow_id = n.workflow_id AND payload->>'nodeId' = n.id::text
+      AND (type IN ('ManagedWorkflowNodeArchived', 'ManagedWorkflowNodeMaterialized')
+        OR (type = 'ManagedWorkflowNodeUpdated' AND payload ? 'to'
+          AND payload->>'from' IS DISTINCT FROM payload->>'to'))
+    ORDER BY seq DESC LIMIT 1
+  ) ne ON true`
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
@@ -400,7 +433,10 @@ const WORKFLOWS_WATERMARK_SQL = `
   SELECT concat_ws(
     '|',
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_workflow),
+    (SELECT COALESCE(max(seq)::text, '0') FROM public.managed_workflow_event),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_ticket_task),
+    (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(id::text || ':' || status || ':' || usage::text, 0))::text, '')
+     FROM public.managed_ticket_stage WHERE usage IS NOT NULL AND usage <> '{}'::jsonb),
     (SELECT count(*)::text || ':' || COALESCE(max(seq)::text, '0') || ':' || COALESCE(max(occurred_at)::text, '') FROM public.managed_ticket_event WHERE NOT (type = 'ManagedTicketProgress' AND lower(COALESCE(payload->>'kind', '')) IN ('heartbeat', 'ping', 'keepalive', 'lease_renewed', 'spawn', 'model_stream_meta'))),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_decision_request),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
@@ -1796,6 +1832,8 @@ export function createConsoleHandler(
                     w.package_digest, w.baseline_commit, w.last_error,
                     w.created_at, w.updated_at,
                     GREATEST(w.updated_at, n.activity_at) AS activity_at,
+                    GREATEST(wv.occurred_at, n.status_updated_at) AS status_updated_at,
+                    wv.occurred_at AS own_status_updated_at, wv.type AS last_status_event,
                     COALESCE(n.node_count, 0)::int AS node_count,
                     COALESCE(n.archived_count, 0)::int AS archived_count,
                     COALESCE(n.waiting_human, 0)::int AS waiting_human,
@@ -1814,12 +1852,25 @@ export function createConsoleHandler(
                       count(*) FILTER (WHERE COALESCE(ticket_status, status) = 'FAILED') AS failed_count,
                       sum(run_count) AS run_count,
                       max(activity_at) AS activity_at,
+                      max(status_updated_at) AS status_updated_at,
                       jsonb_agg(to_jsonb(nodes) ORDER BY node_key) AS tickets
                FROM (${WORKFLOW_NODE_SELECT}
                  WHERE n.workflow_id = w.id AND n.graph_version = w.current_graph_version
                ) nodes
              ) n ON true
-             ORDER BY activity_at DESC, w.id
+             LEFT JOIN LATERAL (
+               SELECT type, occurred_at FROM managed_workflow_event
+               WHERE workflow_id = w.id AND (
+                 type IN ('ManagedWorkflowBound', 'ManagedWorkflowGraphCommitted',
+                   'ManagedWorkflowCancelled', 'ManagedWorkflowResumed',
+                   'ManagedWorkflowRootVerificationPassed', 'ManagedWorkflowRootVerificationFailed')
+                 OR (type = 'ManagedWorkflowStatusChanged'
+                   AND payload->>'from' IS DISTINCT FROM payload->>'to'
+                   AND payload ? 'to')
+               )
+               ORDER BY seq DESC LIMIT 1
+             ) wv ON true
+             ORDER BY status_updated_at DESC NULLS LAST, w.id
              LIMIT $1 OFFSET $2`,
             [limit, offset],
           ),

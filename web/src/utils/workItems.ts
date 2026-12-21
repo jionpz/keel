@@ -81,6 +81,15 @@ export function isWorkItemCompleted(item: WorkItem): boolean {
   return item.status === 'PR_READY' && item.completion_target !== 'merged'
 }
 
+function isTaskDirectoryCompleted(item: WorkItem): boolean {
+  return (
+    item.node_status === 'ARCHIVED' ||
+    item.status === 'DONE' ||
+    item.status === 'ARCHIVED' ||
+    (item.status === 'PR_READY' && item.completion_target === 'pr_ready')
+  )
+}
+
 export function isTerminalWorkItem(item: WorkItem): boolean {
   return isWorkItemCompleted(item) || item.status === 'FAILED' || item.status === 'CANCELLED'
 }
@@ -165,8 +174,8 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         run_count: wf.run_count ?? null,
         liveness_tone: 'none',
         updated_at: wf.activity_at ?? wfUpdated,
-        status_updated_at: wfUpdated,
-        last_status_event: null,
+        status_updated_at: wf.status_updated_at ?? null,
+        last_status_event: wf.last_status_event ?? null,
         raw: wf,
       })
       continue
@@ -224,10 +233,9 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         ticket_error: node.ticket_error ?? node.last_error ?? null,
         run_count: node.run_count ?? null,
         updated_at: updatedAt,
-        status_updated_at:
-          laterTimestamp(node.status_updated_at ?? node.updated_at, wf.updated_at) ??
-          wf.created_at ??
-          null,
+        status_updated_at: node.status_updated_at ?? null,
+        reported_tokens: node.reported_tokens ?? null,
+        token_usage_partial: node.token_usage_partial === true,
         last_status_event: node.last_status_event ?? null,
         last_progress_at: node.last_progress_at ?? null,
         raw: node,
@@ -236,9 +244,13 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
   }
 
   out.sort((a, b) => {
-    const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
-    const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
-    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    const aMs = a.status_updated_at ? Date.parse(a.status_updated_at) : 0
+    const bMs = b.status_updated_at ? Date.parse(b.status_updated_at) : 0
+    return (
+      (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0) ||
+      (a.workflow_id ?? a.id).localeCompare(b.workflow_id ?? b.id) ||
+      a.id.localeCompare(b.id)
+    )
   })
 
   return out
@@ -264,6 +276,8 @@ export interface WorkItemGroup {
   readonly parentItem: WorkItem | null
   readonly updatedAt: string | null
   readonly statusUpdatedAt: string | null
+  readonly lastChangedItem: WorkItem | null
+  readonly lastRootEvent: string | null
 }
 
 function sortSubTicketsStructurally(tickets: readonly WorkItem[]): WorkItem[] {
@@ -397,9 +411,12 @@ export function groupWorkItems(
     const children = [...bucket].sort((a, b) => {
       const rank = WORK_ITEM_TYPE_RANK[a.item_type] - WORK_ITEM_TYPE_RANK[b.item_type]
       if (rank !== 0) return rank
-      const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
-      const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
-      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+      const aMs = a.status_updated_at ? Date.parse(a.status_updated_at) : 0
+      const bMs = b.status_updated_at ? Date.parse(b.status_updated_at) : 0
+      return (
+        (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0) ||
+        a.id.localeCompare(b.id)
+      )
     })
     const primary = children[0]
     if (!primary) continue
@@ -416,12 +433,17 @@ export function groupWorkItems(
       const latestByWf = new Map<string, string | null>()
       for (const t of rawTickets) {
         if (!t.workflow_id) continue
-        latestByWf.set(t.workflow_id, laterTimestamp(latestByWf.get(t.workflow_id), t.updated_at))
+        latestByWf.set(
+          t.workflow_id,
+          laterTimestamp(latestByWf.get(t.workflow_id), t.status_updated_at),
+        )
       }
       const sortedWfIds = [...wfIdsInTickets].sort((a, b) => {
         const aMs = latestByWf.get(a) ? Date.parse(latestByWf.get(a) ?? '') : 0
         const bMs = latestByWf.get(b) ? Date.parse(latestByWf.get(b) ?? '') : 0
-        return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+        return (
+          (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0) || a.localeCompare(b)
+        )
       })
       const newestWfId = sortedWfIds[0]
       const keepWfIds = new Set<string>()
@@ -457,9 +479,23 @@ export function groupWorkItems(
 
     let updatedAt: string | null = null
     let statusUpdatedAt: string | null = null
+    let lastChangedItem: WorkItem | null = null
+    let parentEvent: string | null = null
     for (const child of children) {
       updatedAt = laterTimestamp(updatedAt, child.updated_at)
-      statusUpdatedAt = laterTimestamp(statusUpdatedAt, child.status_updated_at ?? child.updated_at)
+      const next = laterTimestamp(statusUpdatedAt, child.status_updated_at)
+      if (next !== statusUpdatedAt) {
+        statusUpdatedAt = next
+        lastChangedItem = child
+        parentEvent = null
+      }
+      const workflow = child.workflow_id ? workflowById.get(child.workflow_id) : undefined
+      const parentTime = laterTimestamp(statusUpdatedAt, workflow?.own_status_updated_at)
+      if (parentTime !== statusUpdatedAt) {
+        statusUpdatedAt = parentTime
+        lastChangedItem = null
+        parentEvent = workflow?.last_status_event ?? null
+      }
     }
 
     const matchedWf = sharedWfId ? workflowById.get(sharedWfId) : undefined
@@ -492,12 +528,12 @@ export function groupWorkItems(
             is_redline: subTickets.some(recordIsRedline),
             updated_at: updatedAt,
             status_updated_at: statusUpdatedAt,
-            last_status_event: null,
+            last_status_event: parentEvent,
             raw: matchedWf ?? (primary.raw as WorkflowNodeSummary),
           }
         : null
 
-    const completedSubCount = subTickets.filter(isWorkItemCompleted).length
+    const completedSubCount = subTickets.filter(isTaskDirectoryCompleted).length
 
     groups.push({
       key,
@@ -514,13 +550,21 @@ export function groupWorkItems(
       parentItem,
       updatedAt,
       statusUpdatedAt,
+      lastChangedItem,
+      lastRootEvent: parentEvent,
     })
   }
 
   groups.sort((a, b) => {
-    const aMs = a.updatedAt ? Date.parse(a.updatedAt) : 0
-    const bMs = b.updatedAt ? Date.parse(b.updatedAt) : 0
-    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    const aMs = a.statusUpdatedAt ? Date.parse(a.statusUpdatedAt) : 0
+    const bMs = b.statusUpdatedAt ? Date.parse(b.statusUpdatedAt) : 0
+    return (
+      (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0) ||
+      (a.primary.workflow_id ?? a.primary.id).localeCompare(
+        b.primary.workflow_id ?? b.primary.id,
+      ) ||
+      a.key.localeCompare(b.key)
+    )
   })
 
   return groups
@@ -547,12 +591,12 @@ export function recordHasUncertainGateway(item: WorkItem): boolean {
 
 export function recordHasActivePr(item: WorkItem): boolean {
   return (
-    item.pr_number != null ||
-    item.status === 'PR_OPENED' ||
-    item.status === 'CHECKING' ||
-    item.status === 'PR_READY' ||
-    item.status === 'PR_CHECKS_FAILED' ||
-    item.status === 'MERGING'
+    !isTaskDirectoryCompleted(item) &&
+    (item.status === 'PR_OPENED' ||
+      item.status === 'CHECKING' ||
+      item.status === 'PR_READY' ||
+      item.status === 'PR_CHECKS_FAILED' ||
+      item.status === 'MERGING')
   )
 }
 
@@ -580,6 +624,49 @@ export function recordKind(item: WorkItem, _meta?: ConsoleMeta | null): WorkItem
   if (st === 'FAILED' || st === 'CANCELLED') return 'bad'
   if (st === 'RUNNING' || st === 'ROUTING') return 'stage'
   return 'gate'
+}
+
+export function formatReportedTokens(
+  count: string | number | null | undefined,
+  partial?: boolean,
+): string {
+  if (count === null || count === undefined || count === '') return '用量暂未上报'
+  const tokens = Number(count)
+  if (!Number.isFinite(tokens) || tokens < 0) return '用量暂未上报'
+  const amount = tokens > 0 && tokens < 10_000 ? '<0.01' : (tokens / 1_000_000).toFixed(2)
+  return `${amount} M tokens${partial ? '（已上报，总量未齐）' : ''}`
+}
+
+export function sumGroupReportedTokens(items: readonly WorkItem[]): string {
+  const seen = new Set<string>()
+  let total: number | null = null
+  let partial = false
+  for (const item of items) {
+    const id = item.ticket_task_id ?? item.id
+    if (seen.has(id)) continue
+    seen.add(id)
+    const value = item.reported_tokens
+    if (
+      value === null ||
+      value === undefined ||
+      value === '' ||
+      !Number.isFinite(Number(value)) ||
+      Number(value) < 0
+    ) {
+      partial = true
+      continue
+    }
+    total = (total ?? 0) + Number(value)
+    partial ||= item.token_usage_partial === true
+  }
+  return formatReportedTokens(total, partial)
+}
+
+export function taskDirectoryStatus(item: WorkItem, meta?: ConsoleMeta | null): string {
+  if (item.status === 'MERGED') {
+    return isTaskDirectoryCompleted(item) ? '已完成（PR 已合并）' : 'PR 已合并，待收尾'
+  }
+  return statusDisplayLabel(item, meta)
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
