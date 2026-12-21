@@ -473,6 +473,11 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         `UPDATE managed_ticket_task SET pending_decision_id=$2,pending_decision_revision=1 WHERE id=$1`,
         [waitingTicketId, decisionId],
       )
+      await client.query(
+        `INSERT INTO managed_ticket_event (task_id,type,payload,occurred_at)
+         VALUES ($1,'ManagedTicketStageStarted',$2::jsonb,'2026-11-13T02:02:00Z')`,
+        [ticketId, JSON.stringify({ stageId: stageIds[2], stage: 'verify' })],
+      )
       // 后写入旧 stage 的事件不能盖掉当前轮次的进展。
       for (const [stageId, observedAt] of [
         [stageIds[2], '2026-11-13T02:10:00Z'],
@@ -528,7 +533,7 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         Date.parse('2026-11-13T02:10:00Z'),
       )
       expect(Date.parse(String(runningTicket?.status_updated_at))).toBe(
-        Date.parse('2026-11-13T02:00:00Z'),
+        Date.parse('2026-11-13T02:02:00Z'),
       )
       expect(tickets.find((ticket) => ticket.ticket_task_id === waitingTicketId)).toMatchObject({
         decision_status: 'PROCESSING',
