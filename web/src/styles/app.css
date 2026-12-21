@@ -1020,6 +1020,16 @@ button {
   min-width: 0;
 }
 
+.keel-task-row-facts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--keel-ink-3);
+  overflow-wrap: anywhere;
+}
+
 .keel-issue-item:hover,
 .keel-tree-node:hover,
 .keel-issue-child:hover {

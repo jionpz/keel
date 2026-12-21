@@ -90,6 +90,139 @@ async function withConsole(
 }
 
 describe('控制台真实 PostgreSQL 与 HTTP', () => {
+  it('分页边界忽略不可见活动，Token 单独刷新，可见的 CI 转换才重排', async () => {
+    const digest = 'c'.repeat(64)
+    const task = (n: number) =>
+      ['00000000-0000-4000-8001-', n.toString().padStart(12, '0')].join('')
+    const workflowId = (n: number) =>
+      ['00000000-0000-4000-8000-', n.toString().padStart(12, '0')].join('')
+    await asOwnerTx(async (c) => {
+      await c.query(
+        "INSERT INTO managed_package(digest,body) VALUES ($1,'{}') ON CONFLICT DO NOTHING",
+        [digest],
+      )
+      await c.query(
+        `
+        INSERT INTO managed_workflow
+          (id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,request,scope_paths,completion_target,status,current_graph_version)
+        SELECT ('00000000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,$1,$2,$2,
+          'abcdef1','/tmp/test','任务 ' || i,'["src"]','merged','RUNNING',1 FROM generate_series(1,202) i`,
+        [repoId, digest],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
+        SELECT id,1,$1,'{}' FROM managed_workflow WHERE repo_id=$2`,
+        [digest, repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_task
+        (id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage,status,completion_target)
+        SELECT ('00000000-0000-4000-8001-' || lpad(i::text,12,'0'))::uuid,$1,$2,
+          i::text,'任务 ' || i,'abcdef1','/tmp/test','execute','RUNNING','merged' FROM generate_series(1,202) i`,
+        [repoId, digest],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node
+        (id,workflow_id,graph_version,node_key,ticket_id,ticket_title,ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id)
+        SELECT gen_random_uuid(),('00000000-0000-4000-8000-' || lpad(ticket_id,12,'0'))::uuid,
+          1,'root',ticket_id,ticket_title,'S','[]','["src"]','["通过"]','RUNNING',id
+        FROM managed_ticket_task WHERE repo_id=$1`,
+        [repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+        SELECT id,'ManagedTicketStageStarted','{}',now() - ticket_id::int * interval '1 second'
+        FROM managed_ticket_task WHERE repo_id=$1`,
+        [repoId],
+      )
+      for (const i of [2, 201]) {
+        await c.query(
+          `INSERT INTO managed_ticket_stage
+          (id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest)
+          VALUES($1,$2,'execute',1,'RUNNING',$3,'abcdef1','abcdef1',$3)`,
+          [randomUUID(), task(i), digest],
+        )
+      }
+    })
+    type Page = {
+      readonly watermark: string
+      readonly unchanged?: boolean
+      readonly workflows: readonly { id: string }[]
+      readonly work_items: readonly {
+        id: string
+        reported_tokens?: number | string | null
+        status_updated_at?: string | null
+        status: string
+      }[]
+    }
+    await withConsole(async (api) => {
+      const getPage = async (path = '/api/workflows') => {
+        const response = await api(path)
+        expect(response.status).toBe(200)
+        return (await response.json()) as Page
+      }
+      const first = await getPage()
+      const tail = await getPage('/api/workflows?offset=200')
+      const ids = (page: Page) => page.workflows.map(({ id }) => id)
+      const dates = (page: Page) =>
+        page.work_items.map(({ status_updated_at }) => status_updated_at)
+      expect(ids(first).slice(-2)).toEqual([workflowId(199), workflowId(200)])
+      expect(ids(tail)).toEqual([workflowId(201), workflowId(202)])
+      expect(first.work_items.find(({ id }) => id === task(2))?.reported_tokens).toBeNull()
+      await asOwnerTx(async (c) => {
+        await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload)
+          SELECT task_id,'ManagedTicketProgress',jsonb_build_object('stageId',id,'kind','progress')
+          FROM managed_ticket_stage WHERE task_id=$1`,
+          [task(201)],
+        )
+      })
+      await asOwnerTx(async (c) => {
+        await c.query('UPDATE managed_workflow SET updated_at=now() WHERE id=$1', [workflowId(201)])
+      })
+      const beforeUsage = await getPage()
+      expect(ids(beforeUsage)).toEqual(ids(first))
+      await asOwnerTx(async (c) => {
+        await c.query(
+          `UPDATE managed_ticket_stage SET usage='{"tokens_in":15000}' WHERE task_id=$1`,
+          [task(2)],
+        )
+      })
+      const partial = await getPage(
+        `/api/workflows?since=${encodeURIComponent(beforeUsage.watermark)}`,
+      )
+      const partialItem = partial.work_items.find(({ id }) => id === task(2))
+      expect(Number(partialItem?.reported_tokens)).toBe(15000)
+      expect(partialItem).toMatchObject({ token_usage_partial: true })
+      expect(ids(partial)).toEqual(ids(first))
+      await asOwnerTx(async (c) => {
+        await c.query(
+          `UPDATE managed_ticket_stage SET usage='{"tokens_in":15000,"tokens_out":3420}' WHERE task_id=$1`,
+          [task(2)],
+        )
+      })
+      const second = await getPage(`/api/workflows?since=${encodeURIComponent(partial.watermark)}`)
+      expect(second.unchanged).not.toBe(true)
+      expect(ids(second)).toEqual(ids(first))
+      expect(dates(second)).toEqual(dates(first))
+      expect(ids(await getPage('/api/workflows?offset=200'))).toEqual(ids(tail))
+      expect(Number(second.work_items.find(({ id }) => id === task(2))?.reported_tokens)).toBe(
+        18420,
+      )
+      await asOwnerTx(async (c) => {
+        await c.query("UPDATE managed_ticket_task SET status='CHECKING' WHERE id=$1", [task(201)])
+        await c.query(
+          "INSERT INTO managed_ticket_event(task_id,type,payload) VALUES($1,'ManagedChecksStarted','{}')",
+          [task(201)],
+        )
+      })
+      const third = await getPage()
+      expect(third.workflows[0]?.id).toBe(workflowId(201))
+      expect(third.work_items[0]).toMatchObject({ id: task(201), status: 'CHECKING' })
+      expect(third.work_items[0]?.status_updated_at).not.toBe(tail.work_items[0]?.status_updated_at)
+    })
+  })
+
   it('按交付日统计根单和独立票，子票、重试和非目标证据不得抬高完成数', async () => {
     const root = randomUUID()
     const child = randomUUID()

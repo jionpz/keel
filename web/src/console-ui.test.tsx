@@ -57,12 +57,16 @@ import {
   workflowStageLabel,
 } from './utils/workflowView.js'
 import {
+  formatReportedTokens,
   groupByRepo,
   groupWorkItems,
   isTerminalWorkItem,
   parseSubTicketRef,
+  recordHasActivePr,
   recordNeedsHuman,
   statusDisplayLabel,
+  sumGroupReportedTokens,
+  taskDirectoryStatus,
   withOwnerDecisionCards,
 } from './utils/workItems.js'
 
@@ -462,6 +466,97 @@ describe('前端 UI 辅助工具函数', () => {
     expect(groups).toHaveLength(2)
   })
 
+  it('任务目录区分未上报、部分与真实零，并且旧 PR 不算正在检查', () => {
+    expect(formatReportedTokens(1_234_567)).toBe('1.23 M tokens')
+    expect(formatReportedTokens(18_420)).toBe('0.02 M tokens')
+    expect(formatReportedTokens(7)).toBe('<0.01 M tokens')
+    expect(formatReportedTokens(0)).toBe('0.00 M tokens')
+    expect(formatReportedTokens(null)).toBe('用量暂未上报')
+    expect(formatReportedTokens(18_420, true)).toBe('0.02 M tokens（已上报，总量未齐）')
+    const one = {
+      id: 'one',
+      item_type: 'ticket',
+      repo: REPO_URL,
+      status: 'MERGED',
+      shortRef: '#7',
+      title: '任务',
+      pr_number: 5,
+      updated_at: null,
+      raw: {},
+      reported_tokens: 18_420,
+    } as const
+    expect(taskDirectoryStatus(one)).toBe('PR 已合并，待收尾')
+    expect(taskDirectoryStatus({ ...one, node_status: 'ARCHIVED' })).toBe('已完成（PR 已合并）')
+    expect(recordHasActivePr({ ...one, status: 'DONE' })).toBe(false)
+    expect(recordHasActivePr({ ...one, status: 'CHECKING' })).toBe(true)
+    expect(sumGroupReportedTokens([one, one, { ...one, id: 'two', reported_tokens: null }])).toBe(
+      '0.02 M tokens（已上报，总量未齐）',
+    )
+  })
+
+  it('任务目录实际渲染：用量原地变化，只有可见跃迁改名次', () => {
+    const run = (
+      id: string,
+      time: string,
+      activityAt = time,
+      reportedTokens: number | null = null,
+      status = 'RUNNING',
+    ) => ({
+      ...makeWorkflowRecord({ id, external_issue: `#${id}` }),
+      tickets: [
+        {
+          node_key: id,
+          ticket_task_id: id,
+          ticket_id: id,
+          ticket_title: `任务 ${id}`,
+          ticket_status: status,
+          status_updated_at: time,
+          activity_at: activityAt,
+          reported_tokens: reportedTokens,
+        },
+      ],
+    })
+    const rows = (thirdActivity: string, count: number | null, thirdState = 'RUNNING') => [
+      run('101', '2026-12-01T12:00:00Z'),
+      run('102', '2026-12-01T11:00:00Z'),
+      run(
+        '103',
+        thirdState === 'RUNNING' ? '2026-12-01T10:00:00Z' : thirdActivity,
+        thirdActivity,
+        count,
+        thirdState,
+      ),
+    ]
+    const view = (workflows: WorkflowRecord[]) => {
+      const items = projectWorkItems(
+        workflows as unknown as ServerWorkflowRecord[],
+      ) as unknown as WorkItem[]
+      return (
+        <ProjectSidebar
+          project={null}
+          items={items}
+          workflows={workflows}
+          activeItemId={null}
+          meta={null}
+          relations={[]}
+          prs={[]}
+          onSelectItem={vi.fn()}
+          onJumpToTaskId={vi.fn()}
+        />
+      )
+    }
+    const { container, rerender } = render(view(rows('2026-12-01T10:00:00Z', null)))
+    const order = () =>
+      [...container.querySelectorAll('.keel-issue-ref')].map((el) => el.textContent)
+    expect(order()).toEqual(['#101', '#102', '#103'])
+    for (let i = 0; i < 10; i++) rerender(view(rows(`2026-12-01T13:0${i}:00Z`, 18_420)))
+    expect(order()).toEqual(['#101', '#102', '#103'])
+    expect(screen.getByText('0.02 M tokens')).toBeTruthy()
+    rerender(view(rows('2026-12-01T14:00:00Z', 18_420, 'CHECKING')))
+    expect(order()).toEqual(['#103', '#101', '#102'])
+    expect(screen.getAllByText('CI 检查中').length).toBeGreaterThan(0)
+  })
+
   it('statusTransitions 仅捕获真实跃迁且不在无变化时噪声刷屏', () => {
     const wf = makeWorkflowRecord({
       tickets: [
@@ -856,7 +951,11 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(intakeToggle)
     expect(intakeToggle.getAttribute('aria-expanded')).toBe('true')
 
-    fireEvent.click(screen.getByRole('button', { name: /待处理/ }))
+    fireEvent.click(
+      within(screen.getByRole('group', { name: '筛选工作项' })).getByRole('button', {
+        name: /待你处理/,
+      }),
+    )
     fireEvent.click(must(screen.getAllByText('子票二待决')[0]))
     expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: 't-2' }))
   })

@@ -4065,7 +4065,7 @@ describe('managed ingress remote mirror baseline', () => {
     })
     expect(evAccepted.acceptedIds).toHaveLength(15)
 
-    // 正文修订：保留前 16 条，新增第 17 条
+    // 正文修订：保留前 16 条列表义务，以正文追加第 17 条。
     await asRole('keel_control', async (c) => {
       const nodes = (
         await c.query(
@@ -4078,7 +4078,7 @@ describe('managed ingress remote mirror baseline', () => {
         completionTarget: 'branch_ready',
         fallbackTitle: '多阶段交付任务',
         bodyRevision: 1,
-        sanitizedBody: `${reqC}\n- [ ] 核心交付条目 17（修订新增）`,
+        sanitizedBody: `${reqC}\n\n核心交付条目 17（修订新增）`,
         author: 'maintainer',
         nodes,
         now: new Date().toISOString(),
