@@ -529,7 +529,7 @@ export async function findParallelActiveScopeConflictsInTx(
          ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
        WHERE t.repo_id = $1
          AND t.id <> $2
-         AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')`,
+         AND t.status IN ('READY', 'RUNNING')`,
       [repoId, excludeTaskId],
     )
   ).rows

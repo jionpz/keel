@@ -11,9 +11,15 @@ import { evaluateRedline } from '../../shared/redline-policy.js'
 
 export type DecisionOptionControlEffect = 'business_choice' | 'approve_once' | 'stop_and_wait'
 
+export type DecisionOptionActionKind = NonNullable<
+  NonNullable<DecisionRequest['options'][number]>['action_kind']
+>
+
 export interface DecisionOptionLike {
   readonly text: string
   readonly control_effect?: DecisionOptionControlEffect | undefined
+  readonly action_kind?: DecisionOptionActionKind | undefined
+  readonly action_payload?: Record<string, unknown> | undefined
 }
 
 const LEGACY_STOP_OPTION_PATTERNS: readonly RegExp[] = [

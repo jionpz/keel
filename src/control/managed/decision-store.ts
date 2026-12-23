@@ -157,6 +157,8 @@ function optionList(
       id: `option-${index + 1}`,
       text: spec.text,
       ...(spec.control_effect === undefined ? {} : { control_effect: spec.control_effect }),
+      ...(spec.action_kind === undefined ? {} : { action_kind: spec.action_kind }),
+      ...(spec.action_payload === undefined ? {} : { action_payload: spec.action_payload }),
     })) as unknown as DecisionRequest['options']
   }
   return options.map((text, index) => ({
@@ -1417,6 +1419,7 @@ export interface AnswerDecisionScopeOptions {
   readonly actor?: string
   readonly clientRequestId?: string
   readonly retryScopePromotion?: boolean
+  readonly takeoverProcessing?: boolean
 }
 
 export interface ManagedTicketDecisionAnswer {
@@ -2025,7 +2028,7 @@ export async function answerManagedTicketDecision(
           }
         }
 
-        if (request.status !== 'WAITING_HUMAN')
+        if (request.status !== 'WAITING_HUMAN' && request.status !== 'PROCESSING')
           return err(
             makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`),
           )
@@ -2043,7 +2046,24 @@ export async function answerManagedTicketDecision(
           )
         ).rows[0]
         if (task === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
-        if (task.status !== 'WAITING_HUMAN')
+        if (request.status === 'PROCESSING') {
+          const leaseUntilMs = task.lease_until === null ? Number.NaN : Date.parse(task.lease_until)
+          const nowMs = Date.parse(now)
+          const hasLiveLease =
+            task.lease_token !== null && Number.isFinite(leaseUntilMs) && leaseUntilMs > nowMs
+          if (hasLiveLease && options?.takeoverProcessing !== true) {
+            return err(
+              makeError(
+                'CONFLICT',
+                'decision request 正在由活跃 worker PROCESSING；若确认卡死可传入 takeoverProcessing 接管',
+              ),
+            )
+          }
+        }
+        if (
+          task.status !== 'WAITING_HUMAN' &&
+          !(request.status === 'PROCESSING' && task.status === 'PAUSED')
+        )
           throw makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可答复`)
         if (task.pending_decision_id !== requestId || task.pending_decision_revision !== revision)
           throw makeError('CONFLICT', 'ticket task 不在等待该决策版本')
@@ -2058,19 +2078,27 @@ export async function answerManagedTicketDecision(
         })
         if (!eligCheck.ok) return eligCheck
 
-        const shouldContinue = optionContinues(option, mustStop)
+        const optionActionKind = (option as DecisionOptionLike).action_kind
+        const shouldContinue =
+          optionActionKind === 'stop_and_wait'
+            ? false
+            : optionActionKind !== undefined
+              ? true
+              : optionContinues(option, mustStop)
         const isReobserveExhaustedCategory =
           request.action_category === 'ticket.check.reobserve-exhausted'
         const wantsReobserveExhaustedRework =
-          isReobserveExhaustedCategory &&
           shouldContinue &&
-          (/回到\s*execute\s*返工|\brework\b|返工修复/i.test(option.text) ||
-            option.control_effect === 'business_choice')
+          (optionActionKind === 'rework_execute' ||
+            (isReobserveExhaustedCategory &&
+              (/回到\s*execute\s*返工|\brework\b|返工修复/i.test(option.text) ||
+                option.control_effect === 'business_choice')))
         const wantsReobserveChecks =
-          isReobserveExhaustedCategory &&
           shouldContinue &&
           !wantsReobserveExhaustedRework &&
-          /重新观测|重观测/.test(option.text)
+          task.status === 'WAITING_HUMAN' &&
+          (optionActionKind === 'reobserve_checks' ||
+            (isReobserveExhaustedCategory && /重新观测|重观测/.test(option.text)))
         const nextGeneration = Number(task.control_generation) + 1
 
         await c.query('SAVEPOINT keel_decision_answer')
@@ -2100,9 +2128,23 @@ export async function answerManagedTicketDecision(
           throw error
         }
 
-        const extendedMaxAttempts = shouldContinue
+        let extendedMaxAttempts = shouldContinue
           ? await extendSliceAttemptsOnResumeInTx(c, task, request.project_id, now)
           : null
+        if (shouldContinue && optionActionKind === 'extend_attempts') {
+          const payload = (option as DecisionOptionLike).action_payload
+          const requestedExtra =
+            typeof payload?.extra_attempts === 'number' &&
+            Number.isSafeInteger(payload.extra_attempts) &&
+            payload.extra_attempts >= 1 &&
+            payload.extra_attempts <= 20
+              ? payload.extra_attempts
+              : 4
+          extendedMaxAttempts = Math.max(
+            extendedMaxAttempts ?? task.max_attempts,
+            Math.max(task.max_attempts, task.attempts) + requestedExtra,
+          )
+        }
 
         const lastDecisionPatch = {
           last_decision: {
@@ -2132,7 +2174,11 @@ export async function answerManagedTicketDecision(
               [request.managed_ticket_task_id],
             )
           ).rows[0]
-          assertManagedTicketStatusTransition(task.status, 'READY', 'DecisionAccepted')
+          assertManagedTicketStatusTransition(
+            task.status,
+            'READY',
+            task.status === 'PAUSED' ? 'ResumeTicket' : 'DecisionAccepted',
+          )
           const rawHandoff =
             task.handoff !== null &&
             typeof task.handoff === 'object' &&
@@ -2367,7 +2413,11 @@ export async function answerManagedTicketDecision(
           assertManagedTicketStatusTransition(
             task.status,
             taskStatus,
-            shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+            shouldContinue
+              ? task.status === 'PAUSED'
+                ? 'ResumeTicket'
+                : 'DecisionAccepted'
+              : 'CancelTicket',
           )
           await c.query(
             `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,

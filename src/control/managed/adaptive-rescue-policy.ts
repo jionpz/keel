@@ -885,7 +885,13 @@ export function evaluateAdaptiveRescueBudget(input: {
   const zeroBudgetCap =
     (hardCaps.maxCostUsd !== null && hardCaps.maxCostUsd <= 0) ||
     (hardCaps.maxTokens !== null && hardCaps.maxTokens <= 0)
-  const unobservableCap = zeroBudgetCap ? 0 : Math.max(0, config.maxUnobservableBudgetRescues ?? 1)
+  const unobservableCap = zeroBudgetCap
+    ? 0
+    : Math.max(
+        0,
+        config.maxUnobservableBudgetRescues ??
+          (isHighAutonomy && hardCaps.maxCostUsd === null ? 3 : 1),
+      )
   const oscillation = detectOscillationCycle(input.history, input.faultFingerprint)
 
   const ranked = rankRecoveryStrategies({

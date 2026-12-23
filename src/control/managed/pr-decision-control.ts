@@ -337,15 +337,72 @@ async function convergeParentWorkflowOnRejectInTx(
   }
 }
 
-function optionIndexForDecision(decision: Exclude<ManagedPrDecisionKind, 'adopt_head'>): number {
+function actionKindForPrDecision(
+  decision: Exclude<ManagedPrDecisionKind, 'adopt_head'>,
+): 'approve_merge' | 'rework_pr' | 'reject_pr' {
   switch (decision) {
     case 'approve':
-      return 0
+      return 'approve_merge'
     case 'rework':
-      return 1
+      return 'rework_pr'
     case 'reject':
-      return 2
+      return 'reject_pr'
   }
+}
+
+async function resolveOptionIdForPrDecisionInTx(
+  c: PoolClient,
+  requestId: string,
+  revision: number,
+  decision: Exclude<ManagedPrDecisionKind, 'adopt_head'>,
+): Promise<string | undefined> {
+  const row = (
+    await c.query<{
+      options: readonly {
+        readonly id: string
+        readonly text: string
+        readonly control_effect?: string
+        readonly action_kind?: string
+      }[]
+    }>(`SELECT options FROM managed_decision_request WHERE id=$1 AND revision=$2`, [
+      requestId,
+      revision,
+    ])
+  ).rows[0]
+  const options = row?.options
+  if (!Array.isArray(options) || options.length === 0) return undefined
+  const expectedActionKind = actionKindForPrDecision(decision)
+  const byActionKind = options.find((opt) => opt.action_kind === expectedActionKind)
+  if (byActionKind !== undefined) return byActionKind.id
+  // 兼容缺少 action_kind 的历史请求：优先按 control_effect / 明确语义匹配，绝不盲信固定下标
+  if (decision === 'approve') {
+    return (
+      options.find(
+        (opt) =>
+          opt.control_effect === 'approve_once' || /批准合并|放行合并|approve/i.test(opt.text),
+      )?.id ?? options[0]?.id
+    )
+  }
+  if (decision === 'reject') {
+    return (
+      options.find(
+        (opt) =>
+          opt.control_effect === 'stop_and_wait' ||
+          /否决|关闭\s*pr|取消任务|reject|cancel/i.test(opt.text),
+      )?.id ?? options[options.length - 1]?.id
+    )
+  }
+  return (
+    options.find(
+      (opt) =>
+        opt.control_effect !== 'stop_and_wait' &&
+        opt.control_effect !== 'approve_once' &&
+        /返工|修改|rework|execute/i.test(opt.text),
+    )?.id ??
+    options.find(
+      (opt) => opt.control_effect !== 'stop_and_wait' && opt.control_effect !== 'approve_once',
+    )?.id
+  )
 }
 
 function approvedTierFromActionCategory(
@@ -732,6 +789,23 @@ export async function resolveManagedPrDecision(
                 '带修改意见退回 execute 返工',
                 '否决并关闭 PR / 取消任务',
               ],
+              option_specs: [
+                {
+                  text: '批准合并当前 PR（走受控 merge_pr）',
+                  control_effect: 'approve_once',
+                  action_kind: 'approve_merge',
+                },
+                {
+                  text: '带修改意见退回 execute 返工',
+                  control_effect: 'business_choice',
+                  action_kind: 'rework_pr',
+                },
+                {
+                  text: '否决并关闭 PR / 取消任务',
+                  control_effect: 'stop_and_wait',
+                  action_kind: 'reject_pr',
+                },
+              ],
               action_category: 'merge_pr.manual_approval',
               impact: {
                 environment: 'production',
@@ -759,10 +833,16 @@ export async function resolveManagedPrDecision(
             : input.decision === 'reject'
               ? reasonText || rawFeedback
               : sanitizedFeedback
+        const matchedOptionId = await resolveOptionIdForPrDecisionInTx(
+          c,
+          targetRequestId,
+          targetRequestRevision,
+          prDecisionKind,
+        )
         const resolution = await resolveDecisionRequestByHumanInTx(c, {
           requestId: targetRequestId,
           revision: targetRequestRevision,
-          optionIndex: optionIndexForDecision(prDecisionKind),
+          ...(matchedOptionId === undefined ? { optionIndex: 0 } : { optionId: matchedOptionId }),
           rationale,
           actorId,
           now: input.now,
