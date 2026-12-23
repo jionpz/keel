@@ -224,7 +224,7 @@ export async function buildExecuteWorktreeCheckpoint(input: {
             input.worktree.head,
           )
           if (!committed.ok) return committed
-          const wip = await workingTreeChangedFiles(input.worktree.path, 'HEAD')
+          const wip = await workingTreeChangedFiles(input.worktree.path, input.worktree.head)
           if (!wip.ok) return wip
           return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
         })()
@@ -1607,7 +1607,7 @@ export async function interruptedExecuteRecovery(
             worktree.head,
           )
           if (!committed.ok) return committed
-          const wip = await workingTreeChangedFiles(worktree.path, 'HEAD')
+          const wip = await workingTreeChangedFiles(worktree.path, worktree.head)
           if (!wip.ok) return wip
           return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
         })()
@@ -1907,7 +1907,7 @@ export async function decisionRecoveryForExecute(
             worktree.head,
           )
           if (!committed.ok) return committed
-          const wip = await workingTreeChangedFiles(worktree.path, 'HEAD')
+          const wip = await workingTreeChangedFiles(worktree.path, worktree.head)
           if (!wip.ok) return wip
           return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
         })()
