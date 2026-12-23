@@ -12,7 +12,11 @@ import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { maxActiveCheckWaitMs } from '../../shared/managed-limits.js'
-import { getManagedActionTask, getRepoBinding } from './action-store.js'
+import {
+  getManagedActionTask,
+  getRepoBinding,
+  rebindCheckTargetPermitIfNeededInTx,
+} from './action-store.js'
 import {
   checkAuthorizationAvailable,
   claimCheckTarget,
@@ -134,7 +138,7 @@ export function evaluateRequiredChecks(
 async function revalidateBinding(
   target: ManagedCheckTargetRecord,
   now: string,
-): Promise<Result<null>> {
+): Promise<Result<ManagedCheckTargetRecord>> {
   const task = await getManagedActionTask(target.task_id)
   if (task === null) return err(makeError('NOT_FOUND', '找不到 ticket task'))
   if (task.status !== 'CHECKING' && task.status !== 'PR_OPENED')
@@ -145,11 +149,24 @@ async function revalidateBinding(
     return err(makeError('CONFLICT', 'repo remote 已变化，check 证据失效'))
   if (repo.default_branch !== target.base_branch)
     return err(makeError('CONFLICT', 'repo base branch 已变化，check 证据失效'))
-  const authorized = await asRole('keel_control', (c) =>
-    checkAuthorizationAvailable(c, target, task.control_generation, now),
-  )
-  if (!authorized) return err(makeError('PERMISSION_DENIED', '授权策略已撤销、替代或过期'))
-  return validateCheckWorktree(task, target)
+  const authResult = await asRole('keel_control', async (c) => {
+    if (await checkAuthorizationAvailable(c, target, task.control_generation, now)) {
+      return target
+    }
+    // 委托策略在同代次轮换（v1 -> v2）时自动尝试重绑现行有效策略（#686-14）
+    const rebound = await rebindCheckTargetPermitIfNeededInTx(c, task, target, now)
+    if (
+      rebound.rebound &&
+      (await checkAuthorizationAvailable(c, rebound.target, task.control_generation, now))
+    ) {
+      return rebound.target
+    }
+    return null
+  })
+  if (authResult === null) return err(makeError('PERMISSION_DENIED', '授权策略已撤销、替代或过期'))
+  const worktreeCheck = await validateCheckWorktree(task, authResult)
+  if (!worktreeCheck.ok) return worktreeCheck
+  return ok(authResult)
 }
 
 export async function validateCheckWorktree(
@@ -490,8 +507,9 @@ export async function runCheckGatewayOnce(
   deps: ManagedCheckGatewayDeps,
 ): Promise<Result<ManagedCheckGatewayResult | null>> {
   const now = clock(deps)
-  const claim = await claimCheckTarget(now)
-  if (claim === null) return ok(null)
+  const initialClaim = await claimCheckTarget(now)
+  if (initialClaim === null) return ok(null)
+  let claim: ManagedCheckClaim = initialClaim
 
   const deadline = Date.parse(
     claim.target.reobserve_deadline_at ??
@@ -516,6 +534,9 @@ export async function runCheckGatewayOnce(
 
   const before = await revalidateBinding(claim.target, now)
   if (!before.ok) return failClaim(claim, before.error.detail, [], now)
+  if (before.value !== claim.target) {
+    claim = { ...claim, target: before.value }
+  }
 
   const totalWindowMs = Date.parse(claim.target.deadline_at) - Date.parse(claim.target.created_at)
   const windowStartMs =
@@ -539,21 +560,24 @@ export async function runCheckGatewayOnce(
     observedAt: now,
   })
   const checkedAt = clock(deps)
+  const observedClaim = claim
   const deferObservation = async (
     detail: string,
     notBeforeMs: number | undefined,
   ): Promise<Result<ManagedCheckGatewayResult>> => {
     const nowMs = Date.parse(checkedAt)
-    if (nowMs >= deadline) return failClaim(claim, `CHECK_TIMEOUT: ${detail}`, [], checkedAt)
-    const delay = pollInterval(deps) * 2 ** Math.min(3, Math.max(claim.target.attempts - 1, 0))
+    if (nowMs >= deadline)
+      return failClaim(observedClaim, `CHECK_TIMEOUT: ${detail}`, [], checkedAt)
+    const delay =
+      pollInterval(deps) * 2 ** Math.min(3, Math.max(observedClaim.target.attempts - 1, 0))
     // 限流只推迟当前目标的重观测，不能延长截止时间或授权任何动作。
     const hint = notBeforeMs ?? nowMs
     const usableHint = Number.isSafeInteger(hint) && Number.isFinite(new Date(hint).getTime())
     const next = new Date(
       Math.min(Math.max(nowMs + delay, usableHint ? hint : nowMs), deadline),
     ).toISOString()
-    const deferred = await deferCheck(claim, [], next, detail, checkedAt)
-    return deferred.ok ? ok(result(claim, 'CHECKING', { error: detail })) : deferred
+    const deferred = await deferCheck(observedClaim, [], next, detail, checkedAt)
+    return deferred.ok ? ok(result(observedClaim, 'CHECKING', { error: detail })) : deferred
   }
   const observationError = snapshot.ok
     ? snapshotMismatch(claim.target, snapshot.value)
@@ -599,9 +623,18 @@ export async function runCheckGatewayOnce(
 
   if (Date.parse(checkedAt) >= deadline && !canExtendActive)
     return failClaim(claim, 'CHECK_TIMEOUT: 取得检查证据时已超过观测截止时间', [], checkedAt)
-  const drafts = observationDrafts(snapshot.value, claim.target.required_checks)
+  let drafts = observationDrafts(snapshot.value, claim.target.required_checks)
   const afterBinding = await revalidateBinding(claim.target, checkedAt)
   if (!afterBinding.ok) return failClaim(claim, afterBinding.error.detail, drafts, checkedAt)
+  if (afterBinding.value !== claim.target) {
+    const requiredChanged =
+      JSON.stringify(afterBinding.value.required_checks) !==
+      JSON.stringify(claim.target.required_checks)
+    claim = { ...claim, target: afterBinding.value }
+    if (requiredChanged) {
+      drafts = observationDrafts(snapshot.value, claim.target.required_checks)
+    }
+  }
 
   const evaluation = evaluateRequiredChecks(claim.target.required_checks, drafts)
   const digest = evidenceDigest(claim.target, snapshot.value, drafts)
@@ -780,6 +813,10 @@ export async function runCheckGatewayOnce(
     now: () => clock(deps),
     baseSha: snapshot.value.baseSha ?? null,
     integrationTreeSha: resolvedIntegrationTreeSha,
+    rebindIfNeeded: async (c, target, now) => {
+      const rebound = await rebindCheckTargetPermitIfNeededInTx(c, claim.task, target, now)
+      return rebound.rebound ? rebound.target : null
+    },
   })
   if (!ready.ok) return ready
   return ok(result(claim, 'READY', { evidenceDigest: digest }))

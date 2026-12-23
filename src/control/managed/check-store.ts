@@ -541,6 +541,11 @@ export async function finalizeCheckReady(
     readonly now: () => string
     readonly baseSha?: string | null
     readonly integrationTreeSha?: string | null
+    readonly rebindIfNeeded?: (
+      c: PoolClient,
+      target: ManagedCheckTargetRecord,
+      now: string,
+    ) => Promise<ManagedCheckTargetRecord | null>
   },
 ): Promise<Result<ManagedCheckTargetRecord>> {
   try {
@@ -548,9 +553,27 @@ export async function finalizeCheckReady(
       await asRole('keel_control', async (c) => {
         await lockLease(c, claim)
         const now = timing.now()
-        const { target, task: claimedTask } = claim
-        if (!(await checkAuthorizationAvailable(c, target, claimedTask.control_generation, now)))
-          throw makeError('CONFLICT', '结算时原 PR 绑定、授权或控制代次已失效')
+        const { task: claimedTask } = claim
+        let activeTarget = claim.target
+        if (
+          !(await checkAuthorizationAvailable(c, activeTarget, claimedTask.control_generation, now))
+        ) {
+          const rebound =
+            timing.rebindIfNeeded === undefined
+              ? null
+              : await timing.rebindIfNeeded(c, activeTarget, now)
+          const sameRequiredChecks =
+            rebound !== null &&
+            JSON.stringify(rebound.required_checks) === JSON.stringify(claim.target.required_checks)
+          if (
+            rebound === null ||
+            !sameRequiredChecks ||
+            !(await checkAuthorizationAvailable(c, rebound, claimedTask.control_generation, now))
+          ) {
+            throw makeError('CONFLICT', '结算时原 PR 绑定、授权或控制代次已失效')
+          }
+          activeTarget = rebound
+        }
         await insertObservations(c, claim, observations)
         const updated = (
           await c.query<Record<string, unknown>>(

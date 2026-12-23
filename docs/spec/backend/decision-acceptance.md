@@ -87,7 +87,7 @@ request 的 `attempt_id` 指向产生问题的 `managed_attempt`，把决策尝�
 接纳串行化，不会出现「读取时仍有效、落决议时已被撤销」的窗口。
 
 所有未撤销、未被显式替代的策略版本都参与最严规则，不能只取同一 `policy_id` 的
-最高版本；旧版本只有在被新版本显式替代后才失效。决议插入使用
+最高版本；旧版本只有在被新版本显式替代后才失效。提案同时引用多条仍有效且属于当前项目的委托策略版本时，接纳器允许联合匹配全部有效规则，并继续严格执行全局 `deny > owner_required > delegated` 优先级，同时将全部参与匹配的策略写入 `authority_refs` 与 `validity_conditions`（#686-24-A）。决议插入使用
 `UNIQUE (request_id, request_revision)`；只有插入成功的事务能继续更新 request 状态。
 并发提交同一 revision 时一个成功，其余返回 `CONFLICT`，不会产生第二条决议。
 人工答复与 worker 都先锁 request 和 task；同一问题只有一个事务能完成状态迁移。

@@ -255,3 +255,4 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
   3. 仅当本地工作树 `.github/workflows/*.{yml,yaml}` 存在且全部缺少 `merge_group:` 时才诊断 `merge_group_trigger_missing`；
   4. 中性/超时/清空队列出队在 24h 滑动窗口内最多自动 `requeue_pr_ready` 2 次（60s / 180s 退避由 `listReadyMergeCandidates` 执行），第 3 次暂停为 `MERGE_QUEUE_REQUEUE_LIMIT:`。
 - **`push_and_pr` 读写滞后一致性**：当 `CONFLICT` 报错中的 PR 旧 head 经本地 Git 确认是 `intent.head_sha` 的严格祖先时，短退避重试（默认 `[1000, 2000, 4000]` ms）；仍未追平时保持 `UNCERTAIN`（15s 后复查）而非确定 `FAILED`。
+- **同代次策略轮换自动重绑（#686-14）**：迁移 `0063` 在保留 `0061` `active_deadline_at` 保护的前提下，允许同一 `task_control_generation` 下因委托策略版本轮换（`v1 -> v2`）重绑新的已消费 check permit（仍要求 `fencing_token` 严格递增、`memory_epoch` 一致、`intent/sha/diff/required_checks` 匹配且新策略有效）；`check-gateway` 在 `revalidateBinding` 与 `finalizeCheckReady` 中自动尝试重绑，若新策略变更了 `required_checks` 则重新计算观测结论，避免用旧检查清单误判 `READY`。
