@@ -1416,10 +1416,7 @@ export async function tryReevaluateWaitingHuman(
         [locked.id, nextGen, nextHandoff, now],
       )
       await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, now)
-      await invalidateNodeEvidenceIfBound(c, locked.id, 'requeue_elevated_review', [
-        'review',
-        'land',
-      ])
+      await invalidateNodeEvidenceIfBound(c, locked.id, 'requeue_elevated_review', ['review'])
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,
         revision: request.revision,
