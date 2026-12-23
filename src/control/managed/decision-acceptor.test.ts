@@ -1559,4 +1559,80 @@ describe('确定性决策接纳器', () => {
       }).promotable,
     ).toBe(false)
   })
+
+  it('支持同时引用多条有效委托策略联合匹配，并严格保持 deny > owner_required > delegated（#686-24-A）', () => {
+    const req = request()
+    const policyBId = '66666666-6666-4666-8666-666666666666'
+    const p1 = policy({ id: POLICY_ID, policy_id: 'pol.a', version: 1 })
+    const p2 = policy({ id: policyBId, policy_id: 'pol.b', version: 1 })
+    const bothAllow = acceptDecision(
+      input({
+        request: req,
+        policies: [p1, p2],
+        proposal: proposal(req, {
+          basis_refs: [
+            { kind: 'delegation_policy', id: p1.id, version: 1 },
+            { kind: 'delegation_policy', id: p2.id, version: 1 },
+          ],
+        }),
+      }),
+    )
+    expect(bothAllow.ok).toBe(true)
+    if (!bothAllow.ok) return
+    expect(bothAllow.value.disposition).toBe('delegated')
+    expect(bothAllow.value.authority_refs).toEqual(
+      expect.arrayContaining([
+        { kind: 'delegation_policy', id: p1.id, version: 1 },
+        { kind: 'delegation_policy', id: p2.id, version: 1 },
+      ]),
+    )
+    expect(bothAllow.value.validity_conditions).toEqual(
+      expect.arrayContaining([
+        `delegation_policy:${p1.id}@1 remains active`,
+        `delegation_policy:${p2.id}@1 remains active`,
+      ]),
+    )
+
+    const baseRule = p1.rules[0]
+    if (!baseRule) throw new Error('missing base rule')
+    const p2Owner = policy({
+      id: policyBId,
+      policy_id: 'pol.b',
+      version: 1,
+      rules: [{ ...baseRule, mode: 'owner_required' }],
+    })
+    const ownerWins = acceptDecision(
+      input({
+        request: req,
+        policies: [p1, p2Owner],
+        proposal: proposal(req, {
+          basis_refs: [
+            { kind: 'delegation_policy', id: p1.id, version: 1 },
+            { kind: 'delegation_policy', id: p2Owner.id, version: 1 },
+          ],
+        }),
+      }),
+    )
+    expect(ownerWins.ok && ownerWins.value.disposition).toBe('owner_required')
+
+    const p2Deny = policy({
+      id: policyBId,
+      policy_id: 'pol.b',
+      version: 1,
+      rules: [{ ...baseRule, mode: 'deny' }],
+    })
+    const denyWins = acceptDecision(
+      input({
+        request: req,
+        policies: [p1, p2Deny],
+        proposal: proposal(req, {
+          basis_refs: [
+            { kind: 'delegation_policy', id: p1.id, version: 1 },
+            { kind: 'delegation_policy', id: p2Deny.id, version: 1 },
+          ],
+        }),
+      }),
+    )
+    expect(denyWins.ok && denyWins.value.disposition).toBe('denied')
+  })
 })

@@ -1457,7 +1457,7 @@ export async function rebindCheckTargetPermitIfNeededInTx(
   if (
     oldPermit === null ||
     intent === null ||
-    Number(task.control_generation) <= oldPermit.task_control_generation ||
+    Number(task.control_generation) < oldPermit.task_control_generation ||
     intent.head_sha !== target.head_sha ||
     intent.diff_digest !== target.diff_digest
   ) {

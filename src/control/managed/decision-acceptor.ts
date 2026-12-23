@@ -418,7 +418,7 @@ function ownerRequiredResolution(
 interface VerifiedReferences {
   readonly literalDecisions: readonly ProjectDecision[]
   readonly supportingDecisions: readonly ProjectDecision[]
-  readonly policy: DelegationPolicyVersion | null
+  readonly policies: readonly DelegationPolicyVersion[]
   readonly policyReferenced: boolean
 }
 
@@ -439,7 +439,8 @@ function verifyReferences(
     }
   const literalDecisions: ProjectDecision[] = []
   const supportingDecisions: ProjectDecision[] = []
-  let policy: DelegationPolicyVersion | null = null
+  const referencedPolicies: DelegationPolicyVersion[] = []
+  const seenPolicyKeys = new Set<string>()
   let policyReferenced = false
 
   for (const ref of input.proposal.basis_refs) {
@@ -545,11 +546,6 @@ function verifyReferences(
             `无法解析委托策略引用 ${ref.id}@${ref.version}`,
           ),
         }
-      if (policy !== null && policy.id !== referenced.id)
-        return {
-          ok: false,
-          resolution: ownerRequiredResolution(input, '提案同时引用多个委托策略版本'),
-        }
       if (referenced.project_id !== input.request.project_id)
         return {
           ok: false,
@@ -572,11 +568,23 @@ function verifyReferences(
             `委托策略 ${ref.id}@${ref.version} 已失效、撤销或被替代`,
           ),
         }
-      policy = referenced
+      const policyKey = `${referenced.id}@${referenced.version}`
+      if (!seenPolicyKeys.has(policyKey)) {
+        seenPolicyKeys.add(policyKey)
+        referencedPolicies.push(referenced)
+      }
     }
   }
 
-  return { ok: true, value: { literalDecisions, supportingDecisions, policy, policyReferenced } }
+  return {
+    ok: true,
+    value: {
+      literalDecisions,
+      supportingDecisions,
+      policies: referencedPolicies,
+      policyReferenced,
+    },
+  }
 }
 
 export function acceptDecision(input: DecisionAcceptanceInput): Result<DecisionResolution> {
@@ -736,10 +744,9 @@ function evaluateDecision(
     supportingDecisionRefs.push(authorityRef('project_decision', decision.id, decision.version))
   }
   const allDecisionRefs = [...literalDecisionRefs, ...supportingDecisionRefs]
-  const policyRefs =
-    refs.value.policy === null
-      ? []
-      : [authorityRef('delegation_policy', refs.value.policy.id, refs.value.policy.version)]
+  const policyRefs = refs.value.policies.map((p) =>
+    authorityRef('delegation_policy', p.id, p.version),
+  )
   const effectiveEvidence = new Set([
     ...(input.available_evidence ?? []),
     ...(verifiedFacts.length > 0 ? ['observed_facts'] : []),
@@ -804,18 +811,49 @@ function evaluateDecision(
 
   const approvalRequest = input.request.kind === 'approval'
   const isSupervisoryRecovery = isSupervisoryRecoveryRequest(input.request)
-  if (isExpandableScopeExpansion && (!refs.value.policyReferenced || refs.value.policy === null)) {
+  if (
+    isExpandableScopeExpansion &&
+    (!refs.value.policyReferenced || refs.value.policies.length === 0)
+  ) {
     return ownerRequired(input, '受管 scope_paths 自动扩圈必须引用有效 DelegationPolicy')
   }
-  if (refs.value.policyReferenced && refs.value.policy !== null) {
-    const matching = refs.value.policy.rules.filter((rule) =>
-      policyRuleMatches(rule, input.request),
+  if (refs.value.policyReferenced && refs.value.policies.length > 0) {
+    // 支持多条有效委托策略联合匹配，保持全局 deny > owner_required > delegated 优先级（#686-24-A）
+    const matchingEntries = refs.value.policies.flatMap((policy) =>
+      policy.rules
+        .filter((rule) => policyRuleMatches(rule, input.request))
+        .map((rule) => ({ policy, rule })),
     )
+    const matching = matchingEntries.map((entry) => entry.rule)
     if (matching.length === 0) return ownerRequired(input, '委托策略没有覆盖当前问题范围')
     const mode = strictestMode(matching)
-    if (mode === 'deny') return denied(input, '当前委托策略明确拒绝该问题')
-    if (mode === 'owner_required') return ownerRequired(input, '当前委托策略要求本次人工决定')
-    const delegated = matching.filter((rule) => rule.mode === 'delegated')
+    if (mode === 'deny') return denied(input, '当前委托策略明确拒绝该问题', policyRefs)
+    if (mode === 'owner_required')
+      return ownerRequired(input, '当前委托策略要求本次人工决定', policyRefs)
+    const delegatedEntries = matchingEntries.filter((entry) => entry.rule.mode === 'delegated')
+    const delegated = delegatedEntries.map((entry) => entry.rule)
+    const contributingPolicies: DelegationPolicyVersion[] = []
+    const contributingKeys = new Set<string>()
+    for (const entry of delegatedEntries) {
+      const k = `${entry.policy.id}@${entry.policy.version}`
+      if (!contributingKeys.has(k)) {
+        contributingKeys.add(k)
+        contributingPolicies.push(entry.policy)
+      }
+    }
+    const primaryPolicy =
+      contributingPolicies.slice().sort((a, b) => {
+        const ta = a.valid_until ? Date.parse(a.valid_until) : Number.POSITIVE_INFINITY
+        const tb = b.valid_until ? Date.parse(b.valid_until) : Number.POSITIVE_INFINITY
+        return ta - tb
+      })[0] ?? refs.value.policies[0]
+    const matchedPolicyRefs = contributingPolicies.map((p) =>
+      authorityRef('delegation_policy', p.id, p.version),
+    )
+    const policyLabel = contributingPolicies.map((p) => `${p.policy_id}@${p.version}`).join(', ')
+    const policyValidityConditions = contributingPolicies.map(
+      (p) => `delegation_policy:${p.id}@${p.version} remains active`,
+    )
     const explicitSupervisoryRule =
       isSupervisoryRecovery &&
       input.request.impact.reversibility === 'partially_reversible' &&
@@ -859,15 +897,15 @@ function evaluateDecision(
           'delegated',
           grade,
           grade === 'E2'
-            ? `提案结合实时事实与委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version} 通过 ${grade} 接纳`
-            : `提案采用委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version} 的可逆默认`,
-          [...policyRefs, ...supportingDecisionRefs],
+            ? `提案结合实时事实与委托策略 ${policyLabel} 通过 ${grade} 接纳`
+            : `提案采用委托策略 ${policyLabel} 的可逆默认`,
+          [...matchedPolicyRefs, ...supportingDecisionRefs],
           {
             answer_option_id: answerOption.id,
             answer: answerOption.text,
-            policy: refs.value.policy,
+            ...(primaryPolicy === undefined ? {} : { policy: primaryPolicy }),
             validity_conditions: [
-              `delegation_policy:${refs.value.policy.id}@${refs.value.policy.version} remains active`,
+              ...policyValidityConditions,
               'request impact remains reversible',
               ...supportingDecisionRefs.map(
                 (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
@@ -884,7 +922,7 @@ function evaluateDecision(
       return ownerRequired(
         input,
         '无默认选项的可逆委托提案必须提供可验证假设或验证计划以及回退方式',
-        policyRefs,
+        matchedPolicyRefs,
       )
     }
     return finish(
@@ -892,14 +930,14 @@ function evaluateDecision(
         input,
         'delegated',
         grade,
-        `提案基于可验证假设与回退方式并通过委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version}（${grade}）放行`,
-        [...policyRefs, ...supportingDecisionRefs],
+        `提案基于可验证假设与回退方式并通过委托策略 ${policyLabel}（${grade}）放行`,
+        [...matchedPolicyRefs, ...supportingDecisionRefs],
         {
           answer_option_id: answerOption.id,
           answer: answerOption.text,
-          policy: refs.value.policy,
+          ...(primaryPolicy === undefined ? {} : { policy: primaryPolicy }),
           validity_conditions: [
-            `delegation_policy:${refs.value.policy.id}@${refs.value.policy.version} remains active`,
+            ...policyValidityConditions,
             'request impact remains reversible',
             ...supportingDecisionRefs.map(
               (ref) => `project_decision:${ref.id}@${ref.version} remains active`,

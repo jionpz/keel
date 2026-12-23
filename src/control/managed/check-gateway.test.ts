@@ -1036,4 +1036,157 @@ describe('managed check recovery', () => {
     const reobserve = await requestCheckReobservation(seeded.targetId, '2026-11-11T00:05:20.000Z')
     expect(reobserve.ok).toBe(true)
   })
+
+  it('同代次委托策略轮换（v1 -> v2）时自动重绑 check permit 并完成 READY 结算，变更 required_checks 不误绿，无替代撤销仍阻断（#686-14）', async () => {
+    const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    const oldTarget = (await listCheckEvidence({ targetId: seeded.targetId }))[0]?.target
+    if (!oldTarget) throw new Error('missing seeded check target')
+    const oldPolicyId = oldTarget.authorization_id
+    const oldPolicyMeta = (
+      await asOwner((c) =>
+        c.query<{ policy_id: string; version: number }>(
+          `SELECT policy_id, version FROM managed_delegation_policy WHERE id=$1`,
+          [oldPolicyId],
+        ),
+      )
+    ).rows[0]
+    if (!oldPolicyMeta) throw new Error('missing old policy meta')
+    const newPolicyId = randomUUID()
+    const published = await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: newPolicyId,
+      policy_id: oldPolicyMeta.policy_id,
+      version: oldPolicyMeta.version + 1,
+      project_id: oldTarget.project_id,
+      supersedes_id: oldPolicyId,
+      approved_by_owner: 'owner',
+      approved_at: '2026-11-10T23:55:00.000Z',
+      valid_from: '2026-11-10T23:55:00.000Z',
+      rules: [
+        {
+          id: 'allow-push',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 4,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: ['test'],
+          mode: 'delegated',
+        },
+      ],
+      created_at: '2026-11-10T23:55:00.000Z',
+    } as unknown as DelegationPolicyVersion)
+    expect(published.ok).toBe(true)
+    seeded.checks.facts = [
+      {
+        name: 'test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'run-rot',
+        detailsUrl: 'https://example.test/check/rot',
+      },
+    ]
+    seeded.checks.patch = { headSha: seeded.head, prMergeable: true, prMergeableState: 'clean' }
+    const res = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: seeded.checks,
+        now: () => '2026-11-11T00:00:10.000Z',
+      }),
+    )
+    expect(res.status).toBe('READY')
+    const afterEv = (await listCheckEvidence({ targetId: seeded.targetId }))[0]?.target
+    expect(afterEv?.permit_id).not.toBe(oldTarget.permit_id)
+    expect(afterEv?.authorization_id).toBe(newPolicyId)
+    expect(afterEv?.authorization_version).toBe(oldPolicyMeta.version + 1)
+
+    // 新增必需检查项且尚未绿灯时，重绑后绝不误判 READY
+    const s2 = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    const old2 = (await listCheckEvidence({ targetId: s2.targetId }))[0]?.target
+    if (!old2) throw new Error('missing seeded check target 2')
+    const old2Meta = (
+      await asOwner((c) =>
+        c.query<{ policy_id: string; version: number }>(
+          `SELECT policy_id, version FROM managed_delegation_policy WHERE id=$1`,
+          [old2.authorization_id],
+        ),
+      )
+    ).rows[0]
+    if (!old2Meta) throw new Error('missing old policy meta 2')
+    const p3 = randomUUID()
+    const pub3 = await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: p3,
+      policy_id: old2Meta.policy_id,
+      version: old2Meta.version + 1,
+      project_id: old2.project_id,
+      supersedes_id: old2.authorization_id,
+      approved_by_owner: 'owner',
+      approved_at: '2026-11-10T23:55:00.000Z',
+      valid_from: '2026-11-10T23:55:00.000Z',
+      rules: [
+        {
+          id: 'allow-push',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 4,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: ['test', 'lint'],
+          mode: 'delegated',
+        },
+      ],
+      created_at: '2026-11-10T23:55:00.000Z',
+    } as unknown as DelegationPolicyVersion)
+    expect(pub3.ok).toBe(true)
+    s2.checks.facts = [
+      {
+        name: 'test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'run-2',
+        detailsUrl: 'https://example.test/check/2',
+      },
+    ]
+    s2.checks.patch = { headSha: s2.head, prMergeable: true, prMergeableState: 'clean' }
+    const res2 = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: s2.checks,
+        now: () => '2026-11-11T00:00:10.000Z',
+      }),
+    )
+    expect(res2.status).toBe('CHECKING')
+
+    // 无替代撤销仍 fail-closed（PERMISSION_DENIED / FAILED）
+    const s3 = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    const old3 = (await listCheckEvidence({ targetId: s3.targetId }))[0]?.target
+    if (!old3) throw new Error('missing seeded check target 3')
+    await revokeDelegationPolicy(
+      old3.authorization_id,
+      'owner',
+      'revoked',
+      '2026-11-11T00:00:05.000Z',
+    )
+    const res3 = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: s3.checks,
+        now: () => '2026-11-11T00:00:10.000Z',
+      }),
+    )
+    expect(res3.status).toBe('FAILED')
+    expect(res3.error).toContain('授权策略已撤销')
+  })
 })
