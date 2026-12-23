@@ -15,6 +15,7 @@ import type { Usage } from '../../contracts/types.js'
 import type { CapabilityId } from '../../shared/ids.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_ARGV_PROMPT_MAX_BYTES,
   CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
@@ -22,6 +23,7 @@ import {
   detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
+  withTempPromptFile,
 } from './base-cli-adapter.js'
 import { NativeModelStream } from './model-stream.js'
 import { type PiProgressEvent, PiStreamParser } from './pi-parse.js'
@@ -163,14 +165,16 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const prompt = renderContextPrompt(spec, PI_PROMPT_PREFIX)
-    const argv = buildPiArgv(spec, {
-      ...(state.model === undefined ? {} : { model: state.model }),
-      ...(this.opts.provider === undefined ? {} : { provider: this.opts.provider }),
-      ...(state.thinking === undefined ? {} : { thinking: state.thinking }),
-      ...(this.opts.extensions === undefined ? {} : { extensions: this.opts.extensions }),
-      tools,
-      prompt,
-    })
+    const useTempFile = Buffer.byteLength(prompt, 'utf8') > CLI_ARGV_PROMPT_MAX_BYTES
+    const buildWithPrompt = (nextPrompt: string) =>
+      buildPiArgv(spec, {
+        ...(state.model === undefined ? {} : { model: state.model }),
+        ...(this.opts.provider === undefined ? {} : { provider: this.opts.provider }),
+        ...(state.thinking === undefined ? {} : { thinking: state.thinking }),
+        ...(this.opts.extensions === undefined ? {} : { extensions: this.opts.extensions }),
+        tools,
+        prompt: nextPrompt,
+      })
 
     const parser = new PiStreamParser(
       undefined,
@@ -183,17 +187,27 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       CLI_PROGRESS_THROTTLE_MS,
     )
 
-    const proc = await spawnCliProcess(
-      this.bin,
-      argv,
-      spec.workspace.path,
-      this.opts.spawnFn,
-      (p) => progress.onSpawn(p, state, true),
-      (chunk) => {
-        parser.push(chunk, (event) => progress.emit(event))
-      },
-      this.opts.env,
-    )
+    const runSpawn = (argv: readonly string[]) =>
+      spawnCliProcess(
+        this.bin,
+        argv,
+        spec.workspace.path,
+        this.opts.spawnFn,
+        (p) => progress.onSpawn(p, state, true),
+        (chunk) => {
+          parser.push(chunk, (event) => progress.emit(event))
+        },
+        this.opts.env,
+      )
+    const proc = useTempFile
+      ? await withTempPromptFile(prompt, (filePath) =>
+          runSpawn([
+            ...buildWithPrompt(`@${filePath}`).slice(0, -1),
+            `@${filePath}`,
+            '请按所附提示文件执行任务。',
+          ]),
+        )
+      : await runSpawn(buildWithPrompt(prompt))
 
     state.proc = null
     const parsed = parser.end()

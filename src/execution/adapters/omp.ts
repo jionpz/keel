@@ -17,6 +17,7 @@ import type {
 import type { CapabilityId } from '../../shared/ids.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_ARGV_PROMPT_MAX_BYTES,
   CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
@@ -24,6 +25,7 @@ import {
   detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
+  withTempPromptFile,
 } from './base-cli-adapter.js'
 import { NativeModelStream } from './model-stream.js'
 import { OmpStreamParser, type ProgressEvent } from './omp-parse.js'
@@ -152,18 +154,23 @@ export class OmpAdapter extends BaseCliHarnessAdapter<OmpRunState> {
       CLI_PROGRESS_THROTTLE_MS,
     )
 
-    const proc = await spawnCliProcess(
-      this.bin,
-      [...argv, prompt],
-      spec.workspace.path,
-      this.opts.spawnFn,
-      // 子进程创建后立即持有引用 —— interrupt 需要 kill 它
-      (p) => progress.onSpawn(p, state, true),
-      (chunk) => {
-        parser.push(chunk, (event) => progress.emit(event))
-      },
-      this.opts.env,
-    )
+    const useTempFile = Buffer.byteLength(prompt, 'utf8') > CLI_ARGV_PROMPT_MAX_BYTES
+    const runSpawn = (promptArg: string) =>
+      spawnCliProcess(
+        this.bin,
+        [...argv, promptArg],
+        spec.workspace.path,
+        this.opts.spawnFn,
+        // 子进程创建后立即持有引用 —— interrupt 需要 kill 它
+        (p) => progress.onSpawn(p, state, true),
+        (chunk) => {
+          parser.push(chunk, (event) => progress.emit(event))
+        },
+        this.opts.env,
+      )
+    const proc = useTempFile
+      ? await withTempPromptFile(prompt, (filePath) => runSpawn(`@${filePath}`))
+      : await runSpawn(prompt)
 
     // 进程已结束 —— 引用不再有意义
     state.proc = null

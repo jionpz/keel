@@ -184,6 +184,7 @@ async function seedAction(
   options: {
     readonly requiredChecks?: readonly string[]
     readonly checkTimeoutMs?: number
+    readonly repoCheckTimeoutMs?: number
     readonly policyValidUntil?: string
   } = {},
 ): Promise<Seeded & { readonly checks: FakeChecks; readonly targetId: string }> {
@@ -201,9 +202,9 @@ async function seedAction(
   const repoId = randomUUID()
   await asOwner((c) =>
     c.query(
-      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-       VALUES($1,'local',$2,'main',$3)`,
-      [repoId, `file://${remote}`, root],
+      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path,check_timeout_ms)
+       VALUES($1,'local',$2,'main',$3,$4)`,
+      [repoId, `file://${remote}`, root, options.repoCheckTimeoutMs ?? null],
     ),
   )
   const packagePath = join(base, 'ticket-package.json')
@@ -894,41 +895,107 @@ describe('managed check recovery', () => {
     expect(reobserve.ok).toBe(false)
   })
 
-  it.each(['ready', 'deadline'])('同一候选的 CI 在途只等原窗口：%s', async (end) => {
+  it.each(['ready', 'deadline'])(
+    '同一候选的 CI 在途自动延长 active_deadline_at 并受总上限封顶：%s',
+    async (end) => {
+      const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+      const requiredCheck = seeded.checks.facts
+      seeded.checks.facts = []
+      seeded.checks.patch = {
+        headSha: seeded.head,
+        prMergeable: true,
+        prMergeableState: 'clean',
+        activePullRequestWorkflow: true,
+      }
+      const observeAt = async (time: string) =>
+        requireCheckResult(
+          await runCheckGatewayOnce({
+            checks: seeded.checks,
+            untriggeredTimeoutMs: 5 * 60_000,
+            now: () => time,
+          }),
+        )
+      expect((await observeAt('2026-11-11T00:00:10.000Z')).status).toBe('CHECKING')
+      expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBeUndefined()
+      const active = await observeAt('2026-11-11T00:05:10.000Z')
+      expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBe(true)
+      expect(active.status).toBe('CHECKING')
+      expect(active.error).toContain('在运行或排队')
+      const [evidence] = await listCheckEvidence({ targetId: seeded.targetId })
+      expect(evidence?.target.status).toBe('CHECKING')
+      expect(evidence?.target.reobserve_deadline_at).toBeNull()
+      if (end === 'ready') {
+        seeded.checks.facts = requiredCheck
+        expect((await observeAt('2026-11-11T00:07:00.000Z')).status).toBe('READY')
+      } else {
+        // 超过初始 30m 但仍在途且未达 90m 活跃总上限：自动延长 active_deadline_at，不消耗 reobserve_deadline_at
+        const extended = await observeAt('2026-11-11T00:30:01.000Z')
+        expect(extended.status).toBe('CHECKING')
+        const [afterExtend] = await listCheckEvidence({ targetId: seeded.targetId })
+        expect(afterExtend?.target.active_deadline_at).not.toBeNull()
+        expect(afterExtend?.target.reobserve_deadline_at).toBeNull()
+        // 达到 90m 总活跃上限后仍然未完成：判定 CHECK_TIMEOUT
+        const failed = await observeAt('2026-11-11T01:30:01.000Z')
+        expect(failed.status).toBe('FAILED')
+        expect(failed.error).toContain('CHECK_TIMEOUT:')
+      }
+    },
+  )
+
+  it('仓库级 check_timeout_ms 可配置为 90m（40m 队列不超时），且默认值仍为 30m', async () => {
+    const seeded = await seedAction({ repoCheckTimeoutMs: 90 * 60_000 })
+    const [createdEv] = await listCheckEvidence({ targetId: seeded.targetId })
+    const configuredWindowMs =
+      Date.parse(createdEv?.target.deadline_at ?? '') -
+      Date.parse(createdEv?.target.created_at ?? '')
+    expect(configuredWindowMs).toBe(90 * 60_000)
+
+    seeded.checks.facts = [
+      {
+        name: 'test',
+        source: 'check_run',
+        conclusion: 'pending',
+        externalId: 'run-q',
+        detailsUrl: 'https://example.test/check/q',
+      },
+    ]
+    const queued = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: seeded.checks,
+        now: () => '2026-11-11T00:40:00.000Z',
+      }),
+    )
+    expect(queued.status).toBe('CHECKING')
+    const [ev] = await listCheckEvidence({ targetId: seeded.targetId })
+    expect(ev?.target.status).toBe('CHECKING')
+    expect(ev?.target.active_deadline_at).toBeNull()
+
+    // 未配置 repo.check_timeout_ms 时默认窗口仍为 30 分钟
+    const defaultSeeded = await seedAction()
+    const [defaultEv] = await listCheckEvidence({ targetId: defaultSeeded.targetId })
+    const windowMs =
+      Date.parse(defaultEv?.target.deadline_at ?? '') -
+      Date.parse(defaultEv?.target.created_at ?? '')
+    expect(windowMs).toBe(30 * 60_000)
+  })
+
+  it('全部 check 持续 missing 且无活跃 workflow 时仍按 deadline 判定 CHECK_TIMEOUT', async () => {
     const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
-    const requiredCheck = seeded.checks.facts
     seeded.checks.facts = []
     seeded.checks.patch = {
       headSha: seeded.head,
       prMergeable: true,
       prMergeableState: 'clean',
-      activePullRequestWorkflow: true,
     }
-    const observeAt = async (time: string) =>
-      requireCheckResult(
-        await runCheckGatewayOnce({
-          checks: seeded.checks,
-          untriggeredTimeoutMs: 5 * 60_000,
-          now: () => time,
-        }),
-      )
-    expect((await observeAt('2026-11-11T00:00:10.000Z')).status).toBe('CHECKING')
-    expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBeUndefined()
-    const active = await observeAt('2026-11-11T00:05:10.000Z')
-    expect(seeded.checks.lastObservationInput?.observeUnstartedWorkflow).toBe(true)
-    expect(active.status).toBe('CHECKING')
-    expect(active.error).toContain('在运行或排队')
-    const [evidence] = await listCheckEvidence({ targetId: seeded.targetId })
-    expect(evidence?.target.status).toBe('CHECKING')
-    expect(evidence?.target.reobserve_deadline_at).toBeNull()
-    if (end === 'ready') {
-      seeded.checks.facts = requiredCheck
-      expect((await observeAt('2026-11-11T00:07:00.000Z')).status).toBe('READY')
-    } else {
-      const failed = await observeAt('2026-11-11T00:30:01.000Z')
-      expect(failed.status).toBe('FAILED')
-      expect(failed.error).toContain('CHECK_TIMEOUT:')
-    }
+    const failed = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: seeded.checks,
+        untriggeredTimeoutMs: 60 * 60_000,
+        now: () => '2026-11-11T00:30:01.000Z',
+      }),
+    )
+    expect(failed.status).toBe('FAILED')
+    expect(failed.error).toContain('CHECK_TIMEOUT:')
   })
 
   it('全部 check 持续 missing 超过 untriggeredTimeoutMs 时提前判定 CHECK_NOT_TRIGGERED 并支持重观测 (#351)', async () => {

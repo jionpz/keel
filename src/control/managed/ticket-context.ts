@@ -776,7 +776,7 @@ export async function buildTicketContext(
       ? {}
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
-    ...(reviewDiffSegments.length === 0 ? {} : { review_diff_segments: reviewDiffSegments }),
+    // review_diff_segments 仅作为独立 section 下发，避免在 facts JSON 中重复序列化导致 prompt 翻倍
     ...(supervisorGuidance === null ? {} : { supervisor_guidance: supervisorGuidance }),
     ...(workTurnHandoff === null
       ? {}

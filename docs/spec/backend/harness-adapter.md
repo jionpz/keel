@@ -81,6 +81,8 @@ return latest
 
 ## 契约 3：argv 以**当前版本** `--help` / `system.init` 为准
 
+**长 prompt 传输防 `spawn E2BIG`**：所有 CLI 适配器共享 `CLI_ARGV_PROMPT_MAX_BYTES = 32 KiB` 阈值——短 prompt 维持原 inline argv 兼容旧契约；超过 32 KiB 时，`claude`（`-p` 无位置参数）与 `codex`（`-` 标志）改为经 `stdin` 管道写入并立即 `end()`，`omp` / `pi`（`@${tmpFile}`）与 `opencode`（`-f ${tmpFile}`）改为经 `0600` 临时提示文件交付并在退出 `finally` 清理，避免长上下文 `review`/`verify` 触发 `spawn E2BIG`。
+
 `RunSpec.limits.max_turns` 为可选正整数：显式指定时传给原生 `--max-turns`（并在 `<= 0` / 非整数时返回 `CONFIG_INVALID`）；未设置（托管阶段与天问默认路径）时不传 `--max-turns`，仅以按阶段可配置的墙钟作为单次运行切片边界。当运行因外部 CLI `result.subtype=error_max_turns` 终止时，适配器回执保留本次会话标识和已报告的用量，managed 阶段记为 `RUN_TURN_LIMIT`；无论超时、回合结束还是失败，均提取 `TurnObservation` 供上层沉淀交接。
 
 > **行为变更说明**：自 `v0.11.3` 起生效的托管阶段固定 `max_turns=40` 与天问固定 `max_turns=20` 回合上限已移除（见 [ADR-0026](../../adr/0026-unattended-three-hard-lines.md)）。

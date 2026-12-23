@@ -7,6 +7,9 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DisposeReport,
@@ -159,8 +162,32 @@ export function createCliProgressTracker<
 const MAX_CLI_STDOUT_BYTES = 32 * 1024 * 1024
 
 /**
+ * 允许直接通过 CLI `argv` 传递提示词的安全字节上限（32 KiB）。
+ * 超过此阈值必须走 `stdin` 或 `0600` 临时提示文件，规避 Linux 128 KiB `MAX_ARG_STRLEN` 与 macOS `ARG_MAX` 的 `spawn E2BIG`。
+ */
+export const CLI_ARGV_PROMPT_MAX_BYTES = 32 * 1024
+
+/**
+ * 将超长 prompt 写入 `0600` 权限临时 `.md` 文件，确保调用结束后 `finally` 清理。
+ */
+export async function withTempPromptFile<T>(
+  prompt: string,
+  fn: (promptFilePath: string) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'keel-prompt-'))
+  const filePath = join(dir, 'prompt.md')
+  await writeFile(filePath, prompt, { encoding: 'utf8', mode: 0o600 })
+  try {
+    return await fn(filePath)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/**
  * 执行无头 CLI 子进程并完整收集 stdout/stderr：
- * - stdin 显式 ignore，防止 CLI 等待标准输入挂起；
+ * - 未提供 `stdinPayload` 时 stdin 显式 ignore，防止 CLI 等待标准输入挂起；
+ * - 提供 `stdinPayload` 时通过 pipe 写入并立即 end，同时吞掉子进程提前退出导致的 EPIPE；
  * - detached: true 独立进程组，便于 interrupt 使用 kill(-pid) 整组清理；
  * - 完整收集 stdout 后再 resolve，避免提前断管引发 SIGPIPE 丢失会话文件；
  * - stderr 使用 O(1) 内存 Head+Tail+Meta 有界故障胶囊收集，避免巨量报错导致 OOM。
@@ -173,15 +200,23 @@ export function spawnCliProcess(
   onSpawn?: (p: ChildProcess) => void,
   onChunk?: (chunk: string) => void,
   env?: NodeJS.ProcessEnv,
+  stdinPayload?: string,
 ): Promise<CliProcResult> {
   return new Promise((resolve) => {
+    const useStdin = stdinPayload !== undefined
     const p = spawnFn(bin, [...args], {
       cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       detached: true,
       env: sanitizeHostExecutorEnv(env ?? process.env),
     })
     onSpawn?.(p)
+    if (useStdin && p.stdin !== null) {
+      p.stdin.on('error', () => {
+        // 子进程提前退出或拒绝 stdin 时避免未捕获 EPIPE 崩掉宿主
+      })
+      p.stdin.end(stdinPayload, 'utf8')
+    }
     const stdoutDecoder = new TextDecoder()
     const stdoutCapsule = createBoundedLogCapture({ stream: 'stdout' })
     const stderrCapsule = createBoundedLogCapture({ stream: 'stderr' })

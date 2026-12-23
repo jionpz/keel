@@ -40,6 +40,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { createStopToken, DEFAULT_INTERVAL_MS } from '../ingress/poller.js'
+import { resolveCheckTimeoutMs } from '../shared/managed-limits.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeVersion } from '../shared/runtime-version.js'
@@ -58,7 +59,7 @@ type FlagValue = string | number | boolean
 
 const DEFAULT_HEARTBEAT_MS = 10_000
 const LOCK_LOSS_DRAIN_MS = 30_000
-const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_CHECK_TIMEOUT_MS = resolveCheckTimeoutMs(null)
 const DEFAULT_TICKET_WORKERS = 1
 const MAX_TICKET_WORKERS = 64
 const KEEL_TICKET_WORKERS_ENV = 'KEEL_TICKET_WORKERS'

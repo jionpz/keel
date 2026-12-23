@@ -15,6 +15,7 @@ import { type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import type { CapabilityId } from '../../shared/ids.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_ARGV_PROMPT_MAX_BYTES,
   CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
@@ -22,6 +23,7 @@ import {
   detectFalseNormalTurnTail,
   renderContextPrompt,
   spawnCliProcess,
+  withTempPromptFile,
 } from './base-cli-adapter.js'
 import { tierOf } from './tier.js'
 
@@ -249,7 +251,8 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter<OpenCodeRunState> {
       ],
     })
     const model = spec.model ?? this.model
-    const argv = [
+    const prompt = renderContextPrompt(spec, '任务：\n')
+    const baseArgv = [
       'run',
       '--standalone',
       '--format',
@@ -257,8 +260,8 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter<OpenCodeRunState> {
       '--agent',
       name,
       ...(model ? ['--model', model] : []),
-      renderContextPrompt(spec, '任务：\n'),
     ]
+    const useTempFile = Buffer.byteLength(prompt, 'utf8') > CLI_ARGV_PROMPT_MAX_BYTES
     return this.registerRun(
       'opencode',
       spec,
@@ -272,7 +275,17 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter<OpenCodeRunState> {
         proc: null,
         promise: Promise.resolve(ok({} as RunResult)),
       }),
-      (state) => this.exec(state, argv, env, hooks),
+      (state) =>
+        useTempFile
+          ? withTempPromptFile(prompt, (filePath) =>
+              this.exec(
+                state,
+                [...baseArgv, '-f', filePath, '请按所附提示文件执行任务。'],
+                env,
+                hooks,
+              ),
+            )
+          : this.exec(state, [...baseArgv, prompt], env, hooks),
     )
   }
 

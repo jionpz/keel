@@ -269,7 +269,7 @@ function hasExpiredExecutingOutboxSql(now: '$2::timestamptz' | 'p.ref_now'): str
   return `bool_or(o.status = 'EXECUTING' AND o.lease_until <= ${now})`
 }
 const latestCheckTargetJoin = `LEFT JOIN LATERAL (
-        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, MAX(last_observed_at) OVER () AS last_evidence_at, updated_at
+        SELECT id, status, head_sha, failure_kind, deadline_at, active_deadline_at, reobserve_deadline_at, lease_until, last_observed_at, MAX(last_observed_at) OVER () AS last_evidence_at, updated_at
         FROM managed_check_target
         WHERE task_id = t.id
         ORDER BY updated_at DESC
@@ -447,7 +447,7 @@ export async function selectAnomalyCandidates(
         ct.id AS latest_check_target_id,
         ct.status AS check_status,
         ct.deadline_at AS check_deadline_at,
-        ct.reobserve_deadline_at AS check_reobserve_deadline_at,
+        COALESCE(ct.reobserve_deadline_at, ct.active_deadline_at) AS check_reobserve_deadline_at,
         ct.lease_until AS check_lease_until,
         ct.last_observed_at AS check_last_observed_at,
         ct.updated_at AS check_updated_at,
