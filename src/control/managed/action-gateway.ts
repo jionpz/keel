@@ -704,7 +704,13 @@ async function validateMergeIntentEvidence(
     if (!listed.ok) return listed
     prFiles = listed.value
   }
-  const governance = await evaluateTaskGovernanceForHead(task, repo, claim.intent.head_sha, prFiles)
+  const governance = await evaluateTaskGovernanceForHead(
+    task,
+    repo,
+    claim.intent.head_sha,
+    prFiles,
+    { liveBaseSha: claim.intent.base_sha ?? null },
+  )
   if (!governance.ok) return governance
   if (governance.value.tier === 'redline') {
     if (dbCheck.value.approvedTier !== 'redline') {
@@ -903,6 +909,7 @@ async function acquireExecutingPermit(
           repo,
           claim.intent.head_sha,
           prFilesResult?.ok ? prFilesResult.value : undefined,
+          { liveBaseSha: claim.intent.base_sha ?? null },
         )
         const prUrl = await resolveCheckTargetPrUrl(
           claim.intent.task_id,

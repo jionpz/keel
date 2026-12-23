@@ -29,6 +29,10 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { Context, ContextSection } from '../../contracts/types.js'
 import { projectCheckEnvironmentMatches } from '../../execution/project-verification.js'
 import { asRole } from '../../fact/db.js'
+import {
+  computeEffectiveBranchDelta,
+  resolveEffectiveBaseSha,
+} from '../../fact/git-branch-delta.js'
 import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import type {
   JstackRoutePackage,
@@ -79,7 +83,6 @@ import { readWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import {
-  changedFiles,
   commitExists,
   getCommitTreeSha,
   inspectTicketWorktree,
@@ -252,24 +255,6 @@ function resolveStageEvidenceForArchive(
     .at(-1)
 }
 
-async function runGitStdout(cwd: string, args: readonly string[]): Promise<string | null> {
-  try {
-    const res = await runExecFile('git', ['-C', cwd, ...args], {
-      encoding: 'utf8',
-      timeout: 15_000,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-      },
-    })
-    return res.stdout
-  } catch {
-    return null
-  }
-}
-
 async function checkoutDetachedCommit(cwd: string, commit: string): Promise<boolean> {
   try {
     await runExecFile(
@@ -307,22 +292,33 @@ async function detectTestWeakening(
   baselineCommit: string,
   headCommit: string,
 ): Promise<string | null> {
-  const diffText = await runGitStdout(workspacePath, [
-    'diff',
-    '--unified=0',
-    `${baselineCommit}..${headCommit}`,
-    '--',
-    '*.test.*',
-    '*.spec.*',
-    '**/__tests__/*',
-    '**/tests/*',
-  ])
+  const effectiveBase = await resolveEffectiveBaseSha({
+    worktreePath: workspacePath,
+    baselineCommit,
+    headSha: headCommit,
+    targetBranchRefs: ['refs/keel/sync-base', 'refs/remotes/origin/main', 'refs/heads/main'],
+  })
+  const delta = await computeEffectiveBranchDelta(workspacePath, effectiveBase, headCommit, {
+    includeUnifiedDiff: true,
+  })
+  const diffText = delta.ok ? delta.value.unifiedDiffForTestGate : null
   if (diffText === null || diffText.trim() === '') return null
 
+  let currentFile = ''
   let addedSkips = 0
   let addedExpects = 0
   let removedExpects = 0
   for (const line of diffText.split('\n')) {
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice('+++ b/'.length)
+      continue
+    }
+    if (
+      currentFile !== '' &&
+      !/(?:^|\/)(?:__tests__|tests)\/|\.test\.|\.spec\./.test(currentFile)
+    ) {
+      continue
+    }
     if (line.startsWith('+') && !line.startsWith('+++')) {
       if (
         /\b(?:it|test|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|\bit\.todo\s*\(/.test(line)
@@ -712,11 +708,18 @@ async function canReuseSingleLeafContractEvidence(input: {
   if (pv?.status !== 'executed' || pv.contract_digest !== projectVerificationDigest(binding)) {
     return { matched: false }
   }
-  const filesRes = await changedFiles(
+  const effectiveBaseForReuse = await resolveEffectiveBaseSha({
+    worktreePath: input.gitDir,
+    baselineCommit: input.workflow.baseline_commit,
+    headSha: input.candidateCommit,
+    targetBranchRefs: ['refs/keel/sync-base', 'refs/remotes/origin/main', 'refs/heads/main'],
+  })
+  const deltaForReuse = await computeEffectiveBranchDelta(
     input.gitDir,
-    input.workflow.baseline_commit,
+    effectiveBaseForReuse,
     input.candidateCommit,
   )
+  const filesRes = deltaForReuse.ok ? ok(deltaForReuse.value.changedFiles) : deltaForReuse
   const localChecks = input.contract.checks.filter((ch) => ch.kind === 'local')
   if (localChecks.length === 0) {
     return { matched: true, checks: [] }
@@ -1322,11 +1325,18 @@ async function runCombinedCandidateVerification(
     if (contract !== null) {
       const localChecks = contract.checks.filter((ch) => ch.kind === 'local')
       if (localChecks.length > 0) {
-        const filesRes = await changedFiles(
+        const effectiveBaseForChecks = await resolveEffectiveBaseSha({
+          worktreePath: candidateWorkspace,
+          baselineCommit: workflow.baseline_commit,
+          headSha: integratedCommit,
+          targetBranchRefs: ['refs/keel/sync-base', 'refs/remotes/origin/main', 'refs/heads/main'],
+        })
+        const deltaForChecks = await computeEffectiveBranchDelta(
           candidateWorkspace,
-          workflow.baseline_commit,
+          effectiveBaseForChecks,
           integratedCommit,
         )
+        const filesRes = deltaForChecks.ok ? ok(deltaForChecks.value.changedFiles) : deltaForChecks
         const applicable = filesRes.ok
           ? applicableProjectChecks(
               { baseline: workflow.baseline_commit, contract, rules: [] },

@@ -1336,7 +1336,7 @@ async function adoptHeadDriftCommitsInTx(input: {
       head_sha: input.newHeadSha,
       diff_digest: input.newDiffDigest,
     })
-    delete (handoff as Record<string, unknown>).merge_sync
+    // 保留仍为新 HEAD 祖先的 merge_sync 基线（由 EffectiveBranchDelta 自动经 merge-base 复核）
     if (lockedTask.status !== 'READY' && readyTrigger !== null) {
       assertManagedTicketStatusTransition(lockedTask.status, 'READY', readyTrigger)
     }

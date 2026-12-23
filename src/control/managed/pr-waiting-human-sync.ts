@@ -24,6 +24,7 @@ import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { getManagedActionTask, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
@@ -42,7 +43,6 @@ import {
   ticketEvent,
 } from './ticket-store.js'
 import {
-  changedFiles,
   diffDigest,
   inspectChangedPathsSecurity,
   inspectTicketWorktree,
@@ -540,8 +540,7 @@ function buildHandoffAfterHumanAdoptHead(
   delete base.rework_envelope
   delete base.ci_rework
   delete base.pr_rework
-  delete base.merge_sync
-  delete base.merge_sync_conflict
+  // 保留仍为新 HEAD 祖先的 merge_sync 基线（由 EffectiveBranchDelta 自动经 merge-base 复核）
   delete base.infra_backoff
   delete base.head_drift_rejection
   delete base.owner_budget_head_drift
@@ -1411,9 +1410,15 @@ export async function adoptCurrentPrHeadForWaitingHuman(
   })
   if (!fetched.ok) return fetched
 
-  const files = await changedFiles(task.worktree_path, task.baseline_commit, input.headSha)
+  const files = await computeTaskEffectiveBranchDelta(task.worktree_path, task, input.headSha, {
+    baseBranch: repo.default_branch,
+  })
   if (!files.ok) return files
-  const sec = await inspectChangedPathsSecurity(task.worktree_path, files.value, input.headSha)
+  const sec = await inspectChangedPathsSecurity(
+    task.worktree_path,
+    files.value.changedFiles,
+    input.headSha,
+  )
   if (!sec.ok) return sec
 
   const computedDiff = await diffDigest(task.worktree_path, task.baseline_commit, input.headSha)

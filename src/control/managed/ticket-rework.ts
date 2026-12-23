@@ -7,6 +7,7 @@ import type {
 } from '../../contracts/managed.js'
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { computeEffectiveBranchDelta } from '../../fact/git-branch-delta.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { parseAuthorIdentity, validateManagedCommitList } from '../../shared/commit-policy.js'
 import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
@@ -15,6 +16,7 @@ import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { optionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import {
   failedChecks,
   formatScopeViolationDetail,
@@ -43,13 +45,11 @@ import {
   confirmWriterProcessExited,
   diffDigest,
   getCommitTreeSha,
-  changedFiles as gitChangedFiles,
   inspectChangedPathsSecurity,
   isAncestor,
   listCommitsWithProvenance,
   pinExecuteCheckpointRef,
   readWorktreeConfiguredAuthor,
-  resolveEffectiveDiffBase,
   type TicketWorktreeState,
   workingTreeChangedFiles,
 } from './ticket-workspace.js'
@@ -214,7 +214,21 @@ export async function buildExecuteWorktreeCheckpoint(input: {
     input.worktree.head !== input.task.baseline_commit &&
     (await isAncestor(input.worktree.path, input.task.baseline_commit, input.worktree.head))
   const hasCommitWork = hasDescendant || hasCommitAheadOfBaseline
-  const changed = await workingTreeChangedFiles(input.worktree.path, input.expectedInput)
+  const changed =
+    input.worktree.head !== input.expectedInput &&
+    (await isAncestor(input.worktree.path, input.expectedInput, input.worktree.head))
+      ? await (async () => {
+          const committed = await computeEffectiveBranchDelta(
+            input.worktree.path,
+            input.expectedInput,
+            input.worktree.head,
+          )
+          if (!committed.ok) return committed
+          const wip = await workingTreeChangedFiles(input.worktree.path, input.worktree.head)
+          if (!wip.ok) return wip
+          return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
+        })()
+      : await workingTreeChangedFiles(input.worktree.path, input.expectedInput)
   const changedFilesList = changed.ok ? changed.value : []
   const treeSha = hasCommitWork
     ? await getCommitTreeSha(input.worktree.path, input.worktree.head)
@@ -238,15 +252,16 @@ export async function buildExecuteWorktreeCheckpoint(input: {
     : []
 
   const allBaselineChanged = hasDescendant
-    ? await gitChangedFiles(input.worktree.path, input.task.baseline_commit, input.worktree.head)
+    ? await computeTaskEffectiveBranchDelta(input.worktree.path, input.task, input.worktree.head)
     : changed
   const scopePaths = input.workflowNode?.scope_paths ?? null
   const scopeOk =
     scopePaths === null ||
     (allBaselineChanged.ok &&
-      allBaselineChanged.value.every((file) =>
-        scopePaths.some((scope) => scopeAllows(scope, file)),
-      ))
+      ('changedFiles' in allBaselineChanged.value
+        ? allBaselineChanged.value.changedFiles
+        : allBaselineChanged.value
+      ).every((file: string) => scopePaths.some((scope) => scopeAllows(scope, file))))
 
   let pinRef: string | null = null
   if (hasDescendant && changedFilesList.length > 0 && input.writerExitedConfirmed) {
@@ -384,11 +399,15 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const delta = await gitChangedFiles(worktree.path, expectedInput, worktree.head)
-  if (!delta.ok) {
-    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: delta.error.detail }
+  // 区分两个集合：增量改动（expectedInput..HEAD）用于非空与 protected_paths，
+  // 全分支改动（有效基线/merge-base..HEAD）用于 workflowNode.scope_paths
+  const deltaRes = await computeEffectiveBranchDelta(worktree.path, expectedInput, worktree.head)
+  if (!deltaRes.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: deltaRes.error.detail }
   }
-  if (delta.value.length === 0) {
+  const effectiveDeltaFiles = deltaRes.value.changedFiles
+  const hasPureMergeOnly = deltaRes.value.hasMergeCommits && effectiveDeltaFiles.length === 0
+  if (effectiveDeltaFiles.length === 0 && !hasPureMergeOnly) {
     return {
       ok: false,
       reasonCode: 'EMPTY_DELTA',
@@ -396,7 +415,11 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const deltaSecurity = await inspectChangedPathsSecurity(worktree.path, delta.value, worktree.head)
+  const deltaSecurity = await inspectChangedPathsSecurity(
+    worktree.path,
+    effectiveDeltaFiles,
+    worktree.head,
+  )
   if (!deltaSecurity.ok) {
     return {
       ok: false,
@@ -405,14 +428,15 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const effectiveDiffBase = await resolveEffectiveDiffBase(worktree.path, task, worktree.head)
-  const allChanged = await gitChangedFiles(worktree.path, effectiveDiffBase, worktree.head)
-  if (!allChanged.ok) {
-    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
+  const allChangedRes = await computeTaskEffectiveBranchDelta(worktree.path, task, worktree.head, {
+    baseBranch: repoBinding?.default_branch ?? null,
+  })
+  if (!allChangedRes.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChangedRes.error.detail }
   }
   const allSecurity = await inspectChangedPathsSecurity(
     worktree.path,
-    allChanged.value,
+    allChangedRes.value.changedFiles,
     worktree.head,
   )
   if (!allSecurity.ok) {
@@ -422,6 +446,7 @@ export async function verifyWorktreeCommitProvenance(input: {
       detail: allSecurity.error.detail,
     }
   }
+  const delta = { ok: true as const, value: effectiveDeltaFiles }
 
   const runInTx = <T>(fn: (c: PoolClient) => Promise<T>) =>
     input.dbClient === undefined ? asRole('keel_control', fn) : fn(input.dbClient)
@@ -497,14 +522,15 @@ export async function verifyWorktreeCommitProvenance(input: {
 
   const repoCommitPolicy = repoBinding?.commit_policy ?? {}
   if (Object.keys(repoCommitPolicy).length > 0) {
-    let policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    const policyCommits = commits.filter((c) => c.parentShas.length < 2)
+    let policyCheck = validateManagedCommitList(repoCommitPolicy, policyCommits)
     if (!policyCheck.ok && input.mode === 'autonomous') {
       const repaired = await tryAutoNormalizeBranchCommitsMetadata({
         worktreePath: worktree.path,
         baseCommit: expectedInput,
         headCommit: effectiveHead,
         policy: repoCommitPolicy,
-        commits,
+        commits: policyCommits,
         defaultScope: repoBinding?.default_scope_paths?.[0] ?? null,
       })
       if (repaired.ok && repaired.value.repaired) {
@@ -522,7 +548,10 @@ export async function verifyWorktreeCommitProvenance(input: {
         )
         if (reloaded.ok && reloaded.value.length > 0) {
           commits = reloaded.value
-          policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+          policyCheck = validateManagedCommitList(
+            repoCommitPolicy,
+            commits.filter((c) => c.parentShas.length < 2),
+          )
         }
       }
     }
@@ -1569,7 +1598,20 @@ export async function interruptedExecuteRecovery(
       ),
     )
 
-  const changed = await workingTreeChangedFiles(worktree.path, expectedInput)
+  const changed =
+    worktree.head !== expectedInput
+      ? await (async () => {
+          const committed = await computeEffectiveBranchDelta(
+            worktree.path,
+            expectedInput,
+            worktree.head,
+          )
+          if (!committed.ok) return committed
+          const wip = await workingTreeChangedFiles(worktree.path, worktree.head)
+          if (!wip.ok) return wip
+          return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
+        })()
+      : await workingTreeChangedFiles(worktree.path, expectedInput)
   if (!changed.ok) return changed
   if (changed.value.length === 0)
     return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后没有识别到 ticket 改动`))
@@ -1856,7 +1898,20 @@ export async function decisionRecoveryForExecute(
     previous.slice(blockedIndex + 1).some((record) => record.input_commit !== checkpointHead)
   )
     return err(makeError('WORKSPACE_ERROR', '恢复决定后的现场与已记录 HEAD/diff 不一致'))
-  const changed = await workingTreeChangedFiles(worktree.path, expectedInput)
+  const changed =
+    worktree.head !== expectedInput
+      ? await (async () => {
+          const committed = await computeEffectiveBranchDelta(
+            worktree.path,
+            expectedInput,
+            worktree.head,
+          )
+          if (!committed.ok) return committed
+          const wip = await workingTreeChangedFiles(worktree.path, worktree.head)
+          if (!wip.ok) return wip
+          return ok([...new Set([...committed.value.changedFiles, ...wip.value])].sort())
+        })()
+      : await workingTreeChangedFiles(worktree.path, expectedInput)
   if (!changed.ok) return changed
   if (node === null || node.scope_paths.length === 0 || changed.value.length === 0) {
     return err(makeError('WORKSPACE_ERROR', 'SCOPE_VIOLATION: 决策恢复点无法证明 scope 边界'))

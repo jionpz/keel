@@ -42,6 +42,7 @@ import {
   supersedeForOwnerEscalationInTx,
   tryFulfillDecisionDeterministicallyInTx,
 } from './decision-store.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import {
   attributeEscalation,
   buildHumanReevalStamp,
@@ -63,11 +64,7 @@ import {
 } from './escalation-policy.js'
 import { normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
-import {
-  effectiveRedlineBaseline,
-  findQualifyingReviewStage,
-  verifyElevatedReviewGate,
-} from './merge-controller.js'
+import { findQualifyingReviewStage, verifyElevatedReviewGate } from './merge-controller.js'
 import { syncWaitingHumanPrState } from './pr-waiting-human-sync.js'
 import { pauseTaskNonBusinessInTx, settleExpiredRunningLeaseInTx } from './recovery-primitives.js'
 import {
@@ -99,7 +96,7 @@ import {
   ticketEvent,
 } from './ticket-store.js'
 import { runTicketTianwen } from './ticket-tianwen.js'
-import { changedFiles, diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
+import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -546,10 +543,17 @@ export async function loadEscalationContextInTx(
           missingFactRecheckCount,
         }
       } else {
-        const base = await effectiveRedlineBaseline(task.worktree_path, task, expectedHeadSha)
-        const files = await changedFiles(task.worktree_path, base, expectedHeadSha)
+        const delta = await computeTaskEffectiveBranchDelta(
+          task.worktree_path,
+          task,
+          expectedHeadSha,
+          {
+            liveBaseSha: checkTarget?.base_sha ?? null,
+            baseBranch: repoBinding.default_branch,
+          },
+        )
         const diffRes = await diffDigest(task.worktree_path, task.baseline_commit, expectedHeadSha)
-        if (!files.ok || !diffRes.ok) {
+        if (!delta.ok || !diffRes.ok) {
           mergeGovernance = {
             changedFiles: [],
             hasReadyChecks: false,
@@ -561,13 +565,17 @@ export async function loadEscalationContextInTx(
             missingFactRecheckCount,
           }
         } else {
+          // 仅在无合并提交时保留历史 matched_files（兼容 PR rename / 旧降级单测）；
+          // 含合并提交时以实时有效分支净改动为准，避免陈旧 main 污染路径锁死重评
           const extraMatched =
-            downgradeHead === expectedHeadSha && Array.isArray(downgradeObj?.matched_files)
+            !delta.value.hasMergeCommits &&
+            downgradeHead === expectedHeadSha &&
+            Array.isArray(downgradeObj?.matched_files)
               ? downgradeObj.matched_files.filter(
                   (item): item is string => typeof item === 'string',
                 )
               : []
-          const allChanged = [...new Set([...files.value, ...extraMatched])].sort()
+          const allChanged = [...new Set([...delta.value.changedFiles, ...extraMatched])].sort()
           const targetMatchesHeadAndRepo =
             checkTarget !== null &&
             checkTarget.head_sha === expectedHeadSha &&
