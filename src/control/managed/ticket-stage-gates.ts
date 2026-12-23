@@ -24,8 +24,8 @@ import {
 import type { RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
-import { effectiveRedlineBaseline } from './merge-controller.js'
 import {
   extractStageObligationSnapshot,
   validateStageObligationVerifications,
@@ -73,7 +73,6 @@ import {
   inspectChangedPathsSecurity,
   isAncestor,
   listCommitsInRange,
-  readUnifiedDiff,
   resolveCommit,
   type TicketWorktreeState,
 } from './ticket-workspace.js'
@@ -430,20 +429,20 @@ export async function validateExecuteStageResult(input: {
     readonly reason: string
   } | null = null
   if (workflowNode !== null) {
-    const scopeDiffBase = await effectiveRedlineBaseline(
+    const delta = await computeTaskEffectiveBranchDelta(
       claim.task.worktree_path,
       claim.task,
       after.head,
+      { baseBranch: repoBinding?.default_branch ?? null },
     )
-    const changed = await changedFiles(claim.task.worktree_path, scopeDiffBase, after.head)
-    if (!changed.ok) {
+    if (!delta.ok) {
       const failed = await failStage(
         claim,
         stageId,
         'WORKSPACE_ERROR',
         stageUsage,
         true,
-        changed.error.detail,
+        delta.error.detail,
       )
       return failed.ok
         ? ok({
@@ -456,7 +455,7 @@ export async function validateExecuteStageResult(input: {
     }
     const security = await inspectChangedPathsSecurity(
       claim.task.worktree_path,
-      changed.value,
+      delta.value.changedFiles,
       after.head,
     )
     if (!security.ok) {
@@ -765,13 +764,19 @@ export async function validateExecuteStageResult(input: {
   }
 
   if (!reconfirmedCommit && resolvedCommit !== inputCommit) {
-    const diffRes = await readUnifiedDiff(
+    // 沿 --first-parent 仅检查本分支新增提交与冲突解决块的 unified diff，避免 merge main 带入既有 skipif 误报
+    const deltaRes = await computeTaskEffectiveBranchDelta(
       claim.task.worktree_path,
-      recovery?.previousInputCommit ?? inputCommit,
+      claim.task,
       resolvedCommit,
+      {
+        extraCandidateBaseShas: [recovery?.previousInputCommit ?? inputCommit],
+        baseBranch: repoBinding?.default_branch ?? null,
+        includeUnifiedDiff: true,
+      },
     )
-    if (diffRes.ok) {
-      const weakening = detectTestWeakeningInDiff(diffRes.value)
+    if (deltaRes.ok && deltaRes.value.unifiedDiffForTestGate !== '') {
+      const weakening = detectTestWeakeningInDiff(deltaRes.value.unifiedDiffForTestGate)
       if (weakening.weakened) {
         const failed = await failStage(
           claim,
@@ -1032,24 +1037,20 @@ export async function validateReviewStageResult(input: {
         : failed
     }
 
-    const governanceBase = await effectiveRedlineBaseline(
+    const deltaForGovernance = await computeTaskEffectiveBranchDelta(
       claim.task.worktree_path,
       claim.task,
       after.head,
+      { baseBranch: repoBinding?.default_branch ?? null },
     )
-    const changedForGovernance = await changedFiles(
-      claim.task.worktree_path,
-      governanceBase,
-      after.head,
-    )
-    if (!changedForGovernance.ok) {
+    if (!deltaForGovernance.ok) {
       const failed = await failStage(
         claim,
         stageId,
-        changedForGovernance.error.kind,
+        deltaForGovernance.error.kind,
         stageUsage,
         true,
-        changedForGovernance.error.detail,
+        deltaForGovernance.error.detail,
       )
       return failed.ok
         ? ok({
@@ -1064,7 +1065,7 @@ export async function validateReviewStageResult(input: {
     }
 
     const governance = evaluateMergeGovernance({
-      changedFiles: changedForGovernance.value,
+      changedFiles: deltaForGovernance.value.changedFiles,
       ...(repoBinding?.autonomy_preset === undefined
         ? {}
         : { autonomyPreset: repoBinding.autonomy_preset }),

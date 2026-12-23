@@ -27,6 +27,7 @@ import type { RecoveryBinding } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import type { RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import {
   buildCanonicalExecutionIdentity,
   buildManagedExecutionBinding,
@@ -93,7 +94,6 @@ import {
 import { runVerificationReports, type VerifyExecRun } from './ticket-verification.js'
 import {
   type ActiveWriterProcessInfo,
-  changedFiles,
   confirmWriterProcessExited,
   diffDigest,
   inspectTicketWorktree,
@@ -753,9 +753,14 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       claim.task,
       inputCommit,
     )
-    const files = await changedFiles(claim.task.worktree_path, diffBase, inputCommit)
-    if (!files.ok) return pauseTicketWithError(claim, files.error.kind, files.error.detail)
-    paths = files.value
+    const delta = await computeTaskEffectiveBranchDelta(
+      claim.task.worktree_path,
+      claim.task,
+      inputCommit,
+      { extraCandidateBaseShas: [diffBase] },
+    )
+    if (!delta.ok) return pauseTicketWithError(claim, delta.error.kind, delta.error.detail)
+    paths = delta.value.changedFiles
     const applicable = applicableProjectChecks(verification, paths)
     if (!applicable.ok) {
       return pauseTicketWithError(claim, 'VERIFICATION_EVIDENCE_MISSING', applicable.error.detail)

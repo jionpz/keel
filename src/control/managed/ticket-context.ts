@@ -35,6 +35,7 @@ import {
   projectRuleSections,
   readRepoVerification,
 } from '../project-verification.js'
+import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { buildScopedRepoFileMap } from './repo-file-map.js'
 import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import {
@@ -76,7 +77,6 @@ import {
   ticketEvent,
 } from './ticket-store.js'
 import {
-  changedFiles,
   commitExists,
   diffDigest,
   inspectTicketWorktree,
@@ -578,19 +578,13 @@ export async function buildTicketContext(
     inputCommit,
   )
   const hasIsolatedReviewDiff = effectiveDiffBase !== claim.task.baseline_commit
-  const isolatedChangedFiles = hasIsolatedReviewDiff
-    ? await changedFiles(claim.task.worktree_path, effectiveDiffBase, inputCommit).then((res) =>
-        res.ok ? res.value : [],
-      )
-    : []
   const allReviewChangedFiles =
     stage === 'review'
-      ? hasIsolatedReviewDiff
-        ? isolatedChangedFiles
-        : await changedFiles(claim.task.worktree_path, effectiveDiffBase, inputCommit).then(
-            (res) => (res.ok ? res.value : []),
-          )
+      ? await computeTaskEffectiveBranchDelta(claim.task.worktree_path, claim.task, inputCommit, {
+          extraCandidateBaseShas: [effectiveDiffBase],
+        }).then((res) => (res.ok ? res.value.changedFiles : []))
       : []
+  const isolatedChangedFiles = hasIsolatedReviewDiff ? allReviewChangedFiles : []
   const reviewDiffSegments =
     stage === 'review'
       ? buildReviewDiffSegments(allReviewChangedFiles, effectiveDiffBase, inputCommit)

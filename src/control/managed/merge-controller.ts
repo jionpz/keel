@@ -35,6 +35,10 @@ import {
 } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import {
+  computeTaskEffectiveBranchDelta,
+  resolveTaskEffectiveBaseSha,
+} from './effective-branch-diff.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import {
@@ -47,7 +51,6 @@ import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
-  changedFiles,
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
@@ -383,14 +386,20 @@ export async function evaluateTaskGovernanceForHead(
     | 'elevated_paths'
     | 'elevated_review_profile'
     | 'elevated_review_passes'
-  > & { readonly autonomy_preset?: RepoActionBinding['autonomy_preset'] },
+  > & {
+    readonly autonomy_preset?: RepoActionBinding['autonomy_preset']
+    readonly default_branch?: string
+  },
   headSha: string,
   prFiles?: readonly PullRequestFile[],
+  opts?: { readonly liveBaseSha?: string | null },
 ): Promise<Result<MergeGovernanceEvaluation>> {
-  const baseCommit = await effectiveRedlineBaseline(task.worktree_path, task, headSha)
-  const files = await changedFiles(task.worktree_path, baseCommit, headSha)
-  if (!files.ok) return files
-  const allPaths = mergeChangedPathsWithPullRequest(files.value, prFiles)
+  const delta = await computeTaskEffectiveBranchDelta(task.worktree_path, task, headSha, {
+    liveBaseSha: opts?.liveBaseSha ?? null,
+    baseBranch: repo.default_branch ?? null,
+  })
+  if (!delta.ok) return delta
+  const allPaths = mergeChangedPathsWithPullRequest(delta.value.changedFiles, prFiles)
   return ok(
     evaluateMergeGovernance({
       changedFiles: allPaths,
@@ -1161,22 +1170,16 @@ export async function evaluateAndQueueMergeForReadyTicket(
           recordCandidateFailure(candidate.task_id, prFilesResult.error)
           continue
         }
-        const governance = await evaluateTaskGovernanceForHead(
-          taskPreview,
-          repo,
-          candidate.head_sha,
-          prFilesResult?.value,
-        )
-        if (!governance.ok) {
-          if (!batchScan) return governance
-          recordCandidateFailure(candidate.task_id, governance.error)
-          continue
-        }
-
-        const verifiedLocalBaseSha = await resolveEffectiveDiffBase(
+        // 先解析拓扑最晚共同祖先（含 candidate.base_sha 与 livePrBaseSha），再评估红线与加审治理
+        const verifiedLocalBaseSha = await resolveTaskEffectiveBaseSha(
           taskPreview.worktree_path,
           taskPreview,
           candidate.head_sha,
+          {
+            liveBaseSha: livePrBaseSha ?? candidate.base_sha,
+            extraCandidateBaseShas: [candidate.base_sha, livePrBaseSha],
+            baseBranch: repo.default_branch,
+          },
         )
         const candidateBaseIntegrated =
           candidate.base_sha !== null &&
@@ -1186,13 +1189,26 @@ export async function evaluateAndQueueMergeForReadyTicket(
           livePrBaseSha !== null &&
           /^[a-f0-9]{40}$/.test(livePrBaseSha) &&
           (await isAncestor(taskPreview.worktree_path, livePrBaseSha, candidate.head_sha))
-        const resolvedEffectiveBaseSha = candidateBaseIntegrated
-          ? candidate.base_sha
-          : liveBaseIntegrated
-            ? livePrBaseSha
-            : /^[a-f0-9]{40}$/.test(verifiedLocalBaseSha)
-              ? verifiedLocalBaseSha
+        const resolvedEffectiveBaseSha = /^[a-f0-9]{40}$/.test(verifiedLocalBaseSha)
+          ? verifiedLocalBaseSha
+          : candidateBaseIntegrated
+            ? candidate.base_sha
+            : liveBaseIntegrated
+              ? livePrBaseSha
               : (candidate.base_sha ?? livePrBaseSha)
+
+        const governance = await evaluateTaskGovernanceForHead(
+          taskPreview,
+          repo,
+          candidate.head_sha,
+          prFilesResult?.value,
+          { liveBaseSha: resolvedEffectiveBaseSha },
+        )
+        if (!governance.ok) {
+          if (!batchScan) return governance
+          recordCandidateFailure(candidate.task_id, governance.error)
+          continue
+        }
 
         const now = nowFn()
         const settled = await asRole(

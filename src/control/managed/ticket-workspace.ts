@@ -12,6 +12,7 @@ import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { findWorkspaceHoldingPids, probeProcessIdentity } from '../../shared/process-reclamation.js'
 import { isRelativeScopePath } from '../../shared/scope-paths.js'
 import { withTrustedGitDirectory } from '../../shared/trusted-git.js'
+import { resolveTaskEffectiveBaseSha } from './effective-branch-diff.js'
 
 const run = promisify(execFile)
 
@@ -450,10 +451,12 @@ export async function listCommitsWithProvenance(
   }
   if (base === head) return ok([])
   try {
+    // 使用 --first-parent 仅遍历本分支主线提交，避免将合入 main 的历史提交误判为本任务产出
     const raw = await git(
       path,
       [
         'log',
+        '--first-parent',
         '--reverse',
         '--topo-order',
         '--format=%H%x01%an%x01%ae%x01%cn%x01%ce%x01%aI%x01%cI%x01%P%x01%s%x01%b%x02',
@@ -1081,24 +1084,15 @@ export async function readUnifiedDiff(
 const VALID_HEX_SHA = /^[a-f0-9]{40}$/
 
 /**
- * 计算基线同步后不引入上游合入噪声的局部基线（当 `merge_sync.base_sha` 已成为 `headSha` 祖先时使用它）。
+ * 计算基线同步后不引入上游合入噪声的局部基线（综合 baseline、merge_sync、merge_sync_conflict、
+ * sync-base 与远端目标分支引用经 `git merge-base` 取拓扑最晚共同祖先）。
  */
 export async function resolveEffectiveDiffBase(
   worktreePath: string,
   task: { readonly baseline_commit: string; readonly handoff?: unknown },
   headSha: string,
 ): Promise<string> {
-  const handoff = objectRecord(task.handoff)
-  const sync = objectRecord(handoff?.merge_sync)
-  const syncBase = typeof sync?.base_sha === 'string' ? sync.base_sha : null
-  if (
-    syncBase !== null &&
-    VALID_HEX_SHA.test(syncBase) &&
-    (await isAncestor(worktreePath, syncBase, headSha))
-  ) {
-    return syncBase
-  }
-  return task.baseline_commit
+  return resolveTaskEffectiveBaseSha(worktreePath, task, headSha)
 }
 
 /**
