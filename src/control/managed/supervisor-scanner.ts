@@ -563,6 +563,12 @@ export async function selectAnomalyCandidates(
         )
         AND NOT (
           t.status = 'PAUSED'
+          AND COALESCE(t.last_error, '') LIKE 'MERGE_FACTS_UNAVAILABLE:%'
+          AND NULLIF(t.handoff->'supervision'->'non_business_exit'->>'blocked_sql_epoch_tag', '') IS NOT NULL
+          AND (t.handoff->'supervision'->'non_business_exit'->>'blocked_sql_epoch_tag') = ep.reeval_epoch_tag
+        )
+        AND NOT (
+          t.status = 'PAUSED'
           AND COALESCE(t.last_error, '') LIKE 'PR_READY_STALLED:%'
           AND NULLIF(t.handoff->'pr_ready_stalled'->>'next_retry_at', '') IS NOT NULL
           AND (t.handoff->'pr_ready_stalled'->>'next_retry_at')::timestamptz > p.ref_now

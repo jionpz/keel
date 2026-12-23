@@ -16,11 +16,13 @@ import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import {
   MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
   MANAGED_PURE_BASE_SYNC_LIMIT,
 } from '../../shared/managed-limits.js'
+import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { hasConfiguredMergeGateway } from './action-gateway.js'
 import {
   canReissueCheckPermitForCurrentGenerationInTx,
@@ -51,8 +53,10 @@ import {
 import { getDecisionRequest } from './decision-store.js'
 import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  hasActiveDelegatedMergeAuthority,
   MAX_NON_BUSINESS_COOLDOWN_RETRIES,
   type NonBusinessExitMetadata,
+  readNonBusinessExitState,
 } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
@@ -64,6 +68,7 @@ import { lockGuardedTaskForRecoveryInTx } from './recovery-primitives.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { mergeSupervisionHandoffJson } from './supervisor-handoff.js'
 import {
+  computeSqlEpochTagInTx,
   type SelectedAnomalyCandidate,
   sanitizeSupervisionText,
   type TianwenSupervisorDeps,
@@ -1429,7 +1434,188 @@ export async function tryPausedTechnicalRecovery(
     return recoverPausedMergeSyncNewBase(candidate, deps, now)
   }
 
+  if (errText.startsWith('MERGE_FACTS_UNAVAILABLE:')) {
+    return recoverPausedMergeFactsUnavailable(candidate, deps, now)
+  }
+
   return null
+}
+
+/**
+ * 合并等待重评因工作树/差异或绑定检查事实持续缺失而停在技术阻塞 `MERGE_FACTS_UNAVAILABLE` 时，
+ * 仅在外部 SQL epoch 变化后复查：若事实已齐备且仍具合并委托授权，经 MT-067 恢复 `PR_READY` 或经 MT-025 恢复 `PR_OPENED`；
+ * 若仍缺证则刷新 `blocked_sql_epoch_tag` 保持静默阻塞，绝不空转或误归为权限缺失。
+ */
+async function recoverPausedMergeFactsUnavailable(
+  candidate: SelectedAnomalyCandidate,
+  deps: TianwenSupervisorDeps,
+  now: string,
+): Promise<TianwenSupervisorTickResult | null> {
+  const gitCap = await probeGitMergeProofCapability()
+  const runtimeCapabilityTag = `${deps.runtimeVersion ?? readRuntimeVersion()}:${gitCap.fingerprint}`
+  const outcome = await asRole('keel_control', async (c) => {
+    const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+    if (!wfLock.ok) return null
+    const locked = await lockGuardedTaskForRecoveryInTx(c, {
+      taskId: candidate.task.id,
+      expectedStatus: 'PAUSED',
+      expectedGeneration: Number(candidate.task.control_generation),
+      rejectManualPause: true,
+    })
+    if (
+      locked === null ||
+      locked.pending_decision_id !== null ||
+      !(locked.last_error ?? '').startsWith('MERGE_FACTS_UNAVAILABLE:')
+    ) {
+      return null
+    }
+    const repo = await getRepoBinding(locked.repo_id, c)
+    if (repo === null) return null
+    const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+    const hasAuthority = hasActiveDelegatedMergeAuthority(
+      policies,
+      locked.repo_id,
+      repo.remote_url,
+      repo.default_branch,
+      now,
+    )
+    const refreshBlockedEpoch = async () => {
+      const currentExit = readNonBusinessExitState(locked.handoff)
+      if (currentExit === null) return
+      const freshSqlEpochTag = await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
+      const stamped = mergeSupervisionHandoffJson(locked.handoff, {
+        nonBusinessExit: {
+          ...currentExit,
+          blocked_sql_epoch_tag: freshSqlEpochTag,
+        },
+      })
+      await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb WHERE id=$1`, [
+        locked.id,
+        stamped,
+      ])
+    }
+    if (!hasAuthority) {
+      await refreshBlockedEpoch()
+      return null
+    }
+
+    const ctRow = (
+      await c.query<{ id: string }>(
+        `SELECT id FROM managed_check_target
+         WHERE task_id=$1
+         ORDER BY (status = 'READY') DESC, created_at DESC
+         LIMIT 1`,
+        [locked.id],
+      )
+    ).rows[0]
+    const ct = ctRow === undefined ? null : await lockCheckTargetForRecovery(c, ctRow.id)
+    if (
+      ct === null ||
+      ct.remote_url !== repo.remote_url ||
+      ct.base_branch !== repo.default_branch
+    ) {
+      await refreshBlockedEpoch()
+      return null
+    }
+
+    const wt =
+      locked.worktree_path.trim() === '' ? null : await inspectTicketWorktree(locked.worktree_path)
+    if (wt === null || !wt.ok || !wt.value.clean || wt.value.head !== ct.head_sha) {
+      await refreshBlockedEpoch()
+      return null
+    }
+    const diffRes = await diffDigest(locked.worktree_path, locked.baseline_commit, ct.head_sha)
+    if (!diffRes.ok || diffRes.value !== ct.diff_digest) {
+      await refreshBlockedEpoch()
+      return null
+    }
+
+    const handoffObj = { ...(objectRecord(locked.handoff) ?? {}) }
+    const supObj = { ...(objectRecord(handoffObj.supervision) ?? {}) }
+    delete supObj.non_business_exit
+    if (Object.keys(supObj).length === 0) {
+      delete handoffObj.supervision
+    } else {
+      handoffObj.supervision = supObj
+    }
+
+    if (ct.status === 'READY' && ct.evidence_digest !== null) {
+      const resumed = await resumePausedTaskToPrReadyInTx(c, {
+        locked,
+        headSha: ct.head_sha,
+        handoff: handoffObj,
+        anomaly: 'merge_facts_unavailable',
+        action: 'resume_merge_facts_recovered_pr_ready',
+        now,
+      })
+      if (!resumed) {
+        await refreshBlockedEpoch()
+        return null
+      }
+      return {
+        status: 'PR_READY' as const,
+        action: 'resume_merge_facts_recovered_pr_ready',
+        detail: `合并门禁缺失事实已恢复且当前提交 ${ct.head_sha.slice(0, 7)} READY 检查完整，已恢复至 PR_READY 重走门禁`,
+      }
+    }
+
+    if (ct.status === 'PENDING' || ct.status === 'CHECKING') {
+      const nextGen = Number(locked.control_generation) + 1
+      assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'ReconcilePrOpened')
+      const rebound = await rebindCheckTargetPermitIfNeededInTx(
+        c,
+        {
+          ...locked,
+          status: 'PR_OPENED',
+          control_generation: nextGen,
+          last_error: null,
+        },
+        ct,
+        now,
+      )
+      if (!(await checkAuthorizationAvailable(c, rebound.target, nextGen, now))) {
+        await refreshBlockedEpoch()
+        return null
+      }
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_OPENED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=NULL, handoff=$3::jsonb, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, JSON.stringify(handoffObj), now],
+      )
+      await c.query(
+        `UPDATE managed_check_target
+         SET next_attempt_at=LEAST(COALESCE(next_attempt_at, $2::timestamptz), $2::timestamptz),
+             updated_at=$2
+         WHERE id=$1`,
+        [rebound.target.id, now],
+      )
+      await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'merge_facts_unavailable',
+        action: 'resume_merge_facts_recovered_pr_opened',
+        controlGeneration: nextGen,
+        targetId: rebound.target.id,
+      })
+      return {
+        status: 'PR_OPENED' as const,
+        action: 'resume_merge_facts_recovered_pr_opened',
+        detail: `合并门禁工作树/差异事实已恢复，转回 PR_OPENED 继续观测提交 ${ct.head_sha.slice(0, 7)} 的 required checks`,
+      }
+    }
+
+    await refreshBlockedEpoch()
+    return null
+  })
+  if (outcome === null) return null
+  return {
+    kind: 'deterministic_recovery',
+    taskId: candidate.task.id,
+    action: outcome.action,
+    status: outcome.status,
+    detail: outcome.detail,
+  }
 }
 
 async function persistMergeSyncRecoveryCooldown(
