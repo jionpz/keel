@@ -645,6 +645,31 @@ export async function changedFiles(
   }
 }
 
+/** 列出 `baseline..head` 中新增的文件路径（`--diff-filter=A`），用于拦截 `git add -f` 强行提交被 `.gitignore` 忽略的新文件。 */
+export async function addedFilesBetween(
+  path: string,
+  baseline: string,
+  head: string,
+): Promise<Result<readonly string[]>> {
+  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+    return err(makeError('WORKSPACE_ERROR', 'added-files 基线或目标 commit 不存在'))
+  try {
+    const output = await git(path, [
+      'diff',
+      '--diff-filter=A',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      `${baseline}..${head}`,
+    ])
+    return ok([...new Set(output.split('\0'))].filter((entry) => entry !== '').sort())
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 新增文件清单'))
+  }
+}
+
 /**
  * 读取 baseline 到当前工作树的全部改动路径。
  *

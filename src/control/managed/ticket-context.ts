@@ -531,23 +531,33 @@ export async function buildTicketContext(
       ? null
       : await readLatestObligationLedgerInTx(c, workflowNodeRow.workflow_id)
   const isDeltaNode = workflowNodeRow?.node_key.startsWith('delta-repair-r') === true
+  const deltaAcceptanceText = isDeltaNode ? (workflowNodeRow?.acceptance.join('\n') ?? '') : ''
   const anyAssignedInLedger =
     obligationLedger?.obligations.some(
-      (o) => o.status === 'ACTIVE' && o.assigned_node_keys.length > 0,
+      (o) =>
+        o.status === 'ACTIVE' && o.assignment_mode !== 'waived' && o.assigned_node_keys.length > 0,
     ) === true
   const activeObligations =
     obligationLedger === null || workflowNodeRow === undefined
       ? []
-      : obligationLedger.obligations.filter(
-          (o) =>
-            o.status === 'ACTIVE' &&
-            (o.assigned_node_keys.includes(workflowNodeRow.node_key) ||
-              isDeltaNode ||
-              (o.assigned_node_keys.length === 0 &&
-                (!anyAssignedInLedger ||
-                  o.source_kind !== 'intake' ||
-                  o.min_valid_ledger_revision > 1))),
-        )
+      : obligationLedger.obligations.filter((o) => {
+          if (o.status !== 'ACTIVE' || o.assignment_mode === 'waived') return false
+          if (isDeltaNode) {
+            return (
+              deltaAcceptanceText.includes(o.obligation_id) ||
+              o.assigned_node_keys.includes(workflowNodeRow.node_key) ||
+              (o.satisfied_by === null && o.assignment_mode !== 'root_only')
+            )
+          }
+          if (o.assignment_mode === 'root_only') return false
+          return (
+            o.assigned_node_keys.includes(workflowNodeRow.node_key) ||
+            (o.assigned_node_keys.length === 0 &&
+              (!anyAssignedInLedger ||
+                o.source_kind !== 'intake' ||
+                o.min_valid_ledger_revision > 1))
+          )
+        })
   const obligationNonGoals = obligationLedger?.non_goals ?? []
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined) throw new Error(`固定包缺少阶段 ${stage}`)

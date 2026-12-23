@@ -167,6 +167,7 @@ const REGISTER_REPO_ALLOWED_FLAGS = new Set([
   'issue-label',
   'issue-writeback',
   'issue-dependency-check',
+  'deliverable-path-gate',
   'route-package',
   'default-scope',
   'merge-method',
@@ -307,6 +308,7 @@ export async function registerRepoMain(
     console.log(`用法: keel register-repo [<remoteUrl>] [--default-branch <name>] [--local-path <dir>]
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
+                          [--deliverable-path-gate strict|escalate_human|off]
                           [--route-package FILE]
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
@@ -339,6 +341,8 @@ export async function registerRepoMain(
   --issue-writeback <mode> Issue 进度回写：off / comment / comment_and_close（默认 off）
   --issue-dependency-check on|off
                            接单前检查 GitHub 原生 blocked_by 依赖（默认 on）
+  --deliverable-path-gate strict|escalate_human|off
+                           根验收缺失交付文件门禁（默认 strict；escalate_human 直接转人工；off 关闭；始终禁止提交 .gitignore 新增文件）
   --route-package FILE     jstack 路线包 JSON 文件（≤ 2MiB）；未设置时使用全局 KEEL_JSTACK_ROUTE_PACKAGE
   --default-scope PATH[,PATH]|*
                            默认允许修改路径（逗号分隔相对路径或 *，未设置时默认全仓）
@@ -461,6 +465,20 @@ export async function registerRepoMain(
       return
     }
     issueDependencyCheck = rawDependencyCheck
+  }
+  const rawDeliverableGate = flags['deliverable-path-gate']
+  let deliverablePathGate: 'strict' | 'escalate_human' | 'off' | undefined
+  if (rawDeliverableGate !== undefined) {
+    if (
+      rawDeliverableGate !== 'strict' &&
+      rawDeliverableGate !== 'escalate_human' &&
+      rawDeliverableGate !== 'off'
+    ) {
+      console.error('register-repo: --deliverable-path-gate 只接受 strict / escalate_human / off')
+      process.exitCode = 1
+      return
+    }
+    deliverablePathGate = rawDeliverableGate
   }
   let routePackagePath: string | undefined
   if (flags['route-package'] !== undefined) {
@@ -755,6 +773,7 @@ export async function registerRepoMain(
           local_path: string | null
           issue_label: string
           issue_dependency_check: 'on' | 'off'
+          deliverable_path_gate: 'strict' | 'escalate_human' | 'off'
           route_package_path: string | null
           default_scope_paths: readonly string[] | null
           autonomy_preset: AutonomyPreset
@@ -769,7 +788,7 @@ export async function registerRepoMain(
           trusted_spec_authors: readonly string[]
         } & Record<string, unknown>
       >(
-        `SELECT id, default_branch, local_path, issue_label, issue_dependency_check,
+        `SELECT id, default_branch, local_path, issue_label, issue_dependency_check, deliverable_path_gate,
            route_package_path, default_scope_paths, autonomy_preset,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
@@ -823,16 +842,16 @@ export async function registerRepoMain(
           maxAutoMergeFiles ??
           (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${22 + index}`,
+          (_, index) => `$${23 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
-             autonomy_preset, check_timeout_ms,
+             autonomy_preset, check_timeout_ms, deliverable_path_gate,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, $21, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, $21, $22, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -855,6 +874,7 @@ export async function registerRepoMain(
             trustedAuthorsJson,
             targetAutonomyPreset,
             checkTimeoutMs ?? null,
+            deliverablePathGate ?? 'strict',
             ...commitValues,
           ],
         )
@@ -883,6 +903,8 @@ export async function registerRepoMain(
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
+      const nextDeliverablePathGate =
+        deliverablePathGate !== undefined && row.deliverable_path_gate !== deliverablePathGate
       const nextRoutePackage =
         routePackagePath !== undefined && row.route_package_path !== routePackagePath
       const nextDefaultScope =
@@ -917,6 +939,7 @@ export async function registerRepoMain(
         !nextPath &&
         !nextLabel &&
         !nextDependencyCheck &&
+        !nextDeliverablePathGate &&
         !nextRoutePackage &&
         !nextDefaultScope &&
         !nextAutonomyPreset &&
@@ -957,6 +980,12 @@ export async function registerRepoMain(
       if (nextDependencyCheck) {
         await c.query('UPDATE repo SET issue_dependency_check=$1 WHERE id=$2', [
           issueDependencyCheck,
+          row.id,
+        ])
+      }
+      if (nextDeliverablePathGate) {
+        await c.query('UPDATE repo SET deliverable_path_gate=$1 WHERE id=$2', [
+          deliverablePathGate,
           row.id,
         ])
       }
@@ -1056,6 +1085,9 @@ export async function registerRepoMain(
     if (issueLabel !== undefined) console.log(`issueLabel: ${issueLabel}`)
     if (issueDependencyCheck !== undefined) {
       console.log(`issueDependencyCheck: ${issueDependencyCheck}`)
+    }
+    if (deliverablePathGate !== undefined) {
+      console.log(`deliverablePathGate: ${deliverablePathGate}`)
     }
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
     if (checkTimeoutMs !== undefined) {

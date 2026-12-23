@@ -991,12 +991,22 @@ export async function validateVerifyStageResult(input: {
         ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
       })
       if (!checkedObl.ok) {
+        const priorFormatError =
+          checkedObl.error.kind === 'PROTOCOL_ERROR' &&
+          previous.some(
+            (record) =>
+              record.stage === 'verify' &&
+              record.input_commit === inputCommit &&
+              record.status === 'FAILED' &&
+              record.error === 'PROTOCOL_ERROR',
+          )
+        const shouldPause = checkedObl.error.kind === 'PROTOCOL_ERROR' ? priorFormatError : true
         return failStage(
           claim,
           stageId,
           checkedObl.error.kind,
           stageUsage,
-          true,
+          shouldPause,
           checkedObl.error.detail,
         )
       }

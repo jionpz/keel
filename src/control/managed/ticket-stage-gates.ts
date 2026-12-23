@@ -28,6 +28,7 @@ import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import {
   extractStageObligationSnapshot,
+  findGitIgnoredPaths,
   validateStageObligationVerifications,
 } from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
@@ -69,6 +70,7 @@ import {
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
+  addedFilesBetween,
   changedFiles,
   inspectChangedPathsSecurity,
   isAncestor,
@@ -452,6 +454,36 @@ export async function validateExecuteStageResult(input: {
             autoExpandExecuteScope: null,
           })
         : failed
+    }
+    // 禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件（#686-18 / #687-2）
+    const addedRes = await addedFilesBetween(
+      claim.task.worktree_path,
+      delta.value.effectiveBaseSha,
+      after.head,
+    )
+    if (addedRes.ok && addedRes.value.length > 0) {
+      const deltaChangedSet = new Set(delta.value.changedFiles)
+      const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+      const ignoredRes = await findGitIgnoredPaths(claim.task.worktree_path, addedOwnFiles)
+      if (ignoredRes.ok && ignoredRes.value.size > 0) {
+        const forbidden = [...ignoredRes.value].sort()
+        const failed = await failStage(
+          claim,
+          stageId,
+          'STAGE_GATE_FAILED',
+          stageUsage,
+          true,
+          `GITIGNORED_FILE_FORBIDDEN: 禁止使用 git add -f 强行提交被 .gitignore 忽略的新增文件：${forbidden.join(', ')}`,
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              reconfirmedCommit: false,
+              verifyReworkDelta: 0,
+              autoExpandExecuteScope: null,
+            })
+          : failed
+      }
     }
     const security = await inspectChangedPathsSecurity(
       claim.task.worktree_path,
@@ -1319,12 +1351,26 @@ export async function validateReviewStageResult(input: {
       ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
     })
     if (!checkedObl.ok) {
+      const priorFormatError =
+        checkedObl.error.kind === 'PROTOCOL_ERROR' &&
+        (await asRole('keel_control', async (c) => {
+          const r = await c.query<{ exists: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1 FROM managed_ticket_stage
+               WHERE task_id=$1 AND stage='review' AND input_commit=$2
+                 AND status='FAILED' AND error='PROTOCOL_ERROR' AND id <> $3
+             ) AS exists`,
+            [claim.task.id, inputCommit, stageId],
+          )
+          return r.rows[0]?.exists === true
+        }))
+      const shouldPause = checkedObl.error.kind === 'PROTOCOL_ERROR' ? priorFormatError : true
       const failed = await failStage(
         claim,
         stageId,
         checkedObl.error.kind,
         stageUsage,
-        true,
+        shouldPause,
         checkedObl.error.detail,
       )
       return failed.ok

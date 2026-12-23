@@ -356,7 +356,13 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
 pnpm keel work inspect workflow:<workflow-uuid>
 pnpm keel managed workflow-list
 pnpm keel managed workflow-retry --workflow <workflow-uuid> [--node <node-key>]
+pnpm keel managed workflow-obligation-reassign --workflow <workflow-uuid> --obligation <obl-id> --mode node|root_only|waived [--nodes k1,k2] [--reason '...']
 ```
+
+### 需求义务回执规范化与 `.gitignore` 门禁（#686-12 / #686-18 / #686-23）
+
+- `validateStageObligationVerifications` 在校验前先执行 `sanitizeObligationVerifications`：仅当去掉 `-PLACEHOLDER` 后缀后的 ID 属于当前分派集合时自动规范化；若所有分派义务均已覆盖，则安全剔除额外的未分派 ID；仍有未知/未分派 ID 时按 `PROTOCOL_ERROR` 返回并列出允许的 ID 集合，`verify` 与 `review` 在同一 `(stage, input_commit)` 上允许自动进行 1 次格式重试。
+- `execute` 门禁（`validateExecuteStageResult`）与根验收（`workflow-root-verification.ts`）均调用 `addedFilesBetween` + `findGitIgnoredPaths`（`git check-ignore --no-index --stdin -z`，兼容 Git 2.34.1），禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件。
 
 ## 9. 当前边界
 
