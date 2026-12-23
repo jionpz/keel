@@ -186,7 +186,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 
 下列两张转移表与 [`src/control/managed/state-machine.ts`](../src/control/managed/state-machine.ts) 逐行双向同步，由 `pnpm run check:transitions` 强制门禁校验（C4）。
 
-### Workflow 状态转移表（MW-001 ~ MW-035）
+### Workflow 状态转移表（MW-001 ~ MW-040）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -225,8 +225,13 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-033` | `PAUSED` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
 | `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 | `MW-035` | `PAUSED` | `SupervisorWorkflowFailed` | `FAILED` | 自治监督确认工作流规划或系统级故障不可恢复并安全终结 |
+| `MW-036` | `READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
+| `MW-037` | `WAITING_HUMAN` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
+| `MW-038` | `WAITING_GATEWAY` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
+| `MW-039` | `PAUSED` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
+| `MW-040` | `PR_READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
 
-### Ticket 状态转移表（MT-001 ~ MT-072）
+### Ticket 状态转移表（MT-001 ~ MT-082）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -302,9 +307,19 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-070` | `WAITING_HUMAN` | `HeadDriftReverify` | `READY` | 高自治下等待人工期间远端分支头安全变更，取消陈旧决策并失效旧证据后重跑验证门禁 |
 | `MT-071` | `WAITING_HUMAN` | `ReconcileExternalMerge` | `PR_READY` | pr_ready 目标下等待人工期间观测到远端 PR 已合并且本地必检与阶段证据完整匹配，交归档完成收口 |
 | `MT-072` | `WAITING_HUMAN` | `ReconcileExternalMerge` | `MERGED` | merged 目标下等待人工期间观测到远端 PR 已合并且存在精确匹配的已成功受控 merge_pr 回执，交归档完成收口 |
+| `MT-073` | `READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-074` | `RUNNING` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-075` | `WAITING_HUMAN` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-076` | `WAITING_GATEWAY` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-077` | `PAUSED` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-078` | `PR_OPENED` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-079` | `CHECKING` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-080` | `PR_READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-081` | `PR_CHECKS_FAILED` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-082` | `MERGING` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-072`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-040`）和 Ticket（`MT-001`..`MT-082`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)（历史方案与迁移过程文档已归档于 Git annotated tag `archive/legacy-v01-final`）。

@@ -757,3 +757,73 @@ export async function listCheckEvidenceInTx(
   }
   return out
 }
+
+/** 终态任务收口时关闭遗留的 PENDING/CHECKING 检查目标，防止健康检查与队列长期误报（#686-26）。 */
+export async function closeOpenCheckTargetsOnTerminalInTx(
+  c: PoolClient,
+  taskId: string,
+  reason: string,
+  now: string,
+): Promise<readonly string[]> {
+  const res = await c.query<{ id: string }>(
+    `UPDATE managed_check_target
+     SET status='FAILED',
+         failure_kind='BLOCKED',
+         last_error=$2,
+         lease_token=NULL,
+         lease_until=NULL,
+         next_attempt_at=NULL,
+         updated_at=$3
+     WHERE task_id=$1
+       AND status IN ('PENDING','CHECKING')
+     RETURNING id`,
+    [taskId, reason.slice(0, 2000), now],
+  )
+  return res.rows.map((row) => row.id)
+}
+
+/** 清理历史遗留在终态任务上的活跃（PENDING/CHECKING）检查目标（#686-26）。 */
+export async function pruneTerminalOpenCheckTargets(options: {
+  readonly dryRun?: boolean
+  readonly now: string
+}): Promise<{
+  readonly dryRun: boolean
+  readonly matched: number
+  readonly closedIds: readonly string[]
+}> {
+  const dryRun = options.dryRun === true
+  return asRole('keel_control', async (c) => {
+    if (dryRun) {
+      const rows = (
+        await c.query<{ id: string }>(
+          `SELECT ct.id
+           FROM managed_check_target ct
+           JOIN managed_ticket_task t ON t.id = ct.task_id
+           WHERE ct.status IN ('PENDING','CHECKING')
+             AND t.status IN ('DONE','MERGED','FAILED','CANCELLED')
+           ORDER BY ct.created_at ASC`,
+        )
+      ).rows
+      return { dryRun: true, matched: rows.length, closedIds: rows.map((r) => r.id) }
+    }
+    const updated = (
+      await c.query<{ id: string }>(
+        `UPDATE managed_check_target ct
+         SET status='FAILED',
+             failure_kind='BLOCKED',
+             last_error='TASK_TERMINAL_PRUNED: task already in terminal status',
+             lease_token=NULL,
+             lease_until=NULL,
+             next_attempt_at=NULL,
+             updated_at=$1
+         FROM managed_ticket_task t
+         WHERE t.id = ct.task_id
+           AND ct.status IN ('PENDING','CHECKING')
+           AND t.status IN ('DONE','MERGED','FAILED','CANCELLED')
+         RETURNING ct.id`,
+        [options.now],
+      )
+    ).rows
+    return { dryRun: false, matched: updated.length, closedIds: updated.map((r) => r.id) }
+  })
+}

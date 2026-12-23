@@ -131,6 +131,7 @@ export type ManagedWorkflowWritebackInput =
       readonly pullRequest: { readonly number: number; readonly url: string }
       readonly mergeSha: string
       readonly branchDeleted?: boolean
+      readonly externalManualMerge?: boolean
     }
   | {
       readonly workflowId: string
@@ -188,6 +189,7 @@ export type ManagedTicketWritebackInput =
       readonly pullRequest: { readonly number: number; readonly url: string }
       readonly mergeSha: string
       readonly branchDeleted?: boolean
+      readonly externalManualMerge?: boolean
     }
   | {
       readonly ticketTaskId: string
@@ -446,10 +448,14 @@ function managedWritebackDetails(
     case 'merged': {
       const branchNote =
         input.branchDeleted === true ? '；源分支已删除' : input.branchDeleted === false ? '' : ''
+      const message =
+        input.externalManualMerge === true
+          ? `Keel 只读对账已确认 PR #${input.pullRequest.number}（${input.pullRequest.url}，合并提交 \`${input.mergeSha.slice(0, 7)}\`）已在外部手动合入默认分支（非 Keel 网关直合）${branchNote}。`
+          : `Keel 已自动合并 PR #${input.pullRequest.number}（${input.pullRequest.url}，合并提交 \`${input.mergeSha.slice(0, 7)}\`）${branchNote}。`
       return {
         state: input.state ?? 'DONE',
         dedupeKey: `managed-issue:${workflowId}:merged:pr-${input.pullRequest.number}:${input.mergeSha}:${externalRef}`,
-        message: `Keel 已自动合并 PR #${input.pullRequest.number}（${input.pullRequest.url}，合并提交 \`${input.mergeSha.slice(0, 7)}\`）${branchNote}。`,
+        message,
       }
     }
     case 'paused': {

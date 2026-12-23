@@ -13,6 +13,7 @@ import {
   runActionGatewayOnce,
 } from '../managed/action-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
+import { scanPausedTasksForExternalMerge } from '../managed/pr-reality-reconciler.js'
 import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/tianwen-supervisor.js'
 import { type TickManagedTicketObservation, tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
@@ -45,6 +46,7 @@ export interface ManagedPoolComponentOptions {
     readonly pullRequestStates: PullRequestStateGateway
     readonly reviewRework?: ReviewReworkConfig
     readonly now: () => string
+    readonly externalMergeScanIntervalMs?: number
   }
   /** 并发 ticket 执行协程数（0 表示仅跑编排协调与收口，由外部 worker 接管 ticket）。 */
   readonly ticketWorkers: number
@@ -55,6 +57,8 @@ export interface ManagedPoolComponentOptions {
 
 type ManagedPhase = 'decision' | 'supervise' | 'ticket' | 'workflow' | 'delivery'
 
+const DEFAULT_EXTERNAL_MERGE_SCAN_INTERVAL_MS = 60_000
+
 async function attemptManagedPhase(
   phase: ManagedPhase,
   options: ManagedPoolComponentOptions,
@@ -62,6 +66,10 @@ async function attemptManagedPhase(
   ticketDispatch?: {
     readonly excludeRepoIds?: readonly string[]
     readonly onTickObserved?: (event: TickManagedTicketObservation) => void
+  },
+  externalMergeScan?: {
+    lastScanAt: number
+    readonly nowMs: () => number
   },
 ): Promise<Result<ServiceTickResult | null>> {
   switch (phase) {
@@ -148,19 +156,43 @@ async function attemptManagedPhase(
       if (!result.ok) return result
       const processed = result.value.filter((item) => item.outcome !== 'SKIPPED').length
       const failedTasks = result.value.filter((item) => item.error !== undefined).length
+      let externalMergesSettled = 0
+      if (externalMergeScan !== undefined && !shouldStop()) {
+        const scanIntervalMs =
+          options.delivery.externalMergeScanIntervalMs ?? DEFAULT_EXTERNAL_MERGE_SCAN_INTERVAL_MS
+        const nowMs = externalMergeScan.nowMs()
+        if (nowMs - externalMergeScan.lastScanAt >= scanIntervalMs) {
+          // 无论成功或失败均按低频周期推进时间戳，避免远端抖动导致每秒轮询风暴。
+          externalMergeScan.lastScanAt = nowMs
+          try {
+            const scanned = await scanPausedTasksForExternalMerge({
+              pullRequestStates: options.delivery.pullRequestStates,
+              now: options.delivery.now(),
+            })
+            externalMergesSettled = scanned.filter(
+              (item) => item.outcome === 'settled_external_merge',
+            ).length
+          } catch {
+            // 只读外部合并对账为尽力而为操作，不阻断正常 delivery 阶段。
+          }
+        }
+      }
+      const worked = processed > 0 || externalMergesSettled > 0
       return {
         ok: true,
-        value:
-          processed === 0
-            ? null
-            : {
-                worked: true,
-                checkpoint: {
-                  phase,
-                  processed,
-                  ...(failedTasks === 0 ? {} : { failed_tasks: failedTasks }),
-                },
+        value: !worked
+          ? null
+          : {
+              worked: true,
+              checkpoint: {
+                phase,
+                processed,
+                ...(failedTasks === 0 ? {} : { failed_tasks: failedTasks }),
+                ...(externalMergesSettled === 0
+                  ? {}
+                  : { external_merges_settled: externalMergesSettled }),
               },
+            },
       }
     }
     case 'workflow': {
@@ -264,6 +296,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
   }
   const coordinatorPhases: ManagedPhase[] = ['decision', 'supervise', 'workflow']
   if (options.delivery !== undefined) coordinatorPhases.push('delivery')
+  const externalMergeScan = { lastScanAt: 0, nowMs: nowMsFn }
   const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
 
   const syncPoolHealth = async (
@@ -330,7 +363,13 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     while (!context.stop.requested) {
       let didWork = false
       try {
-        const result = await attemptManagedPhase(phase, options, () => context.stop.requested)
+        const result = await attemptManagedPhase(
+          phase,
+          options,
+          () => context.stop.requested,
+          undefined,
+          externalMergeScan,
+        )
         if (!result.ok) {
           await recordSourceFailure(context, phase, result.error.kind, result.error.detail, {
             phase,

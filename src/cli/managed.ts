@@ -17,7 +17,7 @@ import {
   answerCheckReobservation,
   requestCheckReobservation,
 } from '../control/managed/check-recovery.js'
-import { listCheckEvidence } from '../control/managed/check-store.js'
+import { listCheckEvidence, pruneTerminalOpenCheckTargets } from '../control/managed/check-store.js'
 import {
   type AnswerDecisionScopeOptions,
   answerManagedTicketDecision,
@@ -39,6 +39,11 @@ import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
+import {
+  findOpenPrsForExternalIssueInTx,
+  reconcileManagedTicketPrReality,
+  reconcileManagedWorkflowReality,
+} from '../control/managed/pr-reality-reconciler.js'
 import {
   promoteHumanAnswerToProjectRule,
   queryProjectDecisionDetails,
@@ -301,7 +306,10 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
   workflow-obligation-reassign --workflow UUID --obligation OBL_ID --mode node|root_only|waived [--nodes k1,k2] [--reason TEXT]
   workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID | --reconcile-closed-target UUID]
   worktree-prune [--retention-hours N] [--workflow UUID] [--limit N] [--dry-run]
-  issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
+  issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID] [--allow-duplicate-pr]
+  ticket-reconcile-pr TASK_UUID
+  workflow-reconcile WORKFLOW_UUID
+  check-prune-terminal [--dry-run]
   ticket-recover [--repo UUID | --task TASK_UUID] [--apply]
   supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
   action-list [--task TASK_UUID]
@@ -817,10 +825,15 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         return
       }
       case 'issue-redrive': {
-        const flags = parseFlags(rest, ['issue', 'host', 'repo-id'])
+        const flags = parseFlags(
+          rest,
+          ['issue', 'host', 'repo-id', 'allow-duplicate-pr'],
+          ['allow-duplicate-pr'],
+        )
         const ref = required(flags, 'issue')
         const hostFilterRaw = optional(flags, 'host')
         const repoIdFilter = optional(flags, 'repo-id')
+        const allowDuplicatePr = flags.has('allow-duplicate-pr')
         const repos = await loadGithubRepos()
         const target = resolveIssueRedriveTarget(ref, repos, {
           ...(hostFilterRaw === undefined ? {} : { host: hostFilterRaw }),
@@ -836,6 +849,17 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
           throw new Error(
             `issue ${externalRef} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
           )
+        }
+        if (!allowDuplicatePr) {
+          const openPrs = await asRole('keel_control', (c) =>
+            findOpenPrsForExternalIssueInTx(c, repo.id, externalRef),
+          )
+          if (openPrs.length > 0) {
+            const first = openPrs[0]
+            throw new Error(
+              `issue ${externalRef} 仍存在未关闭/未收口 PR #${first?.prNumber ?? '?'}（task=${first?.taskId ?? '?'}，status=${first?.taskStatus ?? '?'}）；请先运行 ticket-reconcile-pr 或显式传入 --allow-duplicate-pr`,
+            )
+          }
         }
         const preflight = await managedIngressPreflight(repo, process.env)
         if (!preflight.ok) throw new Error(preflight.error.detail)
@@ -864,6 +888,45 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         )
         if (!driven.ok) throw new Error(driven.error.detail)
         printJson({ issue: ref, ...driven.value })
+        return
+      }
+      case 'ticket-reconcile-pr': {
+        if (rest.length === 0 || rest[0]?.startsWith('--')) {
+          throw new Error('用法：managed ticket-reconcile-pr <task UUID>')
+        }
+        const taskId = uuid(rest[0] ?? '', 'task ID')
+        const provider = new GitHubProvider()
+        const res = await reconcileManagedTicketPrReality({
+          taskId,
+          pullRequestStates: provider,
+          now: new Date().toISOString(),
+        })
+        if (!res.ok) throw new Error(res.error.detail)
+        printJson(res.value)
+        return
+      }
+      case 'workflow-reconcile': {
+        if (rest.length === 0 || rest[0]?.startsWith('--')) {
+          throw new Error('用法：managed workflow-reconcile <workflow UUID>')
+        }
+        const workflowId = uuid(rest[0] ?? '', 'workflow ID')
+        const provider = new GitHubProvider()
+        const res = await reconcileManagedWorkflowReality({
+          workflowId,
+          pullRequestStates: provider,
+          now: new Date().toISOString(),
+        })
+        if (!res.ok) throw new Error(res.error.detail)
+        printJson(res.value)
+        return
+      }
+      case 'check-prune-terminal': {
+        const flags = parseFlags(rest, ['dry-run'], ['dry-run'])
+        const res = await pruneTerminalOpenCheckTargets({
+          dryRun: flags.has('dry-run'),
+          now: new Date().toISOString(),
+        })
+        printJson(res)
         return
       }
       case 'action-list': {

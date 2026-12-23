@@ -18,6 +18,7 @@ import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketStatus, ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
@@ -276,6 +277,12 @@ async function convergeClosedUnmergedPrTaskInTx(
     )
   }
 
+  await closeOpenCheckTargetsOnTerminalInTx(
+    c,
+    task.id,
+    `TASK_TERMINAL_PRUNED: ${normalizedDetail}`,
+    input.now,
+  )
   await c.query(
     `UPDATE managed_decision_request
      SET status='CANCELLED', updated_at=$2

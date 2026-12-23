@@ -325,6 +325,41 @@ export const MANAGED_WORKFLOW_TRANSITIONS: readonly ManagedWorkflowTransitionRul
     to: 'FAILED',
     guardText: '自治监督确认工作流规划或系统级故障不可恢复并安全终结',
   },
+  {
+    id: 'MW-036',
+    from: 'READY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口',
+  },
+  {
+    id: 'MW-037',
+    from: 'WAITING_HUMAN',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口',
+  },
+  {
+    id: 'MW-038',
+    from: 'WAITING_GATEWAY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口',
+  },
+  {
+    id: 'MW-039',
+    from: 'PAUSED',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口',
+  },
+  {
+    id: 'MW-040',
+    from: 'PR_READY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口',
+  },
 ] as const
 
 export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] = [
@@ -838,6 +873,76 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'MERGED',
     guardText:
       'merged 目标下等待人工期间观测到远端 PR 已合并且存在精确匹配的已成功受控 merge_pr 回执，交归档完成收口',
+  },
+  {
+    id: 'MT-073',
+    from: 'READY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-074',
+    from: 'RUNNING',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-075',
+    from: 'WAITING_HUMAN',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-076',
+    from: 'WAITING_GATEWAY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-077',
+    from: 'PAUSED',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-078',
+    from: 'PR_OPENED',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-079',
+    from: 'CHECKING',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-080',
+    from: 'PR_READY',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-081',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
+  },
+  {
+    id: 'MT-082',
+    from: 'MERGING',
+    trigger: 'ExternalMergeSettled',
+    to: 'DONE',
+    guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
   },
 ] as const
 

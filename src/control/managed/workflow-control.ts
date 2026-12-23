@@ -4,7 +4,11 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import { asRole } from '../../fact/db.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
 import { observeBoundPullRequest } from './check-reconcile.js'
-import { listCheckEvidence, type ManagedCheckTargetRecord } from './check-store.js'
+import {
+  closeOpenCheckTargetsOnTerminalInTx,
+  listCheckEvidence,
+  type ManagedCheckTargetRecord,
+} from './check-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
@@ -343,6 +347,12 @@ export async function cancelManagedWorkflow(
              pending_decision_id=NULL,pending_decision_revision=NULL,last_error=$2,updated_at=$3
            WHERE id=$1`,
           [task.id, `CANCELLED: ${reason.trim()}`, now],
+        )
+        await closeOpenCheckTargetsOnTerminalInTx(
+          c,
+          task.id,
+          `TASK_TERMINAL_PRUNED: ${reason.trim()}`,
+          now,
         )
         await ticketEvent(c, task.id, 'ManagedTicketCancelled', {
           workflowId,

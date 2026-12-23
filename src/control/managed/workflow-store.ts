@@ -1203,6 +1203,25 @@ export async function insertWorkflowEvidence(
   c: PoolClient,
   input: EvidenceInput,
 ): Promise<ManagedWorkflowEvidence> {
+  // 同一 (workflow_id, stage, target_digest) 若已存在内容不同的旧 VALID 证据，先原子作废再写入新证据（#686-11）
+  await c.query(
+    `UPDATE managed_workflow_evidence
+     SET status='INVALIDATED',
+         invalidated_reason='superseded_by_fresh_stage_evidence',
+         invalidated_at=clock_timestamp()
+     WHERE workflow_id=$1
+       AND stage=$2
+       AND target_digest=$3
+       AND status='VALID'
+       AND (evidence_digest <> $4 OR result_digest <> $5)`,
+    [
+      input.workflow_id,
+      input.stage,
+      input.target_digest,
+      input.evidence_digest,
+      input.result_digest,
+    ],
+  )
   const id = randomUUID()
   const row = await c.query<ManagedWorkflowEvidence>(
     `INSERT INTO managed_workflow_evidence(
