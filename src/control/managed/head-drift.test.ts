@@ -661,7 +661,8 @@ describe('head-drift deterministic re-verification (#361)', () => {
         request_status: null,
       })
       expect(Number(before.generation)).toBe(Number(before.permit_generation))
-      const due = new Date(before.deadline_at.valueOf() + 5 * 60_000 + 1000).toISOString()
+      // 活跃 pending 检查会自动续等至 maxActiveCheckWaitMs（默认 90 分钟），故超过 90m 上限才判定 CHECK_TIMEOUT
+      const due = new Date(before.deadline_at.valueOf() + 65 * 60_000 + 1000).toISOString()
       return { env, taskId, before, due }
     }
 
@@ -2350,7 +2351,8 @@ describe('head-drift deterministic re-verification (#361)', () => {
       )
       const deadlineAt = row.rows[0]?.deadline_at
       if (deadlineAt === undefined) throw new Error('missing check deadline')
-      const due = new Date(deadlineAt.valueOf() + 5 * 60_000 + 1000).toISOString()
+      // 活跃 pending 检查会自动续等至 maxActiveCheckWaitMs（最低 90 分钟；本用例 checkTimeoutMs=60s），故须推进 >90m 才判定 CHECK_TIMEOUT
+      const due = new Date(deadlineAt.valueOf() + 90 * 60_000 + 1000).toISOString()
       const timedOut = await observeThenEvaluateDelivery(
         {
           checks: env.controller,
