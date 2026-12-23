@@ -72,6 +72,7 @@ import type { DecisionOptionLike } from './policy-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
   extractExplicitRepoFilePaths,
+  findGitIgnoredPaths,
   findMissingDeliverableFiles,
   listCommittedTreeFiles,
   type ObligationEvidenceBinding,
@@ -83,6 +84,7 @@ import { readWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import {
+  addedFilesBetween,
   commitExists,
   getCommitTreeSha,
   inspectTicketWorktree,
@@ -2455,7 +2457,9 @@ export async function reconcileWorkflowRootDelivery(
   }
 
   // 逐条核对需求义务覆盖、阶段细粒度验证结论与修订版本号（禁止未单独核验直接放行）
-  const activeObligations = ledger.obligations.filter((o) => o.status === 'ACTIVE')
+  const activeObligations = ledger.obligations.filter(
+    (o) => o.status === 'ACTIVE' && o.assignment_mode !== 'waived',
+  )
   const missingOrStale: RequirementObligationView[] = []
   const supersededVerifiedBinding = new Map<string, ObligationEvidenceBinding>()
   {
@@ -2646,10 +2650,62 @@ export async function reconcileWorkflowRootDelivery(
     )
   }
 
-  // 最终提交内容核查：若条款显式声明仓库交付文件但无法读取集成树或树中缺失，拒绝 PASSED
-  const obligationsRequiringFiles = activeObligations.filter(
-    (obl) => extractExplicitRepoFilePaths(obl.text).length > 0,
-  )
+  // 最终提交内容核查：
+  // 1. 始终禁止集成提交相对工作流基线新增被 `.gitignore` 忽略的文件（严禁 `git add -f`）；
+  // 2. 根据 repo.deliverable_path_gate（strict / escalate_human / off）核对显式声明的交付文件。
+  const repoGateConfig = await asRole('keel_control', async (c) => {
+    const r = await c.query<{
+      deliverable_path_gate: 'strict' | 'escalate_human' | 'off'
+      local_path: string | null
+    }>(`SELECT deliverable_path_gate, local_path FROM repo WHERE id = $1`, [claim.workflow.repo_id])
+    return r.rows[0] ?? { deliverable_path_gate: 'strict' as const, local_path: null }
+  })
+  const deliverableGateMode = repoGateConfig.deliverable_path_gate
+  const candidateGitDirs = [
+    ...nodes
+      .map((node) => node.worktree_path)
+      .filter((p): p is string => typeof p === 'string' && p.trim() !== ''),
+    ...(repoGateConfig.local_path === null ? [] : [repoGateConfig.local_path]),
+  ]
+  let inspectionRepoDir: string | null = null
+  for (const dir of candidateGitDirs) {
+    if (await commitExists(dir, combinedVal.integratedCommit)) {
+      inspectionRepoDir = dir
+      break
+    }
+  }
+  if (inspectionRepoDir !== null) {
+    const addedRes = await addedFilesBetween(
+      inspectionRepoDir,
+      claim.workflow.baseline_commit,
+      combinedVal.integratedCommit,
+    )
+    if (addedRes.ok && addedRes.value.length > 0) {
+      const ignoredAddedRes = await findGitIgnoredPaths(inspectionRepoDir, addedRes.value)
+      if (ignoredAddedRes.ok && ignoredAddedRes.value.size > 0) {
+        const forbidden = [...ignoredAddedRes.value].sort()
+        return recordRootVerificationBlockedWithLease(
+          claim,
+          precheckSnapshot,
+          'GITIGNORED_FILE_FORBIDDEN',
+          `集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 包含被 .gitignore 忽略的新增文件（禁止 git add -f）：${forbidden.join(', ')}`,
+          {
+            integratedCommit: combinedVal.integratedCommit,
+            treeSha: combinedVal.treeSha,
+            contractDigest: combinedVal.contractDigest,
+            errorKind: 'STAGE_GATE_FAILED',
+            retryable: false,
+            failureClass: 'code_defect',
+          },
+        )
+      }
+    }
+  }
+
+  const obligationsRequiringFiles =
+    deliverableGateMode === 'off'
+      ? []
+      : activeObligations.filter((obl) => extractExplicitRepoFilePaths(obl.text).length > 0)
   if (obligationsRequiringFiles.length > 0 && combinedVal.treeFiles === null) {
     return recordRootVerificationBlockedWithLease(
       claim,
@@ -2663,11 +2719,19 @@ export async function reconcileWorkflowRootDelivery(
       },
     )
   }
-  if (combinedVal.treeFiles !== null) {
+  if (deliverableGateMode !== 'off' && combinedVal.treeFiles !== null) {
     const workflowAllScopePaths = [
       ...claim.workflow.scope_paths,
       ...nodes.flatMap((node) => node.scope_paths),
     ]
+    const allExpectedFiles = obligationsRequiringFiles.flatMap((obl) =>
+      extractExplicitRepoFilePaths(obl.text),
+    )
+    const ignoredExpectedRes =
+      inspectionRepoDir !== null && allExpectedFiles.length > 0
+        ? await findGitIgnoredPaths(inspectionRepoDir, allExpectedFiles)
+        : null
+    const ignoredExpectedSet = ignoredExpectedRes?.ok ? ignoredExpectedRes.value : undefined
     const missingFilesByObl = obligationsRequiringFiles.flatMap((obl) => {
       const expectedFiles = extractExplicitRepoFilePaths(obl.text)
       const assignedNodeScopes = nodes
@@ -2679,6 +2743,7 @@ export async function reconcileWorkflowRootDelivery(
         scopePaths: assignedNodeScopes.length > 0 ? assignedNodeScopes : workflowAllScopePaths,
         // 仅传入当前义务自身文本，严禁混入兄弟节点条款文本，防止跨子应用假绿。
         contextTexts: [obl.text],
+        ...(ignoredExpectedSet === undefined ? {} : { ignoredPaths: ignoredExpectedSet }),
       })
       return missing.length === 0 ? [] : [{ obl, missing }]
     })
@@ -2686,6 +2751,23 @@ export async function reconcileWorkflowRootDelivery(
       const failureDetail = `集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 缺少需求条款要求的交付文件：${missingFilesByObl
         .map(({ obl, missing }) => `[${obl.obligation_id}] ${missing.join(', ')}`)
         .join('；')}`
+      if (deliverableGateMode === 'escalate_human') {
+        return recordRootVerificationBlockedWithLease(
+          claim,
+          precheckSnapshot,
+          'MISSING_DELIVERABLE_FILES',
+          `${failureDetail}（repo.deliverable_path_gate=escalate_human，已转人工确认）`,
+          {
+            integratedCommit: combinedVal.integratedCommit,
+            treeSha: combinedVal.treeSha,
+            contractDigest: combinedVal.contractDigest,
+            errorKind: 'STAGE_GATE_FAILED',
+            retryable: false,
+            failureClass: 'code_defect',
+            missingObligationIds: missingFilesByObl.map(({ obl }) => obl.obligation_id),
+          },
+        )
+      }
       return executeRootDeltaRepairOrPause(
         claim,
         precheckSnapshot,

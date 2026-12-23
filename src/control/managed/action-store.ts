@@ -728,6 +728,7 @@ export interface RepoActionBinding {
   readonly elevated_review_passes: number
   readonly trusted_spec_authors: readonly string[]
   readonly check_timeout_ms?: number | null
+  readonly deliverable_path_gate?: 'strict' | 'escalate_human' | 'off'
   readonly commit_policy: RepoCommitPolicy
   readonly commit_policy_error?: string | null
 }
@@ -745,7 +746,7 @@ export async function getRepoBinding(
         `SELECT remote_url, default_branch, default_scope_paths, autonomy_preset, merge_method, delete_branch_on_merge,
                 protected_paths, max_auto_merge_files,
                 elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
-                trusted_spec_authors, check_timeout_ms,
+                trusted_spec_authors, check_timeout_ms, deliverable_path_gate,
                 ${COMMIT_POLICY_COLUMNS.join(', ')}
          FROM repo WHERE id=$1`,
         [repoId],
@@ -768,6 +769,10 @@ export async function getRepoBinding(
       elevated_review_passes: row.elevated_review_passes,
       trusted_spec_authors: normalizeTrustedSpecAuthors(row.trusted_spec_authors),
       check_timeout_ms: typeof row.check_timeout_ms === 'number' ? row.check_timeout_ms : null,
+      deliverable_path_gate:
+        row.deliverable_path_gate === 'escalate_human' || row.deliverable_path_gate === 'off'
+          ? row.deliverable_path_gate
+          : 'strict',
       commit_policy: parsedPolicy.ok ? parsedPolicy.value : {},
       commit_policy_error: parsedPolicy.ok ? null : parsedPolicy.error.detail,
     }

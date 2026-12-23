@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
@@ -61,6 +61,8 @@ export interface ObligationEvidenceBinding {
   readonly check_ids?: readonly string[]
 }
 
+export type ObligationAssignmentMode = 'node' | 'root_only' | 'waived'
+
 export interface RequirementObligationEntry {
   readonly obligation_id: string
   readonly text: string
@@ -74,6 +76,8 @@ export interface RequirementObligationEntry {
   readonly min_valid_ledger_revision: number
   readonly assigned_node_keys: readonly string[]
   readonly assigned_node_ids: readonly string[]
+  readonly assignment_mode?: ObligationAssignmentMode
+  readonly reassignment_reason?: string | null
   readonly satisfied_by: ObligationEvidenceBinding | null
 }
 
@@ -766,6 +770,18 @@ function matchAcceptanceItemCoversObligation(
   return false
 }
 
+function pathMatchesScope(scope: string, filePath: string): boolean {
+  const cleanScope = scope
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/^\/+|\/+$/g, '')
+  const cleanPath = filePath.trim().replace(/^\.\//, '').replace(/^\/+/, '')
+  if (cleanScope === '*') return true
+  if (cleanScope === '') return false
+  if (cleanPath === cleanScope || cleanPath.startsWith(`${cleanScope}/`)) return true
+  return false
+}
+
 export async function bindWorkflowPlanObligationsInTx(
   c: PoolClient,
   input: {
@@ -800,8 +816,9 @@ export async function bindWorkflowPlanObligationsInTx(
     }
   }
 
-  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
-    if (obl.status !== 'ACTIVE') return obl
+  const matchedLists = current.obligations.map((obl) => {
+    if (obl.status !== 'ACTIVE')
+      return { matchedKeys: [] as string[], matchedNodeIds: [] as string[] }
     const matchedKeys: string[] = []
     const matchedNodeIds: string[] = []
     for (const ticket of input.tickets) {
@@ -811,10 +828,30 @@ export async function bindWorkflowPlanObligationsInTx(
         if (nid !== undefined) matchedNodeIds.push(nid)
       }
     }
+    return { matchedKeys, matchedNodeIds }
+  })
+  const anyMatched = matchedLists.some((m) => m.matchedKeys.length > 0)
+
+  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl, idx) => {
+    if (obl.status !== 'ACTIVE') return obl
+    const matched = matchedLists[idx] ?? { matchedKeys: [], matchedNodeIds: [] }
+    // 多节点工作流中未被任何叶子票认领的父级摘要/文档义务标为 root_only，交由根验收兜底而不污染叶子节点上下文
+    const markRootOnly =
+      obl.assignment_mode !== 'waived' &&
+      input.tickets.length > 1 &&
+      anyMatched &&
+      matched.matchedKeys.length === 0
     return {
       ...obl,
-      assigned_node_keys: matchedKeys,
-      assigned_node_ids: matchedNodeIds,
+      assigned_node_keys: matched.matchedKeys,
+      assigned_node_ids: matched.matchedNodeIds,
+      ...(markRootOnly
+        ? { assignment_mode: 'root_only' as const }
+        : obl.assignment_mode === 'waived'
+          ? { assignment_mode: 'waived' as const }
+          : matched.matchedKeys.length > 0
+            ? { assignment_mode: 'node' as const }
+            : {}),
     }
   })
 
@@ -852,7 +889,9 @@ export async function inheritWorkflowObligationLedgerInTx(
   const parentLedger = await readLatestObligationLedgerInTx(c, input.parentWorkflowId)
   const baseObligations =
     parentLedger !== null
-      ? parentLedger.obligations.filter((o) => o.status === 'ACTIVE' && o.satisfied_by === null)
+      ? parentLedger.obligations.filter(
+          (o) => o.status === 'ACTIVE' && o.satisfied_by === null && o.assignment_mode !== 'waived',
+        )
       : extractRequirementObligations({
           text: src.text,
           fallbackTitle: input.fallbackTitle,
@@ -862,7 +901,14 @@ export async function inheritWorkflowObligationLedgerInTx(
         }).obligations
   const baseNonGoals = parentLedger?.non_goals ?? []
 
-  const boundObligations: RequirementObligationEntry[] = baseObligations.map((obl) => {
+  const concreteChildScopes = input.tickets.flatMap((ticket) =>
+    ticket.scope_paths.filter((s) => s.trim() !== '' && s.trim() !== '*'),
+  )
+  const allTicketsHaveConcreteScope =
+    input.tickets.length > 0 &&
+    input.tickets.every((t) => t.scope_paths.some((s) => s.trim() !== '' && s.trim() !== '*'))
+
+  const preliminary = baseObligations.map((obl) => {
     const matchedKeys: string[] = []
     const matchedNodeIds: string[] = []
     for (const ticket of input.tickets) {
@@ -872,14 +918,46 @@ export async function inheritWorkflowObligationLedgerInTx(
         if (nid !== undefined) matchedNodeIds.push(nid)
       }
     }
-    return {
-      ...obl,
-      min_valid_ledger_revision: 1,
-      assigned_node_keys: matchedKeys,
-      assigned_node_ids: matchedNodeIds,
-      satisfied_by: null,
-    }
+    const explicitPaths = extractExplicitRepoFilePaths(obl.text)
+    const outsideChildScope =
+      allTicketsHaveConcreteScope &&
+      concreteChildScopes.length > 0 &&
+      explicitPaths.length > 0 &&
+      explicitPaths.every((p) => !concreteChildScopes.some((scope) => pathMatchesScope(scope, p)))
+    return { obl, matchedKeys, matchedNodeIds, outsideChildScope }
   })
+  const anyMatched = preliminary.some(
+    (item) => item.matchedKeys.length > 0 && !item.outsideChildScope,
+  )
+
+  const boundObligations: RequirementObligationEntry[] = preliminary.map(
+    ({ obl, matchedKeys, matchedNodeIds, outsideChildScope }) => {
+      if (outsideChildScope) {
+        return {
+          ...obl,
+          min_valid_ledger_revision: 1,
+          assigned_node_keys: [],
+          assigned_node_ids: [],
+          assignment_mode: 'waived' as const,
+          reassignment_reason: 'outside_child_scope',
+          satisfied_by: null,
+        }
+      }
+      const markRootOnly = input.tickets.length > 1 && anyMatched && matchedKeys.length === 0
+      return {
+        ...obl,
+        min_valid_ledger_revision: 1,
+        assigned_node_keys: matchedKeys,
+        assigned_node_ids: matchedNodeIds,
+        ...(markRootOnly
+          ? { assignment_mode: 'root_only' as const }
+          : matchedKeys.length > 0
+            ? { assignment_mode: 'node' as const }
+            : {}),
+        satisfied_by: null,
+      }
+    },
+  )
 
   const snapshot: ManagedWorkflowObligationLedgerSnapshot = {
     ledger_revision: 1,
@@ -897,6 +975,114 @@ export async function inheritWorkflowObligationLedgerInTx(
     },
   }
   return appendLedgerSnapshotInTx(c, input.childWorkflowId, snapshot)
+}
+
+export interface ReassignWorkflowObligationInput {
+  readonly workflowId: string
+  readonly obligationId: string
+  readonly mode: ObligationAssignmentMode
+  readonly nodeKeys?: readonly string[]
+  readonly reason: string
+  readonly actor?: string
+  readonly now?: string
+}
+
+/**
+ * 显式重分派/豁免工作流需求义务（写入不可变事件 `ManagedWorkflowObligationReassigned` 与新修订台账）。
+ * 用于打断子票携带父级无关义务或义务归属错位引发的返工死循环（#686-12）。
+ */
+export async function reassignWorkflowObligationsInTx(
+  c: PoolClient,
+  input: ReassignWorkflowObligationInput,
+): Promise<Result<ManagedWorkflowObligationLedgerSnapshot>> {
+  const reason = input.reason.trim()
+  if (reason === '') {
+    return err(makeError('SCHEMA_VIOLATION', '重分派需求义务必须填写 reason'))
+  }
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  if (current === null) {
+    return err(makeError('NOT_FOUND', `找不到 workflow ${input.workflowId} 的需求义务台账`))
+  }
+  const target = current.obligations.find(
+    (o) => o.obligation_id === input.obligationId && o.status === 'ACTIVE',
+  )
+  if (target === undefined) {
+    return err(makeError('NOT_FOUND', `找不到 ACTIVE 需求义务：${input.obligationId}`))
+  }
+
+  let nextKeys: readonly string[] = []
+  let nextIds: readonly string[] = []
+  if (input.mode === 'node') {
+    const requestedKeys = [...new Set((input.nodeKeys ?? []).map((k) => k.trim()).filter(Boolean))]
+    if (requestedKeys.length === 0) {
+      return err(makeError('SCHEMA_VIOLATION', 'mode=node 时必须指定至少一个 --nodes 节点键'))
+    }
+    const nodes = (
+      await c.query<{ id: string; node_key: string }>(
+        `SELECT n.id, n.node_key
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.workflow_id = $1 AND n.node_key = ANY($2::text[])`,
+        [input.workflowId, requestedKeys],
+      )
+    ).rows
+    const idByKey = new Map(nodes.map((n) => [n.node_key, n.id]))
+    const missing = requestedKeys.filter((k) => !idByKey.has(k))
+    if (missing.length > 0) {
+      return err(makeError('NOT_FOUND', `工作流当前图中找不到节点：${missing.join(', ')}`))
+    }
+    nextKeys = requestedKeys
+    nextIds = requestedKeys.map((k) => idByKey.get(k) as string)
+  }
+
+  const now = input.now ?? new Date().toISOString()
+  const nextRevision = current.ledger_revision + 1
+  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
+    if (obl.obligation_id !== input.obligationId || obl.status !== 'ACTIVE') return obl
+    return {
+      ...obl,
+      assigned_node_keys: nextKeys,
+      assigned_node_ids: nextIds,
+      assignment_mode: input.mode,
+      reassignment_reason: reason,
+    }
+  })
+
+  await c.query(
+    `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES($1,$2,$3::jsonb)`,
+    [
+      input.workflowId,
+      'ManagedWorkflowObligationReassigned',
+      JSON.stringify({
+        obligation_id: input.obligationId,
+        previous_mode:
+          target.assignment_mode ?? (target.assigned_node_keys.length > 0 ? 'node' : 'root_only'),
+        previous_node_keys: target.assigned_node_keys,
+        next_mode: input.mode,
+        next_node_keys: nextKeys,
+        ledger_revision: nextRevision,
+        reason,
+        actor: input.actor ?? 'operator',
+        reassigned_at: now,
+      }),
+    ],
+  )
+
+  const nextSnapshot: ManagedWorkflowObligationLedgerSnapshot = {
+    ...current,
+    ledger_revision: nextRevision,
+    obligations: nextObligations,
+    reason: `reassigned:${input.obligationId}:${input.mode}`,
+    updated_at: now,
+  }
+  const saved = await appendLedgerSnapshotInTx(c, input.workflowId, nextSnapshot)
+  return ok(saved)
+}
+
+export async function reassignManagedWorkflowObligations(
+  input: ReassignWorkflowObligationInput,
+): Promise<Result<ManagedWorkflowObligationLedgerSnapshot>> {
+  return asRole('keel_control', (c) => reassignWorkflowObligationsInTx(c, input))
 }
 
 function preserveOrDiffObligations(
@@ -995,13 +1181,27 @@ const EXPLICIT_REPO_FILE_REGEX =
 const MONOREPO_SUBAPP_PREFIX_REGEX =
   /(?:^|[\s`"'(（【：:、，。；])((?:apps|packages|services|libs|modules|crates|clients|workspaces|projects|microapps|subapps)\/[A-Za-z0-9._-]+)(?=\/|$|[\s`"',.;:!?)\]}）】、，。；])/g
 
+const SHELL_COMMAND_BACKTICK_RE =
+  /`\s*(?:(?:cd|pushd)\s+[^`&&;\n]+&&\s*)?(?:pnpm|npm|yarn|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash)\b[^`]*`/gi
+const SHELL_COMMAND_INLINE_RE =
+  /(?:^|[\s:：(（])(?:(?:cd|pushd)\s+[^\s&&;\n]+\s*&&\s*)?(?:pnpm|npm|yarn|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash)\s+(?:-[^\s]+\s+)*(?:run|exec|test|vitest|jest|pytest|-C\s+\S+|--dir\s+\S+|--filter\s+\S+|--prefix\s+\S+|--directory\s+\S+|[^\s`"';，。；、)）]+\.(?:[mc]?js|[mc]?ts|tsx|jsx|py|sh))[^\n;&|`，。；、)）]*/gi
+
+/**
+ * 去除条款文本中的内联 shell 命令片段，防止把 `node scripts/ux-guard.mjs --verbose` 或
+ * `pnpm vitest run src/pages/xxx/tests/yyy.test.tsx` 等命令参数误提取为仓库根交付文件（#686-18 / #687-2）。
+ */
+function stripInlineShellCommands(text: string): string {
+  return text.replace(SHELL_COMMAND_BACKTICK_RE, ' ').replace(SHELL_COMMAND_INLINE_RE, ' ')
+}
+
 /**
  * 从需求/验收条款文本中抽取显式声明的仓库相对文件路径（如 `src/red.txt`、`apps/web3/src/index.ts`），
  * 供执行阶段验收门禁与根验收 Git 内容核查复用。
  */
 export function extractExplicitRepoFilePaths(text: string): readonly string[] {
+  const sanitized = stripInlineShellCommands(text)
   const paths = new Set<string>()
-  for (const match of text.matchAll(EXPLICIT_REPO_FILE_REGEX)) {
+  for (const match of sanitized.matchAll(EXPLICIT_REPO_FILE_REGEX)) {
     const candidate = match[1]?.trim()
     if (
       candidate !== undefined &&
@@ -1119,10 +1319,30 @@ export function inferMonorepoSubappPrefixes(input: {
 }
 
 /**
+ * 从已提交文件树中发现真实存在清单文件的子应用目录前缀（如 `apps/web`、`frontend`）。
+ * 仅在 scope_paths 未锁定具体子应用时作兜底匹配，避免误判合法子应用文件缺失（#686-18）。
+ */
+function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): readonly string[] {
+  const dirs = new Set<string>()
+  for (const filePath of treeFiles) {
+    const slash = filePath.lastIndexOf('/')
+    if (slash <= 0) continue
+    const dir = filePath.slice(0, slash)
+    const base = filePath.slice(slash + 1)
+    if (SUBAPP_MANIFEST_FILES.includes(base as (typeof SUBAPP_MANIFEST_FILES)[number])) {
+      dirs.add(dir)
+    }
+  }
+  return [...dirs].sort()
+}
+
+/**
  * 核对条款要求的交付文件是否存在于提交树中：
+ * - 若文件处于 `ignoredPaths`（被 `.gitignore` 忽略）中，直接跳过，不逼迫 `git add -f`；
  * - 若文件本身已存在于仓库根（`treeFiles.has(file)`）直接通过；
  * - 若文件已带 monorepo 容器前缀（如 `apps/web3/...`），只做精确匹配，不做二次拼接；
- * - 若文件为裸子应用路径（如 `src/...`），在合法推断的 monorepo 子应用前缀下检查 `${prefix}/${file}` 是否存在。
+ * - 若文件为裸子应用路径（如 `src/...` / `scripts/...`），优先在 `scopePaths` 确定的唯一子应用前缀下检查；
+ *   仅当 `scopePaths` 未限定具体子应用且 `inferMonorepoSubappPrefixes` 为空时，才允许匹配真实含清单文件的子应用目录。
  */
 export function findMissingDeliverableFiles(input: {
   readonly requiredFiles: readonly string[]
@@ -1130,6 +1350,7 @@ export function findMissingDeliverableFiles(input: {
   readonly scopePaths?: readonly string[]
   readonly contextTexts?: readonly string[]
   readonly changedFiles?: readonly string[]
+  readonly ignoredPaths?: ReadonlySet<string>
 }): readonly string[] {
   if (input.requiredFiles.length === 0) return []
   const subappPrefixes = inferMonorepoSubappPrefixes({
@@ -1138,22 +1359,111 @@ export function findMissingDeliverableFiles(input: {
     ...(input.contextTexts === undefined ? {} : { contextTexts: input.contextTexts }),
     ...(input.changedFiles === undefined ? {} : { changedFiles: input.changedFiles }),
   })
+  const hasExplicitConcreteScope = (input.scopePaths ?? []).some((s) => {
+    const clean = normalizeDirPrefix(s)
+    return clean !== '' && clean !== '*'
+  })
+  const effectivePrefixes =
+    subappPrefixes.length > 0
+      ? subappPrefixes
+      : hasExplicitConcreteScope
+        ? []
+        : discoverManifestSubappDirs(input.treeFiles)
   const missing: string[] = []
   for (const filePath of input.requiredFiles) {
+    if (input.ignoredPaths?.has(filePath)) continue
     if (input.treeFiles.has(filePath)) continue
     const firstSegment = filePath.split('/')[0] ?? ''
     if (MONOREPO_CONTAINER_DIRS.has(firstSegment)) {
       missing.push(filePath)
       continue
     }
-    const matchedInSubapp = subappPrefixes.some((prefix) =>
-      input.treeFiles.has(`${prefix}/${filePath}`),
-    )
+    const matchedInSubapp = effectivePrefixes.some((prefix) => {
+      const candidate = `${prefix}/${filePath}`
+      return input.treeFiles.has(candidate) || input.ignoredPaths?.has(candidate) === true
+    })
     if (!matchedInSubapp) {
       missing.push(filePath)
     }
   }
   return missing
+}
+
+/**
+ * 使用 `git check-ignore --no-index --stdin -z` 检查给定路径列表中被 `.gitignore` 忽略的路径。
+ * 兼容 Git 2.34.1；退出码 1 表示无任何路径被忽略。
+ */
+export async function findGitIgnoredPaths(
+  workspacePath: string,
+  paths: readonly string[],
+): Promise<Result<ReadonlySet<string>>> {
+  const cleanPaths = [
+    ...new Set(paths.map((p) => p.trim()).filter((p) => p !== '' && !p.includes('\0'))),
+  ]
+  if (cleanPaths.length === 0) return ok(new Set())
+  return new Promise((resolve) => {
+    const proc = spawn(
+      'git',
+      [
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        workspacePath,
+        'check-ignore',
+        '--no-index',
+        '--stdin',
+        '-z',
+      ],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      },
+    )
+    const outChunks: Buffer[] = []
+    const errChunks: Buffer[] = []
+    proc.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk))
+    proc.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk))
+    proc.on('error', (error) => {
+      resolve(err(makeError('WORKSPACE_ERROR', `无法执行 git check-ignore：${error.message}`)))
+    })
+    proc.on('close', (code) => {
+      if (code === 1) {
+        resolve(ok(new Set()))
+        return
+      }
+      if (code !== 0) {
+        const stderrText = Buffer.concat(errChunks).toString('utf8').trim()
+        resolve(
+          err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `git check-ignore 失败（exit=${String(code)}）：${stderrText || '未知错误'}`,
+            ),
+          ),
+        )
+        return
+      }
+      const stdoutText = Buffer.concat(outChunks).toString('utf8')
+      const ignored = new Set(
+        stdoutText
+          .split('\0')
+          .map((item) => item.trim())
+          .filter(Boolean),
+      )
+      resolve(ok(ignored))
+    })
+    proc.stdin.on('error', () => {
+      // 忽略子进程提前退出导致的 EPIPE
+    })
+    proc.stdin.end(`${cleanPaths.join('\0')}\0`, 'utf8')
+  })
 }
 
 export async function listCommittedTreeFiles(
@@ -1352,6 +1662,85 @@ function splitPureAndChain(command: string): readonly string[] {
   return segments.length > 1 ? segments : []
 }
 
+export interface SanitizedObligationVerifications {
+  readonly entries: NonNullable<ManagedTicketStageResult['obligation_verifications']>
+  readonly unknownIds: readonly string[]
+  readonly normalizedIds: readonly { readonly from: string; readonly to: string }[]
+  readonly droppedExtraIds: readonly string[]
+}
+
+/**
+ * 规范化模型回执中的 `obligation_verifications`（#686-23）：
+ * 1. 自动剥离 `-PLACEHOLDER` 后缀（仅当去掉后的 ID 确实在 `assignedIds` 中）；
+ * 2. 若所有 `assignedIds` 已被覆盖，则安全剔除额外的未分派 ID，避免无谓阻塞；
+ * 3. 若仍存在未匹配且未覆盖全部必备项的未知 ID，则保留并交由门禁按 `PROTOCOL_ERROR` 处理（允许 1 次格式重试）。
+ */
+export function sanitizeObligationVerifications(
+  entries: NonNullable<ManagedTicketStageResult['obligation_verifications']>,
+  assignedIds: ReadonlySet<string>,
+): SanitizedObligationVerifications {
+  const normalizedIds: { readonly from: string; readonly to: string }[] = []
+  const normalizedEntries = entries.map((entry) => {
+    if (assignedIds.has(entry.obligation_id)) return entry
+    const trimmedPlaceholder = entry.obligation_id.replace(/-PLACEHOLDER$/i, '')
+    if (trimmedPlaceholder !== entry.obligation_id && assignedIds.has(trimmedPlaceholder)) {
+      normalizedIds.push({ from: entry.obligation_id, to: trimmedPlaceholder })
+      return { ...entry, obligation_id: trimmedPlaceholder }
+    }
+    return entry
+  })
+
+  // 若规范化后同时存在同一 ID 的两项，优先保留原本就是精确 ID 的那项
+  const deduped: NonNullable<ManagedTicketStageResult['obligation_verifications']>[number][] = []
+  const rawWasExact = new Set(
+    entries.filter((e) => assignedIds.has(e.obligation_id)).map((e) => e.obligation_id),
+  )
+  const seenNormalized = new Set<string>()
+  for (let i = 0; i < normalizedEntries.length; i += 1) {
+    const entry = normalizedEntries[i]
+    const raw = entries[i]
+    if (entry === undefined || raw === undefined) continue
+    const wasRewritten = entry.obligation_id !== raw.obligation_id
+    if (wasRewritten && rawWasExact.has(entry.obligation_id)) {
+      continue
+    }
+    if (wasRewritten && seenNormalized.has(entry.obligation_id)) {
+      continue
+    }
+    seenNormalized.add(entry.obligation_id)
+    deduped.push(entry)
+  }
+
+  const coveredAssigned = new Set(
+    deduped.filter((e) => assignedIds.has(e.obligation_id)).map((e) => e.obligation_id),
+  )
+  const allAssignedCovered = assignedIds.size > 0 && coveredAssigned.size === assignedIds.size
+  const droppedExtraIds: string[] = []
+  const unknownIds: string[] = []
+  const finalEntries: NonNullable<ManagedTicketStageResult['obligation_verifications']>[number][] =
+    []
+
+  for (const entry of deduped) {
+    if (assignedIds.has(entry.obligation_id)) {
+      finalEntries.push(entry)
+      continue
+    }
+    if (allAssignedCovered) {
+      droppedExtraIds.push(entry.obligation_id)
+      continue
+    }
+    unknownIds.push(entry.obligation_id)
+    finalEntries.push(entry)
+  }
+
+  return {
+    entries: finalEntries,
+    unknownIds,
+    normalizedIds,
+    droppedExtraIds,
+  }
+}
+
 export async function validateStageObligationVerifications(input: {
   readonly stage: 'verify' | 'review'
   readonly result: ManagedTicketStageResult
@@ -1368,12 +1757,23 @@ export async function validateStageObligationVerifications(input: {
     readonly unsatisfiedIds: readonly string[]
   }>
 > {
-  const entries = input.result.obligation_verifications
-  if (entries === undefined || entries.length === 0) {
+  const rawEntries = input.result.obligation_verifications
+  if (rawEntries === undefined || rawEntries.length === 0) {
     return ok({ satisfied: [], unsatisfiedIds: [] })
   }
 
   const assignedMap = new Map(input.snapshot.obligations.map((o) => [o.obligation_id, o]))
+  const sanitized = sanitizeObligationVerifications(rawEntries, new Set(assignedMap.keys()))
+  const entries = sanitized.entries
+  if (sanitized.unknownIds.length > 0) {
+    const allowedList = [...assignedMap.keys()]
+    return err(
+      makeError(
+        'PROTOCOL_ERROR',
+        `obligation_verifications 包含未知或未分派给当前票据的需求 ID：${sanitized.unknownIds.join(', ')}（允许的 ID：${allowedList.length > 0 ? allowedList.join(', ') : '无'}）`,
+      ),
+    )
+  }
   const seen = new Set<string>()
   const satisfied: ValidatedObligationVerificationItem[] = []
   const unsatisfiedIds: string[] = []
@@ -1503,12 +1903,14 @@ export async function validateStageObligationVerifications(input: {
       const effectiveChangedFiles = input.changedFiles ?? input.snapshot.changedFiles
       const effectiveContextTexts =
         input.snapshot.contextTexts ?? input.snapshot.obligations.map((obl) => obl.text)
+      const ignoredRes = await findGitIgnoredPaths(input.worktreePath, requiredFiles)
       const missing = findMissingDeliverableFiles({
         requiredFiles,
         treeFiles,
         ...(effectiveScopePaths === undefined ? {} : { scopePaths: effectiveScopePaths }),
         ...(effectiveChangedFiles === undefined ? {} : { changedFiles: effectiveChangedFiles }),
         contextTexts: effectiveContextTexts,
+        ...(ignoredRes.ok ? { ignoredPaths: ignoredRes.value } : {}),
       })
       if (missing.length > 0) {
         return err(
@@ -1895,6 +2297,9 @@ export function projectObligationCoverage(
   if (obligation.status === 'SUPERSEDED') {
     return { ...obligation, coverage_status: 'UNCOVERED' }
   }
+  if (obligation.assignment_mode === 'waived') {
+    return { ...obligation, coverage_status: 'SATISFIED' }
+  }
   if (obligation.satisfied_by !== null) {
     if (obligation.satisfied_by.ledger_revision < obligation.min_valid_ledger_revision) {
       return { ...obligation, coverage_status: 'STALE_REVISION' }
@@ -1976,7 +2381,7 @@ export async function queryWorkflowObligationLedgerInTx(
   const views = ledger.obligations.map((obl) =>
     projectObligationCoverage(obl, ledger.ledger_revision, evidenceByNode),
   )
-  const active = views.filter((o) => o.status === 'ACTIVE')
+  const active = views.filter((o) => o.status === 'ACTIVE' && o.assignment_mode !== 'waived')
   const uncovered = active
     .filter((o) => o.coverage_status === 'UNCOVERED')
     .map((o) => o.obligation_id)
@@ -2071,11 +2476,14 @@ export async function verifyTaskObligationsForDeliveryInTx(
 
   const missing: RequirementObligationView[] = []
   for (const obl of queried.value.obligations) {
-    if (obl.status !== 'ACTIVE') continue
+    if (obl.status !== 'ACTIVE' || obl.assignment_mode === 'waived') continue
     const assignedToNode =
       obl.assigned_node_ids.includes(nodeRow.id) ||
       obl.assigned_node_keys.includes(nodeRow.node_key)
-    const isUnassigned = obl.assigned_node_ids.length === 0 && obl.assigned_node_keys.length === 0
+    const isUnassigned =
+      obl.assignment_mode !== 'root_only' &&
+      obl.assigned_node_ids.length === 0 &&
+      obl.assigned_node_keys.length === 0
     const isRevisionRequirement = obl.min_valid_ledger_revision > 1 || obl.source_kind !== 'intake'
     // 显式结构化验收项（验收章节、需求清单、可信评论补充）在合并许可前必须具备逐项验证绑定；
     // 无章节无清单的纯单句标题（prose_clause / fallback_title）若未修订且无已绑定过期证据，则交由根验收兜底。

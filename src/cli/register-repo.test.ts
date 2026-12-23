@@ -737,6 +737,30 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     expect(await checkTimeoutRow(url)).toBeNull()
   })
 
+  it('支持 --deliverable-path-gate strict|escalate_human|off 并拒绝非法值', async () => {
+    const url = remote('deliverable-gate')
+    const readGate = async (remoteUrl: string) =>
+      (
+        await asOwner((c) =>
+          c.query<{ deliverable_path_gate: string }>(
+            `SELECT deliverable_path_gate FROM repo WHERE remote_url=$1`,
+            [remoteUrl],
+          ),
+        )
+      ).rows[0]?.deliverable_path_gate
+
+    expect((await run([url])).exitCode).toBeUndefined()
+    expect(await readGate(url)).toBe('strict')
+    expect((await run([url, '--deliverable-path-gate', 'escalate_human'])).exitCode).toBeUndefined()
+    expect(await readGate(url)).toBe('escalate_human')
+    expect((await run([url, '--issue-label', 'ops'])).exitCode).toBeUndefined()
+    expect(await readGate(url)).toBe('escalate_human')
+    expect((await run([url, '--deliverable-path-gate', 'off'])).exitCode).toBeUndefined()
+    expect(await readGate(url)).toBe('off')
+    expect((await run([url, '--deliverable-path-gate', 'warn'])).exitCode).toBe(1)
+    expect(await readGate(url)).toBe('off')
+  })
+
   it('支持 --elevated-review / --elevated-paths / --elevated-review-profile / --elevated-review-passes 并保留原值及拒绝非法组合', async () => {
     const url = remote('elevated-ok')
     const elevatedRow = async (remoteUrl: string) => {

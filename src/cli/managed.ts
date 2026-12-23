@@ -47,6 +47,10 @@ import {
   applyManagedRecovery,
   diagnoseManagedRecovery,
 } from '../control/managed/recovery-diagnosis.js'
+import {
+  type ObligationAssignmentMode,
+  reassignManagedWorkflowObligations,
+} from '../control/managed/requirement-obligations.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
@@ -294,6 +298,7 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
 工作流与排障自愈:
   workflow-list
   workflow-retry --workflow UUID [--node NODE_KEY]
+  workflow-obligation-reassign --workflow UUID --obligation OBL_ID --mode node|root_only|waived [--nodes k1,k2] [--reason TEXT]
   workflow-cancel --workflow UUID --graph-version N --reason TEXT [--reconcile-merged-target UUID | --reconcile-closed-target UUID]
   worktree-prune [--retention-hours N] [--workflow UUID] [--limit N] [--dry-run]
   issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
@@ -766,6 +771,40 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         )
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
+        return
+      }
+      case 'workflow-obligation-reassign': {
+        const flags = parseFlags(rest, ['workflow', 'obligation', 'mode', 'nodes', 'reason'])
+        const workflowId = uuid(required(flags, 'workflow'), '--workflow')
+        const obligationId = required(flags, 'obligation').trim()
+        const modeRaw = required(flags, 'mode').trim()
+        if (modeRaw !== 'node' && modeRaw !== 'root_only' && modeRaw !== 'waived') {
+          throw new Error('--mode 只接受 node / root_only / waived')
+        }
+        const nodesRaw = optional(flags, 'nodes')
+        const nodeKeys =
+          nodesRaw === undefined
+            ? undefined
+            : nodesRaw
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+        const reason = optional(flags, 'reason') ?? 'operator_reassignment'
+        const result = await reassignManagedWorkflowObligations({
+          workflowId,
+          obligationId,
+          mode: modeRaw as ObligationAssignmentMode,
+          ...(nodeKeys === undefined ? {} : { nodeKeys }),
+          reason,
+        })
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson({
+          workflow_id: workflowId,
+          obligation_id: obligationId,
+          mode: modeRaw,
+          ledger_revision: result.value.ledger_revision,
+          reason,
+        })
         return
       }
       case 'issue-redrive': {
