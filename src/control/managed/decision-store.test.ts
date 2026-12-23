@@ -768,7 +768,7 @@ describe('决策台账 store', () => {
     expect(inferredMenu.options).toEqual(['核对现场', '取消并停止当前任务（拒绝本次变更）'])
     expect(ownerAuthSpec.optionSpecs).toEqual([
       { text: '取消旧配置并切换到 OAuth', control_effect: 'approve_once' },
-      { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+      { text: '停止并等待人工处理', control_effect: 'stop_and_wait', action_kind: 'stop_and_wait' },
     ])
 
     const verifyReworkSeed = await seedQuestion()

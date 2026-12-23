@@ -47,7 +47,27 @@
         "properties": {
           "id": {"type": "string", "minLength": 1, "maxLength": 100},
           "text": {"type": "string", "minLength": 1, "maxLength": 4000},
-          "control_effect": {"enum": ["business_choice", "approve_once", "stop_and_wait"]}
+          "control_effect": {"enum": ["business_choice", "approve_once", "stop_and_wait"]},
+          "action_kind": {
+            "enum": [
+              "approve_merge",
+              "rework_pr",
+              "reject_pr",
+              "adopt_head",
+              "reobserve_checks",
+              "reverify",
+              "rework_execute",
+              "adopt_commit",
+              "reset_worktree",
+              "expand_scope",
+              "reconcile_pr",
+              "extend_attempts",
+              "resume_default",
+              "stop_and_wait",
+              "business_choice"
+            ]
+          },
+          "action_payload": {"type": "object", "additionalProperties": true}
         }
       }
     },

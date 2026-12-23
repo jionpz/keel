@@ -292,7 +292,7 @@ const MANAGED_HELP = `keel managed — jstack managed 人工运维与控制面 C
   ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
   ticket-pr-decide TASK_UUID --decision approve|reject|rework|adopt_head --head-sha SHA [--feedback TEXT] [--reason TEXT]
   ticket-pause TASK_UUID --reason TEXT
-  ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
+  ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]] [--extend-attempts N]
   ticket-cancel TASK_UUID --reason TEXT
 
 工作流与排障自愈:
@@ -455,12 +455,12 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
       case 'ticket-resume': {
         if (rest.length === 0 || rest[0]?.startsWith('--'))
           throw new Error(
-            '用法：managed ticket-resume <task UUID> [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]',
+            '用法：managed ticket-resume <task UUID> [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]] [--extend-attempts N]',
           )
         const taskId = uuid(rest[0] ?? '', 'task ID')
         const flags = parseFlags(
           rest.slice(1),
-          ['adopt-commit', 'reset-worktree', 'reverify', 'expand-scope'],
+          ['adopt-commit', 'reset-worktree', 'reverify', 'expand-scope', 'extend-attempts'],
           ['adopt-commit', 'reset-worktree', 'reverify'],
         )
         const adoptCommit = flags.has('adopt-commit')
@@ -468,6 +468,14 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         const reverify = flags.has('reverify')
         if ([adoptCommit, resetWorktree, reverify].filter(Boolean).length > 1) {
           throw new Error('--adopt-commit、--reset-worktree 与 --reverify 不能同时使用')
+        }
+        const extendAttemptsRaw = optional(flags, 'extend-attempts')
+        const extendAttempts =
+          extendAttemptsRaw === undefined
+            ? undefined
+            : positiveInteger(extendAttemptsRaw, '--extend-attempts')
+        if (extendAttempts !== undefined && extendAttempts > 20) {
+          throw new Error('--extend-attempts 必须是 1..20 的整数')
         }
         const expandRaw = optional(flags, 'expand-scope')
         const expandScope =
@@ -490,6 +498,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         const result = await resumeManagedTicket(taskId, new Date().toISOString(), {
           mode,
           ...(expandScope === undefined ? {} : { expandScope }),
+          ...(extendAttempts === undefined ? {} : { extendAttempts }),
         })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)

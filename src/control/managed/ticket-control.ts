@@ -47,6 +47,7 @@ export type ResumeManagedTicketMode = 'default' | 'adopt-commit' | 'reset-worktr
 export interface ResumeManagedTicketOptions {
   readonly mode?: ResumeManagedTicketMode
   readonly expandScope?: readonly string[]
+  readonly extendAttempts?: number
 }
 
 const RESUME_HANDOFF_CLEANUP_SQL =
@@ -248,8 +249,23 @@ export async function resumeManagedTicket(
       return err(makeError('CONFLICT', `ticket task 当前是 ${row.status}，不是 PAUSED`))
     assertManagedTicketStatusTransition(row.status, 'READY', 'ResumeTicket')
     if (await ticketHasBoundCheckTarget(taskId, c)) {
+      const latestTarget = (
+        await c.query<{ status: string }>(
+          'SELECT status FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',
+          [taskId],
+        )
+      ).rows[0]
+      const latestFailedOrRework =
+        latestTarget?.status === 'FAILED' &&
+        (row.current_stage === 'execute' || row.current_stage === 'verify') &&
+        row.pending_decision_id === null &&
+        row.lease_token === null
       const resettable = await canResetBoundCiRework(c, row)
-      if (!resettable || mode !== 'reset-worktree' || options.expandScope !== undefined) {
+      const allowNarrowResume =
+        options.expandScope === undefined &&
+        ((mode === 'reset-worktree' && (resettable || latestFailedOrRework)) ||
+          (mode === 'adopt-commit' && latestFailedOrRework))
+      if (!allowNarrowResume) {
         return err(
           makeError(
             'CONFLICT',
@@ -270,7 +286,28 @@ export async function resumeManagedTicket(
       return err(makeError('CONFLICT', budgetCheck.reason))
     }
     let extendedSliceMaxAttempts: number | null = null
-    if (row.attempts >= row.max_attempts) {
+    if (options.extendAttempts !== undefined) {
+      if (
+        !Number.isSafeInteger(options.extendAttempts) ||
+        options.extendAttempts < 1 ||
+        options.extendAttempts > 20
+      ) {
+        return err(makeError('SCHEMA_VIOLATION', '--extend-attempts 必须是 1..20 的整数'))
+      }
+      if (
+        budgetCheck.remainingExplicitAttempts !== null &&
+        budgetCheck.remainingExplicitAttempts <= 0
+      ) {
+        return err(
+          makeError('CONFLICT', `ticket ${row.ticket_id} 已达所有者显式尝试上限，无法扩充尝试预算`),
+        )
+      }
+      const allowedExtra =
+        budgetCheck.remainingExplicitAttempts === null
+          ? options.extendAttempts
+          : Math.min(options.extendAttempts, budgetCheck.remainingExplicitAttempts)
+      extendedSliceMaxAttempts = Math.max(row.max_attempts, row.attempts) + allowedExtra
+    } else if (row.attempts >= row.max_attempts) {
       if (!budgetCheck.highAutonomy) {
         return err(
           makeError(

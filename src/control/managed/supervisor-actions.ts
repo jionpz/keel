@@ -532,7 +532,15 @@ export async function executeApprovedSupervisorActionInTx(
     settleTime,
     prepared.adaptiveCfg,
   )
-  const unobservableCap = Math.max(0, prepared.adaptiveCfg.maxUnobservableBudgetRescues ?? 1)
+  const defaultUnobservableCap =
+    prepared.autonomyPreset === 'high_autonomy' &&
+    settleBudgetState.ownerHardCaps.maxCostUsd === null
+      ? 3
+      : 1
+  const unobservableCap = Math.max(
+    0,
+    prepared.adaptiveCfg.maxUnobservableBudgetRescues ?? defaultUnobservableCap,
+  )
   const effectiveRescuesUsed =
     settleBudgetState.ledger.supervisory_rescue_count + settleBudgetState.ledger.inherited_rescues
   const allowConservativeUnobservableBudget =

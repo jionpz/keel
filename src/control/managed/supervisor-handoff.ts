@@ -168,6 +168,8 @@ export function isInternalSupervisoryMenuOptions(
 export interface CleanOwnerOptionSpec {
   readonly text: string
   readonly control_effect: 'business_choice' | 'approve_once' | 'stop_and_wait'
+  readonly action_kind?: import('./decision-applicability.js').DecisionOptionActionKind
+  readonly action_payload?: Record<string, unknown>
 }
 
 export interface CleanOwnerEscalationSpec {
@@ -333,7 +335,26 @@ export function projectLegacySupervisoryOwnerOptions(
     id: spec.control_effect === 'stop_and_wait' ? pickStopId() : pickContinueId(),
     text: spec.text,
     control_effect: spec.control_effect,
+    ...(spec.action_kind === undefined ? {} : { action_kind: spec.action_kind }),
+    ...(spec.action_payload === undefined ? {} : { action_payload: spec.action_payload }),
   }))
+}
+
+function inferOwnerOptionActionKind(
+  text: string,
+  isStop: boolean,
+): import('./decision-applicability.js').DecisionOptionActionKind | undefined {
+  if (isStop) return 'stop_and_wait'
+  const lower = text.trim().toLowerCase()
+  if (/reobserve_checks|重新观测|重观测/.test(lower)) return 'reobserve_checks'
+  if (/adopt_commit|采纳已提交/.test(lower)) return 'adopt_commit'
+  if (/reset_worktree|重置工作区|重置并重跑/.test(lower)) return 'reset_worktree'
+  if (/reverify|重新验证|重验/.test(lower)) return 'reverify'
+  if (/rework|返工修复|回到\s*execute/.test(lower)) return 'rework_execute'
+  if (/reconcile_pr|对账\s*pr|核对远端\s*pr/.test(lower)) return 'reconcile_pr'
+  if (/expand_scope|扩圈|扩展.*scope/.test(lower)) return 'expand_scope'
+  if (/extend_attempts|增加尝试|放宽尝试|扩充尝试/.test(lower)) return 'extend_attempts'
+  return undefined
 }
 
 function isNewOwnerOptionText(text: string): boolean {
@@ -365,17 +386,35 @@ export function buildCleanOwnerEscalationSpec(input: {
       .filter(isNewOwnerOptionText)
       .slice(0, 4)
     if (sanitized.length >= 2) {
-      const specs: CleanOwnerOptionSpec[] = sanitized.map((text) => ({
-        text,
-        control_effect: isStopDecisionOption(text)
-          ? 'stop_and_wait'
-          : esc.kind === 'business_tradeoff'
-            ? 'business_choice'
-            : 'approve_once',
-      }))
+      const specs: CleanOwnerOptionSpec[] = sanitized.map((text) => {
+        const isStop = isStopDecisionOption(text)
+        const inferredActionKind = inferOwnerOptionActionKind(text, isStop)
+        return {
+          text,
+          control_effect: isStop
+            ? 'stop_and_wait'
+            : esc.kind === 'business_tradeoff'
+              ? 'business_choice'
+              : 'approve_once',
+          ...(inferredActionKind === undefined ? {} : { action_kind: inferredActionKind }),
+        }
+      })
+      if (!specs.some((s) => s.control_effect !== 'stop_and_wait')) {
+        specs.unshift({
+          text:
+            esc.kind === 'authorization_or_budget'
+              ? '已补充所需授权或预算，继续恢复执行'
+              : '确认当前状态并继续执行',
+          control_effect: 'approve_once',
+          action_kind: 'resume_default',
+        })
+      }
       return {
-        question: alignOwnerQuestion(esc.question.trim(), sanitized),
-        options: sanitized,
+        question: alignOwnerQuestion(
+          esc.question.trim(),
+          specs.map((s) => s.text),
+        ),
+        options: specs.map((s) => s.text),
         optionSpecs: specs,
         whyOwnerNeeded: esc.why_owner_needed.trim(),
         kind:
@@ -401,26 +440,31 @@ export function buildCleanOwnerEscalationSpec(input: {
   const optionSpecs: CleanOwnerOptionSpec[] = []
   for (const alt of cleanAlts) {
     if (!optionSpecs.some((entry) => entry.text === alt)) {
+      const isStop = isStopDecisionOption(alt)
+      const inferredActionKind = inferOwnerOptionActionKind(alt, isStop)
       optionSpecs.push({
         text: alt.slice(0, 480),
-        control_effect: isStopDecisionOption(alt) ? 'stop_and_wait' : 'business_choice',
+        control_effect: isStop ? 'stop_and_wait' : 'business_choice',
+        ...(inferredActionKind === undefined ? {} : { action_kind: inferredActionKind }),
       })
     }
     if (optionSpecs.length >= 2) break
   }
-  if (optionSpecs.length === 0) {
-    optionSpecs.push({
+  if (!optionSpecs.some((opt) => opt.control_effect !== 'stop_and_wait')) {
+    optionSpecs.unshift({
       text:
         missingAuth.length > 0
           ? '已补充所需授权或配置，允许继续执行'
           : '确认已按业务目标完成处置，允许继续执行',
       control_effect: 'approve_once',
+      action_kind: 'resume_default',
     })
   }
   if (!optionSpecs.some((opt) => opt.control_effect === 'stop_and_wait')) {
     optionSpecs.push({
       text: '取消并停止当前任务（拒绝本次变更）',
       control_effect: 'stop_and_wait',
+      action_kind: 'stop_and_wait',
     })
   }
 
