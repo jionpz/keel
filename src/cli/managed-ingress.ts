@@ -6,10 +6,13 @@ import type { IssueCommentPage } from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import {
+  classifyOpenBlockingIssues,
   clearIssueIntakeStatus,
   clearIssueIntakeStatusesBatch,
   type IntakeVisibilityStatus,
+  listActiveManagedWorkflowIssueNumbers,
   pruneClosedOrUnlabeledIntakeStatuses,
+  readRepoIssueLabel,
   recordIssueIntakeStatus,
 } from '../control/intake-visibility.js'
 import { readRepoAutonomyCapabilitiesInTx } from '../control/managed/autonomy-runtime.js'
@@ -828,11 +831,38 @@ function createDefaultIntakeVisibilityHooks(
   return {
     onBlockedDependency: async (ctx, openBlockers) => {
       if (!UUID_RE.test(ctx.repoId)) return
+      const detailed =
+        typeof provider.listOpenBlockingIssues === 'function'
+          ? await provider.listOpenBlockingIssues(ctx.remoteUrl, ctx.issueNumber)
+          : null
+      if (detailed !== null && detailed.ok) {
+        const blockerNumbers = detailed.value.map((item) => item.number)
+        const [repoLabel, activeWorkflowIssueNumbers] = await Promise.all([
+          readRepoIssueLabel(ctx.repoId),
+          listActiveManagedWorkflowIssueNumbers(ctx.repoId, blockerNumbers),
+        ])
+        const classified = classifyOpenBlockingIssues({
+          repoLabel,
+          blockers: detailed.value,
+          activeWorkflowIssueNumbers,
+          openBlockersFallbackCount: openBlockers,
+        })
+        await observe(ctx, 'blocked_dependency', classified.reason, {
+          openBlockers,
+          blockerNumbers: classified.blockerNumbers,
+        })
+        return
+      }
       const observed = await provider.listOpenBlockingIssueNumbers(ctx.remoteUrl, ctx.issueNumber)
-      await observe(ctx, 'blocked_dependency', `存在 ${openBlockers} 个未关闭的前置依赖`, {
-        openBlockers,
-        blockerNumbers: observed.ok ? observed.value : [],
-      })
+      await observe(
+        ctx,
+        'blocked_dependency',
+        `blocker_in_flight: 存在 ${openBlockers} 个未关闭的前置依赖`,
+        {
+          openBlockers,
+          blockerNumbers: observed.ok ? observed.value : [],
+        },
+      )
     },
     onQueuedCapacity: async (ctx, activeCount, concurrencyLimit) => {
       if (!UUID_RE.test(ctx.repoId)) return

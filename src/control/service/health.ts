@@ -88,6 +88,14 @@ export interface ServiceQueueSnapshot {
   readonly checks: StatusCounts
 }
 
+export interface DeadlockedIssueSummary {
+  readonly repo_id: string
+  readonly issue_number: number
+  readonly issue_title: string
+  readonly blocker_numbers: readonly number[]
+  readonly reason: string
+}
+
 export interface ServiceRecoverySnapshot {
   readonly awaiting_human: number
   readonly awaiting_tianwen: number
@@ -96,6 +104,7 @@ export interface ServiceRecoverySnapshot {
   readonly uncertain_actions: number
   readonly blocked_actions: number
   readonly spec_sync_incomplete: number
+  readonly dependency_deadlock_count: number
 }
 
 export interface ServiceStatusSnapshot {
@@ -119,6 +128,7 @@ export interface ServiceStatusSnapshot {
     readonly outbox: number
   }
   readonly recovery: ServiceRecoverySnapshot
+  readonly deadlocked_issues?: readonly DeadlockedIssueSummary[]
   readonly runtime?: {
     readonly version: string
     readonly tag: string | null
@@ -222,12 +232,13 @@ export async function assertServiceSchema(): Promise<void> {
   })
 }
 
-type QueueBucket = keyof ServiceQueueSnapshot | 'spec_sync_incomplete'
+type QueueBucket = keyof ServiceQueueSnapshot | 'spec_sync_incomplete' | 'dependency_deadlock'
 
-/** 单次 UNION ALL 批量聚合 6 张队列表状态计数与未读全需求工作流数，避免千单规模下多次顺序扫表往返。 */
+/** 单次 UNION ALL 批量聚合 6 张队列表状态计数、未读全需求工作流数与外部依赖死锁数，避免千单规模下多次顺序扫表往返。 */
 async function readAllQueueStatusCounts(client: PoolClient): Promise<{
   readonly queues: ServiceQueueSnapshot
   readonly specSyncIncomplete: number
+  readonly dependencyDeadlockCount: number
 }> {
   const result = await client.query<{ bucket: QueueBucket; status: string; count: number }>(
     `SELECT 'tickets'::text AS bucket, status::text AS status, count(*)::int AS count
@@ -254,7 +265,12 @@ async function readAllQueueStatusCounts(client: PoolClient): Promise<{
      SELECT 'spec_sync_incomplete'::text, 'blocked'::text, count(*)::int
        FROM managed_workflow
       WHERE status NOT IN ('DONE', 'FAILED', 'CANCELLED')
-        AND spec_sync_status IN ('incomplete', 'failed')`,
+        AND spec_sync_status IN ('incomplete', 'failed')
+     UNION ALL
+     SELECT 'dependency_deadlock'::text, 'blocked'::text, count(*)::int
+       FROM repo_issue_intake_status
+      WHERE status = 'blocked_dependency'
+        AND reason LIKE 'blocker_unmanaged_deadlock:%'`,
   )
   const maps: Record<keyof ServiceQueueSnapshot, Record<string, number>> = {
     tickets: {},
@@ -265,10 +281,15 @@ async function readAllQueueStatusCounts(client: PoolClient): Promise<{
     checks: {},
   }
   let specSyncIncomplete = 0
+  let dependencyDeadlockCount = 0
   for (const row of result.rows) {
     const count = Number(row.count)
     if (row.bucket === 'spec_sync_incomplete') {
       specSyncIncomplete = count
+      continue
+    }
+    if (row.bucket === 'dependency_deadlock') {
+      dependencyDeadlockCount = count
       continue
     }
     const target = maps[row.bucket]
@@ -279,6 +300,7 @@ async function readAllQueueStatusCounts(client: PoolClient): Promise<{
   return {
     queues: maps,
     specSyncIncomplete,
+    dependencyDeadlockCount,
   }
 }
 
@@ -355,7 +377,37 @@ export async function readServiceStatus(
     const missing = REQUIRED_SERVICE_COMPONENTS.filter((name) => !present.has(name))
     const expected = expectedComponents(healthRows.rows)
 
-    const { queues, specSyncIncomplete } = await readAllQueueStatusCounts(c)
+    const { queues, specSyncIncomplete, dependencyDeadlockCount } =
+      await readAllQueueStatusCounts(c)
+    const deadlockedIssues: DeadlockedIssueSummary[] =
+      dependencyDeadlockCount > 0
+        ? (
+            await c.query<{
+              repo_id: string
+              issue_number: number
+              issue_title: string
+              blocker_numbers: unknown
+              reason: string
+            }>(
+              `SELECT repo_id, issue_number, issue_title, blocker_numbers, reason
+               FROM repo_issue_intake_status
+               WHERE status = 'blocked_dependency'
+                 AND reason LIKE 'blocker_unmanaged_deadlock:%'
+               ORDER BY updated_at ASC
+               LIMIT 20`,
+            )
+          ).rows.map((row) => ({
+            repo_id: row.repo_id,
+            issue_number: Number(row.issue_number),
+            issue_title: row.issue_title,
+            blocker_numbers: Array.isArray(row.blocker_numbers)
+              ? row.blocker_numbers.filter(
+                  (n): n is number => typeof n === 'number' && Number.isInteger(n),
+                )
+              : [],
+            reason: row.reason,
+          }))
+        : []
     const serviceRow = healthRows.rows.find((row) => row.name === 'service')
     const serviceCp =
       serviceRow?.checkpoint !== null && typeof serviceRow?.checkpoint === 'object'
@@ -445,6 +497,7 @@ export async function readServiceStatus(
       uncertain_actions: queues.outbox.UNCERTAIN ?? 0,
       blocked_actions: activeOutboxProblems.blocked,
       spec_sync_incomplete: specSyncIncomplete,
+      dependency_deadlock_count: dependencyDeadlockCount,
     }
 
     const unhealthy =
@@ -479,6 +532,7 @@ export async function readServiceStatus(
         outbox: deadLetter.outbox,
       },
       recovery,
+      deadlocked_issues: deadlockedIssues,
       runtime: runtimeSnapshot,
     }
   })
