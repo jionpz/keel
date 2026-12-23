@@ -17,7 +17,11 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { readLivePrObservation } from '../../shared/live-pr-observation.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
-import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  getRepoBinding,
+  type RepoActionBinding,
+  rebindCheckTargetPermitIfNeededInTx,
+} from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { reobserveClearedPrConflict } from './check-recovery.js'
 import {
@@ -469,53 +473,150 @@ export async function loadEscalationContextInTx(
     (request.action_category === 'merge_pr.redline' ||
       request.action_category === 'merge_pr.elevated_review')
   ) {
+    const priorReevalForMerge = readHumanReevalState(task.handoff)
+    const missingFactRecheckCount =
+      priorReevalForMerge !== null &&
+      priorReevalForMerge.request_id === request.id &&
+      priorReevalForMerge.last_attribution === 'transient_resource_unavailable' &&
+      priorReevalForMerge.last_owner_only === false
+        ? priorReevalForMerge.reeval_count
+        : 0
+    const hasMergePolicyAuthority = hasActiveDelegatedMergeAuthority(
+      allPolicies,
+      task.repo_id,
+      repoBinding.remote_url,
+      repoBinding.default_branch,
+      now,
+    )
     const downgradeObj =
       objectRecord(handoffObj?.redline_downgrade) ??
       objectRecord(handoffObj?.elevated_review_downgrade)
     const downgradeHead = typeof downgradeObj?.head_sha === 'string' ? downgradeObj.head_sha : null
-    const headSha = checkTarget?.head_sha ?? downgradeHead
-    if (headSha !== null && task.worktree_path.trim() !== '') {
-      const base = await effectiveRedlineBaseline(task.worktree_path, task, headSha)
-      const files = await changedFiles(task.worktree_path, base, headSha)
-      const diffRes = await diffDigest(task.worktree_path, task.baseline_commit, headSha)
-      if (files.ok && diffRes.ok) {
-        const extraMatched =
-          downgradeHead === headSha && Array.isArray(downgradeObj?.matched_files)
-            ? downgradeObj.matched_files.filter((item): item is string => typeof item === 'string')
-            : []
-        const allChanged = [...new Set([...files.value, ...extraMatched])].sort()
-        const hasReadyChecks =
-          checkTarget !== null &&
-          checkTarget.status === 'READY' &&
-          checkTarget.head_sha === headSha &&
-          checkTarget.evidence_digest !== null
-        let hasQualifyingElevatedReview = false
-        if (repoBinding.elevated_review === 'on' && repoBinding.elevated_review_profile !== null) {
-          const reviewGate = await findQualifyingReviewStage(c, task.id, headSha, diffRes.value)
-          if (reviewGate.ok) {
-            const elevatedVerify = verifyElevatedReviewGate(
-              reviewGate.value.elevatedReviewGate,
-              headSha,
-              diffRes.value,
-              repoBinding,
-              task.handoff,
-            )
-            hasQualifyingElevatedReview = elevatedVerify.ok
-          }
-        }
-        const hasMergePolicyAuthority = hasActiveDelegatedMergeAuthority(
-          allPolicies,
-          task.repo_id,
-          repoBinding.remote_url,
-          repoBinding.default_branch,
-          now,
-        )
+    const expectedHeadSha = downgradeHead ?? checkTarget?.head_sha ?? null
+    const liveObs = readLivePrObservation(task.handoff)
+    const observedHeadChanged =
+      expectedHeadSha !== null &&
+      liveObs !== null &&
+      liveObs.observed_head_sha !== null &&
+      /^[a-f0-9]{40}$/.test(liveObs.observed_head_sha) &&
+      liveObs.observed_head_sha !== expectedHeadSha
+    if (expectedHeadSha === null) {
+      mergeGovernance = {
+        changedFiles: [],
+        hasReadyChecks: false,
+        hasQualifyingElevatedReview: false,
+        hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
+        hasMergePolicyAuthority,
+        factsComplete: false,
+        missingFacts: ['bound_head_sha'],
+        missingFactRecheckCount,
+      }
+    } else if (observedHeadChanged) {
+      mergeGovernance = {
+        changedFiles: [],
+        hasReadyChecks: false,
+        hasQualifyingElevatedReview: false,
+        hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
+        hasMergePolicyAuthority,
+        factsComplete: true,
+        headChangedDuringWait: true,
+      }
+    } else {
+      const wt =
+        task.worktree_path.trim() === '' ? null : await inspectTicketWorktree(task.worktree_path)
+      if (wt?.ok && wt.value.head !== expectedHeadSha) {
         mergeGovernance = {
-          changedFiles: allChanged,
-          hasReadyChecks,
-          hasQualifyingElevatedReview,
+          changedFiles: [],
+          hasReadyChecks: false,
+          hasQualifyingElevatedReview: false,
           hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
           hasMergePolicyAuthority,
+          factsComplete: true,
+          headChangedDuringWait: true,
+        }
+      } else if (wt === null || !wt.ok || !wt.value.clean) {
+        mergeGovernance = {
+          changedFiles: [],
+          hasReadyChecks: false,
+          hasQualifyingElevatedReview: false,
+          hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
+          hasMergePolicyAuthority,
+          factsComplete: false,
+          missingFacts: ['worktree_or_diff'],
+          missingFactRecheckCount,
+        }
+      } else {
+        const base = await effectiveRedlineBaseline(task.worktree_path, task, expectedHeadSha)
+        const files = await changedFiles(task.worktree_path, base, expectedHeadSha)
+        const diffRes = await diffDigest(task.worktree_path, task.baseline_commit, expectedHeadSha)
+        if (!files.ok || !diffRes.ok) {
+          mergeGovernance = {
+            changedFiles: [],
+            hasReadyChecks: false,
+            hasQualifyingElevatedReview: false,
+            hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
+            hasMergePolicyAuthority,
+            factsComplete: false,
+            missingFacts: ['worktree_or_diff'],
+            missingFactRecheckCount,
+          }
+        } else {
+          const extraMatched =
+            downgradeHead === expectedHeadSha && Array.isArray(downgradeObj?.matched_files)
+              ? downgradeObj.matched_files.filter(
+                  (item): item is string => typeof item === 'string',
+                )
+              : []
+          const allChanged = [...new Set([...files.value, ...extraMatched])].sort()
+          const targetMatchesHeadAndRepo =
+            checkTarget !== null &&
+            checkTarget.head_sha === expectedHeadSha &&
+            checkTarget.remote_url === repoBinding.remote_url &&
+            checkTarget.base_branch === repoBinding.default_branch
+          const hasReadyChecks =
+            targetMatchesHeadAndRepo &&
+            checkTarget.status === 'READY' &&
+            checkTarget.evidence_digest !== null
+          const canObserveCurrentHeadChecks =
+            !hasReadyChecks &&
+            targetMatchesHeadAndRepo &&
+            (checkTarget.status === 'PENDING' ||
+              checkTarget.status === 'CHECKING' ||
+              (checkTarget.status === 'FAILED' &&
+                checkTarget.failure_kind !== 'CHECK_RED' &&
+                checkTarget.reobserve_deadline_at === null))
+          let hasQualifyingElevatedReview = false
+          if (
+            repoBinding.elevated_review === 'on' &&
+            repoBinding.elevated_review_profile !== null
+          ) {
+            const reviewGate = await findQualifyingReviewStage(
+              c,
+              task.id,
+              expectedHeadSha,
+              diffRes.value,
+            )
+            if (reviewGate.ok) {
+              const elevatedVerify = verifyElevatedReviewGate(
+                reviewGate.value.elevatedReviewGate,
+                expectedHeadSha,
+                diffRes.value,
+                repoBinding,
+                task.handoff,
+              )
+              hasQualifyingElevatedReview = elevatedVerify.ok
+            }
+          }
+          mergeGovernance = {
+            changedFiles: allChanged,
+            hasReadyChecks,
+            hasQualifyingElevatedReview,
+            hadTransientElevatedUnavailable: elevatedUnavailableObj !== null,
+            hasMergePolicyAuthority,
+            factsComplete: true,
+            canObserveCurrentHeadChecks,
+            missingFactRecheckCount,
+          }
         }
       }
     }
@@ -1000,7 +1101,9 @@ export async function tryReevaluateWaitingHuman(
       }
     }
 
-    if (exit === 'keep_waiting_human' || triggerMode === 'deterministic_fact_recheck') {
+    const recordKeepWaitingHuman = async (
+      overrideExit: 'keep_waiting_human' = 'keep_waiting_human',
+    ) => {
       const seenFingerprints =
         triggerMode === 'deterministic_fact_recheck'
           ? [...(priorReeval?.seen_fact_fingerprints ?? []), ctx.factEpochTag].slice(-20)
@@ -1046,9 +1149,13 @@ export async function tryReevaluateWaitingHuman(
         ...(deterministicCount === undefined
           ? {}
           : { deterministicRecheckCount: deterministicCount }),
-        recommendedExit: triggerMode === 'deterministic_fact_recheck' ? 'keep_waiting_human' : exit,
+        recommendedExit: overrideExit,
       })
       return { kind: 'noop' as const }
+    }
+
+    if (exit === 'keep_waiting_human') {
+      return recordKeepWaitingHuman('keep_waiting_human')
     }
 
     if (exit === 'requeue_merge_gate') {
@@ -1106,6 +1213,151 @@ export async function tryReevaluateWaitingHuman(
           revision: request.revision,
           action: 'requeue_merge_gate',
           status: 'PR_READY',
+          detail: reasonDetail,
+        },
+      }
+    }
+
+    if (exit === 'reobserve_merge_checks') {
+      if (ctx.checkTarget === null || ctx.repoBinding === null) {
+        return recordKeepWaitingHuman('keep_waiting_human')
+      }
+      await c.query('SAVEPOINT keel_reeval_reobserve_merge_checks')
+      const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+        c,
+        request.id,
+        request.revision,
+        now,
+      )
+      if (!cancelled.ok) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_reeval_reobserve_merge_checks')
+        await c.query('RELEASE SAVEPOINT keel_reeval_reobserve_merge_checks')
+        return { kind: 'noop' as const }
+      }
+      assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
+      const nextGen = Number(locked.control_generation) + 1
+      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        clearDowngrades: true,
+        clearHumanReeval: true,
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='CHECKING',
+             pending_decision_id=NULL,
+             pending_decision_revision=NULL,
+             control_generation=$2,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=NULL,
+             handoff=$3::jsonb,
+             updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, nextHandoff, now],
+      )
+      const rebound = await rebindCheckTargetPermitIfNeededInTx(
+        c,
+        {
+          ...locked,
+          status: 'CHECKING',
+          control_generation: nextGen,
+          last_error: null,
+        },
+        ctx.checkTarget,
+        now,
+      )
+      const authAvailable = await checkAuthorizationAvailable(c, rebound.target, nextGen, now)
+      if (!authAvailable) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_reeval_reobserve_merge_checks')
+        await c.query('RELEASE SAVEPOINT keel_reeval_reobserve_merge_checks')
+        const deniedReason =
+          '检查目标关联授权或控制绑定已失效，无法自动重观测 required checks，保留人工裁决。'
+        const fallbackStamped = mergeSupervisionHandoffJson(locked.handoff, {
+          humanReeval: buildHumanReevalStamp({
+            existing: priorReeval,
+            requestId: request.id,
+            revision: request.revision,
+            now,
+            attribution: 'missing_or_denied_authority',
+            lastReason: deniedReason,
+            ownerOnly: true,
+            repoConfigTag: ctx.repoConfigTag,
+            policyEpochTag: ctx.policyEpochTag,
+            factEpochTag: ctx.factEpochTag,
+            sqlEpochTag: candidate.task.reeval_epoch_tag,
+            reevalCount: nextCount,
+          }),
+        })
+        await c.query(
+          `UPDATE managed_ticket_task SET handoff=$2::jsonb, updated_at=$3 WHERE id=$1`,
+          [locked.id, fallbackStamped, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+          requestId: request.id,
+          revision: request.revision,
+          attribution: 'missing_or_denied_authority',
+          ownerOnly: true,
+          ownerOnlyReason: deniedReason,
+          evidenceSummary: ctx.attribution.evidenceSummary,
+          recommendedExit: 'keep_waiting_human',
+          reevalCount: nextCount,
+        })
+        return { kind: 'noop' as const }
+      }
+      if (
+        rebound.target.status === 'FAILED' &&
+        rebound.target.failure_kind !== 'CHECK_RED' &&
+        rebound.target.reobserve_deadline_at === null
+      ) {
+        await c.query(
+          `UPDATE managed_check_target
+           SET status='CHECKING',
+               failure_kind=NULL,
+               last_error=NULL,
+               next_attempt_at=$2,
+               reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
+               updated_at=$2
+           WHERE id=$1`,
+          [rebound.target.id, now],
+        )
+      } else if (rebound.target.status === 'PENDING' || rebound.target.status === 'CHECKING') {
+        await c.query(
+          `UPDATE managed_check_target
+           SET next_attempt_at=LEAST(COALESCE(next_attempt_at, $2::timestamptz), $2::timestamptz),
+               updated_at=$2
+           WHERE id=$1`,
+          [rebound.target.id, now],
+        )
+      }
+      await moveWorkflowNodeAndSyncInTx(c, locked.id, 'WAITING_GATEWAY', null, now)
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+        requestId: request.id,
+        revision: request.revision,
+        attribution: ctx.attribution.attribution,
+        ownerOnly: false,
+        ownerOnlyReason: reasonDetail,
+        evidenceSummary: ctx.attribution.evidenceSummary,
+        recommendedExit: exit,
+        reevalCount: nextCount,
+      })
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationReevaluated', {
+        requestId: request.id,
+        revision: request.revision,
+        exit,
+        toStatus: 'CHECKING',
+        controlGeneration: nextGen,
+        reevalCount: nextCount,
+        targetId: rebound.target.id,
+      })
+      await c.query('RELEASE SAVEPOINT keel_reeval_reobserve_merge_checks')
+      return {
+        kind: 'done' as const,
+        result: {
+          kind: 'deterministic_recovery' as const,
+          taskId: locked.id,
+          requestId: request.id,
+          revision: request.revision,
+          action: 'reobserve_merge_checks',
+          status: 'CHECKING',
           detail: reasonDetail,
         },
       }
@@ -1200,21 +1452,42 @@ export async function tryReevaluateWaitingHuman(
       assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
       const prevExit = readNonBusinessExitState(locked.handoff)
       const cooldownAttempts = (prevExit?.cooldown_attempts ?? 0) + 1
+      const isMergeFactsMissing =
+        request.action_category === 'merge_pr.redline' ||
+        request.action_category === 'merge_pr.elevated_review'
       const isReobserve = request.action_category === 'ticket.check.reobserve-exhausted'
-      const code = isReobserve ? 'CHECK_REOBSERVE_EXHAUSTED' : 'HEAD_DRIFT_LIMIT'
+      const code = isMergeFactsMissing
+        ? 'MERGE_FACTS_UNAVAILABLE'
+        : isReobserve
+          ? 'CHECK_REOBSERVE_EXHAUSTED'
+          : 'HEAD_DRIFT_LIMIT'
       const nextGen = isReobserve
         ? Number(locked.control_generation)
         : Number(locked.control_generation) + 1
+      const missingFactsEntry = ctx.attribution.evidenceSummary.find((entry) =>
+        entry.startsWith('merge_missing_facts='),
+      )
+      const missingFacts =
+        isMergeFactsMissing && missingFactsEntry !== undefined
+          ? missingFactsEntry
+              .slice('merge_missing_facts='.length)
+              .split(',')
+              .filter((item) => item.length > 0)
+          : undefined
+      const retryCondition = isMergeFactsMissing
+        ? 'worktree_diff_and_bound_pr_checks_available_on_epoch_change'
+        : isReobserve
+          ? 'ci_checks_cooldown_or_remote_state_change'
+          : 'remote_branch_stabilized_after_cooldown'
       const exitMeta: NonBusinessExitMetadata = {
         attribution: 'transient_resource_unavailable',
         code,
         reason: reasonDetail,
-        retry_condition: isReobserve
-          ? 'ci_checks_cooldown_or_remote_state_change'
-          : 'remote_branch_stabilized_after_cooldown',
+        retry_condition: retryCondition,
         next_retry_at: ctx.attribution.recheckAfter,
         cooldown_attempts: cooldownAttempts,
         exited_at: now,
+        ...(missingFacts === undefined ? {} : { missing_facts: missingFacts }),
       }
       const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
         clearHumanReeval: true,
@@ -1228,6 +1501,23 @@ export async function tryReevaluateWaitingHuman(
         nextControlGeneration: nextGen,
         isolateReason: reasonDetail,
       })
+      if (isMergeFactsMissing) {
+        const blockedSqlEpochTag = await computeSqlEpochTagInTx(
+          c,
+          locked.id,
+          ctx.runtimeCapabilityTag,
+        )
+        const stampedHandoff = mergeSupervisionHandoffJson(nextHandoff, {
+          nonBusinessExit: {
+            ...exitMeta,
+            blocked_sql_epoch_tag: blockedSqlEpochTag,
+          },
+        })
+        await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb WHERE id=$1`, [
+          locked.id,
+          stampedHandoff,
+        ])
+      }
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,
         revision: request.revision,
@@ -1244,6 +1534,7 @@ export async function tryReevaluateWaitingHuman(
         retryCondition: exitMeta.retry_condition,
         cooldownAttempts,
         nextRetryAt: ctx.attribution.recheckAfter,
+        ...(missingFacts === undefined ? {} : { missingFacts }),
         status: 'PAUSED',
       })
       return {
@@ -1253,7 +1544,9 @@ export async function tryReevaluateWaitingHuman(
           taskId: locked.id,
           requestId: request.id,
           revision: request.revision,
-          action: 'non_business_cooldown_pause',
+          action: isMergeFactsMissing
+            ? 'merge_facts_unavailable_pause'
+            : 'non_business_cooldown_pause',
           status: 'PAUSED',
           detail: reasonDetail,
         },
@@ -1441,6 +1734,11 @@ export async function tryReevaluateWaitingHuman(
           detail: fulfilled.value.resolution.rationale,
         },
       }
+    }
+
+    // deterministic_fact_recheck 仅阻止进入天问 LLM；上方确定性零 LLM 出口已完成分派
+    if (triggerMode === 'deterministic_fact_recheck') {
+      return recordKeepWaitingHuman('keep_waiting_human')
     }
 
     // reevaluate_with_tianwen | propose_repo_scope_followup

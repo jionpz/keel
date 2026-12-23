@@ -31,6 +31,7 @@ import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
 import { isManualPauseError } from './liveness-policy.js'
 
 export const MAX_HUMAN_REEVALS_PER_REQUEST = 3
+export const MAX_MERGE_MISSING_FACT_RECHECKS = 2
 export const MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST = 10
 export const MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS = 60_000
 export const DEFAULT_NON_BUSINESS_COOLDOWN_MS = 5 * 60 * 1000
@@ -51,6 +52,7 @@ export type EscalationRecommendedExit =
   | 'fulfill_project_decision'
   | 'reevaluate_with_tianwen'
   | 'requeue_merge_gate'
+  | 'reobserve_merge_checks'
   | 'requeue_elevated_review'
   | 'resume_technical_recovery'
   | 'propose_repo_scope_followup'
@@ -83,6 +85,8 @@ export interface NonBusinessExitMetadata {
   readonly next_retry_at: string | null
   readonly cooldown_attempts: number
   readonly exited_at: string
+  readonly missing_facts?: readonly string[]
+  readonly blocked_sql_epoch_tag?: string | null
 }
 
 export interface ParallelTaskScope {
@@ -110,12 +114,23 @@ export interface RequestPolicyCoverage {
   readonly ownerRequiredReasons: readonly string[]
 }
 
+export type MergeMissingFactKind =
+  | 'repo_binding'
+  | 'bound_head_sha'
+  | 'worktree_or_diff'
+  | 'ready_checks'
+
 export interface MergeGovernanceReevalFacts {
   readonly changedFiles: readonly string[]
   readonly hasReadyChecks: boolean
   readonly hasQualifyingElevatedReview: boolean
   readonly hadTransientElevatedUnavailable: boolean
   readonly hasMergePolicyAuthority: boolean
+  readonly factsComplete?: boolean
+  readonly missingFacts?: readonly MergeMissingFactKind[]
+  readonly canObserveCurrentHeadChecks?: boolean
+  readonly missingFactRecheckCount?: number
+  readonly headChangedDuringWait?: boolean
 }
 
 export interface ScopeExpansionReevalFacts {
@@ -401,6 +416,12 @@ export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetad
   const sup = asObject(root?.supervision)
   const raw = asObject(sup?.non_business_exit)
   if (raw === null || typeof raw.code !== 'string' || typeof raw.reason !== 'string') return null
+  const missingFacts = Array.isArray(raw.missing_facts)
+    ? raw.missing_facts.filter((item): item is string => typeof item === 'string')
+    : undefined
+  const hasBlockedSqlEpochTag =
+    'blocked_sql_epoch_tag' in raw &&
+    (typeof raw.blocked_sql_epoch_tag === 'string' || raw.blocked_sql_epoch_tag === null)
   return {
     attribution:
       raw.attribution === 'transient_resource_unavailable'
@@ -415,6 +436,10 @@ export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetad
         ? Math.max(0, Math.trunc(raw.cooldown_attempts))
         : 0,
     exited_at: typeof raw.exited_at === 'string' ? raw.exited_at : '',
+    ...(missingFacts === undefined ? {} : { missing_facts: missingFacts }),
+    ...(hasBlockedSqlEpochTag
+      ? { blocked_sql_epoch_tag: raw.blocked_sql_epoch_tag as string | null }
+      : {}),
   }
 }
 
@@ -854,29 +879,86 @@ export function attributeEscalation(
     request.action_category === 'merge_pr.redline' ||
     request.action_category === 'merge_pr.elevated_review'
   ) {
-    const mg = facts.mergeGovernance
-    if (mg === null) {
+    if (coverage.hasDeny) {
       return {
         attribution: 'missing_or_denied_authority',
         ownerOnly: true,
         reevaluatable: false,
         recommendedExit: 'keep_waiting_human',
-        ownerOnlyReason: '缺少合并门禁实时证据（worktree/PR/checks），保守保留人工审查。',
+        ownerOnlyReason: `${coverage.deniedReasons.join('；')}，仅项目所有者可处理。`,
         recheckAfter: null,
         evidenceSummary,
       }
     }
-    const gov = evaluateMergeGovernance({
-      changedFiles: mg.changedFiles,
-      autonomyPreset: facts.repoAutonomyPreset,
-      redline: {
-        protectedPaths: facts.repoProtectedPaths,
-        maxAutoMergeFiles: facts.repoMaxAutoMergeFiles,
-      },
-      elevated: facts.repoElevatedReview,
-    })
-    evidenceSummary.push(`merge_tier=${gov.tier}`, `merge_authority=${mg.hasMergePolicyAuthority}`)
-    if (!mg.hasMergePolicyAuthority) {
+    if (coverage.hasOwnerRequired) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `${coverage.ownerRequiredReasons.join('；')}，仅项目所有者可处理。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const explicitMergeRuleBlock = facts.activePolicies
+      .filter((policy) => policy.project_id === facts.projectId)
+      .flatMap((policy) =>
+        policy.rules
+          .filter(
+            (rule) =>
+              (rule.mode === 'deny' || rule.mode === 'owner_required') &&
+              (rule.actions.includes('merge_pr') || rule.actions.includes('*')) &&
+              resourcesMatch(rule.resource_selectors, request.impact.affected_resources),
+          )
+          .map((rule) => `${policy.policy_id}:${rule.id}=${rule.mode}`),
+      )
+    if (explicitMergeRuleBlock.length > 0) {
+      evidenceSummary.push(`merge_rule_block=${explicitMergeRuleBlock.join(',')}`)
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `当前有效委托策略对 merge_pr 显式要求拒绝或所有者审批（${explicitMergeRuleBlock.join('；')}），仅项目所有者可处理。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const mg = facts.mergeGovernance
+    const missingFactResult = (
+      missingFacts: readonly MergeMissingFactKind[],
+      recheckCount: number,
+    ): EscalationAttributionResult => {
+      const uniqueMissing = [...new Set(missingFacts)]
+      evidenceSummary.push(
+        `merge_missing_facts=${uniqueMissing.join(',')}`,
+        `merge_missing_rechecks=${recheckCount}`,
+      )
+      const label = uniqueMissing.join(', ')
+      if (recheckCount < MAX_MERGE_MISSING_FACT_RECHECKS) {
+        return {
+          attribution: 'transient_resource_unavailable',
+          ownerOnly: false,
+          reevaluatable: true,
+          recommendedExit: 'keep_waiting_human',
+          ownerOnlyReason: `合并门禁实时证据暂未齐备（缺失：${label}），保持禁止合并并按退避节奏系统补查。`,
+          recheckAfter: addCooldownIso(facts.nowIso, MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS),
+          evidenceSummary,
+        }
+      }
+      return {
+        attribution: 'transient_resource_unavailable',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: 'cooldown_pause',
+        ownerOnlyReason: `合并门禁实时证据持续缺失（缺失：${label}），转入技术阻塞并保持禁止合并；待工作树差异与绑定 PR 检查事实恢复或 epoch 更新后自动复查。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (mg !== null && !mg.hasMergePolicyAuthority) {
+      evidenceSummary.push('merge_authority=false')
       return {
         attribution: 'missing_or_denied_authority',
         ownerOnly: true,
@@ -888,6 +970,34 @@ export function attributeEscalation(
         evidenceSummary,
       }
     }
+    if (mg?.headChangedDuringWait === true) {
+      evidenceSummary.push('merge_head_changed=true')
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason:
+          '等待期间分支或远端 PR 提交已改变，旧提交的检查或审批不能放行新提交，须按最新提交重新验证或确认。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (mg === null || mg.factsComplete === false) {
+      const missingFacts: readonly MergeMissingFactKind[] =
+        mg?.missingFacts && mg.missingFacts.length > 0 ? mg.missingFacts : ['worktree_or_diff']
+      return missingFactResult(missingFacts, mg?.missingFactRecheckCount ?? 0)
+    }
+    const gov = evaluateMergeGovernance({
+      changedFiles: mg.changedFiles,
+      autonomyPreset: facts.repoAutonomyPreset,
+      redline: {
+        protectedPaths: facts.repoProtectedPaths,
+        maxAutoMergeFiles: facts.repoMaxAutoMergeFiles,
+      },
+      elevated: facts.repoElevatedReview,
+    })
+    evidenceSummary.push(`merge_tier=${gov.tier}`, `merge_authority=${mg.hasMergePolicyAuthority}`)
     if (gov.tier === 'redline') {
       return {
         attribution: 'missing_or_denied_authority',
@@ -911,6 +1021,22 @@ export function attributeEscalation(
           recheckAfter: null,
           evidenceSummary,
         }
+      }
+      if (mg.hasQualifyingElevatedReview && !mg.hasReadyChecks) {
+        if (mg.canObserveCurrentHeadChecks === true) {
+          evidenceSummary.push('merge_missing_facts=ready_checks', 'merge_reobserve_checks=true')
+          return {
+            attribution: 'transient_resource_unavailable',
+            ownerOnly: false,
+            reevaluatable: true,
+            recommendedExit: 'reobserve_merge_checks',
+            ownerOnlyReason:
+              '当前合并策略有效且敏感代码加审已通过，仅缺当前提交的 READY required checks 证据；转回 CHECKING 由系统继续观测。',
+            recheckAfter: null,
+            evidenceSummary,
+          }
+        }
+        return missingFactResult(['ready_checks'], mg.missingFactRecheckCount ?? 0)
       }
       if (facts.repoElevatedReview.mode === 'on' && facts.repoElevatedReview.profile !== null) {
         return {
@@ -948,15 +1074,20 @@ export function attributeEscalation(
         evidenceSummary,
       }
     }
-    return {
-      attribution: 'transient_resource_unavailable',
-      ownerOnly: true,
-      reevaluatable: false,
-      recommendedExit: 'keep_waiting_human',
-      ownerOnlyReason: '缺少当前提交匹配的 READY check 证据，暂停自动重入合并门禁。',
-      recheckAfter: null,
-      evidenceSummary,
+    if (mg.canObserveCurrentHeadChecks === true) {
+      evidenceSummary.push('merge_missing_facts=ready_checks', 'merge_reobserve_checks=true')
+      return {
+        attribution: 'transient_resource_unavailable',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: 'reobserve_merge_checks',
+        ownerOnlyReason:
+          '当前合并策略已授权且未命中红线，仅缺当前提交匹配的 READY required checks 证据；转回 CHECKING 由系统继续观测。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
     }
+    return missingFactResult(['ready_checks'], mg.missingFactRecheckCount ?? 0)
   }
 
   if (
