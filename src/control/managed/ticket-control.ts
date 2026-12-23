@@ -250,20 +250,34 @@ export async function resumeManagedTicket(
     assertManagedTicketStatusTransition(row.status, 'READY', 'ResumeTicket')
     if (await ticketHasBoundCheckTarget(taskId, c)) {
       const latestTarget = (
-        await c.query<{ status: string }>(
-          'SELECT status FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',
+        await c.query<{ status: string; head_sha: string }>(
+          'SELECT status, head_sha FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',
           [taskId],
         )
       ).rows[0]
+      const rawCiRework =
+        row.handoff !== null && typeof row.handoff === 'object' && !Array.isArray(row.handoff)
+          ? (row.handoff as Record<string, unknown>).ci_rework
+          : null
+      const ciReworkHead =
+        rawCiRework !== null &&
+        typeof rawCiRework === 'object' &&
+        !Array.isArray(rawCiRework) &&
+        typeof (rawCiRework as Record<string, unknown>).head_sha === 'string'
+          ? ((rawCiRework as Record<string, unknown>).head_sha as string)
+          : null
+      const ciReworkHeadAligned = ciReworkHead === null || ciReworkHead === latestTarget?.head_sha
       const latestFailedOrRework =
         latestTarget?.status === 'FAILED' &&
+        ciReworkHeadAligned &&
         (row.current_stage === 'execute' || row.current_stage === 'verify') &&
         row.pending_decision_id === null &&
         row.lease_token === null
       const resettable = await canResetBoundCiRework(c, row)
       const allowNarrowResume =
         options.expandScope === undefined &&
-        ((mode === 'reset-worktree' && (resettable || latestFailedOrRework)) ||
+        ((mode === 'reset-worktree' &&
+          (resettable || (latestFailedOrRework && ciReworkHead === null))) ||
           (mode === 'adopt-commit' && latestFailedOrRework))
       if (!allowNarrowResume) {
         return err(
