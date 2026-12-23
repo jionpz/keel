@@ -1,22 +1,12 @@
 # Keel 工程规则
-<!-- BEGIN jstack:route -->
-
-## JStack workflow
-
-For code changes, reviews, debugging, or questions about this repository, load its `route` skill first (or read `.jstack/vendor/plugins/flow/skills/route/SKILL.md`), then use the installed `spec` and `pstack` skills directly. If `.jstack/vendor/` is missing, run `jstack hydrate`; without `jstack`, reproduce/inspect tests, make the minimal change, verify checks, and stop at PR-ready.
-
-Skip routing for ordinary conversation or an explicit other workflow entry, while always keeping the repo delivery boundary: verify on the real surface and never merge, enable auto-merge, or push to the default branch unless explicitly named in the current message.
-
-<!-- END jstack:route -->
-
 
 ## 工作流路由
 
-- **所有 harness**：使用 JStack v4 精简工作流。入口是 `route`（`.jstack/vendor/plugins/flow/skills/route/SKILL.md`），按需直接调用原生 `spec`（澄清、领域建模、拆票）与 `pstack`（调查、设计、实现、审查）skill，独立验收与收尾交给 `flow:verify` / `flow:archive`。
-- **Claude Code / Pi / OMP / Cursor / Codex**：使用 `.jstack/vendor/` 只读水合与项目级入口（`.claude/skills/`、`.agents/skills/`、agents 与规则文件）；若 `.jstack/vendor/` 缺失，先运行 `jstack hydrate`，并通过 `.jstack/lock.json` 与 `jstack doctor` 核对安装状态。
-- **DSH 或缺少安装的 harness**：读取 jstack 仓库（`jionpz/jstack`）的 `plugins/flow/skills/route/SKILL.md` 及对应 `spec`/`pstack` skill 正文，按同一流程与交付边界工作。
-- 工程流程以核实过的 `.jstack/lock.json` 版本为准，不能把旧 checkout 或缓存称为“最新”；版本和实际验证写入交付证据。产品运行中的 managed 2.0 协议由 `config/jstack-tools.json` 与 `config/jstack-managed-verify.json` 独立固定，升级本仓研发工作流不改写它们。
-- Trellis 已在本仓库退役，不运行 `trellis update`；`.agents/skills/`、`.omp/` 等可能是当前 jstack 安装产物，不能仅按目录名判定为 Trellis 残留。
+- **仓库工作流自足**：本仓研发规则与验证门禁（`pnpm run check`、C1–C4、`PR-ready` 交付边界）在 `AGENTS.md` 与 `docs/` 中完整自足，不再维护项目级 `.jstack/` 锁、`.jstack/vendor/` 水合或仓内技能软链。
+- **个人按需插件（Claude Code / Pi / OMP / Cursor / Codex）**：若开发者在个人端按需安装了 JStack v5（`jstack install --harness <harness>`，默认装 `flow` 的 `route` / `verify` / `archive`，可选装 `spec` / `pstack`），可先调用 `route` 并按任务复杂度配合 `spec`（澄清、领域建模、拆票）与 `pstack`（调查、设计、实现、审查）。
+- **无插件环境（含 DSH / CI / 洁净工作树）**：直接依据本文件、`docs/spec/`、GitHub Issues 与 `pnpm run check` 推进；自动交付止步于 `PR-ready`（除非当前消息明确授权，绝不合并、开启 auto-merge 或直推默认分支）。
+- **研发工作流与产品运行时解耦**：产品运行中的 managed 2.0 协议由 `config/jstack-tools.json` 与 `config/jstack-managed-verify.json` 独立固定，本仓研发工作流变更不改写它们。
+- Trellis 已在本仓库退役，不运行 `trellis update`。
 
 ## 项目规范（所有 harness）
 
