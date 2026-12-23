@@ -1,9 +1,204 @@
 /** GitHub Issue 的本地接入投影，供 CLI、控制台和 Automation API 读取。 */
 
+import { createHash } from 'node:crypto'
+import type { IssueGateway, OpenBlockingIssue } from '../contracts/issue-gateway.js'
 import { asRole } from '../fact/db.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
 
 export type IntakeVisibilityStatus = 'queued_capacity' | 'blocked_dependency' | 'filtered_out'
+
+export const DEPENDENCY_DEADLOCK_REASON_PREFIX = 'blocker_unmanaged_deadlock:'
+export const DEPENDENCY_IN_FLIGHT_REASON_PREFIX = 'blocker_in_flight:'
+export const DEPENDENCY_DEADLOCK_COMMENT_MARKER = '<!-- keel:intake-deadlock -->'
+
+export type BlockedDependencyKind = 'blocker_unmanaged_deadlock' | 'blocker_in_flight'
+
+export function isDependencyDeadlockReason(reason: string): boolean {
+  return reason.startsWith(DEPENDENCY_DEADLOCK_REASON_PREFIX)
+}
+
+export function classifyBlockedDependencyReason(reason: string): BlockedDependencyKind {
+  return isDependencyDeadlockReason(reason) ? 'blocker_unmanaged_deadlock' : 'blocker_in_flight'
+}
+
+/** 区分在途受管依赖与未打标/无活跃工作流的外部依赖死锁（#686-15）。 */
+export function classifyOpenBlockingIssues(input: {
+  readonly repoLabel: string
+  readonly blockers: readonly OpenBlockingIssue[]
+  readonly activeWorkflowIssueNumbers: ReadonlySet<number>
+  readonly openBlockersFallbackCount: number
+}): {
+  readonly kind: BlockedDependencyKind
+  readonly reason: string
+  readonly blockerNumbers: readonly number[]
+  readonly unmanagedBlockerNumbers: readonly number[]
+} {
+  const normalizedLabel = input.repoLabel.trim().toLowerCase()
+  const blockerNumbers = normalizeBlockerNumbers(input.blockers.map((item) => item.number))
+  if (input.blockers.length === 0) {
+    return {
+      kind: 'blocker_in_flight',
+      reason: `${DEPENDENCY_IN_FLIGHT_REASON_PREFIX} 存在 ${input.openBlockersFallbackCount} 个未关闭的前置依赖`,
+      blockerNumbers,
+      unmanagedBlockerNumbers: [],
+    }
+  }
+  const unmanaged = input.blockers.filter((blocker) => {
+    if (input.activeWorkflowIssueNumbers.has(blocker.number)) return false
+    return !blocker.labels.some((label) => label.trim().toLowerCase() === normalizedLabel)
+  })
+  const unmanagedBlockerNumbers = normalizeBlockerNumbers(unmanaged.map((item) => item.number))
+  if (unmanagedBlockerNumbers.length > 0) {
+    const refs = unmanagedBlockerNumbers.map((n) => `#${n}`).join(', ')
+    return {
+      kind: 'blocker_unmanaged_deadlock',
+      reason: `${DEPENDENCY_DEADLOCK_REASON_PREFIX} 前置依赖 ${refs} 未标记 \`${input.repoLabel}\` 且无活跃 Keel 工作流，无法自动解锁`,
+      blockerNumbers,
+      unmanagedBlockerNumbers,
+    }
+  }
+  const refs = blockerNumbers.map((n) => `#${n}`).join(', ')
+  return {
+    kind: 'blocker_in_flight',
+    reason: `${DEPENDENCY_IN_FLIGHT_REASON_PREFIX} 等待受管前置依赖 ${refs} 完成`,
+    blockerNumbers,
+    unmanagedBlockerNumbers: [],
+  }
+}
+
+/** 查询仓库当前配置的 issue_label（供接单可见性分类使用）。 */
+export async function readRepoIssueLabel(repoId: string): Promise<string> {
+  return asRole('keel_control', async (client) => {
+    const row = (
+      await client.query<{ issue_label: string }>(`SELECT issue_label FROM repo WHERE id = $1`, [
+        repoId,
+      ])
+    ).rows[0]
+    return row?.issue_label ?? 'keel'
+  })
+}
+
+/** 查询指定 Issue 编号集合中哪些仍存在未终态的 managed_workflow。 */
+export async function listActiveManagedWorkflowIssueNumbers(
+  repoId: string,
+  issueNumbers: readonly number[],
+): Promise<ReadonlySet<number>> {
+  const unique = normalizeBlockerNumbers(issueNumbers)
+  if (unique.length === 0) return new Set()
+  const wanted = new Set(unique)
+  return asRole('keel_control', async (client) => {
+    const rows = (
+      await client.query<{ external_issue: string | null }>(
+        `SELECT external_issue
+         FROM managed_workflow
+         WHERE repo_id = $1
+           AND status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+           AND external_issue IS NOT NULL`,
+        [repoId],
+      )
+    ).rows
+    const active = new Set<number>()
+    for (const row of rows) {
+      const ref = row.external_issue
+      if (ref === null) continue
+      const match = /#(\d+)$/.exec(ref)
+      if (match === null) continue
+      const num = Number(match[1])
+      if (Number.isInteger(num) && wanted.has(num)) {
+        active.add(num)
+      }
+    }
+    return active
+  })
+}
+
+/**
+ * 由 Outbox 周期驱动的依赖死锁提醒投递（#686-15）：
+ * - 仅针对 `blocker_unmanaged_deadlock:` 且仓库 `issue_writeback <> 'off'` 的阻塞单；
+ * - 按 `rendered_digest` 精确去重，已有 `comment_id` 时原地更新，绝不写 `issue_delivery` 或刷屏。
+ */
+export async function drainDependencyDeadlockReminders(
+  gateway: IssueGateway,
+  now: string,
+  options: {
+    readonly limit?: number
+    readonly shouldStop?: () => boolean
+  } = {},
+): Promise<number> {
+  const limit = Math.max(1, Math.min(options.limit ?? 20, 100))
+  const rows = await asRole('keel_control', async (client) => {
+    return (
+      await client.query<{
+        repo_id: string
+        issue_number: number
+        reason: string
+        blocker_numbers: unknown
+        comment_id: string | null
+        rendered_digest: string | null
+        remote_url: string
+        issue_label: string
+      }>(
+        `SELECT s.repo_id,
+                s.issue_number,
+                s.reason,
+                s.blocker_numbers,
+                s.comment_id::text AS comment_id,
+                s.rendered_digest,
+                r.remote_url,
+                r.issue_label
+         FROM repo_issue_intake_status s
+         JOIN repo r ON r.id = s.repo_id
+         WHERE s.status = 'blocked_dependency'
+           AND s.reason LIKE $1
+           AND r.issue_writeback IN ('comment', 'comment_and_close')
+         ORDER BY s.updated_at ASC
+         LIMIT $2`,
+        [`${DEPENDENCY_DEADLOCK_REASON_PREFIX}%`, limit],
+      )
+    ).rows
+  })
+
+  let delivered = 0
+  for (const row of rows) {
+    if (options.shouldStop?.()) break
+    const blockerNumbers = normalizeBlockerNumbers(asNumberArray(row.blocker_numbers))
+    const digest = createHash('sha256')
+      .update(`${row.repo_id}:${row.issue_number}:${row.reason}:${JSON.stringify(blockerNumbers)}`)
+      .digest('hex')
+    if (row.rendered_digest === digest) continue
+    const refs =
+      blockerNumbers.length > 0 ? blockerNumbers.map((n) => `#${n}`).join('、') : '未关闭前置依赖'
+    const reasonDetail = row.reason.slice(DEPENDENCY_DEADLOCK_REASON_PREFIX.length).trim()
+    const body = [
+      DEPENDENCY_DEADLOCK_COMMENT_MARKER,
+      `⚠️ **Keel 依赖阻塞提醒**：当前 Issue 因前置依赖（${refs}）处于外部阻塞状态，暂无法自动接单推进。`,
+      '',
+      `- 原因：${reasonDetail || '前置依赖未被 Keel 托管'}`,
+      `- 处理建议：请为对应前置 Issue 添加 \`${row.issue_label}\` 标签交给 Keel 托管，或人工完成/解除前置依赖关系；状态更新后 Keel 会自动重试接单。`,
+    ].join('\n')
+    const existingCommentId = row.comment_id === null ? null : Number(row.comment_id)
+    const sent =
+      existingCommentId !== null &&
+      Number.isInteger(existingCommentId) &&
+      existingCommentId > 0 &&
+      gateway.updateIssueComment !== undefined
+        ? await gateway.updateIssueComment(row.remote_url, existingCommentId, body)
+        : await gateway.createIssueComment(row.remote_url, row.issue_number, body)
+    if (!sent.ok) continue
+    await asRole('keel_control', (client) =>
+      client.query(
+        `UPDATE repo_issue_intake_status
+         SET comment_id = $3,
+             rendered_digest = $4,
+             updated_at = GREATEST(updated_at, $5::timestamptz)
+         WHERE repo_id = $1 AND issue_number = $2`,
+        [row.repo_id, row.issue_number, sent.value.id, digest, now],
+      ),
+    )
+    delivered += 1
+  }
+  return delivered
+}
 
 export interface IntakeStatusInput {
   readonly repoId: string
@@ -66,6 +261,7 @@ export interface RepoQueueStatus {
     readonly active_workflows: number
     readonly queued_capacity: number
     readonly blocked_dependency: number
+    readonly dependency_deadlock: number
     readonly filtered_out: number
   }
   readonly running: readonly ActiveQueueItem[]
@@ -75,6 +271,7 @@ export interface RepoQueueStatus {
   readonly waiting_human: readonly ActiveQueueItem[]
   readonly queued_capacity: readonly IntakeVisibilityItem[]
   readonly blocked_dependency: readonly IntakeVisibilityItem[]
+  readonly deadlocked_issues: readonly IntakeVisibilityItem[]
   readonly filtered_out: readonly IntakeVisibilityItem[]
   readonly governance_samples: GovernanceSamplesSummary
 }
@@ -364,6 +561,9 @@ export async function queryRepoQueueStatusWithQuery(
 
   const activeWorkflows =
     running.length + ready.length + paused.length + waitingExternal.length + waitingHuman.length
+  const deadlockedIssues = blockedDependency.filter((item) =>
+    isDependencyDeadlockReason(item.reason),
+  )
 
   return {
     repo,
@@ -376,6 +576,7 @@ export async function queryRepoQueueStatusWithQuery(
       active_workflows: activeWorkflows,
       queued_capacity: queuedCapacity.length,
       blocked_dependency: blockedDependency.length,
+      dependency_deadlock: deadlockedIssues.length,
       filtered_out: filteredOut.length,
     },
     running,
@@ -385,6 +586,7 @@ export async function queryRepoQueueStatusWithQuery(
     waiting_human: waitingHuman,
     queued_capacity: queuedCapacity,
     blocked_dependency: blockedDependency,
+    deadlocked_issues: deadlockedIssues,
     filtered_out: filteredOut,
     governance_samples: {
       completed_workflows: asNullableNumber(sampleRow?.completed_workflows) ?? 0,

@@ -58,6 +58,7 @@ import {
   type IssueGateway,
   type IssueLinkedPullRequestRef,
   type IssueStateReason,
+  type OpenBlockingIssue,
 } from '../contracts/issue-gateway.js'
 import type {
   MergeIntegrationCapability,
@@ -4082,11 +4083,11 @@ export class GitHubProvider
     return ok([...byNumber.values()])
   }
 
-  /** 查询仍未关闭的前置依赖 issue 编号列表；若服务端未启用依赖端点则退回空数组。 */
-  async listOpenBlockingIssueNumbers(
+  /** 查询仍未关闭的前置依赖 issue 详情列表（含标签与链接）；若服务端未启用依赖端点则退回空数组。 */
+  async listOpenBlockingIssues(
     remoteUrl: string,
     number: number,
-  ): Promise<Result<readonly number[]>> {
+  ): Promise<Result<readonly OpenBlockingIssue[]>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
     const { owner, repo } = parsed.value
@@ -4108,20 +4109,58 @@ export class GitHubProvider
         makeError('PROTOCOL_ERROR', `查询前置依赖列表响应无效（HTTP ${response.value.status}）`),
       )
     }
-    const nums = new Set<number>()
+    const byNumber = new Map<number, OpenBlockingIssue>()
     for (const raw of response.value.json) {
       if (typeof raw !== 'object' || raw === null) continue
-      const item = raw as { number?: unknown; state?: unknown }
-      if (
-        typeof item.number === 'number' &&
-        Number.isInteger(item.number) &&
-        item.number > 0 &&
-        item.state !== 'closed'
-      ) {
-        nums.add(item.number)
+      const item = raw as {
+        number?: unknown
+        title?: unknown
+        labels?: unknown
+        state?: unknown
+        html_url?: unknown
       }
+      if (
+        typeof item.number !== 'number' ||
+        !Number.isInteger(item.number) ||
+        item.number <= 0 ||
+        item.state === 'closed'
+      ) {
+        continue
+      }
+      const labels: string[] = []
+      if (Array.isArray(item.labels)) {
+        for (const rawLabel of item.labels) {
+          if (typeof rawLabel === 'string' && rawLabel.trim() !== '') {
+            labels.push(rawLabel.trim())
+          } else if (
+            typeof rawLabel === 'object' &&
+            rawLabel !== null &&
+            typeof (rawLabel as { name?: unknown }).name === 'string' &&
+            (rawLabel as { name: string }).name.trim() !== ''
+          ) {
+            labels.push((rawLabel as { name: string }).name.trim())
+          }
+        }
+      }
+      byNumber.set(item.number, {
+        number: item.number,
+        title: typeof item.title === 'string' ? item.title : '',
+        labels,
+        state: typeof item.state === 'string' && item.state !== '' ? item.state : 'open',
+        htmlUrl: typeof item.html_url === 'string' && item.html_url !== '' ? item.html_url : null,
+      })
     }
-    return ok([...nums].sort((a, b) => a - b))
+    return ok([...byNumber.values()].sort((a, b) => a.number - b.number))
+  }
+
+  /** 查询仍未关闭的前置依赖 issue 编号列表；若服务端未启用依赖端点则退回空数组。 */
+  async listOpenBlockingIssueNumbers(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly number[]>> {
+    const detailed = await this.listOpenBlockingIssues(remoteUrl, number)
+    if (!detailed.ok) return detailed
+    return ok(detailed.value.map((item) => item.number))
   }
 
   async closeIssue(

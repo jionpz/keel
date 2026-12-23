@@ -15,6 +15,7 @@
 
 - 缺凭据只跳过对应 host；GitHub 拒绝某仓库、分页截断或瞬态错误不抹去本地已有事实。查看 `service-status` 的 `missing_hosts`、`denied_repo_ids`、`unavailable_repo_ids`。
 - 接单前的 `blocked_dependency`、`queued_capacity`、`filtered_out` 是本地投影。`keel status --repo <repo>` 与 Console 使用同一查询。入队后的正式里程碑仍按 [Issue 回写](./issue-writeback.md) 的权限可靠投递。
+- **外部依赖死锁分类与提醒（#686-15）**：入口读取前置依赖详情（`listOpenBlockingIssues`）并结合仓库 `issue_label` 与未终态 `managed_workflow` 区分 `blocker_in_flight:`（前置已打标或在途）与 `blocker_unmanaged_deadlock:`（前置未打标且无活跃工作流，保持 `status='blocked_dependency'` 不变更表结构）。当仓库 `issue_writeback !== 'off'` 时，由 Outbox 组件（`drainDependencyDeadlockReminders`）按 `rendered_digest` 幂等投递/原地更新一条中文阻塞提醒（含 `<!-- keel:intake-deadlock -->` 标记，不写 `issue_delivery`）；`keel status`、`service-status`（`recovery.dependency_deadlock_count` 与 `deadlocked_issues`）及 Console 均同步暴露死锁明细，但不因上游外部阻塞把守护进程本身判为 `degraded`。
 - 原单关闭且无绑定 PR 时，可按现有控制契约收口；有绑定 PR 时不靠原单列表空缺推断远端交付。暂停、已结束、人为取消或被拒绝的工作流不会因 PR 未合并关闭就被重新开一张。需要新工作时使用 `managed workflow-retry` 或显式 `managed issue-redrive`，按各自权限边界操作。
 - 已经记入台账的旧中断接续只补完已有工作：需要最新工作流的已登记自动取消事件，以及所有关联 PR 确认为未合并关闭。人工取消理由即便含相似文字也不构成接续资格。存量任务、占用、授权及证据不迁移或删除。
 - 来源台账继续记录原始资格、已绑定工作流、可信的补接及不可确认范围。原单去重和补接不可绕开有效标签、仓库授权、依赖与现有保留结果。

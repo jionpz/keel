@@ -47,6 +47,14 @@ export interface CreateIssueInput {
   readonly labels?: readonly string[]
 }
 
+export interface OpenBlockingIssue {
+  readonly number: number
+  readonly title: string
+  readonly labels: readonly string[]
+  readonly state: string
+  readonly htmlUrl: string | null
+}
+
 export const ISSUE_COMMENT_DEADLINE_PASSED = 'Issue 评论发送期限已到，未发起请求'
 
 /** 进程内 performance.now() 的最晚发起时间；凭据准备完成后、实际写请求前复查。 */
@@ -80,6 +88,10 @@ export interface IssueGateway {
     remoteUrl: string,
     number: number,
   ): Promise<Result<readonly number[]>>
+  listOpenBlockingIssues?(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly OpenBlockingIssue[]>>
   closeIssue(
     remoteUrl: string,
     number: number,

@@ -6,6 +6,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import { interruptibleSleep } from '../../ingress/poller.js'
 import { MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS } from '../../shared/managed-limits.js'
 import type { ReviewReworkConfig } from '../../shared/review-config.js'
+import { drainDependencyDeadlockReminders } from '../intake-visibility.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   type ManagedActionGatewayDeps,
@@ -573,6 +574,7 @@ export function createOutboxComponent(options: {
       }
 
       let writebacks = 0
+      let deadlockReminders = 0
       if (options.issues !== undefined && !context.stop.requested) {
         try {
           writebacks = await drainIssueWriteback(options.issues, nowIso, {
@@ -581,6 +583,15 @@ export function createOutboxComponent(options: {
           })
         } catch (error) {
           recordPhaseFailure('issue_writeback', error)
+        }
+        if (!context.stop.requested) {
+          try {
+            deadlockReminders = await drainDependencyDeadlockReminders(options.issues, nowIso, {
+              shouldStop,
+            })
+          } catch (error) {
+            recordPhaseFailure('intake_deadlock_reminders', error)
+          }
         }
       }
 
@@ -611,7 +622,12 @@ export function createOutboxComponent(options: {
         }
       }
 
-      const worked = actionValue !== null || reconciled > 0 || writebacks > 0 || worktreesPruned > 0
+      const worked =
+        actionValue !== null ||
+        reconciled > 0 ||
+        writebacks > 0 ||
+        deadlockReminders > 0 ||
+        worktreesPruned > 0
       const firstPhaseFailure = phaseFailures[0]
       return {
         worked,
@@ -628,6 +644,7 @@ export function createOutboxComponent(options: {
             ? {}
             : { failed_phases: phaseFailures.map((item) => item.phase) }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
+          ...(deadlockReminders === 0 ? {} : { deadlock_reminders_delivered: deadlockReminders }),
           ...(worktreesPruned === 0 ? {} : { worktrees_pruned: worktreesPruned }),
           ...(actionValue === null
             ? {}
