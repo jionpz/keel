@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   type ExternalOperationalFact,
   err,
@@ -115,16 +117,71 @@ export interface ManagedActionGatewayDeps {
   readonly pullRequestMerge?: PullRequestMergeGateway
   readonly now?: () => string
   readonly checkTimeoutMs?: number
+  /** push_and_pr 只读回查 PR head 暂态滞后时的短退避重试间隔（毫秒）；默认 [1000, 2000, 4000]。 */
+  readonly prReadAfterWriteBackoffMs?: readonly number[]
 }
 
 // 对账只持有读能力（外加幂等队列撤销接口，不持有 mergePullRequest 写合并权限）；新写入统一回到执行网关的许可路径。
 type ManagedActionReadDeps = Pick<
   ManagedActionGatewayDeps,
-  'pullRequestStates' | 'checkTimeoutMs'
+  'pullRequestStates' | 'checkTimeoutMs' | 'prReadAfterWriteBackoffMs'
 > & {
   readonly push: Pick<GitPushGateway, 'inspect'>
   readonly pullRequests: Pick<PullRequestGateway, 'findExistingPullRequest'>
   readonly pullRequestMerge?: Pick<PullRequestMergeGateway, 'dequeuePullRequestMergeQueue'>
+}
+
+const DEFAULT_PR_READ_AFTER_WRITE_BACKOFF_MS = [1000, 2000, 4000] as const
+const MERGE_QUEUE_REQUEUE_WINDOW_MS = 24 * 3600_000
+const MERGE_QUEUE_MAX_AUTO_REQUEUES = 2
+const MERGE_QUEUE_REQUEUE_BACKOFF_SECONDS = [60, 180] as const
+
+/**
+ * 确定性检查本地工作树 `.github/workflows/*.{yml,yaml}` 是否存在且全部缺少 `merge_group:` 触发器。
+ * 无法读取目录或目录为空时返回 false（宁可不报误诊也不伪造 `merge_group_trigger_missing`）。
+ */
+function repoWorkflowsMissingMergeGroupTrigger(worktreePath: string | null | undefined): boolean {
+  if (!worktreePath) return false
+  try {
+    const dir = join(worktreePath, '.github', 'workflows')
+    const files = readdirSync(dir).filter((name) => /\.ya?ml$/i.test(name))
+    if (files.length === 0) return false
+    for (const file of files) {
+      const text = readFileSync(join(dir, file), 'utf8')
+      if (/^\s*merge_group\s*:/m.test(text)) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * 从 CONFLICT 诊断中抽取不同于 `expectedHeadSha` 的 40 位 SHA，并通过本地 Git 祖先判定确认
+ * 它是否为 `expectedHeadSha` 的严格祖先（用于识别 GitHub PR API 读写一致性滞后，而非真实分叉/漂移）。
+ */
+async function extractStaleAncestorShaFromConflict(
+  worktreePath: string,
+  expectedHeadSha: string,
+  detail: string,
+): Promise<string | null> {
+  if (!VALID_SHA.test(expectedHeadSha)) return null
+  const matches = detail.match(/\b[a-f0-9]{40}\b/gi) ?? []
+  const seen = new Set<string>()
+  for (const raw of matches) {
+    const candidate = raw.toLowerCase()
+    if (candidate === expectedHeadSha.toLowerCase() || seen.has(candidate)) continue
+    seen.add(candidate)
+    if (await isAncestor(worktreePath, candidate, expectedHeadSha)) {
+      return candidate
+    }
+  }
+  return null
 }
 
 const VALID_SHA = /^[a-f0-9]{40}$/
@@ -1740,37 +1797,71 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: detail }))
   }
 
-  const pr = await deps.pullRequests.createPullRequest(
-    {
-      repoId: claim.intent.repo_id,
-      remoteUrl: claim.intent.remote_url,
-      baseBranch: claim.intent.base_branch,
-      headBranch: claim.intent.head_branch,
-      expectedHeadSha: claim.intent.head_sha,
-      title: effectivePrTitle,
-      body: claim.intent.pr_body,
+  const prInput = {
+    repoId: claim.intent.repo_id,
+    remoteUrl: claim.intent.remote_url,
+    baseBranch: claim.intent.base_branch,
+    headBranch: claim.intent.head_branch,
+    expectedHeadSha: claim.intent.head_sha,
+    title: effectivePrTitle,
+    body: claim.intent.pr_body,
+  }
+  const dispatchCtrl: Parameters<PullRequestGateway['createPullRequest']>[1] = {
+    async checkCurrentAuthority(target) {
+      if (
+        target.repoId !== claim.intent.repo_id ||
+        target.remoteUrl !== claim.intent.remote_url ||
+        target.baseBranch !== claim.intent.base_branch ||
+        target.headBranch !== claim.intent.head_branch ||
+        target.expectedHeadSha !== claim.intent.head_sha
+      ) {
+        return err(makeError('CONFLICT', '创建 PR 的请求绑定与当前 action intent 不一致'))
+      }
+      const current = await revalidate(claim, () => clock(deps))
+      if (!current.ok) return current
+      if (!(await executionPermitCanDispatch(permit.id, () => clock(deps))))
+        return err(makeError('CONFLICT', '创建 PR 请求发送前授权已失效或到期'))
+      return ok(undefined)
     },
-    {
-      async checkCurrentAuthority(target) {
-        if (
-          target.repoId !== claim.intent.repo_id ||
-          target.remoteUrl !== claim.intent.remote_url ||
-          target.baseBranch !== claim.intent.base_branch ||
-          target.headBranch !== claim.intent.head_branch ||
-          target.expectedHeadSha !== claim.intent.head_sha
-        ) {
-          return err(makeError('CONFLICT', '创建 PR 的请求绑定与当前 action intent 不一致'))
+  }
+  let pr = await deps.pullRequests.createPullRequest(prInput, dispatchCtrl)
+  let ancestorLagSha: string | null = null
+  if (!pr.ok && pr.error.kind === 'CONFLICT') {
+    ancestorLagSha = await extractStaleAncestorShaFromConflict(
+      worktreePath,
+      claim.intent.head_sha,
+      pr.error.detail,
+    )
+    if (ancestorLagSha !== null) {
+      const backoffs = deps.prReadAfterWriteBackoffMs ?? DEFAULT_PR_READ_AFTER_WRITE_BACKOFF_MS
+      for (const delayMs of backoffs) {
+        await sleepMs(delayMs)
+        pr = await deps.pullRequests.createPullRequest(prInput, dispatchCtrl)
+        if (pr.ok || pr.error.kind !== 'CONFLICT') {
+          ancestorLagSha = null
+          break
         }
-        const current = await revalidate(claim, () => clock(deps))
-        if (!current.ok) return current
-        if (!(await executionPermitCanDispatch(permit.id, () => clock(deps))))
-          return err(makeError('CONFLICT', '创建 PR 请求发送前授权已失效或到期'))
-        return ok(undefined)
-      },
-    },
-  )
+        ancestorLagSha = await extractStaleAncestorShaFromConflict(
+          worktreePath,
+          claim.intent.head_sha,
+          pr.error.detail,
+        )
+        if (ancestorLagSha === null) break
+      }
+    }
+  }
   if (!pr.ok) {
     const localDenial = pr.error.kind === 'PR_DISPATCH_DENIED'
+    // 确认属于 GitHub PR API 读写滞后（PR 旧 head 为新推送 SHA 祖先）时保持 UNCERTAIN 15s 后复查，绝不误判 definite FAILED（#686-3）
+    if (ancestorLagSha !== null) {
+      const lagNow = clock(deps)
+      const lagDetail = `PR API 暂未追平已推送 SHA（PR head=${ancestorLagSha.slice(0, 7)} 为 ${claim.intent.head_sha.slice(0, 7)} 祖先），保持 UNCERTAIN 15s 后复查：${pr.error.detail}`
+      const settled = await settleActionFailure(claim, permit, 'UNCERTAIN', lagDetail, lagNow, {
+        nextAttemptAt: new Date(Date.parse(lagNow) + 15_000).toISOString(),
+      })
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { error: lagDetail }))
+    }
     // 未发送 PR 请求不否认先前已执行的 push，仍由只读对账确认整体结果。
     const status = !localDenial && definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
     const settled = await settleActionFailure(
@@ -2093,8 +2184,6 @@ async function reconcileMergeClaim(
           : []
         const prevRollup =
           typeof prevObs?.rollup_state === 'string' ? prevObs.rollup_state : undefined
-        const prevTotalCount =
-          typeof prevObs?.total_count === 'number' ? prevObs.total_count : undefined
         const groupFailedChecks =
           mq.value.mergeGroup.state === 'observed'
             ? mq.value.mergeGroup.checks
@@ -2130,41 +2219,46 @@ async function reconcileMergeClaim(
                 unknown
               >)
             : null
-        const samePairPrevCount =
-          handoffEviction?.head_sha === claim.intent.head_sha &&
-          (handoffEviction?.base_sha ?? null) === (pr.value.baseSha ?? null) &&
-          typeof handoffEviction?.count === 'number'
-            ? handoffEviction.count
-            : 0
-        const hasConflict = pr.value.mergeable === false || pr.value.mergeableState === 'dirty'
+        const removalReason = mq.value.latestRemoval?.reason?.toUpperCase().trim() ?? null
+        const hasConflict =
+          removalReason === 'MERGE_CONFLICT' ||
+          removalReason === 'UNMERGEABLE' ||
+          pr.value.mergeable === false ||
+          pr.value.mergeableState === 'dirty'
         const hasFailedGroupCheck =
+          removalReason === 'FAILED_CHECKS' ||
           mergedFailedChecks.length > 0 ||
           prevRollup === 'FAILURE' ||
           prevRollup === 'ERROR' ||
           (mq.value.mergeGroup.state === 'observed' &&
             (mq.value.mergeGroup.rollupState === 'FAILURE' ||
               mq.value.mergeGroup.rollupState === 'ERROR'))
+        // 彻底移除 prevTotalCount===0 / samePairPrevCount>=2 误诊启发式，仅以本地 workflow 真实缺少 merge_group: 为准（#686-9）
         const missingMergeGroupTrigger =
           !hasConflict &&
           !hasFailedGroupCheck &&
-          (((prevRollup === 'EXPECTED' || prevRollup === 'PENDING') && prevTotalCount === 0) ||
-            samePairPrevCount >= 2)
+          repoWorkflowsMissingMergeGroupTrigger(taskRowForEvict?.worktree_path)
+        const nowMs = Date.parse(now)
+        const recentEvictionCount = Array.isArray(handoffEviction?.recent_evicted_at)
+          ? handoffEviction.recent_evicted_at.filter(
+              (t): t is string =>
+                typeof t === 'string' &&
+                Number.isFinite(Date.parse(t)) &&
+                nowMs - Date.parse(t) <= MERGE_QUEUE_REQUEUE_WINDOW_MS,
+            ).length
+          : 0
         const evictionAction: import('./action-merge-store.js').NativeMergeQueueEvictionAction =
-          hasConflict || hasFailedGroupCheck || missingMergeGroupTrigger
+          hasConflict
             ? {
-                kind: 'checks_failed',
-                triggerMissing: missingMergeGroupTrigger,
-                failedChecks: hasConflict
-                  ? [
-                      {
-                        name: 'merge_queue_conflict',
-                        source: 'check_run',
-                        conclusion: 'FAILURE',
-                        detailsUrl: pr.value.url,
-                        summary: 'PR 与合并队列最新基线存在冲突，需解冲突并重验',
-                      },
-                    ]
-                  : missingMergeGroupTrigger
+                kind: 'merge_conflict',
+                baseSha: pr.value.baseSha ?? null,
+                reason: `PR #${prNumber} 因合并冲突从 GitHub Merge Queue 移出（reason=${removalReason ?? 'dirty'}），转入解冲突返工（不占用 CI_REWORK_LIMIT）`,
+              }
+            : hasFailedGroupCheck || missingMergeGroupTrigger
+              ? {
+                  kind: 'checks_failed',
+                  triggerMissing: missingMergeGroupTrigger,
+                  failedChecks: missingMergeGroupTrigger
                     ? [
                         {
                           name: 'merge_group_trigger_missing',
@@ -2172,7 +2266,7 @@ async function reconcileMergeClaim(
                           conclusion: 'FAILURE',
                           detailsUrl: pr.value.url,
                           summary:
-                            'GitHub Merge Queue 移出 PR 且未收到 merge_group 检查结果，请检查 workflow 是否配置 on: merge_group',
+                            '本地 .github/workflows/*.yml(yaml) 未配置 on: merge_group 触发器，请补充后重试',
                         },
                       ]
                     : mergedFailedChecks.length > 0
@@ -2181,22 +2275,33 @@ async function reconcileMergeClaim(
                           {
                             name: 'merge_group_checks',
                             source: 'check_run',
-                            conclusion: prevRollup ?? 'FAILURE',
+                            conclusion: removalReason ?? prevRollup ?? 'FAILURE',
                             detailsUrl: pr.value.url,
-                            summary: `GitHub Merge Queue merge_group 检查失败（${prevRollup ?? 'FAILURE'}）`,
+                            summary: `GitHub Merge Queue merge_group 检查失败（reason=${removalReason ?? prevRollup ?? 'FAILURE'}）`,
                           },
                         ],
-                reason: hasConflict
-                  ? `PR #${prNumber} 因合并冲突从 GitHub Merge Queue 移出，转入 PR_CHECKS_FAILED 受控返工`
-                  : missingMergeGroupTrigger
-                    ? `PR #${prNumber} 因缺少 merge_group 触发器连续从 GitHub Merge Queue 移出，请检查 workflow 配置`
-                    : `PR #${prNumber} 因 merge_group 检查失败从 GitHub Merge Queue 移出，转入 PR_CHECKS_FAILED 受控返工`,
-              }
-            : {
-                kind: 'requeue_pr_ready',
-                baseSha: pr.value.baseSha ?? null,
-                reason: `PR #${prNumber} 已从 GitHub Merge Queue 移出但自身 head 与检查仍有效（组内前序失败或基线轮转），安全回 PR_READY 重新评估入队`,
-              }
+                  reason: missingMergeGroupTrigger
+                    ? `PR #${prNumber} 从 GitHub Merge Queue 移出，且本地 .github/workflows 确认缺少 merge_group 触发器`
+                    : `PR #${prNumber} 因 merge_group 检查失败（reason=${removalReason ?? prevRollup ?? 'FAILURE'}）从 GitHub Merge Queue 移出，转入 PR_CHECKS_FAILED 受控返工`,
+                }
+              : recentEvictionCount >= MERGE_QUEUE_MAX_AUTO_REQUEUES
+                ? {
+                    kind: 'pause_requeue_limit',
+                    baseSha: pr.value.baseSha ?? null,
+                    reason: `PR #${prNumber} 在 24 小时内已无过错自动重入合并队列 ${recentEvictionCount} 次（本次 reason=${removalReason ?? 'unknown'}），已暂停以避免紧密循环`,
+                  }
+                : {
+                    kind: 'requeue_pr_ready',
+                    baseSha: pr.value.baseSha ?? null,
+                    backoffSeconds:
+                      MERGE_QUEUE_REQUEUE_BACKOFF_SECONDS[
+                        Math.min(
+                          recentEvictionCount,
+                          MERGE_QUEUE_REQUEUE_BACKOFF_SECONDS.length - 1,
+                        )
+                      ] ?? 180,
+                    reason: `PR #${prNumber} 已从 GitHub Merge Queue 移出（reason=${removalReason ?? 'unknown'}），自身检查仍有效，带退避回 PR_READY 重新评估入队`,
+                  }
         const evicted = await handleNativeMergeQueueEviction(observedNotQueued, evictionAction, now)
         if (!evicted.ok) return evicted
         return ok(
@@ -2366,7 +2471,7 @@ async function reconcileClaim(
   // 崩溃/回执丢失恢复：即使远端 ai/* 分支在 PR 合并后已被删除，也必须先只读回查远端 PR 状态，
   // 绝不能仅凭 push.inspect==='absent' 盲目重推或重复建 PR。
   if (typeof deps.pullRequests.findExistingPullRequest === 'function') {
-    const existingPr = await deps.pullRequests.findExistingPullRequest({
+    const lookupInput = {
       repoId: claim.intent.repo_id,
       remoteUrl: claim.intent.remote_url,
       baseBranch: claim.intent.base_branch,
@@ -2374,9 +2479,66 @@ async function reconcileClaim(
       expectedHeadSha: claim.intent.head_sha,
       title: effectiveReconcileTitle,
       body: claim.intent.pr_body,
-    })
-    if (!existingPr.ok) {
-      if (existingPr.error.kind === 'CONFLICT') {
+    }
+    let existingPr = await deps.pullRequests.findExistingPullRequest(lookupInput)
+    if (!existingPr.ok && existingPr.error.kind === 'CONFLICT') {
+      // 仅当旧 PR head 在本地 Git 确认是 intent.head_sha 的严格祖先时，才视作 GitHub 读写一致性滞后并短退避重试/UNCERTAIN（#686-3）
+      let lagAncestorSha = await extractStaleAncestorShaFromConflict(
+        task.worktree_path,
+        claim.intent.head_sha,
+        existingPr.error.detail,
+      )
+      if (lagAncestorSha !== null) {
+        const backoffs = deps.prReadAfterWriteBackoffMs ?? DEFAULT_PR_READ_AFTER_WRITE_BACKOFF_MS
+        for (const delayMs of backoffs) {
+          await sleepMs(delayMs)
+          existingPr = await deps.pullRequests.findExistingPullRequest(lookupInput)
+          if (existingPr.ok || existingPr.error.kind !== 'CONFLICT') {
+            lagAncestorSha = null
+            break
+          }
+          lagAncestorSha = await extractStaleAncestorShaFromConflict(
+            task.worktree_path,
+            claim.intent.head_sha,
+            existingPr.error.detail,
+          )
+          if (lagAncestorSha === null) break
+        }
+        if (!existingPr.ok && existingPr.error.kind === 'CONFLICT' && lagAncestorSha !== null) {
+          const confirmedLagSha = lagAncestorSha
+          const lagDetail = existingPr.error.detail
+          const nextRetryAt = new Date(Date.parse(now) + 15_000).toISOString()
+          const deferred = await asRole('keel_control', async (c) => {
+            const updated = await c.query<Record<string, unknown>>(
+              `UPDATE managed_action_outbox
+               SET status='UNCERTAIN',
+                   last_error=$2,
+                   lease_token=NULL,
+                   lease_until=NULL,
+                   next_attempt_at=$3::timestamptz,
+                   updated_at=$1::timestamptz
+               WHERE id=$4 AND status = 'UNCERTAIN'
+               RETURNING status`,
+              [
+                now,
+                `PR 只读回查暂未追平已推送 SHA（PR head=${confirmedLagSha.slice(0, 7)} 为 ${claim.intent.head_sha.slice(0, 7)} 祖先），保持 UNCERTAIN 15s 后复查：${lagDetail}`,
+                nextRetryAt,
+                claim.outbox.id,
+              ],
+            )
+            return updated.rows[0] !== undefined
+          })
+          if (deferred) {
+            return ok(
+              result(claim, 'UNCERTAIN', {
+                error: `PR 只读回查暂未追平已推送 SHA（${claim.intent.head_sha.slice(0, 7)}），将在 15s 后复查`,
+              }),
+            )
+          }
+        }
+      }
+      if (!existingPr.ok && existingPr.error.kind === 'CONFLICT') {
+        // 非祖先分叉或无法确认工作区祖先：沿用既有确定失败 + head-drift 对账路径
         const failed = await markReconciledFailure(claim, existingPr.error.detail, now)
         if (!failed.ok) return failed
         const stateGw = stateGatewayFor(deps)
@@ -2401,6 +2563,8 @@ async function reconcileClaim(
           ),
         )
       }
+    }
+    if (!existingPr.ok) {
       return unknownObservation(claim, existingPr.error, recordHint)
     }
     if (existingPr.value !== null) {

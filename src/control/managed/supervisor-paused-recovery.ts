@@ -13,6 +13,7 @@
  */
 
 import type { PoolClient } from 'pg'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
@@ -24,7 +25,7 @@ import {
   resolveCheckTimeoutMs,
 } from '../../shared/managed-limits.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
-import { hasConfiguredMergeGateway } from './action-gateway.js'
+import { hasConfiguredMergeGateway, reconcileAction } from './action-gateway.js'
 import {
   canReissueCheckPermitForCurrentGenerationInTx,
   getActionIntent,
@@ -539,6 +540,47 @@ async function recoverPausedPrReadyStalled(
   if (pullRequestStates === undefined) return null
 
   const stalledMeta = objectRecord(objectRecord(candidate.task.handoff)?.pr_ready_stalled)
+
+  // 若存在旧的 UNCERTAIN merge_pr outbox，优先直接触发只读对账，避免未确认结果反复卡在 PR_READY_STALLED（#686-10）
+  const uncertainMergeOutboxId = await asRole('keel_control', async (c) => {
+    const row = (
+      await c.query<{ outbox_id: string }>(
+        `SELECT o.id AS outbox_id
+         FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id = o.action_intent_id
+         WHERE i.task_id = $1 AND i.action = 'merge_pr' AND o.status = 'UNCERTAIN'
+         ORDER BY o.updated_at DESC
+         LIMIT 1`,
+        [candidate.task.id],
+      )
+    ).rows[0]
+    return row?.outbox_id ?? null
+  })
+  if (uncertainMergeOutboxId !== null) {
+    const readOnlyDenied = async <T>(): Promise<Result<T>> =>
+      err(makeError('PERMISSION_DENIED', 'supervisor 对账不持有写操作能力'))
+    const reconciled = await reconcileAction(uncertainMergeOutboxId, {
+      push: {
+        inspect: async () => ok({ state: 'absent', headSha: null }),
+        push: readOnlyDenied,
+      },
+      pullRequests: {
+        findExistingPullRequest: async () => ok(null),
+        createPullRequest: readOnlyDenied,
+      },
+      pullRequestStates,
+      now: () => now,
+    }).catch(() => null)
+    if (reconciled?.ok && reconciled.value.status !== 'UNCERTAIN') {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'reconcile_uncertain_merge_pr',
+        status: reconciled.value.status,
+        detail: `PR_READY_STALLED 先行对账未决 merge_pr（${uncertainMergeOutboxId}）-> ${reconciled.value.status}`,
+      }
+    }
+  }
   const prevAttempts =
     typeof stalledMeta?.attempts === 'number' && Number.isFinite(stalledMeta.attempts)
       ? stalledMeta.attempts

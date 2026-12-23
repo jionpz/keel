@@ -135,6 +135,11 @@ export type MergeGroupObservation =
       readonly reason: 'no_exact_group_binding' | 'query_field_unavailable'
     }
 
+export interface MergeQueueRemovalEvent {
+  readonly createdAt: string
+  readonly reason: string | null
+}
+
 export type PullRequestMergeQueueSnapshot = {
   readonly repository: string
   readonly number: number
@@ -148,6 +153,7 @@ export type PullRequestMergeQueueSnapshot = {
       readonly membership:
         | { readonly state: 'queued'; readonly entryState: MergeQueueEntryState | 'unknown' }
         | { readonly state: 'not_queued' | 'unknown' }
+      readonly latestRemoval?: MergeQueueRemovalEvent | null
     }
   | ({
       readonly state: 'unavailable'

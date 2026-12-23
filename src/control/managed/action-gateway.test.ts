@@ -3834,6 +3834,13 @@ describe('managed action gateway', () => {
         membership: { state: 'not_queued' },
         mergeGroup: { state: 'group_unknown', reason: 'no_exact_group_binding' },
       }
+      // 按 #686-9 契约：仅当本地 .github/workflows/*.{yml,yaml} 存在且均未配置 merge_group: 时才诊断 CHECK_NOT_TRIGGERED
+      await mkdir(join(seed.root, '.github', 'workflows'), { recursive: true })
+      await writeFile(
+        join(seed.root, '.github', 'workflows', 'ci.yml'),
+        'on:\n  pull_request:\n',
+        'utf8',
+      )
       const missingTriggerEvict = await reconcileAction(mergeOutbox3.outboxId, {
         push: real,
         pullRequests: remotePr,
@@ -3841,6 +3848,7 @@ describe('managed action gateway', () => {
         pullRequestMerge: mergeGw,
         now: () => LATER,
       })
+      await rm(join(seed.root, '.github'), { recursive: true, force: true })
       expect(missingTriggerEvict.ok && missingTriggerEvict.value.status).toBe('FAILED')
       const afterMissingTrigger = await getManagedActionTask(seed.taskId)
       expect(afterMissingTrigger?.status).toBe('PR_CHECKS_FAILED')

@@ -4,6 +4,7 @@ import {
   MERGE_QUEUE_ROLLUP_STATES,
   type MergeGroupCheckSummary,
   type MergeGroupObservation,
+  type MergeQueueRemovalEvent,
   type PullRequestMergeQueueInput,
   type PullRequestMergeQueueSnapshot,
 } from '../contracts/pull-request-state.js'
@@ -80,6 +81,15 @@ export const PULL_REQUEST_MERGE_QUEUE_EXTENDED_QUERY = /* GraphQL */ `
                   ... on StatusContext { context state }
                 }
               }
+            }
+          }
+        }
+        timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+          nodes {
+            __typename
+            ... on RemovedFromMergeQueueEvent {
+              createdAt
+              reason
             }
           }
         }
@@ -195,6 +205,30 @@ function observedMergeGroup(
   }
 }
 
+function observedLatestRemoval(
+  pr: Readonly<Record<string, unknown>>,
+): MergeQueueRemovalEvent | null {
+  const timeline = record(pr.timelineItems)
+  const nodes = Array.isArray(timeline?.nodes) ? timeline.nodes : []
+  let best: MergeQueueRemovalEvent | null = null
+  let bestMs = Number.NEGATIVE_INFINITY
+  for (const rawNode of nodes) {
+    const node = record(rawNode)
+    if (node === undefined) continue
+    if (node.__typename !== undefined && node.__typename !== 'RemovedFromMergeQueueEvent') continue
+    const createdAt = safeShortText(node.createdAt, 64)
+    if (createdAt === undefined) continue
+    const parsedMs = Date.parse(createdAt)
+    if (!Number.isFinite(parsedMs)) continue
+    const reason = safeShortText(node.reason, 80) ?? null
+    if (parsedMs >= bestMs) {
+      bestMs = parsedMs
+      best = { createdAt, reason }
+    }
+  }
+  return best
+}
+
 function observedMembership(pr: Readonly<Record<string, unknown>>): QueueMembership {
   if (pr.isInMergeQueue === false && pr.mergeQueueEntry === null) return { state: 'not_queued' }
   if (pr.isInMergeQueue !== true) return { state: 'unknown' }
@@ -255,6 +289,7 @@ export function parsePullRequestMergeQueue(
         ? 'disabled'
         : 'unknown'
   const membership = observedMembership(pr)
+  const latestRemoval = observedLatestRemoval(pr)
   // 网关读取期间状态竞争也可能相互矛盾；不能从它推导排队、禁用或放行。
   if (branchCapability === 'disabled' && membership.state === 'queued')
     return ok(unavailablePullRequestMergeQueue(repository, number, 'incomplete_response'))
@@ -265,5 +300,6 @@ export function parsePullRequestMergeQueue(
     baseBranch,
     branchCapability,
     membership,
+    ...(latestRemoval === null ? {} : { latestRemoval }),
   })
 }

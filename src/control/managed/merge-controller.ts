@@ -698,7 +698,7 @@ interface ReadyMergeCandidate {
   readonly check_evidence_digest: string
 }
 
-async function listReadyMergeCandidates(
+export async function listReadyMergeCandidates(
   c: PoolClient,
   taskId: string | undefined,
   now: string,
@@ -775,6 +775,10 @@ async function listReadyMergeCandidates(
          AND t.completion_target='merged'
          AND t.pending_decision_id IS NULL
          AND t.lease_token IS NULL
+         AND (
+           t.handoff->'merge_queue_eviction'->>'next_requeue_at' IS NULL
+           OR (t.handoff->'merge_queue_eviction'->>'next_requeue_at')::timestamptz <= $2::timestamptz
+         )
          AND (
            $1::uuid IS NOT NULL
            OR NOT EXISTS (

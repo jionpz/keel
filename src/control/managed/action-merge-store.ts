@@ -762,6 +762,17 @@ export type NativeMergeQueueEvictionAction =
       readonly kind: 'requeue_pr_ready'
       readonly reason: string
       readonly baseSha: string | null
+      readonly backoffSeconds?: number
+    }
+  | {
+      readonly kind: 'pause_requeue_limit'
+      readonly reason: string
+      readonly baseSha: string | null
+    }
+  | {
+      readonly kind: 'merge_conflict'
+      readonly reason: string
+      readonly baseSha: string | null
     }
   | {
       readonly kind: 'checks_failed'
@@ -778,8 +789,10 @@ export type NativeMergeQueueEvictionAction =
 
 /**
  * 原生合并队列移出处理：
- * - `requeue_pr_ready`：组内前序单失败或 group SHA 变化导致的无过错移出；不重写代码、不失效既有门禁证据，回 PR_READY 重入下一轮合并队列；
- * - `checks_failed`：merge_group 检查失败或缺失 `merge_group` 触发器；记录可操作诊断并在同一事务创建绑定当前意图/许可的 FAILED check_target，转 PR_CHECKS_FAILED 受控返工。
+ * - `requeue_pr_ready`：组内前序单失败、超时或队列清空等无过错移出；带退避回 PR_READY 重入下一轮合并队列；
+ * - `pause_requeue_limit`：24h 内无过错自动重入达上限，暂停交由操作员/天问等待或显式重入，防紧密死循环；
+ * - `merge_conflict`：合并冲突移出；标记 `PR_CONFLICT`（不标 `CHECK_RED`、不烧 `CI_REWORK_LIMIT`），转入解冲突返工；
+ * - `checks_failed`：merge_group 检查失败（含 `FAILED_CHECKS`）或经本地确认缺失 `merge_group` 触发器；标 `CHECK_RED`/`CHECK_NOT_TRIGGERED`。
  */
 export async function handleNativeMergeQueueEviction(
   claim: ManagedActionOutboxClaim,
@@ -863,6 +876,35 @@ export async function handleNativeMergeQueueEviction(
       return ok(outboxRow(updatedOutbox.rows[0]))
     }
 
+    if (action.kind === 'pause_requeue_limit') {
+      if (claim.outbox.permit_id !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1 AND status='VALID'`,
+          [claim.outbox.permit_id],
+        )
+      }
+      if (taskRow.status === 'MERGING') {
+        assertManagedTicketStatusTransition(taskRow.status, 'PAUSED', 'MergePrBlockedOrUncertain')
+      }
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED',
+             last_error=$2,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$1
+         WHERE id=$3`,
+        [now, `MERGE_QUEUE_REQUEUE_LIMIT: ${action.reason}`.slice(0, 2000), claim.intent.task_id],
+      )
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'READY', action.reason, now)
+      await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledFailure', {
+        outboxId: claim.outbox.id,
+        error: action.reason,
+        requeueLimitReached: true,
+      })
+      return ok(outboxRow(updatedOutbox.rows[0]))
+    }
+
     if (action.kind === 'requeue_pr_ready') {
       if (claim.outbox.permit_id !== null) {
         await c.query(
@@ -888,11 +930,24 @@ export async function handleNativeMergeQueueEviction(
         handoffRec.merge_queue_eviction !== null
           ? (handoffRec.merge_queue_eviction as Record<string, unknown>)
           : null
+      const nowMs = Date.parse(now)
+      const windowMs = 24 * 3600_000
+      const prevTimestamps = Array.isArray(prevEviction?.recent_evicted_at)
+        ? prevEviction.recent_evicted_at.filter(
+            (t): t is string =>
+              typeof t === 'string' &&
+              Number.isFinite(Date.parse(t)) &&
+              nowMs - Date.parse(t) <= windowMs,
+          )
+        : []
+      const recentEvictedAt = [...prevTimestamps, now]
       const samePair =
         prevEviction?.head_sha === claim.intent.head_sha &&
         (prevEviction?.base_sha ?? null) === (action.baseSha ?? null)
       const evictionCount =
         samePair && typeof prevEviction?.count === 'number' ? prevEviction.count + 1 : 1
+      const backoffMs = (action.backoffSeconds ?? 0) * 1000
+      const nextRequeueAt = backoffMs > 0 ? new Date(nowMs + backoffMs).toISOString() : null
       await c.query(
         `UPDATE managed_ticket_task
          SET status='PR_READY',
@@ -911,6 +966,8 @@ export async function handleNativeMergeQueueEviction(
               base_sha: action.baseSha ?? null,
               reason: action.reason,
               last_evicted_at: now,
+              recent_evicted_at: recentEvictedAt,
+              ...(nextRequeueAt === null ? {} : { next_requeue_at: nextRequeueAt }),
             },
           }),
           claim.intent.task_id,
@@ -922,11 +979,14 @@ export async function handleNativeMergeQueueEviction(
         headSha: claim.intent.head_sha,
         baseSha: action.baseSha,
         evictionCount,
+        recentEvictionCount: recentEvictedAt.length,
+        ...(nextRequeueAt === null ? {} : { nextRequeueAt }),
         reason: action.reason,
       })
       return ok(outboxRow(updatedOutbox.rows[0]))
     }
 
+    const isConflictAction = action.kind === 'merge_conflict'
     if (claim.outbox.permit_id !== null) {
       const permitRow = (
         await c.query<{
@@ -1010,7 +1070,11 @@ export async function handleNativeMergeQueueEviction(
              WHERE id=$4`,
             [
               now,
-              action.triggerMissing ? 'CHECK_NOT_TRIGGERED' : 'CHECK_RED',
+              isConflictAction
+                ? 'PR_CONFLICT'
+                : action.triggerMissing
+                  ? 'CHECK_NOT_TRIGGERED'
+                  : 'CHECK_RED',
               action.reason,
               checkTargetId,
             ],
@@ -1035,7 +1099,11 @@ export async function handleNativeMergeQueueEviction(
         makeError('CONFLICT', `ticket task 当前是 ${taskRow.status}，无法转入 PR_CHECKS_FAILED`),
       )
     }
-    const failPrefix = action.triggerMissing ? 'CHECK_NOT_TRIGGERED:' : 'CHECK_FAILED:'
+    const failPrefix = isConflictAction
+      ? 'PR_CONFLICT:'
+      : action.triggerMissing
+        ? 'CHECK_NOT_TRIGGERED:'
+        : 'CHECK_FAILED:'
     await c.query(
       `UPDATE managed_ticket_task
        SET status='PR_CHECKS_FAILED',
@@ -1049,14 +1117,23 @@ export async function handleNativeMergeQueueEviction(
         now,
         `${failPrefix} ${action.reason}`.slice(0, 2000),
         JSON.stringify({
-          check_gate: {
-            pr_number: claim.intent.pr_number ?? null,
-            head_sha: claim.intent.head_sha,
-            merge_queue_evicted: true,
-            trigger_missing: action.triggerMissing,
-            failed_checks: action.failedChecks,
-            updated_at: now,
-          },
+          check_gate: isConflictAction
+            ? {
+                pr_number: claim.intent.pr_number ?? null,
+                head_sha: claim.intent.head_sha,
+                merge_queue_evicted: true,
+                conflict: true,
+                base_sha: action.baseSha,
+                updated_at: now,
+              }
+            : {
+                pr_number: claim.intent.pr_number ?? null,
+                head_sha: claim.intent.head_sha,
+                merge_queue_evicted: true,
+                trigger_missing: action.triggerMissing,
+                failed_checks: action.failedChecks,
+                updated_at: now,
+              },
         }),
         claim.intent.task_id,
       ],
@@ -1064,8 +1141,12 @@ export async function handleNativeMergeQueueEviction(
     await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'READY', action.reason, now)
     await ticketEvent(c, claim.intent.task_id, 'ManagedMergeQueueChecksFailed', {
       outboxId: claim.outbox.id,
-      triggerMissing: action.triggerMissing,
-      failedChecks: action.failedChecks,
+      ...(isConflictAction
+        ? { conflict: true, baseSha: action.baseSha }
+        : {
+            triggerMissing: action.triggerMissing,
+            failedChecks: action.failedChecks,
+          }),
       reason: action.reason,
     })
     return ok(outboxRow(updatedOutbox.rows[0]))

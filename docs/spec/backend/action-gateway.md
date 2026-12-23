@@ -246,6 +246,12 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
 
 - 真实 GitHub Zero-Touch Merge 全链路集成与端到端验收将在后续阶段完成；部署与申请新凭据不在本路径内；未配置或禁用自动合并时，`PR_READY` 仍保持等待人工处理。
 
-### 受控换证
+### 受控换证与因果合并队列分流（#686-3 / #686-4 / #686-9 / #686-10 / #687-3）
 
-同一仓库、PR、目标分支和 head 的自主合并意图，仅在旧动作已阻塞、从未签发执行许可，且当前检查/审查证据确实变化时，允许按新证据登记一笔新意图。旧记录不覆盖，新动作由网关重新验证许可。已签许可、回执未知、执行中、已成功、目标变化及具名批准均不能以“换证据”再次发送。
+- **受控换证**：同一仓库、PR、目标分支和 head 的自主合并意图，在旧动作已明确 `BLOCKED` 或确认未合并的 `FAILED`（`remoteEffectUnknown !== true`）时，允许按新证据登记或重入新意图；已持 `PENDING`/`LEASED`/`EXECUTING`/`UNCERTAIN`/`SUCCEEDED` 或 `remoteEffectUnknown === true` 的旧意图仍严格阻断。`recoverPausedPrReadyStalled` 遇到 `UNCERTAIN` 旧 `merge_pr` 时先执行只读对账。
+- **因果合并队列出队分流**：`PULL_REQUEST_MERGE_QUEUE_EXTENDED_QUERY` 同步读取 `timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])` 暴露 `latestRemoval`（旧版 schema 回退基础查询）。`reconcileMergeClaim` 按四路处理：
+  1. `FAILED_CHECKS` 或真实失败检查 → 直接进入 `PR_CHECKS_FAILED`（`CHECK_RED`），严禁 `requeue_pr_ready`；
+  2. `MERGE_CONFLICT` / `UNMERGEABLE` / `dirty` → 走 `merge_conflict`（标记 `PR_CONFLICT`，不标 `CHECK_RED`、不消耗 `CI_REWORK_LIMIT`）；
+  3. 仅当本地工作树 `.github/workflows/*.{yml,yaml}` 存在且全部缺少 `merge_group:` 时才诊断 `merge_group_trigger_missing`；
+  4. 中性/超时/清空队列出队在 24h 滑动窗口内最多自动 `requeue_pr_ready` 2 次（60s / 180s 退避由 `listReadyMergeCandidates` 执行），第 3 次暂停为 `MERGE_QUEUE_REQUEUE_LIMIT:`。
+- **`push_and_pr` 读写滞后一致性**：当 `CONFLICT` 报错中的 PR 旧 head 经本地 Git 确认是 `intent.head_sha` 的严格祖先时，短退避重试（默认 `[1000, 2000, 4000]` ms）；仍未追平时保持 `UNCERTAIN`（15s 后复查）而非确定 `FAILED`。
