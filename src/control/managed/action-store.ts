@@ -426,6 +426,7 @@ async function tryRearmBlockedAutonomousMergeInTx(
       outbox_status: string
       outbox_permit_id: string | null
       outbox_last_error: string | null
+      outbox_result: unknown
       approved: boolean
       target_matches: boolean
       base_sha: string | null
@@ -442,6 +443,7 @@ async function tryRearmBlockedAutonomousMergeInTx(
               o.status AS outbox_status,
               o.permit_id AS outbox_permit_id,
               o.last_error AS outbox_last_error,
+              o.result AS outbox_result,
               (i.decision_resolution_id IS NOT NULL) AS approved,
               (i.repo_id=$4 AND i.remote_url=$5 AND i.head_branch=$6 AND i.base_branch=$7
                AND i.merge_method=$8 AND i.diff_digest=$9 AND i.pr_number=$10) AS target_matches,
@@ -505,11 +507,39 @@ async function tryRearmBlockedAutonomousMergeInTx(
   )
     throw makeError('STALE_EVIDENCE', '原合并意图的仓库、PR、提交或交付目标已变，未再次入队')
   if (
-    prior.some(
-      (row) =>
-        row !== existing &&
-        (row.outbox_status !== 'BLOCKED' || row.issued_permit || row.outbox_permit_id !== null),
-    )
+    prior.some((row) => {
+      if (row === existing) return false
+      // 保留既有的无许可 BLOCKED 换证重入能力（merge-evidence-version）
+      if (row.outbox_status === 'BLOCKED' && !row.issued_permit && row.outbox_permit_id === null) {
+        return false
+      }
+      if (row.outbox_status === 'BLOCKED' || row.outbox_status === 'FAILED') {
+        const res =
+          typeof row.outbox_result === 'object' && row.outbox_result !== null
+            ? (row.outbox_result as Record<string, unknown>)
+            : null
+        const opFact =
+          res && typeof res.operational_fact === 'object' && res.operational_fact !== null
+            ? (res.operational_fact as Record<string, unknown>)
+            : null
+        const attempt =
+          res && typeof res.merge_attempt === 'object' && res.merge_attempt !== null
+            ? (res.merge_attempt as Record<string, unknown>)
+            : null
+        const queueObs =
+          res && typeof res.queue_observation === 'object' && res.queue_observation !== null
+            ? (res.queue_observation as Record<string, unknown>)
+            : null
+        // fail-closed：仅当 outbox_result 明确证明未产生远端合并时才允许安全换证重入（#686-10）
+        const explicitlyNoRemoteMerge =
+          res?.remoteEffectUnknown === false ||
+          opFact?.remoteEffectUnknown === false ||
+          attempt?.dispatch_phase === 'not_dispatched' ||
+          (attempt?.mode === 'native_merge_queue' && queueObs?.state === 'not_queued')
+        return !explicitlyNoRemoteMerge
+      }
+      return true
+    })
   ) {
     throw makeError('STALE_EVIDENCE', '旧合并意图可能已触达远端，须先对账；未换证重送')
   }
