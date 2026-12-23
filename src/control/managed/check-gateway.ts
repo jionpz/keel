@@ -11,6 +11,7 @@ import { computeIntegrationProof } from '../../fact/git-merge-proof.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
+import { maxActiveCheckWaitMs } from '../../shared/managed-limits.js'
 import { getManagedActionTask, getRepoBinding } from './action-store.js'
 import {
   checkAuthorizationAvailable,
@@ -492,8 +493,20 @@ export async function runCheckGatewayOnce(
   const claim = await claimCheckTarget(now)
   if (claim === null) return ok(null)
 
-  const deadline = Date.parse(claim.target.reobserve_deadline_at ?? claim.target.deadline_at)
-  if (Date.parse(now) >= deadline)
+  const deadline = Date.parse(
+    claim.target.reobserve_deadline_at ??
+      claim.target.active_deadline_at ??
+      claim.target.deadline_at,
+  )
+  const createdAtMs = Date.parse(claim.target.created_at)
+  const baseWindowMs = Math.max(Date.parse(claim.target.deadline_at) - createdAtMs, 60_000)
+  const maxActiveMs = maxActiveCheckWaitMs(baseWindowMs)
+  const canExtendActive =
+    claim.target.reobserve_deadline_at === null &&
+    Number.isFinite(createdAtMs) &&
+    Date.parse(now) - createdAtMs < maxActiveMs
+  const passedDeadlineOnEntry = Date.parse(now) >= deadline
+  if (passedDeadlineOnEntry && !canExtendActive)
     return failClaim(
       claim,
       `CHECK_TIMEOUT: 在截止时间前未取得全部 required check 成功证据${claim.target.last_error === null ? '' : `（${claim.target.last_error}）`}`,
@@ -512,9 +525,10 @@ export async function runCheckGatewayOnce(
   const standardUntriggeredLimit = untriggeredTimeout(deps)
   const elapsedBeforeObservation = Date.parse(now) - windowStartMs
   const recheckingMissingChecks =
-    claim.target.attempts >= 2 &&
-    standardUntriggeredLimit < totalWindowMs &&
-    elapsedBeforeObservation >= standardUntriggeredLimit
+    (claim.target.attempts >= 2 &&
+      standardUntriggeredLimit < totalWindowMs &&
+      elapsedBeforeObservation >= standardUntriggeredLimit) ||
+    passedDeadlineOnEntry
   const snapshot = await deps.checks.observeRequiredChecks({
     repoId: claim.target.repo_id,
     ...(recheckingMissingChecks ? { observeUnstartedWorkflow: true } : {}),
@@ -583,7 +597,7 @@ export async function runCheckGatewayOnce(
   }
   if (!snapshot.ok) return snapshot
 
-  if (Date.parse(checkedAt) >= deadline)
+  if (Date.parse(checkedAt) >= deadline && !canExtendActive)
     return failClaim(claim, 'CHECK_TIMEOUT: 取得检查证据时已超过观测截止时间', [], checkedAt)
   const drafts = observationDrafts(snapshot.value, claim.target.required_checks)
   const afterBinding = await revalidateBinding(claim.target, checkedAt)
@@ -651,6 +665,51 @@ export async function runCheckGatewayOnce(
       )
       if (!failed.ok) return failed
       return ok(result(claim, 'FAILED', { error: detail }))
+    }
+    // 若已到达当前 deadline 但尚有活跃检查在 queued/in_progress（或在途 workflow 活动）且未达总活跃上限，
+    // 自动延长 active_deadline_at 而不误判 CHECK_TIMEOUT 或消耗一次性 reobserve 额度
+    const hasActiveCheckRun = drafts.some(
+      (d) =>
+        d.conclusion === 'pending' ||
+        d.conclusion === 'queued' ||
+        d.conclusion === 'in_progress' ||
+        d.conclusion === 'waiting',
+    )
+    const isActivelyQueuedOrRunning = hasActiveCheckRun || waitingForWorkflow
+    if (Date.parse(checkedAt) >= deadline) {
+      if (
+        canExtendActive &&
+        isActivelyQueuedOrRunning &&
+        Date.parse(checkedAt) - createdAtMs < maxActiveMs
+      ) {
+        const extendedDeadlineMs = Math.min(
+          Math.max(deadline, Date.parse(checkedAt)) + baseWindowMs,
+          createdAtMs + maxActiveMs,
+        )
+        const extendedDeadlineIso = new Date(extendedDeadlineMs).toISOString()
+        const next = new Date(
+          Math.min(Date.parse(checkedAt) + pollInterval(deps), extendedDeadlineMs),
+        ).toISOString()
+        const detail =
+          evaluation.detail ??
+          `必需检查仍在排队或运行中，已自动延长活跃观测上限至 ${extendedDeadlineIso}`
+        const deferred = await deferCheck(
+          claim,
+          drafts,
+          next,
+          detail,
+          checkedAt,
+          extendedDeadlineIso,
+        )
+        if (!deferred.ok) return deferred
+        return ok(result(claim, 'CHECKING', { error: detail }))
+      }
+      return failClaim(
+        claim,
+        `CHECK_TIMEOUT: 在截止时间前未取得全部 required check 成功证据${evaluation.detail === null ? '' : `（${evaluation.detail}）`}`,
+        drafts,
+        checkedAt,
+      )
     }
     const next = new Date(
       Math.min(Date.parse(checkedAt) + pollInterval(deps), deadline),

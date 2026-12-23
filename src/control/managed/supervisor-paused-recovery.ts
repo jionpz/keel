@@ -21,6 +21,7 @@ import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import {
   MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
   MANAGED_PURE_BASE_SYNC_LIMIT,
+  resolveCheckTimeoutMs,
 } from '../../shared/managed-limits.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { hasConfiguredMergeGateway } from './action-gateway.js'
@@ -139,12 +140,14 @@ async function upsertOrRebindIntentCheckTargetInTx(
     throw new Error('CHECK_TARGET_REBUILD_MISSING_PERMIT')
   }
   if (existingTarget === null) {
+    const repo = await getRepoBinding(intent.repo_id, c)
+    const timeoutMs = resolveCheckTimeoutMs(repo?.check_timeout_ms)
     await insertCheckTarget(
       c,
       newPermit,
       intent,
       prReceipt,
-      new Date(Date.parse(now) + 30 * 60_000).toISOString(),
+      new Date(Date.parse(now) + timeoutMs).toISOString(),
       now,
     )
     return

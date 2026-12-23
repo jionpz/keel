@@ -28,7 +28,10 @@ import {
   type RenderedMergeCommitMessage,
   renderMergeCommitMessage,
 } from '../../shared/commit-policy.js'
-import { MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS } from '../../shared/managed-limits.js'
+import {
+  MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS,
+  resolveCheckTimeoutMs,
+} from '../../shared/managed-limits.js'
 import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
@@ -169,13 +172,15 @@ function clock(deps: ManagedActionGatewayDeps): string {
   return deps.now?.() ?? new Date().toISOString()
 }
 
-const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60_000
-
 function checkDeadline(
   now: string,
   deps: Pick<ManagedActionGatewayDeps, 'checkTimeoutMs'>,
+  repoCheckTimeoutMs?: number | null,
 ): string {
-  const timeout = deps.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS
+  const timeout =
+    typeof repoCheckTimeoutMs === 'number'
+      ? resolveCheckTimeoutMs(repoCheckTimeoutMs)
+      : (deps.checkTimeoutMs ?? resolveCheckTimeoutMs(null))
   if (!Number.isSafeInteger(timeout) || timeout <= 0)
     throw makeError('SCHEMA_VIOLATION', 'checkTimeoutMs 必须是正整数')
   return new Date(Date.parse(now) + timeout).toISOString()
@@ -1780,7 +1785,14 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: pr.error.detail }))
   }
 
-  const settled = await settleActionSuccess(claim, permit, pr.value, now, checkDeadline(now, deps))
+  const repoForTimeout = await getRepoBinding(claim.intent.repo_id)
+  const settled = await settleActionSuccess(
+    claim,
+    permit,
+    pr.value,
+    now,
+    checkDeadline(now, deps, repoForTimeout?.check_timeout_ms),
+  )
   if (!settled.ok) return settled
   return ok(
     result(claim, settled.value.status, {
@@ -2392,11 +2404,12 @@ async function reconcileClaim(
       return unknownObservation(claim, existingPr.error, recordHint)
     }
     if (existingPr.value !== null) {
+      const repoForTimeout = await getRepoBinding(claim.intent.repo_id)
       const settled = await markReconciledSuccess(
         claim,
         existingPr.value,
         now,
-        checkDeadline(now, deps),
+        checkDeadline(now, deps, repoForTimeout?.check_timeout_ms),
       )
       if (!settled.ok) return settled
       return ok(

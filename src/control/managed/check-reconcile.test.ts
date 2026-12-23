@@ -40,6 +40,7 @@ const target: ManagedCheckTargetRecord = {
   next_attempt_at: null,
   last_observed_at: now,
   deadline_at: now,
+  active_deadline_at: null,
   reobserve_deadline_at: null,
   failure_kind: null,
   evidence_digest: null,

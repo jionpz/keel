@@ -25,7 +25,10 @@ import {
   commitPolicyFromRow,
   type RepoCommitPolicy,
 } from '../../shared/commit-policy.js'
-import { MANAGED_MERGE_QUEUE_LEASE_SECONDS } from '../../shared/managed-limits.js'
+import {
+  MANAGED_MERGE_QUEUE_LEASE_SECONDS,
+  resolveCheckTimeoutMs,
+} from '../../shared/managed-limits.js'
 import type {
   AutonomyPreset,
   ElevatedReviewMode,
@@ -724,6 +727,7 @@ export interface RepoActionBinding {
   readonly elevated_review_profile: string | null
   readonly elevated_review_passes: number
   readonly trusted_spec_authors: readonly string[]
+  readonly check_timeout_ms?: number | null
   readonly commit_policy: RepoCommitPolicy
   readonly commit_policy_error?: string | null
 }
@@ -741,7 +745,7 @@ export async function getRepoBinding(
         `SELECT remote_url, default_branch, default_scope_paths, autonomy_preset, merge_method, delete_branch_on_merge,
                 protected_paths, max_auto_merge_files,
                 elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
-                trusted_spec_authors,
+                trusted_spec_authors, check_timeout_ms,
                 ${COMMIT_POLICY_COLUMNS.join(', ')}
          FROM repo WHERE id=$1`,
         [repoId],
@@ -763,6 +767,7 @@ export async function getRepoBinding(
       elevated_review_profile: row.elevated_review_profile ?? null,
       elevated_review_passes: row.elevated_review_passes,
       trusted_spec_authors: normalizeTrustedSpecAuthors(row.trusted_spec_authors),
+      check_timeout_ms: typeof row.check_timeout_ms === 'number' ? row.check_timeout_ms : null,
       commit_policy: parsedPolicy.ok ? parsedPolicy.value : {},
       commit_policy_error: parsedPolicy.ok ? null : parsedPolicy.error.detail,
     }
@@ -1792,7 +1797,7 @@ export async function settleActionSuccess(
   permit: ManagedExecutionPermit,
   pullRequest: { readonly number: number; readonly url: string; readonly created: boolean },
   now: string,
-  deadlineAt = new Date(Date.parse(now) + 30 * 60_000).toISOString(),
+  deadlineAt = new Date(Date.parse(now) + resolveCheckTimeoutMs(null)).toISOString(),
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
     const result = {
@@ -2378,7 +2383,7 @@ export async function markReconciledSuccess(
   claim: ManagedActionOutboxClaim,
   pullRequest: { readonly number: number; readonly url: string; readonly created: boolean },
   now: string,
-  deadlineAt = new Date(Date.parse(now) + 30 * 60_000).toISOString(),
+  deadlineAt = new Date(Date.parse(now) + resolveCheckTimeoutMs(null)).toISOString(),
 ): Promise<Result<ManagedActionOutboxRecord>> {
   const attempt = matchUncertainAttempt(claim, 5)
   return asRole('keel_control', async (c) => {

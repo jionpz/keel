@@ -35,6 +35,7 @@ import {
   commitPolicyFromRow,
   validateCommitPolicy,
 } from '../shared/commit-policy.js'
+import { MAX_CHECK_TIMEOUT_MS, MIN_CHECK_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { parseRepoVerification } from '../shared/project-verification.js'
 import {
   type AutonomyPreset,
@@ -177,6 +178,9 @@ const REGISTER_REPO_ALLOWED_FLAGS = new Set([
   'max-tokens',
   'protected-paths',
   'max-auto-merge-files',
+  'check-timeout-ms',
+  'check-timeout-minutes',
+  'clear-check-timeout',
   'elevated-review',
   'elevated-paths',
   'elevated-review-profile',
@@ -310,6 +314,7 @@ export async function registerRepoMain(
                           [--autonomy-preset conservative|high-autonomy [--owner OWNER --confirm] [--max-cost-usd <usd>] [--max-tokens <count>]]
                           [--protected-paths GLOB[,GLOB]|none]
                           [--max-auto-merge-files <0..1000>]
+                          [--check-timeout-ms <60000..21600000>|--check-timeout-minutes <1..360>|--clear-check-timeout]
                           [--elevated-review off|on]
                           [--elevated-paths GLOB[,GLOB]|none]
                           [--elevated-review-profile <name>]
@@ -354,6 +359,11 @@ export async function registerRepoMain(
                            命中后需人工拍板的受保护路径（none 表示清空路径红线）
   --max-auto-merge-files <0..1000>
                            自动合并文件数上限（保守模式默认 30，高自治模式默认 0 即不限）
+  --check-timeout-ms <60000..21600000>
+                           仓库级必需检查等待时限（毫秒，范围 1 分钟..6 小时）
+  --check-timeout-minutes <1..360>
+                           仓库级必需检查等待时限（分钟，范围 1..360）
+  --clear-check-timeout    清空仓库级 check_timeout_ms，恢复默认 30 分钟（或 KEEL_CHECK_TIMEOUT_MS）
   --elevated-review off|on 高危路径加强评审开关（默认 off）
   --elevated-paths GLOB[,GLOB]|none
                            触发加强评审的路径规则（开启加审时须非空）
@@ -583,6 +593,39 @@ export async function registerRepoMain(
     }
     maxAutoMergeFiles = validated.value
   }
+  let checkTimeoutMs: number | null | undefined
+  if (flags['clear-check-timeout'] === true) {
+    checkTimeoutMs = null
+  } else if (flags['check-timeout-ms'] !== undefined) {
+    const raw = String(flags['check-timeout-ms']).trim()
+    const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed < MIN_CHECK_TIMEOUT_MS ||
+      parsed > MAX_CHECK_TIMEOUT_MS
+    ) {
+      console.error(
+        `register-repo: --check-timeout-ms 必须是 ${MIN_CHECK_TIMEOUT_MS}..${MAX_CHECK_TIMEOUT_MS} 之间的整数毫秒`,
+      )
+      process.exitCode = 1
+      return
+    }
+    checkTimeoutMs = parsed
+  } else if (flags['check-timeout-minutes'] !== undefined) {
+    const raw = String(flags['check-timeout-minutes']).trim()
+    const parsedMin = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+    const parsedMs = parsedMin * 60_000
+    if (
+      !Number.isSafeInteger(parsedMs) ||
+      parsedMs < MIN_CHECK_TIMEOUT_MS ||
+      parsedMs > MAX_CHECK_TIMEOUT_MS
+    ) {
+      console.error('register-repo: --check-timeout-minutes 必须是 1..360 之间的整数分钟')
+      process.exitCode = 1
+      return
+    }
+    checkTimeoutMs = parsedMs
+  }
   let elevatedReview: ElevatedReviewMode | undefined
   if (flags['elevated-review'] !== undefined) {
     const validated = validateElevatedReviewMode(flags['elevated-review'])
@@ -780,16 +823,16 @@ export async function registerRepoMain(
           maxAutoMergeFiles ??
           (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${21 + index}`,
+          (_, index) => `$${22 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
-             autonomy_preset,
+             autonomy_preset, check_timeout_ms,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, $21, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -811,6 +854,7 @@ export async function registerRepoMain(
             elevatedPolicy.passes,
             trustedAuthorsJson,
             targetAutonomyPreset,
+            checkTimeoutMs ?? null,
             ...commitValues,
           ],
         )
@@ -887,7 +931,8 @@ export async function registerRepoMain(
         !nextTrustedSpecAuthors &&
         issueWriteback === undefined &&
         !nextCommitPolicy &&
-        verificationJson === undefined
+        verificationJson === undefined &&
+        checkTimeoutMs === undefined
       )
         return {
           id: row.id,
@@ -983,6 +1028,9 @@ export async function registerRepoMain(
           row.id,
         ])
       }
+      if (checkTimeoutMs !== undefined) {
+        await c.query('UPDATE repo SET check_timeout_ms=$1 WHERE id=$2', [checkTimeoutMs, row.id])
+      }
       if (nextCommitPolicy) {
         await c.query(
           `UPDATE repo SET ${COMMIT_POLICY_COLUMNS.map((column, i) => `${column}=$${i + 1}`).join(', ')} WHERE id=$${COMMIT_POLICY_COLUMNS.length + 1}`,
@@ -1010,6 +1058,9 @@ export async function registerRepoMain(
       console.log(`issueDependencyCheck: ${issueDependencyCheck}`)
     }
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
+    if (checkTimeoutMs !== undefined) {
+      console.log(`checkTimeoutMs: ${checkTimeoutMs === null ? 'default' : checkTimeoutMs}`)
+    }
     if (autonomyPreset !== undefined) console.log(`autonomyPreset: ${autonomyPreset}`)
     if (defaultScopePaths !== undefined) {
       console.log(`defaultScopePaths: ${defaultScopePaths.join(',')}`)

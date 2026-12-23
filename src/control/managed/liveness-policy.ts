@@ -139,14 +139,16 @@ export const LIFECYCLE_LIVENESS_MATRIX: readonly LifecycleLivenessRule[] = [
   {
     status: 'PR_OPENED',
     validWaitCondition: '存在未超期且状态非 FAILED 的关联 managed_check_target',
-    deadlineRule: 'COALESCE(reobserve_deadline_at, deadline_at) + checkStaleGraceMs',
+    deadlineRule:
+      'COALESCE(reobserve_deadline_at, active_deadline_at, deadline_at) + checkStaleGraceMs',
     owner: 'check_gateway',
     expiredNextAction: '缺失或超期未观测时标 PAUSED / 触发确定性检查与对账',
   },
   {
     status: 'CHECKING',
     validWaitCondition: '存在活跃观测中的 managed_check_target（PENDING/CHECKING 且未超截止时间）',
-    deadlineRule: 'COALESCE(reobserve_deadline_at, deadline_at) + checkStaleGraceMs',
+    deadlineRule:
+      'COALESCE(reobserve_deadline_at, active_deadline_at, deadline_at) + checkStaleGraceMs',
     owner: 'check_gateway',
     expiredNextAction: '目标已 READY 则同步进 PR_READY；超期未结束转 PR_CHECKS_FAILED（MT-015）',
   },

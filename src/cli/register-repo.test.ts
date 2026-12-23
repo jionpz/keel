@@ -698,6 +698,45 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     expect(await repoCount()).toBe(0)
   })
 
+  it('支持 --check-timeout-minutes / --check-timeout-ms / --clear-check-timeout 并拒绝越界值', async () => {
+    const url = remote('check-timeout')
+    const checkTimeoutRow = async (remoteUrl: string) => {
+      const r = await asOwner((c) =>
+        c.query<{ check_timeout_ms: number | null }>(
+          `SELECT check_timeout_ms FROM repo WHERE remote_url = $1`,
+          [remoteUrl],
+        ),
+      )
+      return r.rows[0]?.check_timeout_ms
+    }
+
+    expect((await run([url, '--check-timeout-minutes', '90'])).exitCode).toBeUndefined()
+    expect(await checkTimeoutRow(url)).toBe(90 * 60_000)
+
+    expect((await run([url, '--check-timeout-ms', '120000'])).exitCode).toBeUndefined()
+    expect(await checkTimeoutRow(url)).toBe(120_000)
+
+    // 不传相关参数时保留原值
+    expect((await run([url, '--issue-label', 'ops'])).exitCode).toBeUndefined()
+    expect(await checkTimeoutRow(url)).toBe(120_000)
+
+    // 越界/非法值拒绝且保持原值
+    for (const args of [
+      [url, '--check-timeout-minutes', '0'],
+      [url, '--check-timeout-minutes', '361'],
+      [url, '--check-timeout-minutes', '1.5'],
+      [url, '--check-timeout-ms', '59999'],
+      [url, '--check-timeout-ms', '21600001'],
+      [url, '--check-timeout-ms', 'abc'],
+    ]) {
+      expect((await run(args)).exitCode, args.join(' ')).toBe(1)
+    }
+    expect(await checkTimeoutRow(url)).toBe(120_000)
+
+    expect((await run([url, '--clear-check-timeout'])).exitCode).toBeUndefined()
+    expect(await checkTimeoutRow(url)).toBeNull()
+  })
+
   it('支持 --elevated-review / --elevated-paths / --elevated-review-profile / --elevated-review-passes 并保留原值及拒绝非法组合', async () => {
     const url = remote('elevated-ok')
     const elevatedRow = async (remoteUrl: string) => {

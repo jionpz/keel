@@ -19,6 +19,7 @@ import type {
 import type { CapabilityId } from '../../shared/ids.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_ARGV_PROMPT_MAX_BYTES,
   CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
@@ -146,9 +147,12 @@ export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
       CLI_PROGRESS_THROTTLE_MS,
     )
 
+    const prompt = renderContextPrompt(spec, '任务上下文如下：\n\n')
+    const useStdin = Buffer.byteLength(prompt, 'utf8') > CLI_ARGV_PROMPT_MAX_BYTES
+    const runArgv = useStdin ? [...argv.slice(0, -1), '-'] : argv
     const proc = await spawnCliProcess(
       this.bin,
-      argv,
+      runArgv,
       spec.workspace.path,
       this.opts.spawnFn,
       (p) => progress.onSpawn(p, state, true),
@@ -159,6 +163,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
         }
       },
       this.opts.env,
+      useStdin ? prompt : undefined,
     )
 
     state.proc = null

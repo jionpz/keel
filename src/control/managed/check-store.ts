@@ -43,6 +43,7 @@ export interface ManagedCheckTargetRecord {
   readonly next_attempt_at: string | null
   readonly last_observed_at: string | null
   readonly deadline_at: string
+  readonly active_deadline_at: string | null
   readonly reobserve_deadline_at: string | null
   readonly failure_kind: ManagedCheckFailure | null
   readonly evidence_digest: string | null
@@ -144,6 +145,7 @@ function targetRow(row: Record<string, unknown>): ManagedCheckTargetRecord {
     next_attempt_at: iso(row.next_attempt_at as Date | string | null),
     last_observed_at: iso(row.last_observed_at as Date | string | null),
     deadline_at: iso(row.deadline_at as Date | string) ?? String(row.deadline_at),
+    active_deadline_at: iso(row.active_deadline_at as Date | string | null),
     reobserve_deadline_at: iso(row.reobserve_deadline_at as Date | string | null),
     failure_kind: row.failure_kind as ManagedCheckFailure | null,
     evidence_digest: row.evidence_digest === null ? null : String(row.evidence_digest),
@@ -452,6 +454,7 @@ export async function deferCheck(
   nextAttemptAt: string,
   error: string | null,
   now: string,
+  extendActiveDeadlineTo?: string,
 ): Promise<Result<ManagedCheckTargetRecord>> {
   try {
     return ok(
@@ -463,6 +466,11 @@ export async function deferCheck(
             `UPDATE managed_check_target
              SET last_observed_at=COALESCE($3::timestamptz,$4::timestamptz),last_error=$5,
                next_attempt_at=$2,
+               active_deadline_at=CASE
+                 WHEN $8::timestamptz IS NULL THEN active_deadline_at
+                 WHEN active_deadline_at IS NULL OR $8::timestamptz > active_deadline_at THEN $8::timestamptz
+                 ELSE active_deadline_at
+               END,
                lease_token=NULL,lease_until=NULL,updated_at=$1
              WHERE id=$6 AND status='CHECKING' AND lease_token=$7
                AND lease_until > clock_timestamp()
@@ -475,6 +483,7 @@ export async function deferCheck(
               error,
               claim.target.id,
               claim.target.lease_token,
+              extendActiveDeadlineTo ?? null,
             ],
           )
         ).rows[0]
@@ -490,6 +499,17 @@ export async function deferCheck(
           ],
         )
         if (task.rowCount !== 1) throw makeError('CONFLICT', 'ticket check 控制代次已变化')
+        if (extendActiveDeadlineTo !== undefined) {
+          await ticketEvent(c, claim.target.task_id, 'ManagedCheckDeadlineExtended', {
+            targetId: claim.target.id,
+            attempt: claim.target.attempts,
+            prNumber: claim.target.pr_number,
+            headSha: claim.target.head_sha,
+            previousDeadlineAt: claim.target.active_deadline_at ?? claim.target.deadline_at,
+            activeDeadlineAt: extendActiveDeadlineTo,
+            reason: 'active_queued_or_in_progress',
+          })
+        }
         await ticketEvent(c, claim.target.task_id, 'ManagedChecksPending', {
           targetId: claim.target.id,
           attempt: claim.target.attempts,

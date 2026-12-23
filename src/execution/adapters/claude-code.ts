@@ -22,6 +22,7 @@ import type { CapabilityId } from '../../shared/ids.js'
 import { sanitizeHostExecutorEnv } from '../host-env.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_ARGV_PROMPT_MAX_BYTES,
   CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
@@ -186,6 +187,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const prompt = renderContextPrompt(spec)
+    const useStdin = Buffer.byteLength(prompt, 'utf8') > CLI_ARGV_PROMPT_MAX_BYTES
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
     const resumeSessionRef = spec.resume_session_ref?.trim()
     const argvOpts: ClaudeArgvOpts = {
@@ -195,7 +197,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       ...(resumeSessionRef === undefined || resumeSessionRef === ''
         ? {}
         : { sessionRef: resumeSessionRef }),
-      prompt,
+      ...(useStdin ? {} : { prompt }),
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
@@ -224,6 +226,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         }
       },
       this.opts.env,
+      useStdin ? prompt : undefined,
     )
 
     state.proc = null
@@ -399,14 +402,17 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
   // prompt 紧跟 -p；`--verbose` 是 2.1.300 起 `--print` + `stream-json` 的硬要求
   // （报错原文：`--output-format=stream-json requires --verbose`）。
   // 不传 --bare，保留用户在宿主环境安装的 skills、MCP、hooks、插件与登录态。
-  const argv = [
-    '-p',
-    opts.prompt ?? '',
-    '--output-format',
-    'stream-json',
-    '--verbose',
-    '--include-partial-messages',
-  ]
+  const argv =
+    opts.prompt === undefined
+      ? ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
+      : [
+          '-p',
+          opts.prompt,
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          '--include-partial-messages',
+        ]
 
   argv.push('--permission-mode', permissionMode(spec.permissions.mode))
   if (spec.limits.max_turns !== undefined) {

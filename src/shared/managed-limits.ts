@@ -17,6 +17,48 @@ export const MANAGED_MERGE_QUEUE_LEASE_SECONDS = 300
 /** 批量回查仍未确认的远端动作，下一次普通回查最快等一个默认周期。 */
 export const MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS = 60_000
 
+/** 必需检查等待窗口默认 30 分钟，允许配置范围 1 分钟 ~ 6 小时。 */
+export const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60_000
+export const MIN_CHECK_TIMEOUT_MS = 60_000
+export const MAX_CHECK_TIMEOUT_MS = 6 * 3600_000
+
+/**
+ * 解析仓库级必需检查等待时限：
+ * 优先级：`repo.check_timeout_ms` > `env.KEEL_CHECK_TIMEOUT_MS` > `DEFAULT_CHECK_TIMEOUT_MS`（30 分钟）。
+ */
+export function resolveCheckTimeoutMs(
+  repoCheckTimeoutMs: number | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (
+    typeof repoCheckTimeoutMs === 'number' &&
+    Number.isSafeInteger(repoCheckTimeoutMs) &&
+    repoCheckTimeoutMs >= MIN_CHECK_TIMEOUT_MS &&
+    repoCheckTimeoutMs <= MAX_CHECK_TIMEOUT_MS
+  ) {
+    return repoCheckTimeoutMs
+  }
+  const rawEnv = env.KEEL_CHECK_TIMEOUT_MS?.trim()
+  if (rawEnv !== undefined && rawEnv !== '' && /^\d+$/.test(rawEnv)) {
+    const parsed = Number(rawEnv)
+    if (
+      Number.isSafeInteger(parsed) &&
+      parsed >= MIN_CHECK_TIMEOUT_MS &&
+      parsed <= MAX_CHECK_TIMEOUT_MS
+    ) {
+      return parsed
+    }
+  }
+  return DEFAULT_CHECK_TIMEOUT_MS
+}
+
+/** 计算活跃检查（queued / in_progress）自动续等的最大总等待时长（封顶 6 小时）。 */
+export function maxActiveCheckWaitMs(baseWindowMs: number): number {
+  const safeBase =
+    Number.isFinite(baseWindowMs) && baseWindowMs > 0 ? baseWindowMs : DEFAULT_CHECK_TIMEOUT_MS
+  return Math.min(Math.max(safeBase * 3, 90 * 60_000), MAX_CHECK_TIMEOUT_MS)
+}
+
 /**
  * 执行租约秒数 = 单次运行的最长墙钟 + 清理等待 + 60 秒余量。
  *

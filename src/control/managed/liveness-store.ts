@@ -76,12 +76,13 @@ export async function readTicketLivenessInTx(
     id: string
     status: string
     deadline_at: unknown
+    active_deadline_at: unknown
     reobserve_deadline_at: unknown
     lease_until: unknown
     last_observed_at: unknown
     updated_at: unknown
   }>(
-    `SELECT id, status, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
+    `SELECT id, status, deadline_at, active_deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
        FROM managed_check_target
        WHERE task_id = $1
        ORDER BY updated_at DESC`,
@@ -188,7 +189,9 @@ export async function readTicketLivenessInTx(
       latestCheckTargetId: latestCheck?.id ?? null,
       latestCheckStatus: latestCheck?.status ?? null,
       latestCheckDeadlineAt: toIsoString(latestCheck?.deadline_at),
-      latestCheckReobserveDeadlineAt: toIsoString(latestCheck?.reobserve_deadline_at),
+      latestCheckReobserveDeadlineAt:
+        toIsoString(latestCheck?.reobserve_deadline_at) ??
+        toIsoString(latestCheck?.active_deadline_at),
       latestCheckLeaseUntil: toIsoString(latestCheck?.lease_until),
       latestCheckUpdatedAt: toIsoString(latestCheck?.updated_at),
       lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
