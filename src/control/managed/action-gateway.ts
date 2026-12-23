@@ -46,6 +46,7 @@ import {
 import {
   blockAction,
   claimActionOutbox,
+  deferPreflightUnsentDirectMerge,
   deferUncertainObservation,
   executionPermitAvailable,
   executionPermitCanDispatch,
@@ -67,6 +68,7 @@ import {
   markReconciledRetry,
   markReconciledSuccess,
   recordActionPushSucceeded,
+  recordDirectMergeDispatchStarted,
   recordUncertainObservationPatch,
   requeueMergeTaskOnLostSlot,
   settleActionFailure,
@@ -1217,6 +1219,17 @@ async function executeMergeClaim(
       number: prNumber,
     })
     if (!pr.ok) {
+      if (!definiteFailure(pr.error.kind) && dispatchMode === 'legacy_direct') {
+        const deferred = await deferPreflightUnsentDirectMerge(
+          executingClaim,
+          permit,
+          pr.error.detail,
+          now,
+          failureSettlementOptions(pr.error, now),
+        )
+        if (!deferred.ok) return deferred
+        return ok(result(executingClaim, deferred.value.status, { error: pr.error.detail }))
+      }
       const status = definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
       const settled = await settleActionFailure(
         executingClaim,
@@ -1466,11 +1479,33 @@ async function executeMergeClaim(
     }
   }
 
+  const dispatchNow = clock(deps)
+  const dispatchStarted = await recordDirectMergeDispatchStarted(
+    executingClaim,
+    permit,
+    dispatchNow,
+  )
+  if (!dispatchStarted.ok) {
+    const settled = await settleActionFailure(
+      executingClaim,
+      permit,
+      'FAILED',
+      dispatchStarted.error.detail,
+      dispatchNow,
+    )
+    if (!settled.ok) return dispatchStarted
+    return ok(result(executingClaim, settled.value.status, { error: dispatchStarted.error.detail }))
+  }
+  const dispatchedClaim: ManagedActionOutboxClaim = {
+    ...executingClaim,
+    outbox: dispatchStarted.value,
+  }
+
   const merged = await mergeGw.mergePullRequest({
-    repoId: claim.intent.repo_id,
-    remoteUrl: claim.intent.remote_url,
+    repoId: dispatchedClaim.intent.repo_id,
+    remoteUrl: dispatchedClaim.intent.remote_url,
     prNumber,
-    expectedHeadSha: claim.intent.head_sha,
+    expectedHeadSha: dispatchedClaim.intent.head_sha,
     mergeMethod,
     ...(renderedMergeCommit.commitTitle === undefined
       ? {}
@@ -1482,13 +1517,13 @@ async function executeMergeClaim(
   if (!merged.ok) {
     if (stateGw !== undefined) {
       const afterPr = await stateGw.getPullRequest({
-        repoId: claim.intent.repo_id,
-        remoteUrl: claim.intent.remote_url,
+        repoId: dispatchedClaim.intent.repo_id,
+        remoteUrl: dispatchedClaim.intent.remote_url,
         number: prNumber,
       })
       if (afterPr.ok && afterPr.value.merged)
         return settleExecutingMergeObservation(
-          claim,
+          dispatchedClaim,
           permit,
           afterPr.value,
           prNumber,
@@ -1497,12 +1532,19 @@ async function executeMergeClaim(
         )
       if (afterPr.ok && afterPr.value.state === 'closed' && !afterPr.value.merged) {
         const closeDetail = `PR_CLOSED_UNMERGED: PR #${prNumber} 在合并执行期间已关闭且未合并`
-        const settled = await settleActionFailure(claim, permit, 'FAILED', closeDetail, now, {
-          pauseTask: false,
-        })
+        const settled = await settleActionFailure(
+          dispatchedClaim,
+          permit,
+          'FAILED',
+          closeDetail,
+          now,
+          {
+            pauseTask: false,
+          },
+        )
         if (!settled.ok) return settled
         const converged = await convergeClosedUnmergedPrTask({
-          taskId: claim.intent.task_id,
+          taskId: dispatchedClaim.intent.task_id,
           prNumber,
           prUrl: afterPr.value.url,
           detail: closeDetail,
@@ -1510,32 +1552,32 @@ async function executeMergeClaim(
           now,
         })
         if (!converged.ok || (!converged.value.converged && !converged.value.alreadyTerminal)) {
-          await pauseGatewayTaskFallback(claim.intent.task_id, closeDetail, now)
+          await pauseGatewayTaskFallback(dispatchedClaim.intent.task_id, closeDetail, now)
         }
-        return ok(result(claim, settled.value.status, { error: closeDetail }))
+        return ok(result(dispatchedClaim, settled.value.status, { error: closeDetail }))
       }
       if (!afterPr.ok && afterPr.error.kind === 'PROTOCOL_ERROR') {
         const unsettled = await settleActionFailure(
-          claim,
+          dispatchedClaim,
           permit,
           'UNCERTAIN',
           afterPr.error.detail,
           now,
         )
         if (!unsettled.ok) return unsettled
-        return ok(result(claim, unsettled.value.status, { error: afterPr.error.detail }))
+        return ok(result(dispatchedClaim, unsettled.value.status, { error: afterPr.error.detail }))
       }
     }
     if (!merged.ok && supportsNativeEnqueue && isMergeQueueRequiredDetail(merged.error.detail)) {
       const adapted = await switchDirectMergeToNativeQueue(
-        executingClaim,
+        dispatchedClaim,
         permit,
         merged.error.detail,
         now,
       )
       if (!adapted.ok) return adapted
       return ok(
-        result(executingClaim, adapted.value.status, {
+        result(dispatchedClaim, adapted.value.status, {
           error: merged.error.detail,
         }),
       )
@@ -1550,11 +1592,17 @@ async function executeMergeClaim(
       conflictClassification === 'mechanical_pure_base' ||
       (merged.error.kind === 'CONFLICT' && isBehindConflictMessage(merged.error.detail))
     ) {
-      return handleMergeBranchBehind(claim, permit, worktreePath, now, merged.error.detail)
+      return handleMergeBranchBehind(
+        dispatchedClaim,
+        permit,
+        worktreePath,
+        now,
+        merged.error.detail,
+      )
     }
     const status = definiteFailure(merged.error.kind) ? 'FAILED' : 'UNCERTAIN'
     const settled = await settleActionFailure(
-      claim,
+      dispatchedClaim,
       permit,
       status,
       merged.error.detail,
@@ -1562,20 +1610,20 @@ async function executeMergeClaim(
       failureSettlementOptions(merged.error, now),
     )
     if (!settled.ok) return settled
-    return ok(result(claim, settled.value.status, { error: merged.error.detail }))
+    return ok(result(dispatchedClaim, settled.value.status, { error: merged.error.detail }))
   }
 
   const resolvedUrl =
     prUrl ??
     (await resolveCheckTargetPrUrl(
-      claim.intent.task_id,
-      claim.intent.head_sha,
+      dispatchedClaim.intent.task_id,
+      dispatchedClaim.intent.head_sha,
       prNumber,
-      claim.outbox.remote_url,
+      dispatchedClaim.outbox.remote_url,
     ))
-  const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
+  const branchDeleted = await cleanupBranchBestEffort(mergeGw, dispatchedClaim)
   const settled = await settleMergeActionSuccess(
-    claim,
+    dispatchedClaim,
     permit,
     {
       prNumber,
@@ -1587,7 +1635,7 @@ async function executeMergeClaim(
     now,
   )
   if (!settled.ok) return settled
-  return ok(result(claim, settled.value.status, { prNumber, prUrl: resolvedUrl }))
+  return ok(result(dispatchedClaim, settled.value.status, { prNumber, prUrl: resolvedUrl }))
 }
 
 async function executeClaim(

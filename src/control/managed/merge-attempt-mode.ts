@@ -3,8 +3,32 @@ import type { ManagedExecutionPermit } from '../../generated/managed.js'
 
 export type ActionDispatchMode = 'push_and_pr' | 'legacy_direct' | 'native_merge_queue'
 
+export type DirectMergeDispatchPhase = 'not_dispatched' | 'dispatch_started' | 'unknown'
+
 export function legacyDirectAttempt(
   permit: Pick<ManagedExecutionPermit, 'action_intent_id' | 'id' | 'fencing_token'>,
+  options?: { readonly preflight_failures?: number },
+) {
+  const preflightFailures = options?.preflight_failures
+  return {
+    merge_attempt: {
+      version: 1,
+      mode: 'legacy_direct' as const,
+      intent_id: permit.action_intent_id,
+      permit_id: permit.id,
+      fence: permit.fencing_token,
+      ...(typeof preflightFailures === 'number' &&
+      Number.isSafeInteger(preflightFailures) &&
+      preflightFailures > 0
+        ? { preflight_failures: preflightFailures }
+        : {}),
+    },
+  }
+}
+
+export function legacyDirectPreflightNotDispatchedAttempt(
+  permit: Pick<ManagedExecutionPermit, 'action_intent_id' | 'id' | 'fencing_token'>,
+  meta: { readonly failed_at: string; readonly preflight_failures: number },
 ) {
   return {
     merge_attempt: {
@@ -13,8 +37,55 @@ export function legacyDirectAttempt(
       intent_id: permit.action_intent_id,
       permit_id: permit.id,
       fence: permit.fencing_token,
+      dispatch_phase: 'not_dispatched' as const,
+      preflight_failed_at: meta.failed_at,
+      preflight_failures: meta.preflight_failures,
     },
   }
+}
+
+export function legacyDirectDispatchStartedAttempt(
+  permit: Pick<ManagedExecutionPermit, 'action_intent_id' | 'id' | 'fencing_token'>,
+  startedAt: string,
+) {
+  return {
+    merge_attempt: {
+      version: 1,
+      mode: 'legacy_direct' as const,
+      intent_id: permit.action_intent_id,
+      permit_id: permit.id,
+      fence: permit.fencing_token,
+      dispatch_phase: 'dispatch_started' as const,
+      dispatch_started_at: startedAt,
+    },
+  }
+}
+
+export function readDirectMergeDispatchPhase(
+  claim: ManagedActionOutboxClaim,
+): DirectMergeDispatchPhase {
+  if (readMergeAttemptMode(claim) !== 'legacy_direct') return 'unknown'
+  const envelope = claim.outbox.result
+  if (typeof envelope !== 'object' || envelope === null || !('merge_attempt' in envelope)) {
+    return 'unknown'
+  }
+  const attempt = envelope.merge_attempt
+  if (typeof attempt !== 'object' || attempt === null || !('dispatch_phase' in attempt)) {
+    return 'unknown'
+  }
+  if (attempt.dispatch_phase === 'not_dispatched') return 'not_dispatched'
+  if (attempt.dispatch_phase === 'dispatch_started') return 'dispatch_started'
+  return 'unknown'
+}
+
+export function readPriorDirectMergePreflightFailures(result: unknown): number {
+  if (typeof result !== 'object' || result === null || !('merge_attempt' in result)) return 0
+  const attempt = result.merge_attempt
+  if (typeof attempt !== 'object' || attempt === null || !('preflight_failures' in attempt)) {
+    return 0
+  }
+  const count = attempt.preflight_failures
+  return typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? count : 0
 }
 
 export function nativeMergeQueueAttempt(

@@ -49,7 +49,10 @@ import {
   canStartNativeMergeQueueAttempt,
   isKnownDirectMergeAttempt,
   legacyDirectAttempt,
+  legacyDirectDispatchStartedAttempt,
+  legacyDirectPreflightNotDispatchedAttempt,
   nativeMergeQueueAttempt,
+  readPriorDirectMergePreflightFailures,
 } from './merge-attempt-mode.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
@@ -1469,9 +1472,17 @@ export async function markActionExecuting(
   if (dispatchMode === 'native_merge_queue' && !canStartNativeMergeQueueAttempt(claim, permit)) {
     return err(makeError('PROTOCOL_ERROR', '原生合并队列必须绑定当前尝试并取得新的执行许可'))
   }
+  const priorPreflightFailures =
+    dispatchMode === 'legacy_direct'
+      ? readPriorDirectMergePreflightFailures(claim.outbox.result)
+      : 0
   const attempt =
     dispatchMode === 'legacy_direct'
-      ? JSON.stringify(legacyDirectAttempt(permit))
+      ? JSON.stringify(
+          priorPreflightFailures > 0
+            ? legacyDirectAttempt(permit, { preflight_failures: priorPreflightFailures })
+            : legacyDirectAttempt(permit),
+        )
       : dispatchMode === 'native_merge_queue'
         ? JSON.stringify(nativeMergeQueueAttempt(permit))
         : null
@@ -1502,6 +1513,204 @@ export async function markActionExecuting(
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox lease 已过期或被其他 gateway 替代'))
     return ok(outboxRow(updated.rows[0]))
+  })
+}
+
+/**
+ * 同步直合真正调用远端 `mergePullRequest` 紧前持久化 `dispatch_phase='dispatch_started'` 边界标记。
+ * 标记落盘前仍会复核 `managed_execution_permit_available()`；若许可失效、策略撤销或 lease 已变更则阻断派发。
+ */
+export async function recordDirectMergeDispatchStarted(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  const attemptPatch = JSON.stringify(legacyDirectDispatchStartedAttempt(permit, now))
+  return asRole('keel_control', async (c) => {
+    const available = await c.query<{ available: boolean }>(
+      `SELECT managed_execution_permit_available($1,$2::timestamptz) AS available`,
+      [permit.id, now],
+    )
+    if (available.rows[0]?.available !== true) {
+      return err(makeError('CONFLICT', '执行许可在派发合并请求前已失效'))
+    }
+    const updated = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET result = COALESCE(result, '{}'::jsonb) || $2::jsonb,
+           updated_at = $1
+       WHERE id=$3 AND status='EXECUTING' AND permit_id=$4 AND fence=$5
+       RETURNING *`,
+      [now, attemptPatch, claim.outbox.id, permit.id, permit.fencing_token],
+    )
+    if (updated.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，拒绝记录合并派发边界'))
+    }
+    return ok(outboxRow(updated.rows[0]))
+  })
+}
+
+/**
+ * 同步直合写前只读检查（`getPullRequest`）遭遇暂态错误且可证未发出合并请求时：
+ * - 若任务已受控或授权已失效：原子收口为 `FAILED`、撤销许可、释放槽位并暂停任务（绝不误记 UNCERTAIN）；
+ * - 若授权仍有效：在同一事务内经 `EXECUTING -> FAILED -> PENDING`（遵守 DB 状态触发器）写入
+ *   `dispatch_phase='not_dispatched'` 与 `remoteEffectUnknown=false`，撤销旧未用许可并按退避时间重排，
+ *   保持任务在 `MERGING` 且不重跑无关作者阶段，下次到期认领强制重跑完整门禁与更高 fence 许可。
+ */
+export async function deferPreflightUnsentDirectMerge(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  errorDetail: string,
+  now: string,
+  options: {
+    readonly operationalFact?: ExternalOperationalFact
+    readonly nextAttemptAt?: string
+  } = {},
+): Promise<Result<ManagedActionOutboxRecord>> {
+  const preflightFailures = readPriorDirectMergePreflightFailures(claim.outbox.result) + 1
+  const attemptPatch = legacyDirectPreflightNotDispatchedAttempt(permit, {
+    failed_at: now,
+    preflight_failures: preflightFailures,
+  })
+  const operationalFact: ExternalOperationalFact = {
+    ...(options.operationalFact ?? {
+      provider: 'github',
+      category: 'transient_unavailable',
+    }),
+    remoteEffectUnknown: false,
+  }
+  const resultPatch = JSON.stringify({
+    ...attemptPatch,
+    operational_fact: operationalFact,
+  })
+  const nowMs = Date.parse(now)
+  const defaultBackoffMs = Math.min(300_000, 15_000 * 2 ** Math.min(4, preflightFailures - 1))
+  const hintMs =
+    options.nextAttemptAt !== undefined && Number.isFinite(Date.parse(options.nextAttemptAt))
+      ? Date.parse(options.nextAttemptAt)
+      : Number.NEGATIVE_INFINITY
+  const nextAttemptMs = Math.max(Number.isFinite(nowMs) ? nowMs + defaultBackoffMs : 0, hintMs)
+  const nextAttemptAt = new Date(nextAttemptMs).toISOString()
+
+  return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
+    const taskRow = (
+      await c.query<{
+        status: ManagedTicketStatus
+        last_error: string | null
+        control_generation: string | number
+      }>(
+        'SELECT status,last_error,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    const boundary =
+      taskRow === undefined
+        ? { controlled: true, permitStatus: null, policyRevoked: false }
+        : await isTaskControlledOrRevokedOnReconcileInTx(
+            c,
+            claim.intent.task_id,
+            taskRow.status,
+            taskRow.last_error,
+            permit.id,
+          )
+    const liveAuthority =
+      !boundary.controlled && taskRow !== undefined
+        ? await hasLiveAuthorityForReconcileInTx(c, claim, now)
+        : false
+
+    const failedStep = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='FAILED',
+           last_error=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           result=COALESCE(result, '{}'::jsonb) || $6::jsonb,
+           updated_at=$1
+       WHERE id=$3 AND status='EXECUTING' AND permit_id=$4 AND fence=$5
+       RETURNING *`,
+      [now, errorDetail, claim.outbox.id, permit.id, permit.fencing_token, resultPatch],
+    )
+    if (failedStep.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，拒绝退避未派发的合并检查'))
+    }
+    await c.query(
+      `UPDATE managed_execution_permit SET status='REVOKED'
+       WHERE id=$1 AND status='VALID'`,
+      [permit.id],
+    )
+
+    if (boundary.controlled || !liveAuthority) {
+      const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+      await releaseMergeQueueSlotInTx(c, {
+        repoId: claim.intent.repo_id,
+        baseBranch: claim.intent.base_branch,
+        holderTaskId: claim.intent.task_id,
+        ...(slotBinding.leaseToken !== null
+          ? { leaseToken: slotBinding.leaseToken }
+          : { holderIntentId: claim.intent.id }),
+      })
+      await pauseActionTaskIfInGatewayInTx(
+        c,
+        claim.intent.task_id,
+        `ACTION_FAILED: ${errorDetail}`,
+        now,
+      )
+      await ticketEvent(c, claim.intent.task_id, 'ManagedActionFAILED', {
+        outboxId: claim.outbox.id,
+        permitId: permit.id,
+        error: errorDetail,
+        notDispatched: true,
+        operationalFact,
+      })
+      return ok(outboxRow(failedStep.rows[0]))
+    }
+
+    const requeued = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='PENDING',
+           lease_token=NULL,
+           lease_until=NULL,
+           next_attempt_at=$2::timestamptz,
+           last_error=$3,
+           updated_at=$1
+       WHERE id=$4 AND status='FAILED' AND permit_id=$5 AND fence=$6
+       RETURNING *`,
+      [now, nextAttemptAt, errorDetail, claim.outbox.id, permit.id, permit.fencing_token],
+    )
+    if (requeued.rows[0] === undefined) {
+      return err(makeError('CONFLICT', '写前暂态重排 FAILED -> PENDING 失败'))
+    }
+
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+    const slotBaseMs = Math.max(Number.isFinite(nowMs) ? nowMs : 0, nextAttemptMs)
+    const slotLeaseUntil = new Date(
+      slotBaseMs + MANAGED_MERGE_QUEUE_LEASE_SECONDS * 1000,
+    ).toISOString()
+    await c.query(
+      `UPDATE managed_merge_queue_slot
+       SET lease_until=$4::timestamptz, updated_at=$5::timestamptz
+       WHERE repo_id=$1 AND base_branch=$2 AND holder_task_id=$3
+         AND ($6::uuid IS NULL OR lease_token=$6::uuid)`,
+      [
+        claim.intent.repo_id,
+        claim.intent.base_branch,
+        claim.intent.task_id,
+        slotLeaseUntil,
+        now,
+        slotBinding.leaseToken,
+      ],
+    )
+    await ticketEvent(c, claim.intent.task_id, 'ManagedMergePreflightDeferred', {
+      outboxId: claim.outbox.id,
+      permitId: permit.id,
+      fence: permit.fencing_token,
+      preflightFailures,
+      nextAttemptAt,
+      notDispatched: true,
+      error: errorDetail,
+      operationalFact,
+    })
+    return ok(outboxRow(requeued.rows[0]))
   })
 }
 
