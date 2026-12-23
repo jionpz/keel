@@ -245,8 +245,11 @@ async function readAllQueueStatusCounts(client: PoolClient): Promise<{
      SELECT 'outbox'::text, status::text, count(*)::int
        FROM managed_action_outbox GROUP BY status
      UNION ALL
-     SELECT 'checks'::text, status::text, count(*)::int
-       FROM managed_check_target GROUP BY status
+     SELECT 'checks'::text, ct.status::text, count(*)::int
+       FROM managed_check_target ct
+       JOIN managed_ticket_task t ON t.id = ct.task_id
+      WHERE t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+      GROUP BY ct.status
      UNION ALL
      SELECT 'spec_sync_incomplete'::text, 'blocked'::text, count(*)::int
        FROM managed_workflow

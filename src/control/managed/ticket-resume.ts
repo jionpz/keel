@@ -707,6 +707,16 @@ export async function requeueChangedProjectEnvironment(
          WHERE id=$1`,
       [claim.task.id],
     )
+    const boundNode = await workflowNodeForTicketInTx(c, claim.task.id)
+    if (boundNode !== null) {
+      await invalidateNodeEvidence(
+        c,
+        boundNode.workflow_id,
+        boundNode.id,
+        'verification_environment_changed_or_unrecorded',
+        ['verify', 'review', 'land'],
+      )
+    }
     await ticketEvent(c, claim.task.id, 'ManagedProjectVerificationRequeued', {
       reason: 'verification_environment_changed_or_unrecorded',
       candidate,

@@ -8,7 +8,11 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
-import { lockCheckTargetForRecovery, ticketHasBoundCheckTarget } from './check-store.js'
+import {
+  closeOpenCheckTargetsOnTerminalInTx,
+  lockCheckTargetForRecovery,
+  ticketHasBoundCheckTarget,
+} from './check-store.js'
 import {
   adoptManagedTicketCommitInTx,
   assessTicketResumeWorktree,
@@ -133,6 +137,12 @@ async function controlTicket(
       [taskId, now],
     )
     if (target === 'CANCELLED') {
+      await closeOpenCheckTargetsOnTerminalInTx(
+        c,
+        taskId,
+        `TASK_TERMINAL_PRUNED: ${reason.trim()}`,
+        now,
+      )
       const uncertainOutbox = await c.query(
         `SELECT 1 FROM managed_action_outbox o
          JOIN managed_action_intent i ON i.id = o.action_intent_id

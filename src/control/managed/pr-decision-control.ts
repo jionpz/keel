@@ -15,6 +15,7 @@ import { sanitizeReviewCommentBody } from '../review-marker.js'
 import { authorizeAction } from './action-authorization.js'
 import { enqueueMergeActionIntent, getManagedActionTask, getRepoBinding } from './action-store.js'
 import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
@@ -1043,6 +1044,12 @@ export async function resolveManagedPrDecision(
               }),
               input.now,
             ],
+          )
+          await closeOpenCheckTargetsOnTerminalInTx(
+            c,
+            taskRow.id,
+            `TASK_TERMINAL_PRUNED: PR_REJECTED: ${rejectReason}`,
+            input.now,
           )
           await c.query(
             `UPDATE managed_decision_request
