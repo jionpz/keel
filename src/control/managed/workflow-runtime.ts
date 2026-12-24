@@ -1822,10 +1822,17 @@ function isRecoverableMaterializePause(workflow: ManagedWorkflow): boolean {
 export async function retryManagedWorkflow(
   workflowId: string,
   nodeKey?: string,
-  options: { readonly now?: string } = {},
+  options: { readonly now?: string; readonly extendAttempts?: number } = {},
 ): Promise<Result<ManagedWorkflowRetryResult>> {
   try {
     const retryNowIso = options.now ?? new Date().toISOString()
+    const extendAttempts = options.extendAttempts
+    if (
+      extendAttempts !== undefined &&
+      (!Number.isSafeInteger(extendAttempts) || extendAttempts < 1 || extendAttempts > 20)
+    ) {
+      return err(makeError('SCHEMA_VIOLATION', 'extendAttempts 必须是 1..20 的整数'))
+    }
     return await asRole('keel_control', async (c) => {
       const locked = await c.query<ManagedWorkflow>(
         'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE',
@@ -1842,6 +1849,23 @@ export async function retryManagedWorkflow(
         Date.parse(workflow.lease_until) > nowMs
       if (workflow.status === 'RUNNING' || hasActiveLease) {
         return err(makeError('CONFLICT', 'workflow 当前正由 worker 持有有效租约，请勿覆盖活动执行'))
+      }
+      let workflowMaxAttempts = workflow.max_attempts
+      if (extendAttempts !== undefined) {
+        const nextMaxAttempts = Math.max(
+          workflowMaxAttempts,
+          Math.max(workflowMaxAttempts, workflow.attempts) + extendAttempts,
+        )
+        await c.query(`UPDATE managed_workflow SET max_attempts=$2, updated_at=now() WHERE id=$1`, [
+          workflow.id,
+          nextMaxAttempts,
+        ])
+        workflowMaxAttempts = nextMaxAttempts
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowAttemptsExtended', {
+          extendBy: extendAttempts,
+          newMaxAttempts: nextMaxAttempts,
+          nodeKey: nodeKey ?? null,
+        })
       }
       if (workflow.current_graph_version === 0) {
         if (workflow.status !== 'PAUSED') {
@@ -1861,7 +1885,7 @@ export async function retryManagedWorkflow(
           return err(makeError('CONFLICT', budgetCheck.reason))
         }
         let extendedMaxAttempts: number | null = null
-        if (workflow.attempts >= workflow.max_attempts) {
+        if (workflow.attempts >= workflowMaxAttempts) {
           if (
             budgetCheck.remainingExplicitAttempts !== null &&
             budgetCheck.remainingExplicitAttempts <= 0
@@ -1954,7 +1978,7 @@ export async function retryManagedWorkflow(
             )
           }
           let extendedMaxAttempts: number | null = null
-          if (workflow.attempts >= workflow.max_attempts) {
+          if (workflow.attempts >= workflowMaxAttempts) {
             if (
               budgetCheck.remainingExplicitAttempts !== null &&
               budgetCheck.remainingExplicitAttempts <= 0
@@ -1983,13 +2007,47 @@ export async function retryManagedWorkflow(
           return ok({ workflowId: workflow.id, status: 'READY', retriedNodes: [] })
         }
       }
-      if (candidates.length === 0 && pendingToMaterialize.length === 0)
+      if (candidates.length === 0 && pendingToMaterialize.length === 0) {
+        if (extendAttempts !== undefined && workflow.status === 'PAUSED') {
+          const exhaustedTickets = (
+            await c.query<{ id: string; max_attempts: number; attempts: number }>(
+              `SELECT t.id, t.max_attempts, t.attempts
+               FROM managed_ticket_task t
+               JOIN managed_workflow_node n ON n.ticket_task_id = t.id
+               WHERE n.workflow_id=$1 AND n.graph_version=$2 AND t.attempts >= t.max_attempts`,
+              [workflow.id, workflow.current_graph_version],
+            )
+          ).rows
+          for (const tk of exhaustedTickets) {
+            const nextTkMax = Math.max(tk.max_attempts, tk.attempts) + extendAttempts
+            await c.query(
+              `UPDATE managed_ticket_task SET max_attempts=$2, updated_at=now() WHERE id=$1`,
+              [tk.id, nextTkMax],
+            )
+          }
+          assertManagedWorkflowStatusTransition(workflow.status, 'READY', 'WorkflowRetry')
+          await c.query(
+            `UPDATE managed_workflow
+             SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=now()
+             WHERE id=$1`,
+            [workflow.id],
+          )
+          await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
+            nodeKey: null,
+            status: 'READY',
+            retriedNodes: [],
+            reason: 'extend_attempts_resume',
+            budgetExtendedTo: workflowMaxAttempts,
+          })
+          return ok({ workflowId: workflow.id, status: 'READY', retriedNodes: [] })
+        }
         return err(
           makeError(
             'CONFLICT',
             nodeKey === undefined ? '没有可重试的 FAILED 节点' : `节点 ${nodeKey} 不可重试`,
           ),
         )
+      }
       const prepared: Array<{
         node: ManagedWorkflowNode
         ticket: ManagedTicketTask
@@ -2168,7 +2226,7 @@ export async function retryManagedWorkflow(
         retried.push(node.node_key)
       }
       const extendedMaxAttempts =
-        workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+        workflow.attempts >= workflowMaxAttempts ? workflow.attempts + 5 : null
       assertManagedWorkflowStatusTransition(workflow.status, 'READY', undefined, {
         allowSameNonTerminal: true,
       })

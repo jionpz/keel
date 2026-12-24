@@ -520,13 +520,18 @@ export async function findParallelActiveScopeConflictsInTx(
     }>(
       `SELECT t.id AS task_id,
               t.ticket_id,
-              n.scope_paths AS base_scope_paths,
-              w.scope_paths AS workflow_scope_paths
+              cur.base_scope_paths,
+              cur.workflow_scope_paths
        FROM managed_ticket_task t
-       LEFT JOIN managed_workflow_node n
-         ON n.ticket_task_id = t.id
-       LEFT JOIN managed_workflow w
-         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       LEFT JOIN (
+         SELECT n.ticket_task_id,
+                n.scope_paths AS base_scope_paths,
+                w.scope_paths AS workflow_scope_paths
+         FROM managed_workflow_node n
+         JOIN managed_workflow w
+           ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       ) cur
+         ON cur.ticket_task_id = t.id
        WHERE t.repo_id = $1
          AND t.id <> $2
          AND t.status IN ('READY', 'RUNNING')`,

@@ -944,6 +944,13 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'DONE',
     guardText: '只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件',
   },
+  {
+    id: 'MT-083',
+    from: 'PAUSED',
+    trigger: 'SupervisorReobserve',
+    to: 'CHECKING',
+    guardText: '人工接管或自治监督授权对暂停任务绑定的开放 PR 重新观测 required checks',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']

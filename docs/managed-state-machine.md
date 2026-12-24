@@ -231,7 +231,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-039` | `PAUSED` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
 | `MW-040` | `PR_READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
 
-### Ticket 状态转移表（MT-001 ~ MT-082）
+### Ticket 状态转移表（MT-001 ~ MT-083）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -317,9 +317,10 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-080` | `PR_READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
 | `MT-081` | `PR_CHECKS_FAILED` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
 | `MT-082` | `MERGING` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
+| `MT-083` | `PAUSED` | `SupervisorReobserve` | `CHECKING` | 人工接管或自治监督授权对暂停任务绑定的开放 PR 重新观测 required checks |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-040`）和 Ticket（`MT-001`..`MT-082`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-040`）和 Ticket（`MT-001`..`MT-083`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)（历史方案与迁移过程文档已归档于 Git annotated tag `archive/legacy-v01-final`）。

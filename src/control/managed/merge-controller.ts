@@ -510,6 +510,23 @@ export async function downgradeTaskOnRedlineInTx(
         '带修改意见退回 execute 返工',
         '否决并关闭 PR / 取消任务',
       ],
+      option_specs: [
+        {
+          text: '批准合并当前 PR（走受控 merge_pr）',
+          control_effect: 'approve_once',
+          action_kind: 'approve_merge',
+        },
+        {
+          text: '带修改意见退回 execute 返工',
+          control_effect: 'business_choice',
+          action_kind: 'rework_pr',
+        },
+        {
+          text: '否决并关闭 PR / 取消任务',
+          control_effect: 'stop_and_wait',
+          action_kind: 'reject_pr',
+        },
+      ],
       action_category: category,
       impact: {
         environment: 'production',

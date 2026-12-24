@@ -180,7 +180,6 @@ export const DEFAULT_ADAPTIVE_RESCUE_POLICY: AdaptiveRescuePolicyConfig = {
   absoluteMaxRescuesPerTask: 6,
   maxSameStrategyNoProgress: 2,
   maxTransientSameStrategyNoProgress: 3,
-  maxUnobservableBudgetRescues: 1,
   maxConsecutiveNoProgressDistinct: 4,
   defaultMaxDurationMs: 4 * 60 * 60 * 1000,
   defaultMaxConcurrentRescuesPerRepo: 4,

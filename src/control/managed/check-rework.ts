@@ -735,23 +735,35 @@ export async function recoverFailedPrChecks(
                     {
                       text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
                       control_effect: 'business_choice',
+                      action_kind: 'rework_execute',
                     },
                     {
                       text: '确认授权已恢复后重新观测当前 PR checks',
                       control_effect: 'approve_once',
+                      action_kind: 'reobserve_checks',
                     },
-                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+                    {
+                      text: '停止并保留检查失败现场',
+                      control_effect: 'stop_and_wait',
+                      action_kind: 'stop_and_wait',
+                    },
                   ] as const)
                 : ([
                     {
                       text: '回到 execute 返工修复并生成新提交重跑 CI（rework）',
                       control_effect: 'business_choice',
+                      action_kind: 'rework_execute',
                     },
                     {
-                      text: '重新触发 land 校验并继续当前交付',
+                      text: '核对远端 PR 状态并继续当前交付',
                       control_effect: 'approve_once',
+                      action_kind: 'reconcile_pr',
                     },
-                    { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+                    {
+                      text: '停止并保留检查失败现场',
+                      control_effect: 'stop_and_wait',
+                      action_kind: 'stop_and_wait',
+                    },
                   ] as const)
               const opened = await openDecisionRequestForTicket(
                 {
@@ -1636,10 +1648,33 @@ export async function recoverFailedPrChecks(
           question:
             `PR #${target.pr_number}（${target.head_sha}）${target.failure_kind === 'PR_CONFLICT' ? '存在合并冲突' : 'required checks 失败'}，${reasonPrefix}。` +
             `失败摘要：${summaryText}`.slice(0, 15000),
-          options: ['人工修复或调整后继续后续流程', '停止并保留 CI 失败现场'],
+          options: [
+            '回到 execute 返工修复并重跑 CI',
+            '切换诊断模型重新分析后继续',
+            '重新观测当前 PR checks',
+            '停止并保留 CI 失败现场',
+          ],
           option_specs: [
-            { text: '人工修复或调整后继续后续流程', control_effect: 'approve_once' },
-            { text: '停止并保留 CI 失败现场', control_effect: 'stop_and_wait' },
+            {
+              text: '回到 execute 返工修复并重跑 CI',
+              control_effect: 'business_choice',
+              action_kind: 'rework_execute',
+            },
+            {
+              text: '切换诊断模型重新分析后继续',
+              control_effect: 'business_choice',
+              action_kind: 'switch_diagnostic_profile',
+            },
+            {
+              text: '重新观测当前 PR checks',
+              control_effect: 'approve_once',
+              action_kind: 'reobserve_checks',
+            },
+            {
+              text: '停止并保留 CI 失败现场',
+              control_effect: 'stop_and_wait',
+              action_kind: 'stop_and_wait',
+            },
           ],
           action_category: 'ticket.ci.rework-limit',
           impact: {

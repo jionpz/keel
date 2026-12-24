@@ -82,6 +82,7 @@ import {
 export interface ExecuteGateOutcome {
   readonly tickResult?: ManagedTicketTickResult
   readonly reconfirmedCommit: boolean
+  readonly clearCiRework?: boolean
   readonly verifyReworkDelta: number
   readonly normalizedHead?: {
     readonly previousHeadSha: string
@@ -178,6 +179,27 @@ export async function validateExecuteStageResult(input: {
     recovery?.worktreeState === 'committed' && recovery.inputCommit !== recovery.previousInputCommit
   const verifyFailure = pendingVerifyRework
   const reverify = reverifyApproved(recovery, verifyFailure) || autoProvenFlakeReverify
+  const ciReworkTargetReady =
+    pendingCiRework !== null &&
+    (await (async () => {
+      const { asRole } = await import('../../fact/db.js')
+      const targetRow = (
+        await asRole('keel_control', (c) =>
+          c.query<{ status: string; head_sha: string }>(
+            `SELECT status, head_sha FROM managed_check_target
+             WHERE id=$1 OR (task_id=$2 AND head_sha=$3)
+             ORDER BY (id=$1) DESC, updated_at DESC LIMIT 1`,
+            [pendingCiRework.target_id, claim.task.id, inputCommit],
+          ),
+        )
+      ).rows[0]
+      return (
+        targetRow !== undefined &&
+        targetRow.status === 'READY' &&
+        targetRow.head_sha === inputCommit &&
+        resolvedCommit === inputCommit
+      )
+    })())
   const reverifyOnlyObligationDelta =
     verifyFailure === null &&
     !reverify &&
@@ -190,6 +212,7 @@ export async function validateExecuteStageResult(input: {
     (resolvedCommit === inputCommit &&
       !confirmedRecovery &&
       !reverify &&
+      !ciReworkTargetReady &&
       !reverifyOnlyObligationDelta) ||
     !(await isAncestor(claim.task.worktree_path, inputCommit, resolvedCommit))
   ) {
@@ -212,7 +235,7 @@ export async function validateExecuteStageResult(input: {
       : failed
   }
 
-  const reconfirmedCommit = resolvedCommit === inputCommit && reverify
+  const reconfirmedCommit = resolvedCommit === inputCommit && (reverify || ciReworkTargetReady)
   let verifyReworkDelta = 0
   if (verifyFailure !== null) {
     const deferred = objectRecord(verifyFailure.evidence)?.code_rework_deferred === true
@@ -832,6 +855,7 @@ export async function validateExecuteStageResult(input: {
 
   return ok({
     reconfirmedCommit,
+    ...(ciReworkTargetReady ? { clearCiRework: true } : {}),
     verifyReworkDelta,
     autoExpandExecuteScope,
     ...(normalizedHead === undefined ? {} : { normalizedHead }),

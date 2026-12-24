@@ -649,12 +649,15 @@ export async function spawnControlledReplanWorkflowInTx(
   })
   if (!specCheck.ok) return specCheck
 
-  const crossConflicts = await findParallelActiveScopeConflictsInTx(
-    c,
-    input.task.repo_id,
-    input.task.id,
-    specCheck.value.union_scope_paths,
-  )
+  const replanCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
+  const crossConflicts = replanCaps.allowInPlaceScopeExpansion
+    ? []
+    : await findParallelActiveScopeConflictsInTx(
+        c,
+        input.task.repo_id,
+        input.task.id,
+        specCheck.value.union_scope_paths,
+      )
   if (crossConflicts.length > 0) {
     const preview = crossConflicts
       .slice(0, 4)

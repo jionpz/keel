@@ -861,4 +861,36 @@ describe('adaptive-rescue-policy 纯策略单测 (#377)', () => {
     })
     expect(conservativeStop.kind).toBe('exhausted')
   })
+
+  it('DEFAULT_ADAPTIVE_RESCUE_POLICY 不硬编码 maxUnobservableBudgetRescues，high_autonomy 无 maxCostUsd 默认上限 3（#686-6）', () => {
+    expect(DEFAULT_ADAPTIVE_RESCUE_POLICY.maxUnobservableBudgetRescues).toBeUndefined()
+    const fp = computeStableFaultFingerprint({
+      errorCode: 'VERIFY_FAILED',
+      stage: 'verify',
+      normalizedSignature: 'sig-unobs',
+    })
+    const history: AdaptiveRescueHistoryEntry[] = [1, 2].map((idx) => ({
+      request_id: `req-${idx}`,
+      fault_fingerprint: fp,
+      strategy_fingerprint: `strat-${idx}`,
+      action: idx === 1 ? 'targeted_investigate' : 'switch_diagnostic_profile',
+      started_at: `2026-12-23T0${idx}:00:00.000Z`,
+      settled_at: `2026-12-23T0${idx}:05:00.000Z`,
+      outcome: 'effective_progress',
+    }))
+    const res = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: fp,
+      history,
+      ledger: baseLedger({ cost_usd: null, tokens: null, supervisory_rescue_count: 2 }),
+      ownerHardCaps: baseCaps({ maxCostUsd: null, maxTokens: null }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 2,
+      canSplitWorkflow: false,
+      autonomyPreset: 'high_autonomy',
+      config: DEFAULT_ADAPTIVE_RESCUE_POLICY,
+    })
+    expect(res.kind).toBe('allow')
+  })
 })

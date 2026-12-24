@@ -219,7 +219,9 @@ async function canResetBoundCiRework(c: PoolClient, task: ManagedTicketTask): Pr
   if (
     target === null ||
     target.status !== 'FAILED' ||
-    !['CHECK_RED', 'CHECK_TIMEOUT', 'CHECK_NOT_TRIGGERED'].includes(target.failure_kind ?? '') ||
+    !['CHECK_RED', 'CHECK_TIMEOUT', 'CHECK_NOT_TRIGGERED', 'PR_CONFLICT', 'PR_HEAD_DRIFT'].includes(
+      target.failure_kind ?? '',
+    ) ||
     target.lease_token !== null ||
     target.head_sha !== rework.head_sha ||
     target.pr_number !== rework.pr_number ||
@@ -277,8 +279,14 @@ export async function resumeManagedTicket(
           ? ((rawCiRework as Record<string, unknown>).head_sha as string)
           : null
       const ciReworkHeadAligned = ciReworkHead === null || ciReworkHead === latestTarget?.head_sha
+      const rawPrRework =
+        row.handoff !== null && typeof row.handoff === 'object' && !Array.isArray(row.handoff)
+          ? (row.handoff as Record<string, unknown>).pr_rework
+          : null
+      const hasPrRework =
+        rawPrRework !== null && typeof rawPrRework === 'object' && !Array.isArray(rawPrRework)
       const latestFailedOrRework =
-        latestTarget?.status === 'FAILED' &&
+        (latestTarget?.status === 'FAILED' || (hasPrRework && latestTarget?.status === 'READY')) &&
         ciReworkHeadAligned &&
         (row.current_stage === 'execute' || row.current_stage === 'verify') &&
         row.pending_decision_id === null &&
