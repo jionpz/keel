@@ -865,17 +865,20 @@ describe('adaptive-rescue-policy 纯策略单测 (#377)', () => {
   it('DEFAULT_ADAPTIVE_RESCUE_POLICY 不硬编码 maxUnobservableBudgetRescues，high_autonomy 无 maxCostUsd 默认上限 3（#686-6）', () => {
     expect(DEFAULT_ADAPTIVE_RESCUE_POLICY.maxUnobservableBudgetRescues).toBeUndefined()
     const fp = computeStableFaultFingerprint({
+      anomaly: 'PAUSED_STALLED',
       errorCode: 'VERIFY_FAILED',
+      errorSignature: 'sig-unobs',
       stage: 'verify',
-      normalizedSignature: 'sig-unobs',
     })
     const history: AdaptiveRescueHistoryEntry[] = [1, 2].map((idx) => ({
       request_id: `req-${idx}`,
       fault_fingerprint: fp,
       strategy_fingerprint: `strat-${idx}`,
+      progress_fingerprint: `prog-${idx}`,
       action: idx === 1 ? 'targeted_investigate' : 'switch_diagnostic_profile',
       started_at: `2026-12-23T0${idx}:00:00.000Z`,
       settled_at: `2026-12-23T0${idx}:05:00.000Z`,
+      effective: true,
       outcome: 'effective_progress',
     }))
     const res = evaluateAdaptiveRescueBudget({
