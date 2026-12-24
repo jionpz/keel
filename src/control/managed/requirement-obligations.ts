@@ -926,6 +926,9 @@ export async function inheritWorkflowObligationLedgerInTx(
       explicitPaths.every((p) => !concreteChildScopes.some((scope) => pathMatchesScope(scope, p)))
     return { obl, matchedKeys, matchedNodeIds, outsideChildScope }
   })
+  const anyMatched = preliminary.some(
+    (item) => item.matchedKeys.length > 0 && !item.outsideChildScope,
+  )
 
   const boundObligations: RequirementObligationEntry[] = preliminary.map(
     ({ obl, matchedKeys, matchedNodeIds, outsideChildScope }) => {
@@ -940,7 +943,7 @@ export async function inheritWorkflowObligationLedgerInTx(
           satisfied_by: null,
         }
       }
-      const markRootOnly = matchedKeys.length === 0
+      const markRootOnly = input.tickets.length > 1 && anyMatched && matchedKeys.length === 0
       return {
         ...obl,
         min_valid_ledger_revision: 1,
