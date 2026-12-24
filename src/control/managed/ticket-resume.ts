@@ -530,11 +530,11 @@ export async function adoptManagedTicketCommitInTx(
   now: string,
   options: { readonly mode?: 'autonomous' | 'operator_explicit' } = {},
 ): Promise<Result<{ readonly commit: string; readonly attempt: number }>> {
-  if (task.current_stage !== 'execute') {
+  if (task.current_stage !== 'execute' && task.current_stage !== 'verify') {
     return err(
       makeError(
         'CONFLICT',
-        `只有停在 execute 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
+        `只有停在 execute 或 verify 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
       ),
     )
   }

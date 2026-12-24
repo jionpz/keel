@@ -115,7 +115,7 @@ import {
 } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
-import { workflowNodeForTicketInTx } from './ticket-scope.js'
+import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   listManagedTicketStagesInTx,
@@ -719,6 +719,18 @@ export async function tickTianwenSupervisor(
         candidate.assessment?.kind === 'drifted' ||
         candidate.assessment?.kind === 'adoptable_commit'
 
+      const canSplitWorkflow =
+        workflowNode !== null &&
+        (autonomyCaps.allowInPlaceScopeExpansion ||
+          (
+            await findParallelActiveScopeConflictsInTx(
+              c,
+              task.repo_id,
+              task.id,
+              workflowNode.scope_paths,
+            )
+          ).length === 0)
+
       const budgetDecision = evaluateAdaptiveRescueBudget({
         faultClass: inferInitialFaultClass(
           candidate.anomaly,
@@ -731,7 +743,7 @@ export async function tickTianwenSupervisor(
         verifiedExperience,
         priority,
         allowedProfilesCount: allowedProfiles.length,
-        canSplitWorkflow: workflowNode !== null,
+        canSplitWorkflow,
         autonomyPreset,
         ...(candidate.assessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
         config: adaptiveCfg,

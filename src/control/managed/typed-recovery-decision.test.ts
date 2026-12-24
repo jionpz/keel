@@ -11,6 +11,7 @@ import { buildCleanOwnerEscalationSpec } from './supervisor-handoff.js'
 import { resumeManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask } from './ticket-runtime.js'
 import { findParallelActiveScopeConflictsInTx } from './ticket-scope.js'
+import { retryManagedWorkflow } from './workflow-runtime.js'
 
 const NOW = '2026-12-23T12:00:00.000Z'
 const tempDirs: string[] = []
@@ -269,5 +270,180 @@ describe('PR 6: 类型化恢复决策契约、PROCESSING 接管与作用域/预�
     ).rows[0]
     expect(after?.status).toBe('READY')
     expect(after?.max_attempts).toBe(6)
+  })
+
+  it('answerManagedTicketDecision 真实执行 reverify / switch_diagnostic_profile（#686-4 / #686-5 / #686-23）', async () => {
+    const seeded = await seedRepoAndTask({ status: 'PAUSED' })
+    const req1 = await openDecisionRequestForTicket(
+      {
+        task_id: seeded.taskId,
+        repo_id: seeded.repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'rec.typed.reverify',
+        kind: 'recovery',
+        question: '请选择恢复方式',
+        options: ['切换诊断模型重试', '重新验证当前提交', '停止并等待人工处理'],
+        option_specs: [
+          {
+            text: '切换诊断模型重试',
+            control_effect: 'approve_once',
+            action_kind: 'switch_diagnostic_profile',
+            action_payload: { profile: 'opus-diag' },
+          },
+          {
+            text: '重新验证当前提交',
+            control_effect: 'approve_once',
+            action_kind: 'reverify',
+          },
+          {
+            text: '停止并等待人工处理',
+            control_effect: 'stop_and_wait',
+            action_kind: 'stop_and_wait',
+          },
+        ],
+        action_category: 'recovery.typed',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/index.ts'],
+        },
+        workflow_digest: 'a'.repeat(64),
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    expect(req1.ok).toBe(true)
+    if (!req1.ok) return
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=$3 WHERE id=$1`,
+        [seeded.taskId, req1.value.id, req1.value.revision],
+      ),
+    )
+    const ansProfile = await answerManagedTicketDecision(
+      req1.value.id,
+      req1.value.revision,
+      'option-1',
+      NOW,
+    )
+    expect(ansProfile.ok).toBe(true)
+    const afterProfile = (
+      await asOwner((c) =>
+        c.query<{ status: string; handoff: Record<string, unknown> }>(
+          `SELECT status, handoff FROM managed_ticket_task WHERE id=$1`,
+          [seeded.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(afterProfile?.status).toBe('READY')
+    expect(afterProfile?.handoff?.diagnostic_profile_override).toBe('opus-diag')
+
+    const req2 = await openDecisionRequestForTicket(
+      {
+        task_id: seeded.taskId,
+        repo_id: seeded.repoId,
+        stage: 'execute',
+        attempt: 2,
+        decision_key: 'rec.typed.reverify2',
+        kind: 'recovery',
+        question: '请选择恢复方式',
+        options: ['重新验证当前提交', '停止并等待人工处理'],
+        option_specs: [
+          {
+            text: '重新验证当前提交',
+            control_effect: 'approve_once',
+            action_kind: 'reverify',
+          },
+          {
+            text: '停止并等待人工处理',
+            control_effect: 'stop_and_wait',
+            action_kind: 'stop_and_wait',
+          },
+        ],
+        action_category: 'recovery.typed',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/index.ts'],
+        },
+        workflow_digest: 'a'.repeat(64),
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    expect(req2.ok).toBe(true)
+    if (!req2.ok) return
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN', current_stage='execute', pending_decision_id=$2, pending_decision_revision=$3 WHERE id=$1`,
+        [seeded.taskId, req2.value.id, req2.value.revision],
+      ),
+    )
+    const ansReverify = await answerManagedTicketDecision(
+      req2.value.id,
+      req2.value.revision,
+      'option-1',
+      NOW,
+    )
+    expect(ansReverify.ok).toBe(true)
+    const afterReverify = (
+      await asOwner((c) =>
+        c.query<{ status: string; current_stage: string }>(
+          `SELECT status, current_stage FROM managed_ticket_task WHERE id=$1`,
+          [seeded.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(afterReverify?.status).toBe('READY')
+    expect(afterReverify?.current_stage).toBe('verify')
+  })
+
+  it('retryManagedWorkflow 支持 extendAttempts 在无 FAILED 节点时恢复 PAUSED 工作流（#686-6）', async () => {
+    const base = await seedRepoAndTask({ ticketId: 'WF-EXT', status: 'PAUSED' })
+    const pkgDigest = (
+      await asOwner((c) =>
+        c.query<{ package_digest: string }>(
+          `SELECT package_digest FROM managed_ticket_task WHERE id=$1`,
+          [base.taskId],
+        ),
+      )
+    ).rows[0]?.package_digest
+    if (!pkgDigest) throw new Error('missing package digest')
+    const wfId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id, repo_id, package_digest, repo_config_digest, baseline_commit, baseline_source,
+           worktree_root, request, scope_paths, completion_target, status, attempts, max_attempts
+         ) VALUES($1,$2,$3,$4,'abcdef1','local',$5,'req','["src"]'::jsonb,'pr_ready','PAUSED',5,5)`,
+        [wfId, base.repoId, pkgDigest, 'c'.repeat(64), base.dir],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan)
+         VALUES($1, 1, $2, '{}'::jsonb)`,
+        [wfId, 'd'.repeat(64)],
+      )
+      await c.query(`UPDATE managed_workflow SET current_graph_version=1 WHERE id=$1`, [wfId])
+      await c.query(
+        `INSERT INTO managed_workflow_node(
+           id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+           depends_on, scope_paths, acceptance, status, ticket_task_id
+         ) VALUES($1,$2,1,'n1','WF-EXT','WF-EXT','S','[]'::jsonb,'["src"]'::jsonb,'[]'::jsonb,'RUNNING',$3)`,
+        [randomUUID(), wfId, base.taskId],
+      )
+    })
+    const res = await retryManagedWorkflow(wfId, undefined, { now: NOW, extendAttempts: 3 })
+    expect(res.ok).toBe(true)
+    const wf = (
+      await asOwner((c) =>
+        c.query<{ status: string; max_attempts: number }>(
+          `SELECT status, max_attempts FROM managed_workflow WHERE id=$1`,
+          [wfId],
+        ),
+      )
+    ).rows[0]
+    expect(wf?.status).toBe('READY')
+    expect(wf?.max_attempts).toBe(8)
   })
 })

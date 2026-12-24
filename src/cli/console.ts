@@ -2484,6 +2484,13 @@ async function handleTicketAction(
       sendJson(res, 400, { ok: false, error: 'retry_scope_promotion 必须是布尔值' })
       return
     }
+    if (
+      payload.takeover_processing !== undefined &&
+      typeof payload.takeover_processing !== 'boolean'
+    ) {
+      sendJson(res, 400, { ok: false, error: 'takeover_processing 必须是布尔值' })
+      return
+    }
     const statementText =
       optionalText(payload.statement, 16000) ??
       (rawAnswerScope === 'promote_same_scope' && mode === 'answer' ? reason : undefined)
@@ -2497,7 +2504,8 @@ async function handleTicketAction(
       payload.valid_until !== undefined ||
       payload.supersedes_id !== undefined ||
       clientReqId !== undefined ||
-      payload.retry_scope_promotion === true
+      payload.retry_scope_promotion === true ||
+      payload.takeover_processing === true
     const scopeOptions: AnswerDecisionScopeOptions | undefined = hasScopeOptions
       ? {
           answerScope: (rawAnswerScope ?? 'this_time_only') as DecisionAnswerScopeMode,
@@ -2518,6 +2526,7 @@ async function handleTicketAction(
             ? {}
             : { clientRequestId: clientReqId }),
           ...(payload.retry_scope_promotion === true ? { retryScopePromotion: true } : {}),
+          ...(payload.takeover_processing === true ? { takeoverProcessing: true } : {}),
         }
       : undefined
     const fn = act.ticketDecision ?? defaultActions.ticketDecision

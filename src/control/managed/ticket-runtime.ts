@@ -1443,6 +1443,7 @@ async function runClaimedManagedTicket(
 
   let reconfirmedCommit = false
   let verifyReworkDelta = 0
+  let clearCiRework = false
   let autoExpandExecuteScope: {
     readonly paths: readonly string[]
     readonly reason: string
@@ -1471,6 +1472,7 @@ async function runClaimedManagedTicket(
     if (!executeGate.ok) return executeGate
     if (executeGate.value.tickResult !== undefined) return ok(executeGate.value.tickResult)
     reconfirmedCommit = executeGate.value.reconfirmedCommit
+    clearCiRework = executeGate.value.clearCiRework === true
     verifyReworkDelta = executeGate.value.verifyReworkDelta
     autoExpandExecuteScope = executeGate.value.autoExpandExecuteScope
     if (executeGate.value.normalizedHead !== undefined) {
@@ -1836,7 +1838,7 @@ async function runClaimedManagedTicket(
           await c.query(
             `UPDATE managed_ticket_task SET current_stage=$2,
                rework_count=rework_count+$3,
-               handoff=((COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}') #- '{supervision,lease_expiry}',
+               handoff=((COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure'${clearCiRework ? " - 'ci_rework' - 'rework_envelope'" : ''}) #- '{supervision,active_systemic_fault}') #- '{supervision,lease_expiry}',
                last_error=NULL,updated_at=now() WHERE id=$1`,
             [claim.task.id, nextStage, verifyReworkDelta],
           )

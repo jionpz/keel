@@ -16,6 +16,7 @@ import { authorizeAction } from './action-authorization.js'
 import { enqueueMergeActionIntent, getManagedActionTask, getRepoBinding } from './action-store.js'
 import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
 import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
+import { isStopDecisionOption } from './decision-applicability.js'
 import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
@@ -398,10 +399,16 @@ async function resolveOptionIdForPrDecisionInTx(
       (opt) =>
         opt.control_effect !== 'stop_and_wait' &&
         opt.control_effect !== 'approve_once' &&
+        !/批准合并|放行合并|approve/i.test(opt.text) &&
+        !isStopDecisionOption(opt.text) &&
         /返工|修改|rework|execute/i.test(opt.text),
     )?.id ??
     options.find(
-      (opt) => opt.control_effect !== 'stop_and_wait' && opt.control_effect !== 'approve_once',
+      (opt) =>
+        opt.control_effect !== 'stop_and_wait' &&
+        opt.control_effect !== 'approve_once' &&
+        !/批准合并|放行合并|approve/i.test(opt.text) &&
+        !isStopDecisionOption(opt.text),
     )?.id
   )
 }
@@ -840,10 +847,18 @@ export async function resolveManagedPrDecision(
           targetRequestRevision,
           prDecisionKind,
         )
+        if (matchedOptionId === undefined) {
+          return err(
+            makeError(
+              'CONFLICT',
+              `决策请求 ${targetRequestId} rev=${targetRequestRevision} 缺少与 ${prDecisionKind} 匹配的选项，拒绝默认回退首项`,
+            ),
+          )
+        }
         const resolution = await resolveDecisionRequestByHumanInTx(c, {
           requestId: targetRequestId,
           revision: targetRequestRevision,
-          ...(matchedOptionId === undefined ? { optionIndex: 0 } : { optionId: matchedOptionId }),
+          optionId: matchedOptionId,
           rationale,
           actorId,
           now: input.now,

@@ -353,6 +353,9 @@ function inferOwnerOptionActionKind(
   if (/rework|返工修复|回到\s*execute/.test(lower)) return 'rework_execute'
   if (/reconcile_pr|对账\s*pr|核对远端\s*pr/.test(lower)) return 'reconcile_pr'
   if (/expand_scope|扩圈|扩展.*scope/.test(lower)) return 'expand_scope'
+  if (/switch_diagnostic_profile|切换诊断模型|切换模型/.test(lower))
+    return 'switch_diagnostic_profile'
+  if (/wait_merge_queue|等待合并队列|继续排队/.test(lower)) return 'wait_merge_queue'
   if (/extend_attempts|增加尝试|放宽尝试|扩充尝试/.test(lower)) return 'extend_attempts'
   return undefined
 }

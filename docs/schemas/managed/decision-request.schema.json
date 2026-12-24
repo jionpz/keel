@@ -61,6 +61,8 @@
               "reset_worktree",
               "expand_scope",
               "reconcile_pr",
+              "wait_merge_queue",
+              "switch_diagnostic_profile",
               "extend_attempts",
               "resume_default",
               "stop_and_wait",

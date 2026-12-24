@@ -36,7 +36,7 @@ import {
   resolveTianwenProposalInTx,
   submitTianwenProposalInTx,
   tryFulfillDecisionDeterministicallyInTx,
-} from './decision-store.js'
+} from './decision-core.js'
 import { SCOPE_FOLLOWUP_ERROR_PREFIX } from './escalation-policy.js'
 import {
   type ProjectDecisionRetrieval,

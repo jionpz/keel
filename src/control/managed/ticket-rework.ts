@@ -15,7 +15,7 @@ import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recov
 import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
-import { optionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
+import { optionContinues, recheckTicketDecisionAuthority } from './decision-core.js'
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import {
   failedChecks,
@@ -2077,5 +2077,5 @@ export async function dispatchApprovedVerifyRework(
   })
 }
 
-export { recheckTicketDecisionAuthority } from './decision-store.js'
+export { recheckTicketDecisionAuthority } from './decision-core.js'
 export { openFindingEntries } from './ticket-gates.js'

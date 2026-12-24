@@ -737,6 +737,18 @@ export async function executeApprovedSupervisorActionInTx(
       : { replanKeys: plan.replan_spec.sub_tickets.map((s) => s.key) }),
   })
   const settleWorkflowNode = await workflowNodeForTicketInTx(c, locked.id)
+  const settleAutonomyCaps = resolveAutonomyRuntimeCapabilities(prepared.autonomyPreset)
+  const settleCanSplitWorkflow =
+    settleWorkflowNode !== null &&
+    (settleAutonomyCaps.allowInPlaceScopeExpansion ||
+      (
+        await findParallelActiveScopeConflictsInTx(
+          c,
+          locked.repo_id,
+          locked.id,
+          settleWorkflowNode.scope_paths,
+        )
+      ).length === 0)
   const hasAdoptableCommit = candidate.assessment?.kind === 'adoptable_commit'
   const worktreeNeedsReset =
     candidate.assessment?.kind === 'drifted' || candidate.assessment?.kind === 'adoptable_commit'
@@ -749,7 +761,7 @@ export async function executeApprovedSupervisorActionInTx(
     verifiedExperience: prepared.verifiedExperience,
     priority: 'normal',
     allowedProfilesCount: input.allowedProfiles.length,
-    canSplitWorkflow: settleWorkflowNode !== null,
+    canSplitWorkflow: settleCanSplitWorkflow,
     autonomyPreset: prepared.autonomyPreset,
     ...(candidate.assessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
     proposedAction: plan.recommended_action,
@@ -867,6 +879,12 @@ export async function executeApprovedSupervisorActionInTx(
             }),
             settleTime,
           ],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = COALESCE(handoff, '{}'::jsonb) - 'ci_rework' - 'rework_envelope'
+           WHERE id = $1`,
+          [locked.id],
         )
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: 'reobserve_checks',

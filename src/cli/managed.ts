@@ -354,19 +354,24 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
       case 'ticket-answer': {
         if (rest[0]?.startsWith('--'))
           throw new Error(
-            '用法：managed ticket-answer <request UUID> --revision N --option OPTION [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION]',
+            '用法：managed ticket-answer <request UUID> --revision N --option OPTION [--scope this_time_only|promote_same_scope] [--polarity select|exclude] [--exclude-option OPTION] [--takeover-processing]',
           )
         const requestId = uuid(rest[0] ?? '', 'request ID')
-        const flags = parseFlags(rest.slice(1), [
-          'revision',
-          'option',
-          'scope',
-          'polarity',
-          'exclude-option',
-          'statement',
-          'valid-until',
-          'supersedes',
-        ])
+        const flags = parseFlags(
+          rest.slice(1),
+          [
+            'revision',
+            'option',
+            'scope',
+            'polarity',
+            'exclude-option',
+            'statement',
+            'valid-until',
+            'supersedes',
+            'takeover-processing',
+          ],
+          ['takeover-processing'],
+        )
         const revision = positiveInteger(required(flags, 'revision'), '--revision')
         const optionId = required(flags, 'option')
         const scopeRaw = optional(flags, 'scope')
@@ -385,13 +390,15 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         const statement = optional(flags, 'statement')
         const validUntil = optional(flags, 'valid-until')
         const supersedesRaw = optional(flags, 'supersedes')
+        const takeoverProcessing = flags.has('takeover-processing')
         const scopeOptions: AnswerDecisionScopeOptions | undefined =
           scopeRaw === undefined &&
           polarityRaw === undefined &&
           excludeOption === undefined &&
           statement === undefined &&
           validUntil === undefined &&
-          supersedesRaw === undefined
+          supersedesRaw === undefined &&
+          !takeoverProcessing
             ? undefined
             : {
                 answerScope: (scopeRaw ?? 'this_time_only') as DecisionAnswerScopeMode,
@@ -402,6 +409,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
                 ...(supersedesRaw === undefined
                   ? {}
                   : { supersedesDecisionId: uuid(supersedesRaw, '--supersedes') }),
+                ...(takeoverProcessing ? { takeoverProcessing: true } : {}),
               }
         const result = await answerManagedTicketDecision(
           requestId,
@@ -786,11 +794,18 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         return
       }
       case 'workflow-retry': {
-        const flags = parseFlags(rest, ['workflow', 'node'])
+        const flags = parseFlags(rest, ['workflow', 'node', 'extend-attempts'])
         const nodeKey = optional(flags, 'node')
+        const extendRaw = optional(flags, 'extend-attempts')
+        const extendAttempts =
+          extendRaw === undefined ? undefined : positiveInteger(extendRaw, '--extend-attempts')
+        if (extendAttempts !== undefined && (extendAttempts < 1 || extendAttempts > 20)) {
+          throw new Error('--extend-attempts 必须是 1..20 的整数')
+        }
         const result = await retryManagedWorkflow(
           uuid(required(flags, 'workflow'), '--workflow'),
           nodeKey,
+          extendAttempts === undefined ? undefined : { extendAttempts },
         )
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)

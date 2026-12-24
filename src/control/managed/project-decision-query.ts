@@ -10,7 +10,7 @@ import { err, type KeelError, makeError, ok, type Result } from '../../contracts
 import { asRole } from '../../fact/db.js'
 import type { DecisionRequest, ProjectDecision } from '../../generated/managed.js'
 import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
-import { autoFulfillWaitingSiblingDecisions, getDecisionRequest } from './decision-store.js'
+import { autoFulfillWaitingSiblingDecisions, getDecisionRequest } from './decision-core.js'
 import { promoteHumanResolutionInTx } from './policy-store.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

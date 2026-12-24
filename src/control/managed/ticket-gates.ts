@@ -57,7 +57,7 @@ import {
   getDecisionRequest,
   openDecisionRequestForTicket,
   tryFulfillDecisionDeterministically,
-} from './decision-store.js'
+} from './decision-core.js'
 import { extractExecutionIdentity } from './execution-identity.js'
 import {
   computeInfraBackoffSeconds,
