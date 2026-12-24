@@ -428,24 +428,34 @@ export async function cancelManagedWorkflow(
       )
       if (confirmed?.kind === 'merged') {
         for (const proof of confirmed.targets) {
-          await workflowEvent(c, workflowId, 'ManagedWorkflowExternalMergeObservedForCancellation', {
-            checkTargetId: proof.target.id,
-            prNumber: proof.target.pr_number,
-            headSha: proof.target.head_sha,
-            mergeSha: proof.mergeSha,
-            outcome: 'cancelled_without_local_acceptance',
-            observedAt: now,
-          })
+          await workflowEvent(
+            c,
+            workflowId,
+            'ManagedWorkflowExternalMergeObservedForCancellation',
+            {
+              checkTargetId: proof.target.id,
+              prNumber: proof.target.pr_number,
+              headSha: proof.target.head_sha,
+              mergeSha: proof.mergeSha,
+              outcome: 'cancelled_without_local_acceptance',
+              observedAt: now,
+            },
+          )
         }
       } else if (confirmed?.kind === 'closed_unmerged') {
         for (const proof of confirmed.targets) {
-          await workflowEvent(c, workflowId, 'ManagedWorkflowExternalCloseObservedForCancellation', {
-            checkTargetId: proof.target.id,
-            prNumber: proof.target.pr_number,
-            headSha: proof.target.head_sha,
-            outcome: 'cancelled_pr_closed_unmerged',
-            observedAt: now,
-          })
+          await workflowEvent(
+            c,
+            workflowId,
+            'ManagedWorkflowExternalCloseObservedForCancellation',
+            {
+              checkTargetId: proof.target.id,
+              prNumber: proof.target.pr_number,
+              headSha: proof.target.head_sha,
+              outcome: 'cancelled_pr_closed_unmerged',
+              observedAt: now,
+            },
+          )
         }
       }
       return ok(
