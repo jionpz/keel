@@ -1963,7 +1963,8 @@ export function projectTicketViewModel(
       latestOutboxCreatedAt: isoText(latestAction?.outbox_created_at),
       latestCheckTargetId: latestCt?.id ?? null,
       latestCheckStatus: latestCt?.status ?? null,
-      latestCheckDeadlineAt: isoText(latestCt?.deadline_at),
+      latestCheckDeadlineAt:
+        isoText(latestCt?.active_deadline_at) ?? isoText(latestCt?.deadline_at),
       latestCheckReobserveDeadlineAt: isoText(latestCt?.reobserve_deadline_at),
       latestCheckLeaseUntil: isoText(latestCt?.lease_until),
       latestCheckUpdatedAt: isoText(latestCt?.updated_at),

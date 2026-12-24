@@ -91,6 +91,8 @@ export interface PullRequestMergeQueueInput extends PullRequestStateInput {
   readonly expected?: { readonly headSha: string; readonly baseBranch: string }
   /** 只读队列探测遇到 HTTP/传输失败时透出规范化运行事实（不改变返回值形状）。 */
   readonly onUnavailableFact?: (fact: ExternalOperationalFact) => void
+  /** 本次入队时间；若提供则忽略早于该时间的历史移出事件（#687-3）。 */
+  readonly enqueuedAt?: string
 }
 
 export const MERGE_QUEUE_ENTRY_STATES = [

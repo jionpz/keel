@@ -746,6 +746,38 @@ describe('createPullRequest 幂等', () => {
     if (r.ok) return
     expect(r.error.kind).toBe('WORKSPACE_ERROR')
   })
+
+  it('findExistingPullRequest 在 head SHA 不一致时于 CONFLICT detail 中输出双方 SHA（#686-3）', async () => {
+    const oldSha = '1'.repeat(40)
+    const newSha = '2'.repeat(40)
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls'), () => ({
+      status: 200,
+      json: [
+        {
+          number: 42,
+          html_url: 'https://github.com/acme/widget/pull/42',
+          state: 'open',
+          head: { ref: 'ai/task-abc', sha: oldSha, repo: { full_name: 'acme/widget' } },
+          base: { ref: 'main' },
+        },
+      ],
+    }))
+    const p = provider()
+    const r = await p.findExistingPullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      baseBranch: 'main',
+      headBranch: 'ai/task-abc',
+      title: 't',
+      body: 'b',
+      expectedHeadSha: newSha,
+    })
+    expect(r.ok).toBe(false)
+    if (r.ok) return
+    expect(r.error.kind).toBe('CONFLICT')
+    expect(r.error.detail).toContain(oldSha)
+    expect(r.error.detail).toContain(newSha)
+  })
 })
 
 describe('错误映射(design.md §7)', () => {

@@ -901,10 +901,11 @@ async function recoverStaleCheckTarget(
         id: string
         status: string
         deadline_at: unknown
+        active_deadline_at: unknown
         reobserve_deadline_at: unknown
         lease_until: unknown
       }>(
-        `SELECT id, status, deadline_at, reobserve_deadline_at, lease_until
+        `SELECT id, status, deadline_at, active_deadline_at, reobserve_deadline_at, lease_until
          FROM managed_check_target
          WHERE task_id=$1
          ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
@@ -917,9 +918,13 @@ async function recoverStaleCheckTarget(
     const leaseMs = Date.parse(toIsoString(ct.lease_until) ?? '')
     if (Number.isFinite(leaseMs) && leaseMs > nowMs) return null
 
-    const effDeadlineMs = Date.parse(
-      toIsoString(ct.reobserve_deadline_at) ?? toIsoString(ct.deadline_at) ?? '',
-    )
+    const deadlineCandidates = [
+      Date.parse(toIsoString(ct.deadline_at) ?? ''),
+      Date.parse(toIsoString(ct.active_deadline_at) ?? ''),
+      Date.parse(toIsoString(ct.reobserve_deadline_at) ?? ''),
+    ].filter((value) => Number.isFinite(value))
+    const effDeadlineMs =
+      deadlineCandidates.length > 0 ? Math.max(...deadlineCandidates) : Number.NaN
     const isExpired =
       ct.status === 'FAILED' ||
       (Number.isFinite(effDeadlineMs) && effDeadlineMs + thresholds.checkStaleGraceMs <= nowMs)

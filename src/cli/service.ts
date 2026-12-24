@@ -241,6 +241,9 @@ export function buildDefaultComponents(options: {
         deps: {
           push: pushGateway,
           pullRequests: provider,
+          pullRequestStates: provider,
+          pullRequestMerge: provider,
+          checks: provider,
           checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
         },
         issues: provider,

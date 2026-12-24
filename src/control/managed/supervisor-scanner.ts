@@ -586,8 +586,15 @@ export async function selectAnomalyCandidates(
     classified AS (
       SELECT *,
         CASE
-          -- 已发送/未知动作由 Outbox 处理，不把它当作可由模型恢复的暂停。
-          WHEN has_uncertain_outbox OR has_expired_executing_outbox THEN NULL
+          -- 已发送/未知动作由 Outbox 处理；仅 PR_READY_STALLED 且旧 UNCERTAIN merge_pr 已超 60s 宽限期时放行至只读对账恢复（#686-10）。
+          WHEN has_expired_executing_outbox THEN NULL
+          WHEN has_uncertain_outbox AND NOT (
+            status = 'PAUSED'
+            AND COALESCE(last_error, '') LIKE 'PR_READY_STALLED:%'
+            AND latest_outbox_action = 'merge_pr'
+            AND latest_outbox_status = 'UNCERTAIN'
+            AND latest_outbox_updated_at <= ref_now - interval '60 seconds'
+          ) THEN NULL
           WHEN status = 'PR_CHECKS_FAILED'
             AND NOT (
               pending_decision_id IS NOT NULL

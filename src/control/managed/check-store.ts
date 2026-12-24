@@ -546,6 +546,10 @@ export async function finalizeCheckReady(
       target: ManagedCheckTargetRecord,
       now: string,
     ) => Promise<ManagedCheckTargetRecord | null>
+    readonly resolveReadyPayload?: (effectiveTarget: ManagedCheckTargetRecord) => {
+      readonly evidenceDigest: string
+      readonly handoff: unknown
+    }
   },
 ): Promise<Result<ManagedCheckTargetRecord>> {
   try {
@@ -574,6 +578,16 @@ export async function finalizeCheckReady(
           }
           activeTarget = rebound
         }
+        let effectiveEvidenceDigest = evidenceDigest
+        let effectiveHandoff = handoff
+        if (
+          activeTarget.permit_id !== claim.target.permit_id &&
+          timing.resolveReadyPayload !== undefined
+        ) {
+          const rebuilt = timing.resolveReadyPayload(activeTarget)
+          effectiveEvidenceDigest = rebuilt.evidenceDigest
+          effectiveHandoff = rebuilt.handoff
+        }
         await insertObservations(c, claim, observations)
         const updated = (
           await c.query<Record<string, unknown>>(
@@ -588,7 +602,7 @@ export async function finalizeCheckReady(
             [
               now,
               timing.checkedAt,
-              evidenceDigest,
+              effectiveEvidenceDigest,
               claim.target.id,
               claim.target.lease_token,
               timing.baseSha ?? null,
@@ -603,7 +617,12 @@ export async function finalizeCheckReady(
            SET status='PR_READY',last_error=NULL,
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=$1
            WHERE id=$3 AND status='CHECKING' AND control_generation=$4`,
-          [now, JSON.stringify(handoff), claim.target.task_id, claim.task.control_generation],
+          [
+            now,
+            JSON.stringify(effectiveHandoff),
+            claim.target.task_id,
+            claim.task.control_generation,
+          ],
         )
         if (task.rowCount !== 1) throw makeError('CONFLICT', 'ticket task 不在 CHECKING')
         await ticketEvent(c, claim.target.task_id, 'ManagedChecksPassed', {

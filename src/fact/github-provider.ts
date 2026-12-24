@@ -1316,7 +1316,12 @@ export class GitHubProvider
           open =
             pr.head.sha === sha
               ? ok(existing)
-              : err(makeError('CONFLICT', `开放 PR #${pr.number} 的 head 与 intent 不一致`))
+              : err(
+                  makeError(
+                    'CONFLICT',
+                    `开放 PR #${pr.number} 的 head (${pr.head.sha}) 与 intent (${sha}) 不一致`,
+                  ),
+                )
           continue
         }
         const delivered = await this.mergedDeliveryOnBase(
@@ -2440,6 +2445,7 @@ export class GitHubProvider
       number: input.number,
       expected: input.expected,
       fallbackReason,
+      ...(input.enqueuedAt === undefined ? {} : { enqueuedAt: input.enqueuedAt }),
     })
     if (observed.ok && observed.value.state === 'observed') {
       const secrets = [
