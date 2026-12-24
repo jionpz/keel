@@ -27,6 +27,7 @@ export function classifyOpenBlockingIssues(input: {
   readonly blockers: readonly OpenBlockingIssue[]
   readonly activeWorkflowIssueNumbers: ReadonlySet<number>
   readonly openBlockersFallbackCount: number
+  readonly currentRepoFullName?: string | null
 }): {
   readonly kind: BlockedDependencyKind
   readonly reason: string
@@ -43,8 +44,14 @@ export function classifyOpenBlockingIssues(input: {
       unmanagedBlockerNumbers: [],
     }
   }
+  const normalizedCurrentRepo = input.currentRepoFullName?.trim().toLowerCase() ?? null
   const unmanaged = input.blockers.filter((blocker) => {
-    if (input.activeWorkflowIssueNumbers.has(blocker.number)) return false
+    const blockerRepo = blocker.repoFullName?.trim().toLowerCase() ?? null
+    const isSameRepo =
+      blockerRepo === null ||
+      normalizedCurrentRepo === null ||
+      blockerRepo === normalizedCurrentRepo
+    if (isSameRepo && input.activeWorkflowIssueNumbers.has(blocker.number)) return false
     return !blocker.labels.some((label) => label.trim().toLowerCase() === normalizedLabel)
   })
   const unmanagedBlockerNumbers = normalizeBlockerNumbers(unmanaged.map((item) => item.number))
@@ -117,6 +124,14 @@ export async function listActiveManagedWorkflowIssueNumbers(
  * - 仅针对 `blocker_unmanaged_deadlock:` 且仓库 `issue_writeback <> 'off'` 的阻塞单；
  * - 按 `rendered_digest` 精确去重，已有 `comment_id` 时原地更新，绝不写 `issue_delivery` 或刷屏。
  */
+const DEADLOCK_REMINDER_FAILURE_BACKOFF_MS = 5 * 60_000
+const deadlockReminderRetryAfter = new Map<string, number>()
+
+/** 供测试清理依赖死锁提醒的失败退避缓存。 */
+export function resetDependencyDeadlockReminderBackoff(): void {
+  deadlockReminderRetryAfter.clear()
+}
+
 export async function drainDependencyDeadlockReminders(
   gateway: IssueGateway,
   now: string,
@@ -159,8 +174,14 @@ export async function drainDependencyDeadlockReminders(
   })
 
   let delivered = 0
+  const nowMs = Date.parse(now)
   for (const row of rows) {
     if (options.shouldStop?.()) break
+    const backoffKey = `${row.repo_id}:${row.issue_number}`
+    const retryAfter = deadlockReminderRetryAfter.get(backoffKey)
+    if (retryAfter !== undefined && Number.isFinite(nowMs) && nowMs < retryAfter) {
+      continue
+    }
     const blockerNumbers = normalizeBlockerNumbers(asNumberArray(row.blocker_numbers))
     const digest = createHash('sha256')
       .update(`${row.repo_id}:${row.issue_number}:${row.reason}:${JSON.stringify(blockerNumbers)}`)
@@ -184,7 +205,13 @@ export async function drainDependencyDeadlockReminders(
       gateway.updateIssueComment !== undefined
         ? await gateway.updateIssueComment(row.remote_url, existingCommentId, body)
         : await gateway.createIssueComment(row.remote_url, row.issue_number, body)
-    if (!sent.ok) continue
+    if (!sent.ok) {
+      if (Number.isFinite(nowMs)) {
+        deadlockReminderRetryAfter.set(backoffKey, nowMs + DEADLOCK_REMINDER_FAILURE_BACKOFF_MS)
+      }
+      continue
+    }
+    deadlockReminderRetryAfter.delete(backoffKey)
     await asRole('keel_control', (client) =>
       client.query(
         `UPDATE repo_issue_intake_status

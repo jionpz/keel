@@ -28,6 +28,10 @@ import {
   syncNodeAndCancelWorkflowWritebackInTx,
 } from './decision-core.js'
 import { type DecisionOptionLike, optionContinues } from './policy-store.js'
+import {
+  type ObligationAssignmentMode,
+  reassignWorkflowObligationsInTx,
+} from './requirement-obligations.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
 import { applyApprovedScopeExpansionInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
@@ -391,6 +395,48 @@ export async function answerManagedTicketDecision(
               return expanded
             }
             expandedScopePaths = expanded.value
+            const rawReassign = (option as DecisionOptionLike).action_payload?.reassign_obligations
+            const reassignItems = Array.isArray(rawReassign)
+              ? rawReassign
+              : rawReassign !== undefined && rawReassign !== null && typeof rawReassign === 'object'
+                ? [rawReassign]
+                : []
+            for (const rawItem of reassignItems) {
+              if (typeof rawItem !== 'object' || rawItem === null) continue
+              const item = rawItem as Record<string, unknown>
+              const workflowId = typeof item.workflow_id === 'string' ? item.workflow_id.trim() : ''
+              const obligationId =
+                typeof item.obligation_id === 'string' ? item.obligation_id.trim() : ''
+              const mode = item.mode
+              if (
+                workflowId === '' ||
+                obligationId === '' ||
+                (mode !== 'node' && mode !== 'root_only' && mode !== 'waived')
+              ) {
+                continue
+              }
+              const nodeKeys = Array.isArray(item.node_keys)
+                ? item.node_keys.filter(
+                    (v): v is string => typeof v === 'string' && v.trim() !== '',
+                  )
+                : undefined
+              const reassigned = await reassignWorkflowObligationsInTx(c, {
+                workflowId,
+                obligationId,
+                mode: mode as ObligationAssignmentMode,
+                ...(nodeKeys === undefined ? {} : { nodeKeys }),
+                reason:
+                  typeof item.reason === 'string' && item.reason.trim() !== ''
+                    ? item.reason.trim()
+                    : `decision_answer:${requestId}:rev${target.revision}`,
+                actor: 'human',
+                now,
+              })
+              if (!reassigned.ok) {
+                await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+                return reassigned
+              }
+            }
           }
         } catch (error) {
           await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')

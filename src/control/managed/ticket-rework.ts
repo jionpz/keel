@@ -17,6 +17,7 @@ import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { optionContinues, recheckTicketDecisionAuthority } from './decision-core.js'
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
+import { findGitIgnoredPaths } from './requirement-obligations.js'
 import {
   failedChecks,
   formatScopeViolationDetail,
@@ -41,6 +42,7 @@ import {
 } from './ticket-store.js'
 import {
   type ActiveWriterProcessInfo,
+  addedFilesBetween,
   type CommitProvenanceRecord,
   confirmWriterProcessExited,
   diffDigest,
@@ -406,6 +408,38 @@ export async function verifyWorktreeCommitProvenance(input: {
     return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: deltaRes.error.detail }
   }
   const effectiveDeltaFiles = deltaRes.value.changedFiles
+  const addedRes = await addedFilesBetween(
+    worktree.path,
+    deltaRes.value.effectiveBaseSha,
+    worktree.head,
+  )
+  if (!addedRes.ok) {
+    return {
+      ok: false,
+      reasonCode: 'GITIGNORED_CHECK_FAILED',
+      detail: `无法检查成品 commit 的新增文件：${addedRes.error.detail}`,
+    }
+  }
+  const deltaChangedSet = new Set(effectiveDeltaFiles)
+  const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+  if (addedOwnFiles.length > 0) {
+    const ignoredRes = await findGitIgnoredPaths(worktree.path, addedOwnFiles)
+    if (!ignoredRes.ok) {
+      return {
+        ok: false,
+        reasonCode: 'GITIGNORED_CHECK_FAILED',
+        detail: `无法校验成品 commit 的 .gitignore 状态：${ignoredRes.error.detail}`,
+      }
+    }
+    if (ignoredRes.value.size > 0) {
+      const forbidden = [...ignoredRes.value].sort()
+      return {
+        ok: false,
+        reasonCode: 'GITIGNORED_FILE_FORBIDDEN',
+        detail: `GITIGNORED_FILE_FORBIDDEN: 成品 commit 包含被 .gitignore 忽略的新增文件（禁止 git add -f）：${forbidden.join(', ')}`,
+      }
+    }
+  }
   const hasPureMergeOnly = deltaRes.value.hasMergeCommits && effectiveDeltaFiles.length === 0
   if (effectiveDeltaFiles.length === 0 && !hasPureMergeOnly) {
     return {

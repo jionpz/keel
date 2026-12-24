@@ -4124,6 +4124,7 @@ export class GitHubProvider
         labels?: unknown
         state?: unknown
         html_url?: unknown
+        repository_url?: unknown
       }
       if (
         typeof item.number !== 'number' ||
@@ -4133,6 +4134,17 @@ export class GitHubProvider
       ) {
         continue
       }
+      const repoFullName = (() => {
+        if (typeof item.repository_url === 'string') {
+          const m = /\/repos\/([^/]+\/[^/]+)\/?$/i.exec(item.repository_url.trim())
+          if (m?.[1] !== undefined) return m[1]
+        }
+        if (typeof item.html_url === 'string') {
+          const m = /https?:\/\/[^/]+\/([^/]+\/[^/]+)\/issues\/\d+/i.exec(item.html_url.trim())
+          if (m?.[1] !== undefined) return m[1]
+        }
+        return null
+      })()
       const labels: string[] = []
       if (Array.isArray(item.labels)) {
         for (const rawLabel of item.labels) {
@@ -4154,6 +4166,7 @@ export class GitHubProvider
         labels,
         state: typeof item.state === 'string' && item.state !== '' ? item.state : 'open',
         htmlUrl: typeof item.html_url === 'string' && item.html_url !== '' ? item.html_url : null,
+        ...(repoFullName === null ? {} : { repoFullName }),
       })
     }
     return ok([...byNumber.values()].sort((a, b) => a.number - b.number))

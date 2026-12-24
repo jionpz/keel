@@ -627,7 +627,10 @@ export async function serviceHealthMain(argv: readonly string[]): Promise<void> 
       console.log(
         `keel service: ${status.state} components=${status.components.length}/${status.components.length + status.missing_components.length} ` +
           `tickets=${status.pending.tickets} workflows=${status.pending.workflows} ` +
-          `decisions=${status.pending.decisions} outbox=${status.pending.outbox}`,
+          `decisions=${status.pending.decisions} outbox=${status.pending.outbox}` +
+          (status.recovery.dependency_deadlock_count > 0
+            ? ` dependency_deadlocks=${status.recovery.dependency_deadlock_count}`
+            : ''),
       )
       if (!status.ok) {
         const unhealthy = status.components

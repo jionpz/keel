@@ -1039,12 +1039,17 @@ export async function reassignWorkflowObligationsInTx(
   const nextRevision = current.ledger_revision + 1
   const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
     if (obl.obligation_id !== input.obligationId || obl.status !== 'ACTIVE') return obl
+    const keepSatisfied =
+      input.mode === 'node' &&
+      obl.satisfied_by !== null &&
+      nextKeys.includes(obl.satisfied_by.node_key)
     return {
       ...obl,
       assigned_node_keys: nextKeys,
       assigned_node_ids: nextIds,
       assignment_mode: input.mode,
       reassignment_reason: reason,
+      satisfied_by: keepSatisfied ? obl.satisfied_by : null,
     }
   })
 
@@ -1173,6 +1178,9 @@ const SUBAPP_MANIFEST_FILES = [
   'Cargo.toml',
   'go.mod',
   'pyproject.toml',
+  'manage.py',
+  'requirements.txt',
+  'setup.py',
 ] as const
 
 const EXPLICIT_REPO_FILE_REGEX =
@@ -1181,10 +1189,26 @@ const EXPLICIT_REPO_FILE_REGEX =
 const MONOREPO_SUBAPP_PREFIX_REGEX =
   /(?:^|[\s`"'(（【：:、，。；])((?:apps|packages|services|libs|modules|crates|clients|workspaces|projects|microapps|subapps)\/[A-Za-z0-9._-]+)(?=\/|$|[\s`"',.;:!?)\]}）】、，。；])/g
 
+const SHELL_COMMAND_DIR_HINT_RE =
+  /(?:(?:cd|pushd)\s+([^\s&&;`'"\n]+)\s*&&|(?:pnpm|npm|yarn)\s+(?:-C|--dir|--prefix)\s+([^\s&&;`'"\n]+))/gi
 const SHELL_COMMAND_BACKTICK_RE =
-  /`\s*(?:(?:cd|pushd)\s+[^`&&;\n]+&&\s*)?(?:pnpm|npm|yarn|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash)\b[^`]*`/gi
+  /`\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:(?:cd|pushd)\s+[^`&&;\n]+&&\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:pnpm|npm|yarn|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash|make|cargo|go\s+test|\.\/scripts\/[^\s`]+)\b[^`]*`/gi
 const SHELL_COMMAND_INLINE_RE =
-  /(?:^|[\s:：(（])(?:(?:cd|pushd)\s+[^\s&&;\n]+\s*&&\s*)?(?:pnpm|npm|yarn|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash)\s+(?:-[^\s]+\s+)*(?:run|exec|test|vitest|jest|pytest|-C\s+\S+|--dir\s+\S+|--filter\s+\S+|--prefix\s+\S+|--directory\s+\S+|[^\s`"';，。；、)）]+\.(?:[mc]?js|[mc]?ts|tsx|jsx|py|sh))[^\n;&|`，。；、)）]*/gi
+  /(?:^|[\s:：(（])(?:(?:cd|pushd)\s+[^\s&&;\n]+\s*&&\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:pnpm(?:\s+dlx)?|npm|yarn(?:\s+workspace)?|bun|npx|node|tsx|vitest|jest|pytest|python3?|uv|sh|bash|make|cargo|go\s+test|\.\/scripts\/[^\s`"';，。；、)）]+)\s+(?:-[^\s]+\s+)*(?:run|exec|test|vitest|jest|pytest|dlx|workspace|check|build|-C\s+\S+|--dir\s+\S+|--filter\s+\S+|--prefix\s+\S+|--directory\s+\S+|[^\s`"';，。；、)）]+\.(?:[mc]?js|[mc]?ts|tsx|jsx|py|sh))[^\n;&|`，。；、)）]*/gi
+
+/** 从条款内联 shell 命令（如 `cd frontend && pnpm test` / `pnpm -C apps/web test`）提取子应用目录提示。 */
+function extractShellCommandDirHints(text: string): readonly string[] {
+  const dirs = new Set<string>()
+  for (const match of text.matchAll(SHELL_COMMAND_DIR_HINT_RE)) {
+    const raw = match[1] ?? match[2]
+    if (raw === undefined) continue
+    const normalized = normalizeDirPrefix(raw)
+    if (normalized !== '' && !normalized.includes('..') && !normalized.startsWith('$')) {
+      dirs.add(normalized)
+    }
+  }
+  return [...dirs]
+}
 
 /**
  * 去除条款文本中的内联 shell 命令片段，防止把 `node scripts/ux-guard.mjs --verbose` 或
@@ -1287,8 +1311,11 @@ export function inferMonorepoSubappPrefixes(input: {
     return [...candidates]
   }
 
-  // 2. 仅当 scope_paths 为空、通配 `*` 或未命中具体子应用目录时，才回退到条款/工单原文中显式提及的子应用前缀
+  // 2. 仅当 scope_paths 为空、通配 `*` 或未命中具体子应用目录时，才回退到条款/工单原文中显式提及的子应用前缀或 shell 目录提示
   for (const text of input.contextTexts ?? []) {
+    for (const hint of extractShellCommandDirHints(text)) {
+      addIfSubappDirExists(hint)
+    }
     for (const match of text.matchAll(MONOREPO_SUBAPP_PREFIX_REGEX)) {
       const prefix = match[1]
       if (prefix !== undefined) addIfSubappDirExists(prefix)
@@ -1322,7 +1349,7 @@ export function inferMonorepoSubappPrefixes(input: {
  * 从已提交文件树中发现真实存在清单文件的子应用目录前缀（如 `apps/web`、`frontend`）。
  * 仅在 scope_paths 未锁定具体子应用时作兜底匹配，避免误判合法子应用文件缺失（#686-18）。
  */
-function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): readonly string[] {
+export function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): readonly string[] {
   const dirs = new Set<string>()
   for (const filePath of treeFiles) {
     const slash = filePath.lastIndexOf('/')
@@ -1714,7 +1741,7 @@ export function sanitizeObligationVerifications(
   const coveredAssigned = new Set(
     deduped.filter((e) => assignedIds.has(e.obligation_id)).map((e) => e.obligation_id),
   )
-  const allAssignedCovered = assignedIds.size > 0 && coveredAssigned.size === assignedIds.size
+  const allAssignedCovered = coveredAssigned.size === assignedIds.size
   const droppedExtraIds: string[] = []
   const unknownIds: string[] = []
   const finalEntries: NonNullable<ManagedTicketStageResult['obligation_verifications']>[number][] =
@@ -1751,6 +1778,7 @@ export async function validateStageObligationVerifications(input: {
   readonly openReviewFindingsCount?: number
   readonly scopePaths?: readonly string[]
   readonly changedFiles?: readonly string[]
+  readonly deliverablePathGate?: 'strict' | 'escalate_human' | 'off'
 }): Promise<
   Result<{
     readonly satisfied: readonly ValidatedObligationVerificationItem[]
@@ -1889,7 +1917,8 @@ export async function validateStageObligationVerifications(input: {
       }
     }
 
-    const requiredFiles = extractExplicitRepoFilePaths(assigned.text)
+    const requiredFiles =
+      input.deliverablePathGate === 'off' ? [] : extractExplicitRepoFilePaths(assigned.text)
     if (requiredFiles.length > 0) {
       if (treeFiles === null) {
         return err(
@@ -1903,7 +1932,24 @@ export async function validateStageObligationVerifications(input: {
       const effectiveChangedFiles = input.changedFiles ?? input.snapshot.changedFiles
       const effectiveContextTexts =
         input.snapshot.contextTexts ?? input.snapshot.obligations.map((obl) => obl.text)
-      const ignoredRes = await findGitIgnoredPaths(input.worktreePath, requiredFiles)
+      const subappPrefixes = inferMonorepoSubappPrefixes({
+        treeFiles,
+        ...(effectiveScopePaths === undefined ? {} : { scopePaths: effectiveScopePaths }),
+        contextTexts: effectiveContextTexts,
+        ...(effectiveChangedFiles === undefined ? {} : { changedFiles: effectiveChangedFiles }),
+      })
+      const effectiveIgnorePrefixes =
+        subappPrefixes.length > 0 ? subappPrefixes : discoverManifestSubappDirs(treeFiles)
+      const ignoreCandidates = new Set<string>(requiredFiles)
+      for (const filePath of requiredFiles) {
+        const firstSeg = filePath.split('/')[0] ?? ''
+        if (!MONOREPO_CONTAINER_DIRS.has(firstSeg)) {
+          for (const prefix of effectiveIgnorePrefixes) {
+            ignoreCandidates.add(`${prefix}/${filePath}`)
+          }
+        }
+      }
+      const ignoredRes = await findGitIgnoredPaths(input.worktreePath, [...ignoreCandidates])
       const missing = findMissingDeliverableFiles({
         requiredFiles,
         treeFiles,
@@ -2000,6 +2046,9 @@ export async function applySourceRevisionToObligationLedgerInTx(
   const affectedSeedIds = new Set<string>(diffed.affectedNodeIds)
   const rebound = diffed.obligations.map((obl) => {
     if (obl.status !== 'ACTIVE') return obl
+    if (obl.assignment_mode === 'waived' || obl.assignment_mode === 'root_only') {
+      return obl
+    }
     if (obl.assigned_node_keys.length > 0) {
       if (diffed.invalidatedObligationIds.includes(obl.obligation_id)) {
         for (const nid of obl.assigned_node_ids) affectedSeedIds.add(nid)
