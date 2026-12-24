@@ -27,6 +27,7 @@ import {
   readTaskGitHubObservationSummaryInTx,
   readTaskObservedFacts,
 } from './budget-evidence.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
   escalateDecisionRequestInTx,
   getDecisionRequest,
@@ -992,6 +993,14 @@ export async function runTicketTianwen(
           }),
         ],
       )
+      if (taskStatus === 'CANCELLED') {
+        await closeOpenCheckTargetsOnTerminalInTx(
+          c,
+          task.id,
+          'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+          settleNow,
+        )
+      }
       await ticketEvent(
         c,
         task.id,

@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { ok } from '../../contracts/errors.js'
+import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   closeOpenCheckTargetsOnTerminalInTx,
   pruneTerminalOpenCheckTargets,
 } from './check-store.js'
 import {
+  findLiveOpenOrMergedPrsForExternalIssue,
   findOpenPrsForExternalIssueInTx,
   reconcileManagedTicketPrReality,
   scanPausedTasksForExternalMerge,
@@ -57,15 +60,18 @@ async function seedWorkflowWithBoundPr(opts: {
       `INSERT INTO managed_workflow(
          id, repo_id, package_digest, repo_config_digest, baseline_commit, baseline_source,
          worktree_root, request, scope_paths, completion_target, status, external_issue
-       ) VALUES($1,$2,$3,$4,'abcdef1','local','/tmp/wf','req','["src"]'::jsonb,'merged',$5,$6)`,
-      [wfId, repoId, pkgDigest, 'b'.repeat(64), opts.wfStatus ?? 'PAUSED', externalIssue],
+       ) VALUES($1,$2,$3,$4,'abcdef1','local','/tmp/wf','req','["src"]'::jsonb,'merged','PAUSED',$5)`,
+      [wfId, repoId, pkgDigest, 'b'.repeat(64), externalIssue],
     )
     await c.query(
       `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan)
        VALUES($1, 1, $2, '{}'::jsonb)`,
       [wfId, 'c'.repeat(64)],
     )
-    await c.query(`UPDATE managed_workflow SET current_graph_version=1 WHERE id=$1`, [wfId])
+    await c.query(`UPDATE managed_workflow SET current_graph_version=1, status=$2 WHERE id=$1`, [
+      wfId,
+      opts.wfStatus ?? 'PAUSED',
+    ])
     await c.query(
       `INSERT INTO managed_ticket_task(
          id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
@@ -230,6 +236,27 @@ describe('PR 7: 外部现实对账器、证据原子替换、单原单单 PR 与
     ).rows[0]
     expect(delivery?.close_reason).toBe('completed')
     expect(delivery?.body).toContain('外部手动合入默认分支')
+
+    // 真实端到端验证 drainIssueWriteback（#686-26）：绝不能被 suppressed_unsettled_root 静默丢弃
+    const comments: string[] = []
+    const closed: Array<{ number: number; reason: string }> = []
+    const issueGw: IssueGateway = {
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      createIssueComment: async (_remoteUrl, _issueNumber, body) => {
+        comments.push(body)
+        return ok({ id: 901, body, author: 'keel-bot', createdAt: NOW })
+      },
+      closeIssue: async (_remoteUrl, issueNumber, reason) => {
+        closed.push({ number: issueNumber, reason })
+        return ok(undefined)
+      },
+      issueActor: async () => ok('keel-bot'),
+    }
+    const drained = await drainIssueWriteback(issueGw, NOW)
+    expect(drained).toBe(1)
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toContain('外部手动合入默认分支')
+    expect(closed).toEqual([{ number: 101, reason: 'completed' }])
   })
 
   it('目标分支不匹配或缺少 40 位 mergeSha 时拒绝结算（identity_mismatch）', async () => {
@@ -401,5 +428,72 @@ describe('PR 7: 外部现实对账器、证据原子替换、单原单单 PR 与
     })
     expect(second).toEqual([])
     expect(calls).toEqual([])
+  })
+
+  it('findLiveOpenOrMergedPrsForExternalIssue 捕获已 CANCELLED 工作流遗留的远端 open PR（#686-1）', async () => {
+    const seeded = await seedWorkflowWithBoundPr({ taskStatus: 'CANCELLED', wfStatus: 'CANCELLED' })
+    const live = await findLiveOpenOrMergedPrsForExternalIssue({
+      repoId: seeded.repoId,
+      remoteUrl: 'https://github.com/acme/widget.git',
+      externalIssue: seeded.externalIssue,
+      pullRequestStates: {
+        getPullRequest: async () =>
+          ok({
+            number: 88,
+            url: 'https://github.com/acme/widget/pull/88',
+            state: 'open',
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: null,
+            headSha: HEAD_SHA,
+            baseSha: null,
+            headBranch: 'ai/t-101',
+            baseBranch: 'main',
+            mergeable: null,
+            mergeableState: null,
+          }),
+      },
+    })
+    expect(live.ok).toBe(true)
+    if (!live.ok) return
+    expect(live.value).toHaveLength(1)
+    expect(live.value[0]?.liveState).toBe('open')
+    expect(live.value[0]?.prNumber).toBe(88)
+  })
+
+  it('scanPausedTasksForExternalMerge 扫描 PAUSED 工作流下的 DONE+FAILED 归档卡死节点并收口（#686-11 / #686-19）', async () => {
+    const stuck = await seedWorkflowWithBoundPr({ taskStatus: 'DONE', wfStatus: 'PAUSED' })
+    const results = await scanPausedTasksForExternalMerge({
+      pullRequestStates: {
+        getPullRequest: async () =>
+          ok({
+            number: 88,
+            url: 'https://github.com/acme/widget/pull/88',
+            state: 'closed',
+            merged: true,
+            mergedAt: NOW,
+            mergeSha: MERGE_SHA,
+            closedAt: NOW,
+            headSha: HEAD_SHA,
+            baseSha: null,
+            headBranch: 'ai/t-101',
+            baseBranch: 'main',
+            mergeable: null,
+            mergeableState: null,
+          }),
+      },
+      now: NOW,
+    })
+    expect(results).toHaveLength(1)
+    expect(results[0]?.outcome).toBe('settled_external_merge')
+    const wfRow = (
+      await asOwner((c) =>
+        c.query<{ status: string }>(`SELECT status FROM managed_workflow WHERE id=$1`, [
+          stuck.wfId,
+        ]),
+      )
+    ).rows[0]
+    expect(wfRow?.status).toBe('DONE')
   })
 })

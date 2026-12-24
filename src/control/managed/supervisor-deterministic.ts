@@ -35,7 +35,11 @@ import {
   readRootWorkflowBudgetUsageInTx,
 } from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
-import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
+import {
+  checkAuthorizationAvailable,
+  closeOpenCheckTargetsOnTerminalInTx,
+  lockCheckTargetForRecovery,
+} from './check-store.js'
 import {
   cancelStaleDecisionRequestForReevalInTx,
   getDecisionRequest,
@@ -529,6 +533,12 @@ async function recoverExpiredLeaseStall(
          WHERE id=$1`,
         [locked.id, nextGen, detail, now],
       )
+      await closeOpenCheckTargetsOnTerminalInTx(
+        c,
+        locked.id,
+        `TASK_TERMINAL_PRUNED: ${detail}`,
+        now,
+      )
       await moveWorkflowNodeAndSyncInTx(c, locked.id, 'FAILED', detail, now)
       await ticketEvent(c, locked.id, 'ManagedTicketBudgetExhausted', {
         attempts: locked.attempts,
@@ -732,6 +742,7 @@ async function recoverReadyBudgetExhausted(
        WHERE id=$1`,
       [locked.id, nextGen, detail, now],
     )
+    await closeOpenCheckTargetsOnTerminalInTx(c, locked.id, `TASK_TERMINAL_PRUNED: ${detail}`, now)
     await moveWorkflowNodeAndSyncInTx(c, locked.id, 'FAILED', detail, now)
     await ticketEvent(c, locked.id, 'ManagedTicketBudgetExhausted', {
       attempts: locked.attempts,
@@ -1381,6 +1392,12 @@ async function recoverOrphanedWaitingHuman(
              last_error=$3, updated_at=$4
          WHERE id=$1`,
         [locked.id, nextGen, cancelReason, now],
+      )
+      await closeOpenCheckTargetsOnTerminalInTx(
+        c,
+        locked.id,
+        `TASK_TERMINAL_PRUNED: ${cancelReason}`,
+        now,
       )
       await syncCancelledNodeAndConvergeWorkflowInTx(c, locked.id, cancelReason, cancelReason, now)
       await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {

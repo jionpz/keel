@@ -15,6 +15,7 @@ import { asRole } from '../../fact/db.js'
 import { objectRecord } from '../../shared/json-record.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
+import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import {
   assertTicketTransition,
   assertWorkflowTransition,
@@ -150,12 +151,21 @@ async function resolveLatestBoundPrInTx(
   return readBoundPrFromHandoff(handoff)
 }
 
-/** 查询同仓库同一外部原单（含根原单链接）下是否仍存在非终态且已绑定 PR 的任务（#686-20 / #686-25）。 */
-export async function findOpenPrsForExternalIssueInTx(
+/** 查询同仓库同一外部原单（含根原单链接）下已绑定 PR 的任务；默认仅非终态，`includeTerminal` 为 true 时包含历史 CANCELLED/FAILED 任务（#686-1）。 */
+export async function findBoundPrsForExternalIssueInTx(
   c: PoolClient,
   repoId: string,
   externalIssue: string,
+  options: { readonly includeTerminal?: boolean; readonly excludeTaskId?: string } = {},
 ): Promise<readonly OpenPrForExternalIssue[]> {
+  const statusFilter = options.includeTerminal
+    ? ''
+    : `AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')`
+  const excludeFilter = options.excludeTaskId === undefined ? '' : `AND t.id <> $3`
+  const params =
+    options.excludeTaskId === undefined
+      ? [repoId, externalIssue]
+      : [repoId, externalIssue, options.excludeTaskId]
   const rows = (
     await c.query<{
       task_id: string
@@ -191,10 +201,11 @@ export async function findOpenPrsForExternalIssueInTx(
            OR n.external_issue = $2
            OR t.handoff->>'root_external_issue' = $2
          )
-         AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+         ${statusFilter}
+         ${excludeFilter}
          AND COALESCE(ct.pr_number, (t.handoff->'pull_request'->>'number')::int) IS NOT NULL
        ORDER BY t.created_at ASC`,
-      [repoId, externalIssue],
+      params,
     )
   ).rows
   return rows
@@ -208,6 +219,58 @@ export async function findOpenPrsForExternalIssueInTx(
       prUrl: r.pr_url,
       headBranch: r.head_branch,
     }))
+}
+
+/** 查询同仓库同一外部原单（含根原单链接）下是否仍存在非终态且已绑定 PR 的任务（#686-1 / #686-20 / #686-25）。 */
+export async function findOpenPrsForExternalIssueInTx(
+  c: PoolClient,
+  repoId: string,
+  externalIssue: string,
+  options: { readonly excludeTaskId?: string } = {},
+): Promise<readonly OpenPrForExternalIssue[]> {
+  return findBoundPrsForExternalIssueInTx(c, repoId, externalIssue, {
+    includeTerminal: false,
+    ...(options.excludeTaskId === undefined ? {} : { excludeTaskId: options.excludeTaskId }),
+  })
+}
+
+/** 核对历史（含 CANCELLED/FAILED）绑定 PR 在 GitHub 上是否仍处于 open 或已 merged（#686-1）。 */
+export async function findLiveOpenOrMergedPrsForExternalIssue(input: {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly externalIssue: string
+  readonly pullRequestStates: PullRequestStateGateway
+}): Promise<
+  Result<readonly (OpenPrForExternalIssue & { readonly liveState: 'open' | 'merged' })[]>
+> {
+  const historical = await asRole('keel_control', (c) =>
+    findBoundPrsForExternalIssueInTx(c, input.repoId, input.externalIssue, {
+      includeTerminal: true,
+    }),
+  )
+  const seenPrNumbers = new Set<number>()
+  const uniquePrs: OpenPrForExternalIssue[] = []
+  for (const item of historical) {
+    if (seenPrNumbers.has(item.prNumber)) continue
+    seenPrNumbers.add(item.prNumber)
+    uniquePrs.push(item)
+  }
+  const active: Array<OpenPrForExternalIssue & { readonly liveState: 'open' | 'merged' }> = []
+  for (const item of uniquePrs) {
+    const live = await input.pullRequestStates.getPullRequest({
+      repoId: input.repoId,
+      remoteUrl: input.remoteUrl,
+      number: item.prNumber,
+      reconciliationObservation: true,
+    })
+    if (!live.ok) return live
+    if (live.value.merged) {
+      active.push({ ...item, liveState: 'merged' })
+    } else if (live.value.state === 'open') {
+      active.push({ ...item, liveState: 'open' })
+    }
+  }
+  return ok(active)
 }
 
 /**
@@ -232,8 +295,17 @@ export async function reconcileManagedTicketPrReality(input: {
         handoff: unknown
         remote_url: string
         default_branch: string
+        node_status: string | null
       }>(
-        `SELECT t.id, t.repo_id, t.status, t.handoff, r.remote_url, r.default_branch
+        `SELECT t.id, t.repo_id, t.status, t.handoff, r.remote_url, r.default_branch,
+                (
+                  SELECT n.status
+                  FROM managed_workflow_node n
+                  JOIN managed_workflow w
+                    ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+                  WHERE n.ticket_task_id = t.id
+                  LIMIT 1
+                ) AS node_status
          FROM managed_ticket_task t
          JOIN repo r ON r.id = t.repo_id
          WHERE t.id = $1`,
@@ -247,7 +319,12 @@ export async function reconcileManagedTicketPrReality(input: {
   if (snapshot === null) {
     return err(makeError('NOT_FOUND', `找不到 managed ticket task ${input.taskId}`))
   }
-  if (isManagedTicketTerminal(snapshot.status)) {
+  const hasStuckNodeAfterDone =
+    snapshot.status === 'DONE' &&
+    snapshot.node_status !== null &&
+    snapshot.node_status !== 'ARCHIVED' &&
+    snapshot.node_status !== 'CANCELLED'
+  if (isManagedTicketTerminal(snapshot.status) && !hasStuckNodeAfterDone) {
     return ok({
       outcome: 'already_terminal',
       taskId: snapshot.id,
@@ -354,69 +431,87 @@ export async function reconcileManagedTicketPrReality(input: {
       if (lockedTask === undefined) {
         return err(makeError('NOT_FOUND', `找不到 managed ticket task ${snapshot.id}`))
       }
-      if (isManagedTicketTerminal(lockedTask.status)) {
+      const lockedTaskNeedsDone = !isManagedTicketTerminal(lockedTask.status)
+      const lockedNodeStuck =
+        lockedTask.status === 'DONE' &&
+        nodeRef !== undefined &&
+        !['ARCHIVED', 'CANCELLED'].includes(nodeRef.status)
+      if (!lockedTaskNeedsDone && !lockedNodeStuck) {
         return ok({
           outcome: 'already_terminal' as const,
           taskId: snapshot.id,
           status: lockedTask.status,
         })
       }
-      assertTicketTransition(
-        lockedTask.status,
-        'DONE',
-        lockedTask.status === 'MERGED' ? 'ArchiveMerged' : 'ExternalMergeSettled',
-      )
-      const settlementPatch = {
-        external_merge_settlement: {
-          pr_number: pr.number,
-          pr_url: pr.url,
-          merge_sha: verifiedMergeSha,
-          head_sha: pr.headSha,
-          base_branch: pr.baseBranch,
-          head_branch: pr.headBranch,
-          merged_at: pr.mergedAt,
-          settled_at: input.now,
-          external_manual_merge: true,
-        },
+      let closedCheckTargetIds: readonly string[] = []
+      if (lockedTaskNeedsDone) {
+        assertTicketTransition(
+          lockedTask.status,
+          'DONE',
+          lockedTask.status === 'MERGED' ? 'ArchiveMerged' : 'ExternalMergeSettled',
+        )
+        const settlementPatch = {
+          external_merge_settlement: {
+            pr_number: pr.number,
+            pr_url: pr.url,
+            merge_sha: verifiedMergeSha,
+            head_sha: pr.headSha,
+            base_branch: pr.baseBranch,
+            head_branch: pr.headBranch,
+            merged_at: pr.mergedAt,
+            settled_at: input.now,
+            external_manual_merge: true,
+          },
+        }
+        await c.query(
+          `UPDATE managed_ticket_task
+         SET status='DONE',
+             pending_decision_id=NULL,
+             pending_decision_revision=NULL,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=NULL,
+             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+             updated_at=$3
+         WHERE id=$1`,
+          [snapshot.id, JSON.stringify(settlementPatch), input.now],
+        )
+        await c.query(
+          `UPDATE managed_decision_request
+         SET status='CANCELLED', updated_at=$2
+         WHERE managed_ticket_task_id=$1
+           AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+          [snapshot.id, input.now],
+        )
+        await c.query(
+          `UPDATE managed_action_outbox o
+         SET status='BLOCKED',
+             last_error=$2,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$3
+         FROM managed_action_intent i
+         WHERE i.id = o.action_intent_id
+           AND i.task_id = $1
+           AND o.status IN ('PENDING','LEASED')`,
+          [
+            snapshot.id,
+            `外部合并已确认收口（PR #${pr.number} @ ${verifiedMergeSha.slice(0, 7)}）`,
+            input.now,
+          ],
+        )
+        await c.query(
+          `UPDATE managed_execution_permit p
+           SET status='REVOKED'
+           FROM managed_action_intent i
+           WHERE p.action_intent_id=i.id
+             AND i.task_id=$1
+             AND p.status='VALID'`,
+          [snapshot.id],
+        )
+        await releaseMergeQueueSlotInTx(c, { holderTaskId: snapshot.id })
       }
-      await c.query(
-        `UPDATE managed_ticket_task
-       SET status='DONE',
-           pending_decision_id=NULL,
-           pending_decision_revision=NULL,
-           lease_token=NULL,
-           lease_until=NULL,
-           last_error=NULL,
-           handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
-           updated_at=$3
-       WHERE id=$1`,
-        [snapshot.id, JSON.stringify(settlementPatch), input.now],
-      )
-      await c.query(
-        `UPDATE managed_decision_request
-       SET status='CANCELLED', updated_at=$2
-       WHERE managed_ticket_task_id=$1
-         AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-        [snapshot.id, input.now],
-      )
-      await c.query(
-        `UPDATE managed_action_outbox o
-       SET status='BLOCKED',
-           last_error=$2,
-           lease_token=NULL,
-           lease_until=NULL,
-           updated_at=$3
-       FROM managed_action_intent i
-       WHERE i.id = o.action_intent_id
-         AND i.task_id = $1
-         AND o.status IN ('PENDING','LEASED')`,
-        [
-          snapshot.id,
-          `外部合并已确认收口（PR #${pr.number} @ ${verifiedMergeSha.slice(0, 7)}）`,
-          input.now,
-        ],
-      )
-      const closedCheckTargetIds = await closeOpenCheckTargetsOnTerminalInTx(
+      closedCheckTargetIds = await closeOpenCheckTargetsOnTerminalInTx(
         c,
         snapshot.id,
         `EXTERNAL_MERGE_SETTLED: PR #${pr.number} merged at ${verifiedMergeSha.slice(0, 7)}`,
@@ -580,7 +675,7 @@ export async function reconcileManagedWorkflowReality(input: {
   })
 }
 
-/** 监督器低频扫描已 PAUSED 且绑定 PR 的任务，自动收口已在外部手动合并的 PR。 */
+/** 监督器低频扫描已 PAUSED（或所属工作流已 PAUSED 且含归档卡死节点）且绑定 PR 的任务，自动收口已在外部手动合并的 PR。 */
 export async function scanPausedTasksForExternalMerge(input: {
   readonly pullRequestStates: PullRequestStateGateway
   readonly now: string
@@ -597,7 +692,21 @@ export async function scanPausedTasksForExternalMerge(input: {
       await c.query<{ id: string }>(
         `SELECT t.id
          FROM managed_ticket_task t
-         WHERE t.status = 'PAUSED'
+         WHERE (
+           t.status = 'PAUSED'
+           OR EXISTS (
+             SELECT 1
+             FROM managed_workflow_node n
+             JOIN managed_workflow w
+               ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+             WHERE n.ticket_task_id = t.id
+               AND w.status = 'PAUSED'
+               AND (
+                 t.status IN ('MERGED', 'PR_READY', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'CHECKING', 'PR_CHECKS_FAILED')
+                 OR (t.status = 'DONE' AND n.status = 'FAILED')
+               )
+           )
+         )
            AND (
              EXISTS (SELECT 1 FROM managed_check_target ct WHERE ct.task_id = t.id)
              OR (t.handoff->'pull_request'->>'number') IS NOT NULL
@@ -629,7 +738,7 @@ export async function scanPausedTasksForExternalMerge(input: {
           c.query(
             `UPDATE managed_ticket_task
              SET handoff = jsonb_set(COALESCE(handoff,'{}'::jsonb), '{pr_reality_scan}', $2::jsonb)
-             WHERE id=$1 AND status='PAUSED'`,
+             WHERE id=$1 AND status NOT IN ('FAILED','CANCELLED')`,
             [
               row.id,
               JSON.stringify({ last_checked_at: input.now, last_outcome: res.value.outcome }),

@@ -28,7 +28,11 @@ import {
   readTaskAvailableEvidence,
   readTaskObservedFacts,
 } from './budget-evidence.js'
-import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
+import {
+  checkAuthorizationAvailable,
+  closeOpenCheckTargetsOnTerminalInTx,
+  lockCheckTargetForRecovery,
+} from './check-store.js'
 import {
   acceptDecision,
   type DecisionAcceptanceControl,
@@ -2433,6 +2437,14 @@ export async function answerManagedTicketDecision(
               extendedMaxAttempts,
             ],
           )
+          if (taskStatus === 'CANCELLED') {
+            await closeOpenCheckTargetsOnTerminalInTx(
+              c,
+              request.managed_ticket_task_id,
+              'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+              now,
+            )
+          }
           await syncNodeAndCancelWorkflowWritebackInTx(
             c,
             request.managed_ticket_task_id,
@@ -2767,6 +2779,14 @@ export async function overrideManagedTicketDecision(
           extendedMaxAttempts,
         ],
       )
+      if (taskStatus === 'CANCELLED') {
+        await closeOpenCheckTargetsOnTerminalInTx(
+          c,
+          request.managed_ticket_task_id,
+          'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+          now,
+        )
+      }
       await syncNodeAndCancelWorkflowWritebackInTx(
         c,
         request.managed_ticket_task_id,
@@ -3179,6 +3199,14 @@ export async function tryFulfillDecisionDeterministicallyInTx(
       }),
     ],
   )
+  if (taskStatus === 'CANCELLED') {
+    await closeOpenCheckTargetsOnTerminalInTx(
+      c,
+      task.id,
+      'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+      input.now,
+    )
+  }
   await ticketEvent(
     c,
     task.id,

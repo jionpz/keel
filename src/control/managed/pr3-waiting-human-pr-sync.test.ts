@@ -656,14 +656,18 @@ describe('PR3: WAITING_HUMAN 跟随远端 PR 最新状态与 adopt_head', () => 
       )
       expect(tick.ok).toBe(true)
       expect(tick.ok && tick.value?.action).toBe('settle_external_pr_merge')
-      expect(tick.ok && tick.value?.status).toBe('CANCELLED')
+      expect(tick.ok && tick.value?.status).toBe('DONE')
 
       const settledTask = await getManagedTicket(fixture.taskId)
-      expect(settledTask.ok && settledTask.value.status).toBe('CANCELLED')
+      expect(settledTask.ok && settledTask.value.status).toBe('DONE')
       expect(settledTask.ok && settledTask.value.pending_decision_id).toBeNull()
-      expect(settledTask.ok && settledTask.value.last_error).toContain('EXTERNAL_PR_MERGED_SETTLED')
+      expect(
+        settledTask.ok &&
+          (settledTask.value.handoff as { external_merge_settlement?: { settled_as?: string } })
+            ?.external_merge_settlement?.settled_as,
+      ).toBe('DONE')
 
-      // 旧待决请求已取消，所有 ACTIVE issue claim 已释放，workflow 已收敛为 CANCELLED 且未自动关闭 GitHub issue
+      // 旧待决请求已取消，所有 ACTIVE issue claim 已释放，workflow 已按 Option A 收敛为 DONE 并入队外部合并回写
       const checks = await asRole('keel_control', async (c) => {
         const dec = await c.query<{ status: string }>(
           'SELECT status FROM managed_decision_request WHERE managed_ticket_task_id=$1',
@@ -685,10 +689,9 @@ describe('PR3: WAITING_HUMAN 跟随远端 PR 最新状态与 adopt_head', () => 
         return { dec: dec.rows, wf: wf.rows[0], activeClaims: claims.rows, wbs: wb.rows }
       })
       expect(checks.dec.every((row) => row.status === 'CANCELLED')).toBe(true)
-      expect(checks.wf?.status).toBe('CANCELLED')
+      expect(checks.wf?.status).toBe('DONE')
       expect(checks.activeClaims).toHaveLength(0)
-      expect(checks.wbs.some((row) => row.event_name === 'cancelled')).toBe(true)
-      expect(checks.wbs.every((row) => row.close_reason === null)).toBe(true)
+      expect(checks.wbs.some((row) => row.event_name === 'merged')).toBe(true)
     } finally {
       await rm(fixture.base, { recursive: true, force: true })
     }
@@ -713,7 +716,7 @@ describe('PR3: WAITING_HUMAN 跟随远端 PR 最新状态与 adopt_head', () => 
       expect(synced.ok).toBe(true)
       expect(synced.ok && synced.value).toMatchObject({
         kind: 'settled_external_merge',
-        status: 'CANCELLED',
+        status: 'DONE',
       })
 
       const state = await asRole('keel_control', async (c) => {
@@ -738,7 +741,8 @@ describe('PR3: WAITING_HUMAN 跟随远端 PR 最新状态与 adopt_head', () => 
         }
       })
       expect(state.wfStatus).not.toBe('CANCELLED')
-      expect(state.nodes.find((n) => n.node_key !== 'node-b')?.status).toBe('CANCELLED')
+      expect(state.wfStatus).not.toBe('DONE')
+      expect(state.nodes.find((n) => n.node_key !== 'node-b')?.status).toBe('ARCHIVED')
       expect(state.nodes.find((n) => n.node_key === 'node-b')?.status).not.toBe('CANCELLED')
       expect(state.siblingClaimStatus).toBe('ACTIVE')
     } finally {
@@ -1439,10 +1443,10 @@ describe('PR3: WAITING_HUMAN 跟随远端 PR 最新状态与 adopt_head', () => 
       expect(synced.ok).toBe(true)
       expect(synced.ok && synced.value).toMatchObject({
         kind: 'settled_external_merge',
-        status: 'CANCELLED',
+        status: 'DONE',
       })
       const finalTask = await getManagedTicket(fixture.taskId)
-      expect(finalTask.ok && finalTask.value.status).toBe('CANCELLED')
+      expect(finalTask.ok && finalTask.value.status).toBe('DONE')
     } finally {
       await rm(fixture.base, { recursive: true, force: true })
     }

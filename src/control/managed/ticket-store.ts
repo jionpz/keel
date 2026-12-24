@@ -544,6 +544,14 @@ export async function claimManagedTicketTask(
              lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
           [task.id, now],
         )
+        await c.query(
+          `UPDATE managed_check_target
+           SET status='FAILED', failure_kind='BLOCKED',
+               last_error='TASK_TERMINAL_PRUNED: managed ticket attempt budget exhausted',
+               lease_token=NULL, lease_until=NULL, next_attempt_at=NULL, updated_at=$2
+           WHERE task_id=$1 AND status IN ('PENDING','CHECKING')`,
+          [task.id, now],
+        )
         await ticketEvent(c, task.id, 'ManagedTicketBudgetExhausted', {})
         if (taskId !== undefined) return null
         continue

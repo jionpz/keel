@@ -832,12 +832,64 @@ export async function drainIssueWriteback(
             passed !== undefined && typeof passed.ledger_revision === 'number'
               ? passed.ledger_revision
               : null
-          const authoritativeDone =
+          let authoritativeDone =
             wfRow?.status === 'DONE' &&
             wfRow.completion_target === 'merged' &&
             passed?.status === 'PASSED' &&
             passedGraphVer === wfRow.current_graph_version &&
             (latestLedgerRev === null || passedLedgerRev === latestLedgerRev)
+          // Option A（#686-26）：经外部现实对账器严格校验并结算的外部合并工作流允许直接回写与自动关单（文案注明外部手动合入）。
+          if (
+            !authoritativeDone &&
+            wfRow?.status === 'DONE' &&
+            wfRow.completion_target === 'merged'
+          ) {
+            const settledRes = await client.query<{ payload: Record<string, unknown> }>(
+              `SELECT payload FROM managed_workflow_event
+               WHERE workflow_id=$1 AND type='ManagedWorkflowStatusChanged'
+               ORDER BY seq DESC LIMIT 1`,
+              [row.managed_workflow_id],
+            )
+            const settledPayload = settledRes.rows[0]?.payload
+            const settledMergeSha =
+              typeof settledPayload?.mergeSha === 'string' &&
+              /^[a-f0-9]{40}$/.test(settledPayload.mergeSha)
+                ? settledPayload.mergeSha
+                : null
+            if (
+              settledPayload?.to === 'DONE' &&
+              settledPayload?.action === 'external_merge_settled' &&
+              settledMergeSha !== null
+            ) {
+              const graphNodes = await client.query<{
+                status: string
+                ticket_task_id: string | null
+              }>(
+                `SELECT status, ticket_task_id FROM managed_workflow_node
+                 WHERE workflow_id=$1 AND graph_version=$2`,
+                [row.managed_workflow_id, wfRow.current_graph_version],
+              )
+              const allArchived =
+                graphNodes.rows.length > 0 &&
+                graphNodes.rows.every((node) => node.status === 'ARCHIVED')
+              const nodeTaskIds = graphNodes.rows.flatMap((node) =>
+                node.ticket_task_id !== null ? [node.ticket_task_id] : [],
+              )
+              if (allArchived && nodeTaskIds.length === graphNodes.rows.length) {
+                const verifiedNodes = await client.query<{ task_id: string }>(
+                  `SELECT DISTINCT task_id FROM managed_ticket_event
+                   WHERE task_id = ANY($1::uuid[])
+                     AND (
+                       (type='ManagedExternalMergeSettled' AND payload->>'mergeSha' ~ '^[a-f0-9]{40}$')
+                       OR (type='ManagedTicketExternalMergeSettled' AND payload->>'settledAs'='DONE' AND payload->>'mergeSha' ~ '^[a-f0-9]{40}$')
+                     )`,
+                  [nodeTaskIds],
+                )
+                const verifiedSet = new Set(verifiedNodes.rows.map((item) => item.task_id))
+                authoritativeDone = nodeTaskIds.every((id) => verifiedSet.has(id))
+              }
+            }
+          }
           if (!authoritativeDone) {
             await client.query(
               `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
