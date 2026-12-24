@@ -453,42 +453,78 @@ export async function validateExecuteStageResult(input: {
     readonly paths: readonly string[]
     readonly reason: string
   } | null = null
-  if (workflowNode !== null) {
-    const delta = await computeTaskEffectiveBranchDelta(
-      claim.task.worktree_path,
-      claim.task,
-      after.head,
-      { baseBranch: repoBinding?.default_branch ?? null },
+  const deltaForGitignore = await computeTaskEffectiveBranchDelta(
+    claim.task.worktree_path,
+    claim.task,
+    after.head,
+    { baseBranch: repoBinding?.default_branch ?? null },
+  )
+  if (!deltaForGitignore.ok) {
+    const failed = await failStage(
+      claim,
+      stageId,
+      'WORKSPACE_ERROR',
+      stageUsage,
+      true,
+      deltaForGitignore.error.detail,
     )
-    if (!delta.ok) {
-      const failed = await failStage(
-        claim,
-        stageId,
-        'WORKSPACE_ERROR',
-        stageUsage,
-        true,
-        delta.error.detail,
-      )
-      return failed.ok
-        ? ok({
-            tickResult: failed.value,
-            reconfirmedCommit: false,
-            verifyReworkDelta: 0,
-            autoExpandExecuteScope: null,
-          })
-        : failed
-    }
-    // 禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件（#686-18 / #687-2）
-    const addedRes = await addedFilesBetween(
-      claim.task.worktree_path,
-      delta.value.effectiveBaseSha,
-      after.head,
+    return failed.ok
+      ? ok({
+          tickResult: failed.value,
+          reconfirmedCommit: false,
+          verifyReworkDelta: 0,
+          autoExpandExecuteScope: null,
+        })
+      : failed
+  }
+  // 禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件（单票与工作流均 fail-closed，#686-18 / #687-2）
+  const addedRes = await addedFilesBetween(
+    claim.task.worktree_path,
+    deltaForGitignore.value.effectiveBaseSha,
+    after.head,
+  )
+  if (!addedRes.ok) {
+    const failed = await failStage(
+      claim,
+      stageId,
+      'WORKSPACE_ERROR',
+      stageUsage,
+      true,
+      `GITIGNORED_CHECK_FAILED: 无法检查新增文件列表：${addedRes.error.detail}`,
     )
-    if (addedRes.ok && addedRes.value.length > 0) {
-      const deltaChangedSet = new Set(delta.value.changedFiles)
-      const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+    return failed.ok
+      ? ok({
+          tickResult: failed.value,
+          reconfirmedCommit: false,
+          verifyReworkDelta: 0,
+          autoExpandExecuteScope: null,
+        })
+      : failed
+  }
+  if (addedRes.value.length > 0) {
+    const deltaChangedSet = new Set(deltaForGitignore.value.changedFiles)
+    const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+    if (addedOwnFiles.length > 0) {
       const ignoredRes = await findGitIgnoredPaths(claim.task.worktree_path, addedOwnFiles)
-      if (ignoredRes.ok && ignoredRes.value.size > 0) {
+      if (!ignoredRes.ok) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'WORKSPACE_ERROR',
+          stageUsage,
+          true,
+          `GITIGNORED_CHECK_FAILED: 无法校验 .gitignore 状态：${ignoredRes.error.detail}`,
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              reconfirmedCommit: false,
+              verifyReworkDelta: 0,
+              autoExpandExecuteScope: null,
+            })
+          : failed
+      }
+      if (ignoredRes.value.size > 0) {
         const forbidden = [...ignoredRes.value].sort()
         const failed = await failStage(
           claim,
@@ -508,6 +544,9 @@ export async function validateExecuteStageResult(input: {
           : failed
       }
     }
+  }
+  if (workflowNode !== null) {
+    const delta = deltaForGitignore
     const security = await inspectChangedPathsSecurity(
       claim.task.worktree_path,
       delta.value.changedFiles,
@@ -1373,6 +1412,9 @@ export async function validateReviewStageResult(input: {
       snapshot,
       openReviewFindingsCount: openFindingEntries(finalResult).length,
       ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
+      ...(repoBinding?.deliverable_path_gate === undefined
+        ? {}
+        : { deliverablePathGate: repoBinding.deliverable_path_gate }),
     })
     if (!checkedObl.ok) {
       const priorFormatError =

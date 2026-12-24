@@ -71,9 +71,11 @@ import { isManualPauseError } from './liveness-policy.js'
 import type { DecisionOptionLike } from './policy-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
+  discoverManifestSubappDirs,
   extractExplicitRepoFilePaths,
   findGitIgnoredPaths,
   findMissingDeliverableFiles,
+  inferMonorepoSubappPrefixes,
   listCommittedTreeFiles,
   type ObligationEvidenceBinding,
   queryWorkflowObligationLedgerInTx,
@@ -2675,14 +2677,66 @@ export async function reconcileWorkflowRootDelivery(
     }
   }
   if (inspectionRepoDir !== null) {
-    const addedRes = await addedFilesBetween(
+    const effDeltaRes = await computeEffectiveBranchDelta(
       inspectionRepoDir,
       claim.workflow.baseline_commit,
       combinedVal.integratedCommit,
     )
-    if (addedRes.ok && addedRes.value.length > 0) {
-      const ignoredAddedRes = await findGitIgnoredPaths(inspectionRepoDir, addedRes.value)
-      if (ignoredAddedRes.ok && ignoredAddedRes.value.size > 0) {
+    if (!effDeltaRes.ok) {
+      return recordRootVerificationBlockedWithLease(
+        claim,
+        precheckSnapshot,
+        'GITIGNORED_CHECK_FAILED',
+        `无法计算集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 的有效分支增量：${effDeltaRes.error.detail}`,
+        {
+          integratedCommit: combinedVal.integratedCommit,
+          treeSha: combinedVal.treeSha,
+          contractDigest: combinedVal.contractDigest,
+          errorKind: 'WORKSPACE_ERROR',
+          retryable: false,
+        },
+      )
+    }
+    const addedRes = await addedFilesBetween(
+      inspectionRepoDir,
+      effDeltaRes.value.effectiveBaseSha,
+      combinedVal.integratedCommit,
+    )
+    if (!addedRes.ok) {
+      return recordRootVerificationBlockedWithLease(
+        claim,
+        precheckSnapshot,
+        'GITIGNORED_CHECK_FAILED',
+        `无法读取集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 的新增文件列表：${addedRes.error.detail}`,
+        {
+          integratedCommit: combinedVal.integratedCommit,
+          treeSha: combinedVal.treeSha,
+          contractDigest: combinedVal.contractDigest,
+          errorKind: 'WORKSPACE_ERROR',
+          retryable: false,
+        },
+      )
+    }
+    const deltaChangedSet = new Set(effDeltaRes.value.changedFiles)
+    const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+    if (addedOwnFiles.length > 0) {
+      const ignoredAddedRes = await findGitIgnoredPaths(inspectionRepoDir, addedOwnFiles)
+      if (!ignoredAddedRes.ok) {
+        return recordRootVerificationBlockedWithLease(
+          claim,
+          precheckSnapshot,
+          'GITIGNORED_CHECK_FAILED',
+          `无法校验集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 的 .gitignore 状态：${ignoredAddedRes.error.detail}`,
+          {
+            integratedCommit: combinedVal.integratedCommit,
+            treeSha: combinedVal.treeSha,
+            contractDigest: combinedVal.contractDigest,
+            errorKind: 'WORKSPACE_ERROR',
+            retryable: false,
+          },
+        )
+      }
+      if (ignoredAddedRes.value.size > 0) {
         const forbidden = [...ignoredAddedRes.value].sort()
         return recordRootVerificationBlockedWithLease(
           claim,
@@ -2727,9 +2781,24 @@ export async function reconcileWorkflowRootDelivery(
     const allExpectedFiles = obligationsRequiringFiles.flatMap((obl) =>
       extractExplicitRepoFilePaths(obl.text),
     )
+    const rootSubappPrefixes = inferMonorepoSubappPrefixes({
+      treeFiles: combinedVal.treeFiles,
+      scopePaths: workflowAllScopePaths,
+      contextTexts: obligationsRequiringFiles.map((obl) => obl.text),
+    })
+    const effectiveIgnorePrefixes =
+      rootSubappPrefixes.length > 0
+        ? rootSubappPrefixes
+        : discoverManifestSubappDirs(combinedVal.treeFiles)
+    const ignoreCandidateSet = new Set<string>(allExpectedFiles)
+    for (const filePath of allExpectedFiles) {
+      for (const prefix of effectiveIgnorePrefixes) {
+        ignoreCandidateSet.add(`${prefix}/${filePath}`)
+      }
+    }
     const ignoredExpectedRes =
-      inspectionRepoDir !== null && allExpectedFiles.length > 0
-        ? await findGitIgnoredPaths(inspectionRepoDir, allExpectedFiles)
+      inspectionRepoDir !== null && ignoreCandidateSet.size > 0
+        ? await findGitIgnoredPaths(inspectionRepoDir, [...ignoreCandidateSet])
         : null
     const ignoredExpectedSet = ignoredExpectedRes?.ok ? ignoredExpectedRes.value : undefined
     const missingFilesByObl = obligationsRequiringFiles.flatMap((obl) => {
@@ -2752,21 +2821,83 @@ export async function reconcileWorkflowRootDelivery(
         .map(({ obl, missing }) => `[${obl.obligation_id}] ${missing.join(', ')}`)
         .join('；')}`
       if (deliverableGateMode === 'escalate_human') {
-        return recordRootVerificationBlockedWithLease(
-          claim,
-          precheckSnapshot,
-          'MISSING_DELIVERABLE_FILES',
-          `${failureDetail}（repo.deliverable_path_gate=escalate_human，已转人工确认）`,
-          {
-            integratedCommit: combinedVal.integratedCommit,
-            treeSha: combinedVal.treeSha,
-            contractDigest: combinedVal.contractDigest,
-            errorKind: 'STAGE_GATE_FAILED',
-            retryable: false,
-            failureClass: 'code_defect',
-            missingObligationIds: missingFilesByObl.map(({ obl }) => obl.obligation_id),
+        const escalateReason = `${failureDetail}（repo.deliverable_path_gate=escalate_human，已转人工确认）`
+        const escalated: Result<RootDeliveryReconcileResult> = await asRole(
+          'keel_control',
+          async (c): Promise<Result<RootDeliveryReconcileResult>> => {
+            const verified = await verifyRootSettlementSnapshotInTx(c, claim, precheckSnapshot)
+            if (!verified.ok) return verified
+            const lockedRow = (
+              await c.query<{ status: string }>(
+                'SELECT status FROM managed_workflow WHERE id=$1 FOR UPDATE',
+                [claim.workflow.id],
+              )
+            ).rows[0]
+            if (lockedRow === undefined) {
+              return err(makeError('NOT_FOUND', '找不到 managed workflow'))
+            }
+            const openedRoot = await openDecisionRequestForWorkflowRootInTx(
+              c,
+              {
+                workflowId: claim.workflow.id,
+                repoId: claim.workflow.repo_id,
+                graphVersion: claim.workflow.current_graph_version,
+                workflowDigest: claim.workflow.package_digest,
+                decisionKey: `root-deliverable-missing-g${claim.workflow.current_graph_version}`,
+                kind: 'recovery',
+                question: escalateReason,
+                options: ['确认缺失文件属预期并重新验证根交付', '停止并等待人工处理'],
+                option_specs: [
+                  {
+                    text: '确认缺失文件属预期并重新验证根交付',
+                    control_effect: 'approve_once',
+                    action_kind: 'reverify',
+                  },
+                  {
+                    text: '停止并等待人工处理',
+                    control_effect: 'stop_and_wait',
+                    action_kind: 'stop_and_wait',
+                  },
+                ],
+                actionCategory: 'workflow.root.verification',
+                impact: {
+                  environment:
+                    claim.workflow.completion_target === 'pr_ready' ? 'production' : 'local',
+                  reversibility: 'reversible',
+                  affected_resources: [`workflow:${claim.workflow.id}`],
+                },
+                rationale: escalateReason,
+              },
+              now,
+            )
+            if (!openedRoot.ok) return openedRoot
+            assertManagedWorkflowStatusTransition(
+              lockedRow.status as ManagedWorkflow['status'],
+              'WAITING_HUMAN',
+              'AggregateWaitingHuman',
+            )
+            await c.query(
+              `UPDATE managed_workflow
+             SET status='WAITING_HUMAN', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
+             WHERE id=$1`,
+              [claim.workflow.id, escalateReason, now],
+            )
+            await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowStatusChanged', {
+              from: lockedRow.status,
+              to: 'WAITING_HUMAN',
+              action: 'deliverable_path_gate_escalate_human',
+              error: escalateReason,
+              requestId: openedRoot.value.id,
+              revision: openedRoot.value.revision,
+            })
+            return ok<RootDeliveryReconcileResult>({
+              kind: 'blocked',
+              code: 'MISSING_DELIVERABLE_FILES',
+              detail: escalateReason,
+            })
           },
         )
+        return escalated
       }
       return executeRootDeltaRepairOrPause(
         claim,

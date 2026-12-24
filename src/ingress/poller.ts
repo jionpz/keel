@@ -565,6 +565,20 @@ function mergeReconciledDrives(
     const url = back.input.issueUrl
     if (blocked.has(url) || seenUrls.has(url)) continue
     seenUrls.add(url)
+    const matchedOrig = drives.find((d) => d.input.issueUrl === url)
+    const origCtx = matchedOrig === undefined ? undefined : driveVisibilityContext.get(matchedOrig)
+    if (origCtx !== undefined) {
+      driveVisibilityContext.set(back, origCtx)
+    } else if (back.input.repoId !== undefined) {
+      const m = back.input.managed
+      driveVisibilityContext.set(back, {
+        repoId: back.input.repoId,
+        remoteUrl: m.remoteUrl,
+        externalRef: back.externalRef,
+        issueNumber: m.issueNumber,
+        issueTitle: `#${m.issueNumber}`,
+      })
+    }
     merged.push(back)
   }
   return merged

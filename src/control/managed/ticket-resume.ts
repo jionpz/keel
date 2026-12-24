@@ -999,6 +999,9 @@ export async function validateVerifyStageResult(input: {
         projectResults,
         snapshot,
         ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
+        ...(repoBinding?.deliverable_path_gate === undefined
+          ? {}
+          : { deliverablePathGate: repoBinding.deliverable_path_gate }),
       })
       if (!checkedObl.ok) {
         const priorFormatError =

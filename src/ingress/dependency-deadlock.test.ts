@@ -77,6 +77,7 @@ describe('PR 8: 依赖死锁分类、去重提醒与可观测性 (#686-15)', () 
           labels: ['keel'],
           state: 'open',
           htmlUrl: 'https://github.com/acme/demo/issues/3',
+          repoFullName: 'acme/demo',
         },
         {
           number: 9,
@@ -84,6 +85,7 @@ describe('PR 8: 依赖死锁分类、去重提醒与可观测性 (#686-15)', () 
           labels: ['bug', 'needs-triage'],
           state: 'open',
           htmlUrl: 'https://github.com/acme/demo/issues/9',
+          repoFullName: 'acme/demo',
         },
       ])
       const numbers = await provider.listOpenBlockingIssueNumbers(

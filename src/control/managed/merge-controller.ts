@@ -47,10 +47,14 @@ import {
   releaseMergeQueueSlotInTx,
 } from './merge-queue-store.js'
 import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
-import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
+import {
+  findGitIgnoredPaths,
+  verifyTaskObligationsForDeliveryInTx,
+} from './requirement-obligations.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
+  addedFilesBetween,
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
@@ -399,6 +403,44 @@ export async function evaluateTaskGovernanceForHead(
     baseBranch: repo.default_branch ?? null,
   })
   if (!delta.ok) return delta
+  // 合入前复核：拒绝合入新增了被 .gitignore 忽略的文件的提交（#686-18 / #687-2）
+  const addedRes = await addedFilesBetween(
+    task.worktree_path,
+    delta.value.effectiveBaseSha,
+    headSha,
+  )
+  if (!addedRes.ok) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `GITIGNORED_CHECK_FAILED: 无法检查合入提交新增文件：${addedRes.error.detail}`,
+      ),
+    )
+  }
+  if (addedRes.value.length > 0) {
+    const deltaChangedSet = new Set(delta.value.changedFiles)
+    const addedOwnFiles = addedRes.value.filter((f) => deltaChangedSet.has(f))
+    if (addedOwnFiles.length > 0) {
+      const ignoredRes = await findGitIgnoredPaths(task.worktree_path, addedOwnFiles)
+      if (!ignoredRes.ok) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `GITIGNORED_CHECK_FAILED: 无法校验合入提交 .gitignore 状态：${ignoredRes.error.detail}`,
+          ),
+        )
+      }
+      if (ignoredRes.value.size > 0) {
+        const forbidden = [...ignoredRes.value].sort()
+        return err(
+          makeError(
+            'STAGE_GATE_FAILED',
+            `GITIGNORED_FILE_FORBIDDEN: 禁止合入包含被 .gitignore 忽略的新增文件的提交：${forbidden.join(', ')}`,
+          ),
+        )
+      }
+    }
+  }
   const allPaths = mergeChangedPathsWithPullRequest(delta.value.changedFiles, prFiles)
   return ok(
     evaluateMergeGovernance({

@@ -53,6 +53,7 @@ export interface OpenBlockingIssue {
   readonly labels: readonly string[]
   readonly state: string
   readonly htmlUrl: string | null
+  readonly repoFullName?: string | null
 }
 
 export const ISSUE_COMMENT_DEADLINE_PASSED = 'Issue 评论发送期限已到，未发起请求'

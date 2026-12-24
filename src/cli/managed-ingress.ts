@@ -835,17 +835,20 @@ function createDefaultIntakeVisibilityHooks(
         typeof provider.listOpenBlockingIssues === 'function'
           ? await provider.listOpenBlockingIssues(ctx.remoteUrl, ctx.issueNumber)
           : null
-      if (detailed !== null && detailed.ok) {
+      if (detailed?.ok) {
         const blockerNumbers = detailed.value.map((item) => item.number)
         const [repoLabel, activeWorkflowIssueNumbers] = await Promise.all([
           readRepoIssueLabel(ctx.repoId),
           listActiveManagedWorkflowIssueNumbers(ctx.repoId, blockerNumbers),
         ])
+        const repoMatch = /github[^/]*\/([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(ctx.remoteUrl.trim())
+        const currentRepoFullName = repoMatch?.[1] ?? null
         const classified = classifyOpenBlockingIssues({
           repoLabel,
           blockers: detailed.value,
           activeWorkflowIssueNumbers,
           openBlockersFallbackCount: openBlockers,
+          currentRepoFullName,
         })
         await observe(ctx, 'blocked_dependency', classified.reason, {
           openBlockers,

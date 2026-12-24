@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import {
+  discoverManifestSubappDirs,
   extractExplicitRepoFilePaths,
   findGitIgnoredPaths,
   findMissingDeliverableFiles,
@@ -64,6 +65,27 @@ describe('PR 3: 需求义务范围、交付路径提取、.gitignore 拦截与�
       '实际交付文件：`apps/web/src/components/Banner.tsx`。',
     ].join('\n')
     expect(extractExplicitRepoFilePaths(text)).toEqual(['apps/web/src/components/Banner.tsx'])
+
+    const extended = [
+      '执行 `CI=1 pnpm dlx tsx scripts/check.ts`，',
+      '运行 `yarn workspace web test src/foo.test.ts`，',
+      '运行 `./scripts/smoke.sh src/bar.ts`，',
+      '以及 `make test`、`cargo test`、`go test ./pkg/...`。',
+      '交付文件：`backend/manage.py`。',
+    ].join('\n')
+    expect(extractExplicitRepoFilePaths(extended)).toEqual(['backend/manage.py'])
+
+    const zeroAssigned = sanitizeObligationVerifications(
+      [{ obligation_id: 'OBL-extra-0', status: 'satisfied', basis: 'none' }],
+      new Set(),
+    )
+    expect(zeroAssigned.unknownIds).toEqual([])
+    expect(zeroAssigned.droppedExtraIds).toEqual(['OBL-extra-0'])
+
+    const djangoDirs = discoverManifestSubappDirs(
+      new Set(['backend/manage.py', 'backend/requirements.txt', 'README.md']),
+    )
+    expect(djangoDirs).toEqual(['backend'])
   })
 
   it('findGitIgnoredPaths 精确识别被 .gitignore 忽略的 /src/ 路径，findMissingDeliverableFiles 自动跳过被忽略路径', async () => {

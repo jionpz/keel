@@ -13,11 +13,14 @@ import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
+  classifyOpenBlockingIssues,
   clearIssueIntakeStatus,
+  drainDependencyDeadlockReminders,
   pruneClosedOrUnlabeledIntakeStatuses,
   queryRepoQueueStatus,
   queryRepoQueueStatusWithQuery,
   recordIssueIntakeStatus,
+  resetDependencyDeadlockReminderBackoff,
 } from './intake-visibility.js'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -479,5 +482,77 @@ describe('Issue 接单本地投影', () => {
     expect(mixed?.ready.map((item) => item.id)).toEqual(['wf-ready'])
     expect(mixed?.paused.map((item) => item.id)).toEqual(['wf-paused'])
     expect(mixed?.waiting_external.map((item) => item.id)).toEqual(['wf-gw'])
+  })
+
+  it('classifyOpenBlockingIssues 跨仓 blocker 编号不与本地活跃工作流碰撞（#686-15）', () => {
+    const res = classifyOpenBlockingIssues({
+      repoLabel: 'keel',
+      currentRepoFullName: 'acme/widget',
+      activeWorkflowIssueNumbers: new Set([42]),
+      openBlockersFallbackCount: 1,
+      blockers: [
+        {
+          number: 42,
+          title: 'upstream blocker',
+          labels: [],
+          state: 'open',
+          htmlUrl: 'https://github.com/other/repo/issues/42',
+          repoFullName: 'other/repo',
+        },
+      ],
+    })
+    expect(res.kind).toBe('blocker_unmanaged_deadlock')
+    expect(res.unmanagedBlockerNumbers).toEqual([42])
+  })
+
+  it('drainDependencyDeadlockReminders 投递失败时退避 5 分钟避免高频重发（#686-15）', async () => {
+    resetDependencyDeadlockReminderBackoff()
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(id, provider, remote_url, local_path, default_branch, issue_label, issue_writeback)
+         VALUES($1, 'github', $2, '/tmp/deadlock-backoff', 'main', 'keel', 'comment')`,
+        [repoId, `https://github.com/acme/backoff-${repoId.slice(0, 8)}.git`],
+      ),
+    )
+    await recordIssueIntakeStatus({
+      repoId,
+      issueNumber: 88,
+      issueTitle: 'blocked issue',
+      status: 'blocked_dependency',
+      reason: 'blocker_unmanaged_deadlock: 前置依赖 #7 未打标',
+      blockerNumbers: [7],
+      now: NOW,
+    })
+    let calls = 0
+    const gw = {
+      createIssueComment: async () => {
+        calls += 1
+        return calls === 1
+          ? {
+              ok: false as const,
+              error: { kind: 'HARNESS_UNAVAILABLE' as const, detail: '502', retryable: true },
+            }
+          : ok({
+              id: 901,
+              url: 'https://github.com/acme/backoff/issues/88#issuecomment-901',
+              body: 'reminder',
+              author: 'keel-bot',
+              createdAt: NOW,
+            })
+      },
+      listIssueComments: async () => ok({ comments: [], truncated: false }),
+      issueActor: async () => ok('keel-bot'),
+      closeIssue: async () => ok(undefined),
+    }
+    expect(await drainDependencyDeadlockReminders(gw, NOW)).toBe(0)
+    expect(calls).toBe(1)
+    // 退避窗口内不重发
+    expect(await drainDependencyDeadlockReminders(gw, '2026-12-03T10:03:00.000Z')).toBe(0)
+    expect(calls).toBe(1)
+    // 超过 5 分钟后恢复投递
+    expect(await drainDependencyDeadlockReminders(gw, '2026-12-03T10:06:00.000Z')).toBe(1)
+    expect(calls).toBe(2)
+    resetDependencyDeadlockReminderBackoff()
   })
 })
