@@ -33,7 +33,9 @@ interface ConfirmedClosedUnmerged {
   readonly target: ManagedCheckTargetRecord
 }
 
-type ConfirmedRemoteCancellation = ConfirmedMerge | ConfirmedClosedUnmerged
+type ConfirmedRemoteCancellation =
+  | { readonly kind: 'merged'; readonly targets: readonly ConfirmedMerge[] }
+  | { readonly kind: 'closed_unmerged'; readonly targets: readonly ConfirmedClosedUnmerged[] }
 
 /** 只为操作者点名的暂停单读绑定 PR；不补造本地验收，不发送远端写入。 */
 async function confirmMergeForCancellation(
@@ -114,11 +116,13 @@ export async function cancelManagedWorkflow(
   options: {
     readonly automated?: boolean
     readonly reconcileMerged?: {
-      readonly targetId: string
+      readonly targetId?: string
+      readonly targetIds?: readonly string[]
       readonly gateway: PullRequestStateGateway
     }
     readonly reconcileClosed?: {
-      readonly targetId: string
+      readonly targetId?: string
+      readonly targetIds?: readonly string[]
       readonly gateway: PullRequestStateGateway
     }
   } = {},
@@ -135,23 +139,57 @@ export async function cancelManagedWorkflow(
   try {
     let confirmed: ConfirmedRemoteCancellation | null | undefined
     if (options.reconcileMerged) {
-      const proof = await confirmMergeForCancellation(
-        workflowId,
-        graphVersion,
-        options.reconcileMerged.targetId,
-        options.reconcileMerged.gateway,
-      )
-      if (!proof.ok) return proof
-      confirmed = proof.value
+      const rawIds = [
+        ...(options.reconcileMerged.targetId ? [options.reconcileMerged.targetId] : []),
+        ...(options.reconcileMerged.targetIds ?? []),
+      ]
+      const uniqueIds = [...new Set(rawIds)]
+      if (uniqueIds.length === 0) {
+        return err(makeError('SCHEMA_VIOLATION', 'reconcileMerged 至少需要一个检查目标 ID'))
+      }
+      const proofs: ConfirmedMerge[] = []
+      let alreadyCancelled = false
+      for (const tid of uniqueIds) {
+        const proof = await confirmMergeForCancellation(
+          workflowId,
+          graphVersion,
+          tid,
+          options.reconcileMerged.gateway,
+        )
+        if (!proof.ok) return proof
+        if (proof.value === null) {
+          alreadyCancelled = true
+          break
+        }
+        proofs.push(proof.value)
+      }
+      confirmed = alreadyCancelled ? null : { kind: 'merged', targets: proofs }
     } else if (options.reconcileClosed) {
-      const proof = await confirmClosedForCancellation(
-        workflowId,
-        graphVersion,
-        options.reconcileClosed.targetId,
-        options.reconcileClosed.gateway,
-      )
-      if (!proof.ok) return proof
-      confirmed = proof.value
+      const rawIds = [
+        ...(options.reconcileClosed.targetId ? [options.reconcileClosed.targetId] : []),
+        ...(options.reconcileClosed.targetIds ?? []),
+      ]
+      const uniqueIds = [...new Set(rawIds)]
+      if (uniqueIds.length === 0) {
+        return err(makeError('SCHEMA_VIOLATION', 'reconcileClosed 至少需要一个检查目标 ID'))
+      }
+      const proofs: ConfirmedClosedUnmerged[] = []
+      let alreadyCancelled = false
+      for (const tid of uniqueIds) {
+        const proof = await confirmClosedForCancellation(
+          workflowId,
+          graphVersion,
+          tid,
+          options.reconcileClosed.gateway,
+        )
+        if (!proof.ok) return proof
+        if (proof.value === null) {
+          alreadyCancelled = true
+          break
+        }
+        proofs.push(proof.value)
+      }
+      confirmed = alreadyCancelled ? null : { kind: 'closed_unmerged', targets: proofs }
     }
     return await asRole('keel_control', async (c) => {
       const workflow = (
@@ -222,55 +260,19 @@ export async function cancelManagedWorkflow(
         return err(makeError('CONFLICT', '未归档节点已有外部动作开始或完成，须先核对远端'))
       }
       if (confirmed?.kind === 'merged') {
-        const t = confirmed.target
         if (
           workflow.status !== 'PAUSED' ||
           !workflow.last_error?.includes('PR_MERGED_EVIDENCE_MISSING') ||
-          !taskIds.includes(t.task_id) ||
+          confirmed.targets.some((proof) => !taskIds.includes(proof.target.task_id)) ||
           options.automated ||
           affected.some((a) => ['PENDING', 'LEASED'].includes(a.status))
         )
           return err(makeError('CONFLICT', '当前图的状态或未完成外部动作不允许结案'))
-        // 重新核对事务外读取的绑定，以及每次已发送动作；其他 PR、旧 head 或丢失回执均拒绝。
-        const matched = await c.query(
-          `SELECT o.id FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id
-           JOIN managed_check_target ct ON ct.task_id=i.task_id AND ct.repo_id=i.repo_id
-           JOIN repo r ON r.id=ct.repo_id AND r.remote_url=ct.remote_url AND r.default_branch=ct.base_branch
-           WHERE ct.id=$1 AND ct.task_id=$2 AND ct.remote_url=$3 AND ct.pr_url=$4 AND ct.pr_number=$5
-             AND ct.head_sha=$6 AND ct.head_branch=$7 AND ct.base_branch=$8
-             AND i.head_sha=ct.head_sha AND i.head_branch=ct.head_branch AND i.base_branch=ct.base_branch AND i.remote_url=ct.remote_url
-             AND o.status='SUCCEEDED' AND o.remote_kind='pull_request' AND o.remote_id=ct.pr_number::text AND o.remote_url=ct.pr_url
-             AND o.id=ANY($9::uuid[]) AND (i.id=ct.action_intent_id AND i.action='push_and_pr'
-               OR (i.action='merge_pr' AND i.pr_number=ct.pr_number AND o.result#>>'{merge,merge_sha}'=$10))
-           FOR SHARE OF ct NOWAIT`,
-          [
-            t.id,
-            t.task_id,
-            t.remote_url,
-            t.pr_url,
-            t.pr_number,
-            t.head_sha,
-            t.head_branch,
-            t.base_branch,
-            succeededIds,
-            confirmed.mergeSha,
-          ],
-        )
-        if (!succeededIds.length || matched.rowCount !== succeededIds.length)
-          return err(
-            makeError('STALE_EVIDENCE', '未能将所有已完成的外部动作绑定到同一已核对合并；保留现场'),
-          )
-      } else if (confirmed?.kind === 'closed_unmerged') {
-        const t = confirmed.target
-        if (
-          !taskIds.includes(t.task_id) ||
-          options.automated ||
-          affected.some((a) => ['PENDING', 'LEASED'].includes(a.status))
-        ) {
-          return err(makeError('CONFLICT', '当前图的状态或未完成外部动作不允许结案'))
-        }
-        if (succeededIds.length > 0) {
-          const matched = await c.query(
+        // 按 (task_id, pr_number) 匹配全部已成功外部动作，支持多节点与同 PR 多次返工 push_and_pr（#686-20）。
+        const matchedIds = new Set<string>()
+        for (const proof of confirmed.targets) {
+          const t = proof.target
+          const matched = await c.query<{ id: string }>(
             `SELECT o.id FROM managed_action_outbox o
              JOIN managed_action_intent i ON i.id=o.action_intent_id
              JOIN managed_check_target ct ON ct.task_id=i.task_id AND ct.repo_id=i.repo_id
@@ -278,10 +280,11 @@ export async function cancelManagedWorkflow(
              WHERE ct.id=$1 AND ct.task_id=$2 AND ct.remote_url=$3 AND ct.pr_url=$4 AND ct.pr_number=$5
                AND ct.head_branch=$6 AND ct.base_branch=$7
                AND i.head_branch=ct.head_branch AND i.base_branch=ct.base_branch AND i.remote_url=ct.remote_url
-               AND o.status='SUCCEEDED' AND o.remote_kind='pull_request'
-               AND o.remote_id=ct.pr_number::text AND o.remote_url=ct.pr_url
-               AND i.action='push_and_pr'
-               AND o.id=ANY($8::uuid[])
+               AND o.status='SUCCEEDED' AND o.remote_kind='pull_request' AND o.remote_id=ct.pr_number::text AND o.remote_url=ct.pr_url
+               AND o.id=ANY($8::uuid[]) AND (
+                 i.action='push_and_pr'
+                 OR (i.action='merge_pr' AND i.pr_number=ct.pr_number AND o.result#>>'{merge,merge_sha}'=$9)
+               )
              FOR SHARE OF ct NOWAIT`,
             [
               t.id,
@@ -292,14 +295,56 @@ export async function cancelManagedWorkflow(
               t.head_branch,
               t.base_branch,
               succeededIds,
+              proof.mergeSha,
             ],
           )
-          if (matched.rowCount !== succeededIds.length) {
+          for (const row of matched.rows) matchedIds.add(row.id)
+        }
+        if (!succeededIds.length || matchedIds.size !== succeededIds.length)
+          return err(
+            makeError('STALE_EVIDENCE', '未能将所有已完成的外部动作绑定到已核对合并 PR；保留现场'),
+          )
+      } else if (confirmed?.kind === 'closed_unmerged') {
+        if (
+          confirmed.targets.some((proof) => !taskIds.includes(proof.target.task_id)) ||
+          options.automated ||
+          affected.some((a) => ['PENDING', 'LEASED'].includes(a.status))
+        ) {
+          return err(makeError('CONFLICT', '当前图的状态或未完成外部动作不允许结案'))
+        }
+        if (succeededIds.length > 0) {
+          const matchedIds = new Set<string>()
+          for (const proof of confirmed.targets) {
+            const t = proof.target
+            const matched = await c.query<{ id: string }>(
+              `SELECT o.id FROM managed_action_outbox o
+               JOIN managed_action_intent i ON i.id=o.action_intent_id
+               JOIN managed_check_target ct ON ct.task_id=i.task_id AND ct.repo_id=i.repo_id
+               JOIN repo r ON r.id=ct.repo_id AND r.remote_url=ct.remote_url AND r.default_branch=ct.base_branch
+               WHERE ct.id=$1 AND ct.task_id=$2 AND ct.remote_url=$3 AND ct.pr_url=$4 AND ct.pr_number=$5
+                 AND ct.head_branch=$6 AND ct.base_branch=$7
+                 AND i.head_branch=ct.head_branch AND i.base_branch=ct.base_branch AND i.remote_url=ct.remote_url
+                 AND o.status='SUCCEEDED' AND o.remote_kind='pull_request'
+                 AND o.remote_id=ct.pr_number::text AND o.remote_url=ct.pr_url
+                 AND i.action='push_and_pr'
+                 AND o.id=ANY($8::uuid[])
+               FOR SHARE OF ct NOWAIT`,
+              [
+                t.id,
+                t.task_id,
+                t.remote_url,
+                t.pr_url,
+                t.pr_number,
+                t.head_branch,
+                t.base_branch,
+                succeededIds,
+              ],
+            )
+            for (const row of matched.rows) matchedIds.add(row.id)
+          }
+          if (matchedIds.size !== succeededIds.length) {
             return err(
-              makeError(
-                'STALE_EVIDENCE',
-                '存在未绑定到同一已关闭 PR 的外部动作；拒绝取消并保留现场',
-              ),
+              makeError('STALE_EVIDENCE', '存在未绑定到已关闭 PR 的外部动作；拒绝取消并保留现场'),
             )
           }
         }
@@ -382,22 +427,26 @@ export async function cancelManagedWorkflow(
         [claims.rows.map((claim) => claim.id), now],
       )
       if (confirmed?.kind === 'merged') {
-        await workflowEvent(c, workflowId, 'ManagedWorkflowExternalMergeObservedForCancellation', {
-          checkTargetId: confirmed.target.id,
-          prNumber: confirmed.target.pr_number,
-          headSha: confirmed.target.head_sha,
-          mergeSha: confirmed.mergeSha,
-          outcome: 'cancelled_without_local_acceptance',
-          observedAt: now,
-        })
+        for (const proof of confirmed.targets) {
+          await workflowEvent(c, workflowId, 'ManagedWorkflowExternalMergeObservedForCancellation', {
+            checkTargetId: proof.target.id,
+            prNumber: proof.target.pr_number,
+            headSha: proof.target.head_sha,
+            mergeSha: proof.mergeSha,
+            outcome: 'cancelled_without_local_acceptance',
+            observedAt: now,
+          })
+        }
       } else if (confirmed?.kind === 'closed_unmerged') {
-        await workflowEvent(c, workflowId, 'ManagedWorkflowExternalCloseObservedForCancellation', {
-          checkTargetId: confirmed.target.id,
-          prNumber: confirmed.target.pr_number,
-          headSha: confirmed.target.head_sha,
-          outcome: 'cancelled_pr_closed_unmerged',
-          observedAt: now,
-        })
+        for (const proof of confirmed.targets) {
+          await workflowEvent(c, workflowId, 'ManagedWorkflowExternalCloseObservedForCancellation', {
+            checkTargetId: proof.target.id,
+            prNumber: proof.target.pr_number,
+            headSha: proof.target.head_sha,
+            outcome: 'cancelled_pr_closed_unmerged',
+            observedAt: now,
+          })
+        }
       }
       return ok(
         await finishManagedWorkflowCancellationInTx(

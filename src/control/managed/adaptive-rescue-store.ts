@@ -63,7 +63,11 @@ import {
   readTaskBudgetUsage,
 } from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
-import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
+import {
+  checkAuthorizationAvailable,
+  closeOpenCheckTargetsOnTerminalInTx,
+  lockCheckTargetForRecovery,
+} from './check-store.js'
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
@@ -2180,6 +2184,12 @@ export async function reconcileReplanAndAdaptiveWaits(
              WHERE id=$1`,
             [locked.id, nextGen, doneDetail, JSON.stringify(baseHandoff), now],
           )
+          await closeOpenCheckTargetsOnTerminalInTx(
+            c,
+            locked.id,
+            `TASK_TERMINAL_PRUNED: ${doneDetail}`,
+            now,
+          )
           const node = await workflowNodeForTicketInTx(c, locked.id)
           if (node !== null) {
             // 满足 managed_workflow_node_guard：FAILED 不得直接改 ARCHIVED，须先回 READY 再归档
@@ -2256,6 +2266,12 @@ export async function reconcileReplanAndAdaptiveWaits(
                updated_at=$4
            WHERE id=$1`,
           [locked.id, nextGen, failDetail, now],
+        )
+        await closeOpenCheckTargetsOnTerminalInTx(
+          c,
+          locked.id,
+          `TASK_TERMINAL_PRUNED: ${failDetail}`,
+          now,
         )
         await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, failDetail, now)
         await ticketEvent(c, locked.id, 'ManagedSupervisorOutcomeTracked', {

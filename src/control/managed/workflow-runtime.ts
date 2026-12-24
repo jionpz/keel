@@ -58,6 +58,7 @@ import {
   isUpstreamTransientAdmissionSignal,
 } from './infra-backoff.js'
 import { isManualPauseError } from './liveness-policy.js'
+import { findOpenPrsForExternalIssueInTx } from './pr-reality-reconciler.js'
 import {
   bindWorkflowPlanObligationsInTx,
   buildBoundedRequestPreview,
@@ -137,6 +138,7 @@ export interface CreateManagedWorkflowOptions {
   readonly worktreeRoot: string
   readonly externalIssue?: string
   readonly skipExistingIssue?: true
+  readonly allowDuplicatePr?: true
   readonly intakeIssueBodyDigest?: string
   readonly operatorRedrive?: true
   /** 来源独立对账还原的首次符合接单条件时间；逾期补接时保留原始时限不顺延 */
@@ -367,6 +369,16 @@ export async function createManagedWorkflow(
         completionTarget: validated.value.package.completion_target,
       })
       if (externalIssue !== undefined) {
+        if (!options.allowDuplicatePr) {
+          const openPrs = await findOpenPrsForExternalIssueInTx(c, repoId, externalIssue)
+          if (openPrs.length > 0) {
+            const first = openPrs[0]
+            throw makeError(
+              'CONFLICT',
+              `issue ${externalIssue} 仍存在未关闭/未收口 PR #${first?.prNumber ?? '?'}（task=${first?.taskId ?? '?'}，status=${first?.taskStatus ?? '?'}）；请先运行 ticket-reconcile-pr 或显式允许重复 PR`,
+            )
+          }
+        }
         const claimed = await claimIssue(c, {
           repo_id: repoId,
           issue_ref: externalIssue,
@@ -2015,7 +2027,7 @@ export async function retryManagedWorkflow(
             (workflow.completion_target === 'pr_ready' && foundTicket.status === 'PR_READY') ||
             (workflow.completion_target === 'merged' && foundTicket.status === 'MERGED')
           if (!archiveOnly && (await ticketHasBoundCheckTarget(foundTicket.id, c))) {
-            blockReason = `ticket ${foundTicket.ticket_id} 已绑定 PR，请使用检查对账或原因对应的恢复入口`
+            blockReason = `ticket ${foundTicket.ticket_id} 已绑定 PR，若远端 PR 已合并请运行 keel managed workflow-reconcile ${workflowId} 或 keel managed ticket-reconcile-pr ${foundTicket.id}`
           } else if (!archiveOnly && !['READY', 'PAUSED'].includes(foundTicket.status)) {
             blockReason = `ticket ${foundTicket.ticket_id} 当前是 ${foundTicket.status}，无法就地重试`
           }

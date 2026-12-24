@@ -55,6 +55,7 @@ import {
   type readTaskObservedFacts,
   type TaskGitHubObservationSummary,
 } from './budget-evidence.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
   getDecisionRequest,
   listDelegationPoliciesInTx,
@@ -1658,6 +1659,12 @@ export async function executeApprovedSupervisorActionInTx(
                 clearRepeatedFailure: true,
               }),
             ],
+          )
+          await closeOpenCheckTargetsOnTerminalInTx(
+            c,
+            locked.id,
+            `TASK_TERMINAL_PRUNED: ${terminalError}`,
+            settleTime,
           )
           await syncCancelledNodeAndConvergeWorkflowInTx(
             c,

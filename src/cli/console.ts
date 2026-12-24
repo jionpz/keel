@@ -42,6 +42,7 @@ import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
+import { reconcileManagedTicketPrReality } from '../control/managed/pr-reality-reconciler.js'
 import { syncWaitingHumanPrState } from '../control/managed/pr-waiting-human-sync.js'
 import { queryProjectDecisionDetails } from '../control/managed/project-decision-query.js'
 import {
@@ -882,6 +883,23 @@ const defaultActions: ConsoleActions = {
           summary: '远端 PR 已关闭且未合并。',
           ...synced.value,
         },
+      }
+    }
+    if (synced.value.kind === 'noop' && synced.value.reason === 'not_waiting_human') {
+      const reconciledReality = await reconcileManagedTicketPrReality({
+        taskId: ticketTaskId,
+        pullRequestStates: gateways.pullRequestStates,
+        now: new Date().toISOString(),
+      })
+      if (reconciledReality.ok && reconciledReality.value.outcome === 'settled_external_merge') {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            summary: `远端 PR #${reconciledReality.value.prNumber} 已在外部合入默认分支，已收口为 DONE。`,
+            ...reconciledReality.value,
+          },
+        }
       }
     }
     const res = await reconcileManagedPullRequest(targetCtx.id, gateways.pullRequestStates)

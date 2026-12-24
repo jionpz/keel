@@ -40,7 +40,7 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import {
-  findOpenPrsForExternalIssueInTx,
+  findLiveOpenOrMergedPrsForExternalIssue,
   reconcileManagedTicketPrReality,
   reconcileManagedWorkflowReality,
 } from '../control/managed/pr-reality-reconciler.js'
@@ -718,6 +718,12 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         if (mergedTarget !== undefined && closedTarget !== undefined) {
           throw new Error('--reconcile-merged-target 与 --reconcile-closed-target 不能同时指定')
         }
+        const parseTargetIds = (raw: string): readonly string[] =>
+          raw
+            .split(',')
+            .map((part) => part.trim())
+            .filter((part) => part !== '')
+            .map((part) => uuid(part, '检查目标'))
         const result = await cancelManagedWorkflow(
           uuid(required(flags, 'workflow'), 'workflow ID'),
           Number(version),
@@ -726,14 +732,14 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
           mergedTarget
             ? {
                 reconcileMerged: {
-                  targetId: uuid(mergedTarget, '检查目标'),
+                  targetIds: parseTargetIds(mergedTarget),
                   gateway: new GitHubProvider(),
                 },
               }
             : closedTarget
               ? {
                   reconcileClosed: {
-                    targetId: uuid(closedTarget, '检查目标'),
+                    targetIds: parseTargetIds(closedTarget),
                     gateway: new GitHubProvider(),
                   },
                 }
@@ -850,20 +856,28 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
             `issue ${externalRef} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
           )
         }
+        const provider = new GitHubProvider()
         if (!allowDuplicatePr) {
-          const openPrs = await asRole('keel_control', (c) =>
-            findOpenPrsForExternalIssueInTx(c, repo.id, externalRef),
-          )
-          if (openPrs.length > 0) {
-            const first = openPrs[0]
+          const liveOpenOrMerged = await findLiveOpenOrMergedPrsForExternalIssue({
+            repoId: repo.id,
+            remoteUrl: repo.remote_url,
+            externalIssue: externalRef,
+            pullRequestStates: provider,
+          })
+          if (!liveOpenOrMerged.ok) {
             throw new Error(
-              `issue ${externalRef} 仍存在未关闭/未收口 PR #${first?.prNumber ?? '?'}（task=${first?.taskId ?? '?'}，status=${first?.taskStatus ?? '?'}）；请先运行 ticket-reconcile-pr 或显式传入 --allow-duplicate-pr`,
+              `无法核对 issue ${externalRef} 的历史绑定 PR 远端状态：${liveOpenOrMerged.error.detail}`,
+            )
+          }
+          if (liveOpenOrMerged.value.length > 0) {
+            const first = liveOpenOrMerged.value[0]
+            throw new Error(
+              `issue ${externalRef} 仍存在远端 ${first?.liveState ?? 'open'} PR #${first?.prNumber ?? '?'}（task=${first?.taskId ?? '?'}，status=${first?.taskStatus ?? '?'}）；请先运行 ticket-reconcile-pr / 关闭旧 PR，或显式传入 --allow-duplicate-pr`,
             )
           }
         }
         const preflight = await managedIngressPreflight(repo, process.env)
         if (!preflight.ok) throw new Error(preflight.error.detail)
-        const provider = new GitHubProvider()
         const driven = await runManagedIssue(
           {
             issueUrl,

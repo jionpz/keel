@@ -101,6 +101,7 @@ import {
   verifyOrRenewMergeSlotForExecutionInTx,
 } from './merge-queue-store.js'
 import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
+import { findOpenPrsForExternalIssueInTx } from './pr-reality-reconciler.js'
 import { verifyTaskObligationsForDeliveryInTx } from './requirement-obligations.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import {
@@ -1824,6 +1825,43 @@ async function executeClaim(
       return ok(undefined)
     },
   }
+  // 单原单单开 PR 守卫（#686-1）：跨工作流检测同 external_issue 是否已有其他非终态任务绑定开放 PR。
+  const duplicateOpenPr = await asRole('keel_control', async (c) => {
+    const ctx = (
+      await c.query<{ workflow_id: string | null; external_issue: string | null }>(
+        `SELECT w.id AS workflow_id,
+                COALESCE(w.external_issue, n.external_issue, t.handoff->>'root_external_issue') AS external_issue
+         FROM managed_ticket_task t
+         LEFT JOIN managed_workflow_node n ON n.ticket_task_id = t.id
+         LEFT JOIN managed_workflow w
+           ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE t.id = $1
+         LIMIT 1`,
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    if (!ctx?.external_issue) return null
+    const openPrs = await findOpenPrsForExternalIssueInTx(
+      c,
+      claim.intent.repo_id,
+      ctx.external_issue,
+      { excludeTaskId: claim.intent.task_id },
+    )
+    const conflict = openPrs.find(
+      (item) =>
+        item.workflowId !== ctx.workflow_id &&
+        item.headBranch !== null &&
+        item.headBranch !== claim.intent.head_branch,
+    )
+    return conflict === undefined ? null : { externalIssue: ctx.external_issue, conflict }
+  })
+  if (duplicateOpenPr !== null) {
+    const detail = `DUPLICATE_OPEN_PR: issue ${duplicateOpenPr.externalIssue} 已有其他工作流绑定 PR #${duplicateOpenPr.conflict.prNumber}（task=${duplicateOpenPr.conflict.taskId}，branch=${duplicateOpenPr.conflict.headBranch ?? '?'}），拒绝重复建 PR`
+    const settled = await settleActionFailure(claim, permit, 'FAILED', detail, clock(deps))
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: detail }))
+  }
+
   let pr = await deps.pullRequests.createPullRequest(prInput, dispatchCtrl)
   let ancestorLagSha: string | null = null
   if (!pr.ok && pr.error.kind === 'CONFLICT') {

@@ -295,7 +295,7 @@ export async function resumeManagedTicket(
             'CONFLICT',
             resettable
               ? `当前 CI 返工可备份并恢复本地工作区：ticket-resume ${taskId} --reset-worktree；此操作不调整范围或改写远端检查`
-              : `任务已绑定 PR，请先运行 keel inspect ticket:${taskId} --view checks 或在控制台核对远端 PR 状态`,
+              : `任务已绑定 PR，请先运行 keel managed ticket-reconcile-pr ${taskId} 或 keel inspect ticket:${taskId} --view checks 核对远端 PR 状态`,
           ),
         )
       }

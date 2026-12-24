@@ -26,6 +26,7 @@ import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { reobserveClearedPrConflict } from './check-recovery.js'
 import {
   checkAuthorizationAvailable,
+  closeOpenCheckTargetsOnTerminalInTx,
   lockCheckTargetForRecovery,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
@@ -151,6 +152,12 @@ export async function terminateTaskNonBusinessInTx(
          updated_at=$5
      WHERE id=$1`,
     [task.id, input.nextGeneration, input.lastError, nextHandoff, input.now],
+  )
+  await closeOpenCheckTargetsOnTerminalInTx(
+    c,
+    task.id,
+    `TASK_TERMINAL_PRUNED: ${input.lastError}`,
+    input.now,
   )
   await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, input.isolateReason, input.now)
   await ticketEvent(c, task.id, 'ManagedNonBusinessExit', {

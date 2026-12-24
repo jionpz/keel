@@ -24,6 +24,7 @@ import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { getManagedActionTask, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
@@ -114,7 +115,7 @@ export type SyncWaitingHumanPrStateResult =
     }
   | {
       readonly kind: 'settled_external_merge'
-      readonly status: 'PR_READY' | 'MERGED' | 'CANCELLED'
+      readonly status: 'PR_READY' | 'MERGED' | 'DONE' | 'CANCELLED'
       readonly prNumber: number
       readonly mergeSha: string | null
       readonly detail: string
@@ -831,10 +832,14 @@ async function settleExternalMergeInTx(input: {
       })
     }
 
-    // 情况 1C：远端已合并但缺少匹配的本地受控合并/验收证据 —— 不伪造任何 CI 或合并通过证据，干净结束本地跟踪并释放占用
-    const reasonText =
-      `EXTERNAL_PR_MERGED_SETTLED: PR #${currentBound.prNumber} 已在远端合并` +
-      `（merge_sha=${mergeSha ?? 'unknown'}），因缺少匹配的本地受控合并或验收证据，已结束本地跟踪并释放占用`
+    // 情况 1C：远端已合并但缺少匹配的本地受控合并/验收证据
+    // Option A（#686-26）：若已核验合入默认分支且具合法 40 位 mergeSha，收口 DONE + ManagedExternalMergeSettled 并按仓策略回写/关单；
+    // 否则保留 CANCELLED 兜底（不伪造任何验收或合并证据）。
+    const canSettleAsDone = mergeSha !== null && pr.baseBranch === lockedRepo.default_branch
+    const reasonText = canSettleAsDone
+      ? `EXTERNAL_PR_MERGED_SETTLED: PR #${currentBound.prNumber} 已在外部合入默认分支 ${lockedRepo.default_branch}（merge_sha=${mergeSha}）`
+      : `EXTERNAL_PR_MERGED_SETTLED: PR #${currentBound.prNumber} 已在远端合并` +
+        `（merge_sha=${mergeSha ?? 'unknown'}），因缺少匹配的本地受控合并或验收证据，已结束本地跟踪并释放占用`
     const pendingOutboxIds = outboxes
       .filter((row) => row.status === 'PENDING' || row.status === 'LEASED')
       .map((row) => row.id)
@@ -856,45 +861,71 @@ async function settleExternalMergeInTx(input: {
       [lockedTask.id],
     )
     await releaseMergeQueueSlotInTx(c, { holderTaskId: lockedTask.id })
-    await c.query(
-      `UPDATE managed_check_target
-       SET status='FAILED', failure_kind='BLOCKED', lease_token=NULL, lease_until=NULL,
-           next_attempt_at=NULL, last_error=$2, updated_at=$3
-       WHERE task_id=$1 AND status IN ('PENDING','CHECKING')`,
-      [lockedTask.id, reasonText, now],
+    const closedCheckTargetIds = await closeOpenCheckTargetsOnTerminalInTx(
+      c,
+      lockedTask.id,
+      reasonText,
+      now,
     )
     await cancelActiveDecisionsForTaskInTx(c, lockedTask.id, now)
 
     const nextGen = Number(lockedTask.control_generation) + 1
-    assertManagedTicketStatusTransition('WAITING_HUMAN', 'CANCELLED', 'CancelTicket')
+    const settledTaskStatus = canSettleAsDone ? 'DONE' : 'CANCELLED'
+    assertManagedTicketStatusTransition(
+      'WAITING_HUMAN',
+      settledTaskStatus,
+      canSettleAsDone ? 'ExternalMergeSettled' : 'CancelTicket',
+    )
     const nextHandoff = {
       ...handoffObj,
       external_merge_settlement: {
-        settled_as: 'CANCELLED',
+        settled_as: settledTaskStatus,
         pr_number: currentBound.prNumber,
         pr_url: currentBound.prUrl,
         bound_head_sha: currentBound.boundHeadSha,
         observed_head_sha: observedHead,
         merge_sha: mergeSha,
+        base_branch: pr.baseBranch,
+        external_manual_merge: canSettleAsDone,
         observed_at: now,
       },
     }
     await c.query(
       `UPDATE managed_ticket_task
-       SET status='CANCELLED',
-           control_generation=$2,
+       SET status=$2,
+           control_generation=$3,
            pending_decision_id=NULL,
            pending_decision_revision=NULL,
            lease_token=NULL,
            lease_until=NULL,
-           last_error=$3,
-           handoff=$4::jsonb,
-           updated_at=$5
+           last_error=$4,
+           handoff=$5::jsonb,
+           updated_at=$6
        WHERE id=$1`,
-      [lockedTask.id, nextGen, reasonText, JSON.stringify(nextHandoff), now],
+      [
+        lockedTask.id,
+        settledTaskStatus,
+        nextGen,
+        canSettleAsDone ? null : reasonText,
+        JSON.stringify(nextHandoff),
+        now,
+      ],
     )
+    if (canSettleAsDone) {
+      await ticketEvent(c, lockedTask.id, 'ManagedExternalMergeSettled', {
+        prNumber: currentBound.prNumber,
+        prUrl: currentBound.prUrl,
+        mergeSha,
+        headSha: observedHead,
+        baseBranch: pr.baseBranch,
+        headBranch: pr.headBranch,
+        mergedAt: pr.mergedAt,
+        externalManualMerge: true,
+        closedCheckTargetIds,
+      })
+    }
     await ticketEvent(c, lockedTask.id, 'ManagedTicketExternalMergeSettled', {
-      settledAs: 'CANCELLED',
+      settledAs: settledTaskStatus,
       prNumber: currentBound.prNumber,
       prUrl: currentBound.prUrl,
       boundHeadSha: currentBound.boundHeadSha,
@@ -902,13 +933,15 @@ async function settleExternalMergeInTx(input: {
       mergeSha,
       controlGeneration: nextGen,
     })
-    await ticketEvent(c, lockedTask.id, 'ManagedTicketCancelled', {
-      reason: reasonText,
-      controlGeneration: nextGen,
-      externalPrMerged: true,
-      prNumber: currentBound.prNumber,
-      mergeSha,
-    })
+    if (!canSettleAsDone) {
+      await ticketEvent(c, lockedTask.id, 'ManagedTicketCancelled', {
+        reason: reasonText,
+        controlGeneration: nextGen,
+        externalPrMerged: true,
+        prNumber: currentBound.prNumber,
+        mergeSha,
+      })
+    }
 
     if (lockedWf !== null) {
       const boundNode = (
@@ -930,9 +963,14 @@ async function settleExternalMergeInTx(input: {
         }
         await c.query(
           `UPDATE managed_workflow_node
-           SET status='CANCELLED', last_error=$2, updated_at=$3
+           SET status=$2, last_error=$3, updated_at=$4
            WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-          [boundNode.id, reasonText, now],
+          [
+            boundNode.id,
+            canSettleAsDone ? 'ARCHIVED' : 'CANCELLED',
+            canSettleAsDone ? null : reasonText,
+            now,
+          ],
         )
         await releaseSingleNodeIssueClaimsInTx(c, boundNode.id, now)
       }
@@ -944,54 +982,86 @@ async function settleExternalMergeInTx(input: {
 
       if (!isManagedWorkflowTerminal(lockedWf.status)) {
         const nodes = await listWorkflowNodesInTx(c, lockedWf.id, lockedWf.current_graph_version)
-        const summary = summarizeWorkflowNodes(nodes)
-        // 若父工作流因人工暂停或预算耗尽被阻断，仅允许在全部节点均已终态收口时收敛 CANCELLED，绝不违规唤醒为 READY
-        if (
-          summary.status !== lockedWf.status &&
-          (!isBlockedWorkflowPause || summary.status === 'CANCELLED')
-        ) {
-          const wfTrigger =
-            summary.status === 'CANCELLED'
-              ? 'WorkflowCancel'
-              : summary.status === 'READY'
-                ? lockedWf.status === 'WAITING_GATEWAY'
-                  ? 'GatewaySettled'
-                  : lockedWf.status === 'PAUSED'
-                    ? 'WorkflowRetry'
-                    : 'ResumeReady'
-                : summary.status === 'WAITING_GATEWAY'
-                  ? 'AggregateWaitingGateway'
-                  : summary.status === 'WAITING_HUMAN'
-                    ? 'AggregateWaitingHuman'
-                    : summary.status === 'PAUSED'
-                      ? 'AggregatePaused'
-                      : null
-          if (wfTrigger !== null) {
-            const wfCheck = resolveWorkflowTransition(lockedWf.status, summary.status, wfTrigger)
-            if (wfCheck.ok) {
-              await syncManagedWorkflowStatusInTx(c, lockedWf.id, summary.status, wfTrigger, {
-                expectedFromStatuses: [lockedWf.status],
-                lastError: summary.status === 'CANCELLED' ? reasonText : summary.lastError,
-                clearLease: true,
-                updatedAt: now,
-              })
-              await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
-                from: lockedWf.status,
-                to: summary.status,
-                action: 'external_pr_merged_settled',
-                prNumber: currentBound.prNumber,
-                mergeSha,
-                error: summary.status === 'CANCELLED' ? reasonText : summary.lastError,
-              })
-              if (summary.status === 'CANCELLED') {
-                await releaseWorkflowAndUnarchivedClaimsInTx(c, lockedWf.id, nodes, now)
-                await enqueueManagedWorkflowWriteback(c, {
-                  workflowId: lockedWf.id,
-                  event: 'cancelled',
-                  state: 'CANCELLED',
-                  now,
-                  reason: reasonText,
+        const allArchived = nodes.length > 0 && nodes.every((node) => node.status === 'ARCHIVED')
+        if (canSettleAsDone && allArchived) {
+          const doneTrigger =
+            lockedWf.status === 'RUNNING' ? 'AggregateDone' : 'ExternalMergeSettled'
+          const doneCheck = resolveWorkflowTransition(lockedWf.status, 'DONE', doneTrigger)
+          if (doneCheck.ok) {
+            await releaseWorkflowAndUnarchivedClaimsInTx(c, lockedWf.id, nodes, now)
+            await syncManagedWorkflowStatusInTx(c, lockedWf.id, 'DONE', doneTrigger, {
+              expectedFromStatuses: [lockedWf.status],
+              lastError: null,
+              clearLease: true,
+              updatedAt: now,
+            })
+            await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+              from: lockedWf.status,
+              to: 'DONE',
+              action: 'external_merge_settled',
+              prNumber: currentBound.prNumber,
+              mergeSha,
+            })
+            await enqueueManagedWorkflowWriteback(c, {
+              workflowId: lockedWf.id,
+              event: 'merged',
+              state: 'DONE',
+              now,
+              pullRequest: { number: currentBound.prNumber, url: currentBound.prUrl },
+              mergeSha,
+              externalManualMerge: true,
+            })
+          }
+        } else {
+          const summary = summarizeWorkflowNodes(nodes)
+          // 若父工作流因人工暂停或预算耗尽被阻断，仅允许在全部节点均已终态收口时收敛 CANCELLED，绝不违规唤醒为 READY
+          if (
+            summary.status !== lockedWf.status &&
+            (!isBlockedWorkflowPause || summary.status === 'CANCELLED')
+          ) {
+            const wfTrigger =
+              summary.status === 'CANCELLED'
+                ? 'WorkflowCancel'
+                : summary.status === 'READY'
+                  ? lockedWf.status === 'WAITING_GATEWAY'
+                    ? 'GatewaySettled'
+                    : lockedWf.status === 'PAUSED'
+                      ? 'WorkflowRetry'
+                      : 'ResumeReady'
+                  : summary.status === 'WAITING_GATEWAY'
+                    ? 'AggregateWaitingGateway'
+                    : summary.status === 'WAITING_HUMAN'
+                      ? 'AggregateWaitingHuman'
+                      : summary.status === 'PAUSED'
+                        ? 'AggregatePaused'
+                        : null
+            if (wfTrigger !== null) {
+              const wfCheck = resolveWorkflowTransition(lockedWf.status, summary.status, wfTrigger)
+              if (wfCheck.ok) {
+                await syncManagedWorkflowStatusInTx(c, lockedWf.id, summary.status, wfTrigger, {
+                  expectedFromStatuses: [lockedWf.status],
+                  lastError: summary.status === 'CANCELLED' ? reasonText : summary.lastError,
+                  clearLease: true,
+                  updatedAt: now,
                 })
+                await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+                  from: lockedWf.status,
+                  to: summary.status,
+                  action: 'external_pr_merged_settled',
+                  prNumber: currentBound.prNumber,
+                  mergeSha,
+                  error: summary.status === 'CANCELLED' ? reasonText : summary.lastError,
+                })
+                if (summary.status === 'CANCELLED') {
+                  await releaseWorkflowAndUnarchivedClaimsInTx(c, lockedWf.id, nodes, now)
+                  await enqueueManagedWorkflowWriteback(c, {
+                    workflowId: lockedWf.id,
+                    event: 'cancelled',
+                    state: 'CANCELLED',
+                    now,
+                    reason: reasonText,
+                  })
+                }
               }
             }
           }
@@ -1001,10 +1071,12 @@ async function settleExternalMergeInTx(input: {
 
     return ok({
       kind: 'settled_external_merge' as const,
-      status: 'CANCELLED' as const,
+      status: settledTaskStatus,
       prNumber: currentBound.prNumber,
       mergeSha,
-      detail: `远端 PR #${currentBound.prNumber} 已在外部合并，已结束本地跟踪（CANCELLED）并释放占用，未伪造本地验收证据。`,
+      detail: canSettleAsDone
+        ? `远端 PR #${currentBound.prNumber} 已在外部合入默认分支（${mergeSha.slice(0, 7)}），已收口为 DONE 并释放占用。`
+        : `远端 PR #${currentBound.prNumber} 已在外部合并，已结束本地跟踪（CANCELLED）并释放占用，未伪造本地验收证据。`,
     })
   })
 }
