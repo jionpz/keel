@@ -1105,6 +1105,12 @@ describe('managed check recovery', () => {
     expect(afterEv?.permit_id).not.toBe(oldTarget.permit_id)
     expect(afterEv?.authorization_id).toBe(newPolicyId)
     expect(afterEv?.authorization_version).toBe(oldPolicyMeta.version + 1)
+    const updatedTask = await getManagedTicket(seeded.taskId)
+    expect(updatedTask.ok).toBe(true)
+    const checkGate = updatedTask.ok
+      ? (updatedTask.value.handoff as { check_gate?: { permit_id?: string } } | null)?.check_gate
+      : undefined
+    expect(checkGate?.permit_id).toBe(afterEv?.permit_id)
 
     // 新增必需检查项且尚未绿灯时，重绑后绝不误判 READY
     const s2 = await seedAction({ checkTimeoutMs: 30 * 60_000 })

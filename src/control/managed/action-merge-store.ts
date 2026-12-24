@@ -1178,6 +1178,7 @@ export async function switchDirectMergeToNativeQueue(
       `UPDATE managed_action_outbox
        SET status='FAILED',
            last_error=$2,
+           result=COALESCE(result,'{}'::jsonb) || jsonb_build_object('remoteEffectUnknown', false, 'reason', 'switched_to_native_merge_queue'),
            lease_token=NULL,
            lease_until=NULL,
            updated_at=$1

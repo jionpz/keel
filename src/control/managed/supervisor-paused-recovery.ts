@@ -677,6 +677,51 @@ async function recoverPausedPrReadyStalled(
   }
   if (livePr.value.state !== 'open' || livePr.value.merged) return null
 
+  // 若存在旧 FAILED/BLOCKED 的 merge_pr outbox 缺失 remoteEffectUnknown=false，先基于刚确认的远端 open && !merged 事实落只读对账标记（#686-10）。
+  const staleFailedMergeOutboxes = await asRole('keel_control', async (c) => {
+    const updated = await c.query<{ id: string }>(
+      `UPDATE managed_action_outbox o
+       SET result = COALESCE(o.result, '{}'::jsonb) || $2::jsonb,
+           updated_at = $3
+       FROM managed_action_intent i
+       WHERE i.id = o.action_intent_id
+         AND i.task_id = $1
+         AND i.action = 'merge_pr'
+         AND o.status IN ('FAILED', 'BLOCKED')
+         AND COALESCE(o.result->>'remoteEffectUnknown', '') <> 'false'
+         AND COALESCE(o.result->'operational_fact'->>'remoteEffectUnknown', '') <> 'false'
+         AND COALESCE(o.result->'merge_attempt'->>'dispatch_phase', '') <> 'not_dispatched'
+         AND NOT (
+           o.result->'merge_attempt'->>'mode' = 'native_merge_queue'
+           AND o.result->'queue_observation'->>'state' = 'not_queued'
+         )
+       RETURNING o.id`,
+      [
+        candidate.task.id,
+        JSON.stringify({
+          remoteEffectUnknown: false,
+          reconciled_not_merged: true,
+          reconciled_at: now,
+          pr_state: 'open',
+          pr_head_sha: livePr.value.headSha,
+        }),
+        now,
+      ],
+    )
+    if (updated.rows.length > 0) {
+      await ticketEvent(c, candidate.task.id, 'ManagedActionReconciled', {
+        source: 'recoverPausedPrReadyStalled',
+        outboxIds: updated.rows.map((r) => r.id),
+        prNumber: readyTarget.pr_number,
+        prState: 'open',
+        merged: false,
+        headSha: livePr.value.headSha,
+      })
+    }
+    return updated.rows.length
+  })
+  void staleFailedMergeOutboxes
+
   const resumed = await asRole('keel_control', async (c) => {
     const locked = await lockPausedTechnicalTaskInTx(
       c,

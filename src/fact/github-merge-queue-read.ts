@@ -48,6 +48,15 @@ export const PULL_REQUEST_MERGE_QUEUE_QUERY = /* GraphQL */ `
         isMergeQueueEnabled
         isInMergeQueue
         mergeQueueEntry { state }
+        timelineItems(last: 10, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+          nodes {
+            __typename
+            ... on RemovedFromMergeQueueEvent {
+              createdAt
+              reason
+            }
+          }
+        }
       }
     }
   }
@@ -207,9 +216,11 @@ function observedMergeGroup(
 
 function observedLatestRemoval(
   pr: Readonly<Record<string, unknown>>,
+  enqueuedAt?: string,
 ): MergeQueueRemovalEvent | null {
   const timeline = record(pr.timelineItems)
   const nodes = Array.isArray(timeline?.nodes) ? timeline.nodes : []
+  const enqueuedMs = enqueuedAt !== undefined ? Date.parse(enqueuedAt) : Number.NaN
   let best: MergeQueueRemovalEvent | null = null
   let bestMs = Number.NEGATIVE_INFINITY
   for (const rawNode of nodes) {
@@ -220,6 +231,7 @@ function observedLatestRemoval(
     if (createdAt === undefined) continue
     const parsedMs = Date.parse(createdAt)
     if (!Number.isFinite(parsedMs)) continue
+    if (Number.isFinite(enqueuedMs) && parsedMs < enqueuedMs) continue
     const reason = safeShortText(node.reason, 80) ?? null
     if (parsedMs >= bestMs) {
       bestMs = parsedMs
@@ -245,6 +257,7 @@ export function parsePullRequestMergeQueue(
     readonly number: number
     readonly expected?: PullRequestMergeQueueInput['expected']
     readonly fallbackReason?: 'no_exact_group_binding' | 'query_field_unavailable'
+    readonly enqueuedAt?: string
   },
 ): Result<PullRequestMergeQueueSnapshot> {
   const { repository, slug, number, expected, fallbackReason = 'no_exact_group_binding' } = binding
@@ -289,7 +302,7 @@ export function parsePullRequestMergeQueue(
         ? 'disabled'
         : 'unknown'
   const membership = observedMembership(pr)
-  const latestRemoval = observedLatestRemoval(pr)
+  const latestRemoval = observedLatestRemoval(pr, binding.enqueuedAt)
   // 网关读取期间状态竞争也可能相互矛盾；不能从它推导排队、禁用或放行。
   if (branchCapability === 'disabled' && membership.state === 'queued')
     return ok(unavailablePullRequestMergeQueue(repository, number, 'incomplete_response'))

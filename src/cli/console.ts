@@ -2719,7 +2719,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     ),
     query(
       `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
-              required_checks, status, failure_kind, deadline_at, reobserve_deadline_at,
+              required_checks, status, failure_kind, deadline_at, active_deadline_at, reobserve_deadline_at,
               lease_until, attempts, last_observed_at, last_error, created_at, updated_at
        FROM managed_check_target
        WHERE task_id = $1

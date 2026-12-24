@@ -303,6 +303,7 @@ export interface CheckTargetRecord {
   readonly status: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
   readonly failure_kind?: string | null
   readonly deadline_at?: string | null
+  readonly active_deadline_at?: string | null
   readonly reobserve_deadline_at?: string | null
   readonly lease_until?: string | null
   readonly attempts: number

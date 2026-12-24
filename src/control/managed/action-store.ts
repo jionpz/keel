@@ -1388,6 +1388,44 @@ export async function reissueConsumedCheckPermitForCurrentGenerationInTx(
   const authorizationEpoch = Number(epochRow.rows[0]?.epoch)
   if (!Number.isSafeInteger(authorizationEpoch) || authorizationEpoch < 0) return null
 
+  // 若旧决策引用的 delegation_policy 已失效或被新版本替代，而新策略已直接授权本动作，则不强绑陈旧决策避免触发 PG guard 异常（#686-14）。
+  let attachDecision = intent.decision !== undefined
+  if (intent.decision !== undefined) {
+    const stalePolicyRef = await c.query(
+      `SELECT 1
+       FROM managed_decision_resolution res
+       CROSS JOIN LATERAL jsonb_array_elements(res.authority_refs) AS a(value)
+       LEFT JOIN managed_delegation_policy dp
+         ON a.value->>'kind' = 'delegation_policy'
+        AND dp.id = (a.value->>'id')::uuid
+        AND dp.project_id = $3
+        AND dp.version = (a.value->>'version')::int
+       WHERE res.id = $1
+         AND res.request_id = $2
+         AND a.value->>'kind' = 'delegation_policy'
+         AND (
+           dp.id IS NULL
+           OR dp.revoked_at IS NOT NULL
+           OR dp.superseded_by IS NOT NULL
+           OR (dp.valid_until IS NOT NULL AND dp.valid_until <= $4::timestamptz)
+         )
+       LIMIT 1`,
+      [intent.decision.resolution_id, intent.decision.request_id, intent.project_id, now],
+    )
+    if (stalePolicyRef.rowCount !== 0) {
+      const hasHumanDisposition = await c.query(
+        `SELECT 1 FROM managed_decision_resolution
+         WHERE id = $1 AND disposition = 'human_confirmed' LIMIT 1`,
+        [intent.decision.resolution_id],
+      )
+      if (hasHumanDisposition.rowCount === 0) {
+        attachDecision = false
+      } else {
+        return null
+      }
+    }
+  }
+
   const permitId = randomUUID()
   const expiresAt = new Date(Date.parse(now) + 300_000).toISOString()
   await c.query(
@@ -1415,10 +1453,10 @@ export async function reissueConsumedCheckPermitForCurrentGenerationInTx(
       authorizationEpoch,
       expectedControlGeneration,
       JSON.stringify(decision.budget),
-      intent.decision?.request_id ?? null,
-      intent.decision?.request_revision ?? null,
-      intent.decision?.resolution_id ?? null,
-      intent.decision?.digest ?? null,
+      attachDecision ? (intent.decision?.request_id ?? null) : null,
+      attachDecision ? (intent.decision?.request_revision ?? null) : null,
+      attachDecision ? (intent.decision?.resolution_id ?? null) : null,
+      attachDecision ? (intent.decision?.digest ?? null) : null,
       intent.head_sha,
       intent.diff_digest,
       actionTargetDigest(intent),
@@ -1463,34 +1501,43 @@ export async function rebindCheckTargetPermitIfNeededInTx(
   ) {
     return { target, rebound: false }
   }
-  const newPermit = await reissueConsumedCheckPermitForCurrentGenerationInTx(c, {
-    task,
-    intent,
-    expectedControlGeneration: Number(task.control_generation),
-    now,
-  })
-  if (newPermit === null) {
+  await c.query('SAVEPOINT keel_rebind_check_permit')
+  try {
+    const newPermit = await reissueConsumedCheckPermitForCurrentGenerationInTx(c, {
+      task,
+      intent,
+      expectedControlGeneration: Number(task.control_generation),
+      now,
+    })
+    if (newPermit === null) {
+      await c.query('RELEASE SAVEPOINT keel_rebind_check_permit')
+      return { target, rebound: false }
+    }
+    await c.query(
+      `UPDATE managed_check_target
+       SET permit_id=$2,
+           authorization_id=$3,
+           authorization_version=$4,
+           required_checks=$5::jsonb,
+           updated_at=$6
+       WHERE id=$1`,
+      [
+        target.id,
+        newPermit.id,
+        newPermit.authorization.id,
+        newPermit.authorization.version,
+        JSON.stringify(newPermit.required_checks),
+        now,
+      ],
+    )
+    await c.query('RELEASE SAVEPOINT keel_rebind_check_permit')
+    const reloaded = await lockCheckTargetForRecovery(c, target.id)
+    return { target: reloaded ?? target, rebound: true }
+  } catch {
+    await c.query('ROLLBACK TO SAVEPOINT keel_rebind_check_permit')
+    await c.query('RELEASE SAVEPOINT keel_rebind_check_permit')
     return { target, rebound: false }
   }
-  await c.query(
-    `UPDATE managed_check_target
-     SET permit_id=$2,
-         authorization_id=$3,
-         authorization_version=$4,
-         required_checks=$5::jsonb,
-         updated_at=$6
-     WHERE id=$1`,
-    [
-      target.id,
-      newPermit.id,
-      newPermit.authorization.id,
-      newPermit.authorization.version,
-      JSON.stringify(newPermit.required_checks),
-      now,
-    ],
-  )
-  const reloaded = await lockCheckTargetForRecovery(c, target.id)
-  return { target: reloaded ?? target, rebound: true }
 }
 
 export async function markActionExecuting(

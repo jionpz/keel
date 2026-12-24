@@ -679,4 +679,196 @@ describe('PR 4: 因果合并队列分流、push_and_pr 滞后与 PR_READY_STALLE
     expect(gw.value.status).toBe('UNCERTAIN')
     expect(createPr).toHaveBeenCalledTimes(3)
   })
+
+  it('parsePullRequestMergeQueue 按 enqueuedAt 过滤历史移出事件且兼容回退查询', () => {
+    const filtered = parsePullRequestMergeQueue(
+      {
+        data: {
+          repository: {
+            nameWithOwner: 'acme/widget',
+            pullRequest: {
+              number: 42,
+              state: 'OPEN',
+              headRefOid: 'a'.repeat(40),
+              baseRefName: 'main',
+              isMergeQueueEnabled: true,
+              isInMergeQueue: false,
+              mergeQueueEntry: null,
+              timelineItems: {
+                nodes: [
+                  {
+                    __typename: 'RemovedFromMergeQueueEvent',
+                    createdAt: '2026-12-23T10:00:00.000Z',
+                    reason: 'FAILED_CHECKS',
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        repository: 'https://github.com/acme/widget.git',
+        slug: 'acme/widget',
+        number: 42,
+        enqueuedAt: '2026-12-23T11:00:00.000Z',
+      },
+    )
+    expect(
+      filtered.ok && filtered.value.state === 'observed'
+        ? filtered.value.latestRemoval
+        : 'unexpected',
+    ).toBeUndefined()
+  })
+
+  it('push_and_pr 在 CONFLICT 诊断不含 SHA 时经 pullRequestStates 实时回查识别读写滞后（#686-3）', async () => {
+    const seeded = await seedMergingTask()
+    writeFileSync(join(seeded.root, 'lag-live.txt'), 'lag-live\n', 'utf8')
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Keel Test',
+      GIT_AUTHOR_EMAIL: 'keel@example.com',
+      GIT_COMMITTER_NAME: 'Keel Test',
+      GIT_COMMITTER_EMAIL: 'keel@example.com',
+    }
+    execFileSync('git', ['-C', seeded.root, 'add', '-A'], { env: gitEnv })
+    execFileSync('git', ['-C', seeded.root, 'commit', '-m', 'feat: lag live'], { env: gitEnv })
+    const realNewHead = execFileSync('git', ['-C', seeded.root, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim()
+    const baseline = (
+      await asOwner((c) =>
+        c.query<{ baseline_commit: string }>(
+          `SELECT baseline_commit FROM managed_ticket_task WHERE id=$1`,
+          [seeded.taskId],
+        ),
+      )
+    ).rows[0]?.baseline_commit
+    if (!baseline) throw new Error('missing baseline_commit')
+    const realDiff = await diffDigest(seeded.root, baseline, realNewHead)
+    if (!realDiff.ok) throw new Error(realDiff.error.detail)
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET status='RUNNING', current_stage='land' WHERE id=$1`,
+        [seeded.taskId],
+      )
+      await c.query(
+        `UPDATE managed_action_outbox SET status='FAILED', result='{"remoteEffectUnknown":false}'::jsonb WHERE id=$1`,
+        [seeded.outboxId],
+      )
+      await enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        remote_url: 'https://github.com/acme/widget.git',
+        base_branch: 'main',
+        head_branch: 'ai/mq-test',
+        head_sha: realNewHead,
+        diff_digest: realDiff.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: ['https://github.com/acme/widget.git'],
+        pr_title: 'feat: lag live',
+        pr_body: 'body',
+        created_at: NOW,
+      })
+    })
+    const createPr = vi
+      .fn()
+      .mockResolvedValue(err(makeError('CONFLICT', '开放 PR #42 的 head 与 intent 不一致')))
+    const gw = await runActionGatewayOnce({
+      push: {
+        inspect: async () => ok({ state: 'present', headSha: realNewHead }),
+        push: async () => ok({ headSha: realNewHead, created: false }),
+      },
+      pullRequests: {
+        findExistingPullRequest: async () => ok(null),
+        createPullRequest: createPr,
+      },
+      pullRequestStates: {
+        getPullRequest: async () =>
+          ok({
+            number: 42,
+            url: 'https://github.com/acme/widget/pull/42',
+            state: 'open',
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: null,
+            headSha: seeded.headSha,
+            baseSha: null,
+            headBranch: 'ai/mq-test',
+            baseBranch: 'main',
+            mergeable: true,
+            mergeableState: 'clean',
+          }),
+      },
+      prReadAfterWriteBackoffMs: [0, 0],
+      now: () => NOW,
+    })
+    expect(gw.ok).toBe(true)
+    if (!gw.ok || gw.value === null) return
+    expect(gw.value.status).toBe('UNCERTAIN')
+    expect(createPr).toHaveBeenCalledTimes(3)
+  })
+
+  it('MANUALLY_REMOVED 出队不触发自动重新入队且不误诊 merge_group_trigger_missing（#686-9）', async () => {
+    const seeded = await seedMergingTask({ hasMergeGroupWorkflow: false })
+    const mqStates = {
+      getPullRequest: async () =>
+        ok({
+          number: 42,
+          url: 'https://github.com/acme/widget/pull/42',
+          state: 'open' as const,
+          merged: false,
+          mergedAt: null,
+          mergeSha: null,
+          closedAt: null,
+          headSha: seeded.headSha,
+          baseSha: seeded.baseSha,
+          headBranch: 'ai/mq-test',
+          baseBranch: 'main',
+          mergeable: true,
+          mergeableState: 'clean',
+        }),
+      readPullRequestMergeQueue: async () =>
+        ok({
+          repository: 'https://github.com/acme/widget.git',
+          number: 42,
+          state: 'observed' as const,
+          headSha: seeded.headSha,
+          baseBranch: 'main',
+          branchCapability: 'enabled' as const,
+          membership: { state: 'not_queued' as const },
+          mergeGroup: {
+            state: 'group_unknown' as const,
+            reason: 'no_exact_group_binding' as const,
+          },
+          latestRemoval: { createdAt: NOW, reason: 'MANUALLY_REMOVED' },
+        }),
+    }
+    const res = await reconcileAction(seeded.outboxId, {
+      push: {
+        inspect: async () => ok({ state: 'present', headSha: seeded.headSha }),
+        push: async () => err(makeError('PERMISSION_DENIED', 'readonly')),
+      },
+      pullRequests: {
+        findExistingPullRequest: async () => ok(null),
+        createPullRequest: async () => err(makeError('PERMISSION_DENIED', 'readonly')),
+      },
+      pullRequestStates: mqStates,
+      now: () => NOW,
+    })
+    expect(res.ok).toBe(true)
+    const row = (
+      await asOwner((c) =>
+        c.query<{ status: string; last_error: string | null }>(
+          `SELECT status, last_error FROM managed_ticket_task WHERE id=$1`,
+          [seeded.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(row?.status).toBe('PAUSED')
+    expect(row?.last_error ?? '').not.toContain('merge_group')
+  })
 })

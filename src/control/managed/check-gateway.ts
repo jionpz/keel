@@ -566,17 +566,33 @@ export async function runCheckGatewayOnce(
     notBeforeMs: number | undefined,
   ): Promise<Result<ManagedCheckGatewayResult>> => {
     const nowMs = Date.parse(checkedAt)
-    if (nowMs >= deadline)
+    const maxAbsoluteMs = createdAtMs + maxActiveMs
+    const canExtendOnTransient =
+      canExtendActive && Number.isFinite(maxAbsoluteMs) && nowMs < maxAbsoluteMs
+    if (nowMs >= deadline && !canExtendOnTransient)
       return failClaim(observedClaim, `CHECK_TIMEOUT: ${detail}`, [], checkedAt)
     const delay =
       pollInterval(deps) * 2 ** Math.min(3, Math.max(observedClaim.target.attempts - 1, 0))
-    // 限流只推迟当前目标的重观测，不能延长截止时间或授权任何动作。
     const hint = notBeforeMs ?? nowMs
     const usableHint = Number.isSafeInteger(hint) && Number.isFinite(new Date(hint).getTime())
+    const extendedDeadlineMs = canExtendOnTransient
+      ? Math.min(Math.max(deadline, nowMs + Math.max(delay, 60_000)), maxAbsoluteMs)
+      : deadline
     const next = new Date(
-      Math.min(Math.max(nowMs + delay, usableHint ? hint : nowMs), deadline),
+      Math.min(Math.max(nowMs + delay, usableHint ? hint : nowMs), extendedDeadlineMs),
     ).toISOString()
-    const deferred = await deferCheck(observedClaim, [], next, detail, checkedAt)
+    const nextActiveDeadlineAt =
+      nowMs >= deadline && canExtendOnTransient
+        ? new Date(extendedDeadlineMs).toISOString()
+        : undefined
+    const deferred = await deferCheck(
+      observedClaim,
+      [],
+      next,
+      detail,
+      checkedAt,
+      ...(nextActiveDeadlineAt === undefined ? [] : [nextActiveDeadlineAt]),
+    )
     return deferred.ok ? ok(result(observedClaim, 'CHECKING', { error: detail })) : deferred
   }
   const observationError = snapshot.ok
@@ -808,6 +824,7 @@ export async function runCheckGatewayOnce(
     [],
     resolvedIntegrationTreeSha,
   )
+  let resolvedDigest = digest
   const ready = await finalizeCheckReady(claim, readyDrafts, digest, handoff, {
     checkedAt,
     now: () => clock(deps),
@@ -817,7 +834,25 @@ export async function runCheckGatewayOnce(
       const rebound = await rebindCheckTargetPermitIfNeededInTx(c, claim.task, target, now)
       return rebound.rebound ? rebound.target : null
     },
+    resolveReadyPayload: (effectiveTarget) => {
+      const effectiveClaim: ManagedCheckClaim = { ...claim, target: effectiveTarget }
+      const effectiveDigest = evidenceDigest(effectiveTarget, snapshot.value, readyDrafts)
+      resolvedDigest = effectiveDigest
+      return {
+        evidenceDigest: effectiveDigest,
+        handoff: checkHandoff(
+          effectiveClaim,
+          snapshot.value,
+          readyDrafts,
+          'READY',
+          effectiveDigest,
+          null,
+          [],
+          resolvedIntegrationTreeSha,
+        ),
+      }
+    },
   })
   if (!ready.ok) return ready
-  return ok(result(claim, 'READY', { evidenceDigest: digest }))
+  return ok(result(claim, 'READY', { evidenceDigest: resolvedDigest }))
 }

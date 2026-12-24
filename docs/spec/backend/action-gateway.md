@@ -118,6 +118,8 @@ push 或 PR 结果不确定时：
 - 普通执行网关重新认领并签发当前 permit；远端同头不会重复 push。GitHub 创建 PR 在已有 PR 回查与凭据解析之后、实际发送前复核 repo/base/HEAD/diff 与当前授权。等待锁定授权的查询结束后，再用当前时钟检查许可、签发策略与决议引用授权中的最早有效期；拒绝发送时不否认先前的 push，仍保留 UNCERTAIN。命名分支的创建请求不提供远端 SHA 的原子前置条件。对账不盲目重放 push，也不把数据库提交当成 GitHub exactly-once。
 
 批量对账每轮最多取 20 条到期项，按本次未知或下一次允许观测的时间从早到晚选择。
+
+- `push_and_pr` 遇到旧 PR head 不匹配的 `CONFLICT` 诊断时，即使诊断文本不含双 SHA，也通过 `pullRequestStates.getPullRequest` 实时回查远端 PR head，识别读写滞后后做短退避重试并保持 `UNCERTAIN`；Merge Queue 对账透传 `enqueuedAt` 过滤历史移出事件，仅对 allowlist 原因（`CHECKS_TIMED_OUT`、`QUEUE_CLEARED`、`MERGE_QUEUE_REMOVED` 或无原因）自动重新入队，显式人工移出或分支保护失败不误报缺少 `merge_group` 触发器；`PAUSED / PR_READY_STALLED` 下缺少 `remoteEffectUnknown=false` 的陈旧 `merge_pr` 经只读 PR 状态核验未合并后自动修复并恢复 `PR_READY`；`finalizeCheckReady` 在许可重绑时同步重算 `evidenceDigest` 与 `handoff.check_gate.permit_id`，`recoverStaleCheckTarget` 同时尊重 `active_deadline_at`。
 若实际回查后仍是 `UNCERTAIN`，只把这条动作的 `next_attempt_at` 推迟到默认批量对账周期（60 秒）和有效 GitHub 限流时间下界中的较晚值，
 不改原始错误、执行尝试数、许可或 `updated_at`，也不把未知写入当成未发生。
 到期和选窗顺序以数据库为准，进程重启不重置；未观察项与未到期项仍然可见。同一 API 来源、仓库主机及凭据的只读对账共享进程内等待窗口，其他主机或凭据不受影响；命中等待窗口只读出限流提示，不是成功或新授权。
