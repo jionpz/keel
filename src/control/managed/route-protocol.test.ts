@@ -274,11 +274,26 @@ describe('managed route protocol', () => {
     expect(validateTicketPackage(built.value).ok).toBe(true)
   })
 
-  it('拒绝重新计算了摘要的旧协议、旧来源、缺少工具策略或缺少工具档的路线包', () => {
+  it('接受新 source_commit 与可选 source_version 并透传到 ticket 包；拒绝旧协议、缺失工具策略或缺少工具档的路线包', () => {
     const route = fixtureRoutePackage()
+    const upgraded = {
+      ...route,
+      protocol_version: '2.1',
+      source_commit: 'b'.repeat(40),
+      source_version: '5.0.0',
+    }
+    upgraded.content_digest = routePackageDigest(upgraded)
+    const validatedUpgraded = validateRoutePackage(upgraded)
+    expect(validatedUpgraded.ok).toBe(true)
+    const node = fixtureRoutePlan('S', 1).tickets[0]
+    if (node !== undefined && validatedUpgraded.ok) {
+      const derived = buildTicketPackageForNode(validatedUpgraded.value.package, node)
+      expect(derived.ok).toBe(true)
+      if (derived.ok) expect(derived.value.source_version).toBe('5.0.0')
+    }
+
     for (const pkg of [
       { ...route, protocol_version: '1.0' },
-      { ...route, source_commit: 'b'.repeat(40) },
       { ...route, tool_policy: undefined },
       {
         ...route,

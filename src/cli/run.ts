@@ -34,7 +34,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
   db-migrate [up|down|...] [--allow-empty-init]   仅面向经确认 KEEL_DATABASE_URL 执行受控迁移
   managed <subcommand>                         人工拍板、任务控制、策略与排障命令（keel managed --help 查看分组清单）
   console [--port <port>] [--host <host>]      Web 控制台（默认 http://127.0.0.1:4321）
-  register-repo [<remoteUrl>] [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册仓库（目录内可省略参数自动推断）
+  register-repo [<remoteUrl>] [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>|--clear-route-package]   注册仓库（目录内可省略参数自动推断；路线包默认回退内置 pr_ready 包）
   status [--repo <id|url>] [--json]            只读查询仓库队列、等人工与阻塞/过滤可见性（省略 --repo 自动推断当前或已注册仓库）
   inspect <ref> [-v|--view state|checks|queue] [--json]   只读检查工作项与 PR 证据
   work inspect <ref> [--json]                  inspect 完整别名（支持 -v/--view state|checks|queue）

@@ -42,28 +42,7 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
-  const tools = JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')) as {
-    source_commit: string
-    content_digest: string
-  }
-  const verify = JSON.parse(readFileSync('config/jstack-managed-verify.json', 'utf8')) as {
-    source_version: string
-    source_commit: string
-    policy: unknown
-  }
-  if (
-    !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(verify.source_version) ||
-    !/^[0-9a-f]{40}$/.test(verify.source_commit) ||
-    tools.source_commit !== verify.source_commit ||
-    !/^[0-9a-f]{64}$/.test(tools.content_digest)
-  ) {
-    throw new Error('JStack 工具策略和托管验证策略必须来自同一有效版本与提交')
-  }
-  const managedTypes: string[] = [
-    `export const JSTACK_SOURCE = ${JSON.stringify({ version: verify.source_version, commit: verify.source_commit })} as const`,
-    `export const JSTACK_TOOL_POLICY_DIGEST = ${JSON.stringify(tools.content_digest)} as const`,
-    `export const JSTACK_MANAGED_VERIFY_POLICY = ${JSON.stringify(verify.policy)} as const`,
-  ]
+  const managedTypes: string[] = []
   const managedSchemas: string[] = []
   for (const file of managedFiles) {
     const schema = JSON.parse(readFileSync(join(SCHEMA_DIR, file), 'utf8'))

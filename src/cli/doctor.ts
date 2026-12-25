@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -419,6 +419,113 @@ function countDirEntries(dir: string): number {
   }
 }
 
+function isUnregisteredLegacyJstackV5Plugin(pluginName: string, receiptsDir: string): boolean {
+  return (
+    (pluginName === 'flow' || pluginName === 'spec') &&
+    !existsSync(join(receiptsDir, `${pluginName}.json`))
+  )
+}
+
+function isClaudeOrphanedVersionDir(versionDir: string): boolean {
+  try {
+    const dirStat = lstatSync(versionDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false
+    const markerPath = join(versionDir, '.orphaned_at')
+    const markerStat = lstatSync(markerPath)
+    if (markerStat.isSymbolicLink() || !markerStat.isFile()) return false
+    return /^\d{10,16}$/.test(readFileSync(markerPath, 'utf8').trim())
+  } catch {
+    return false
+  }
+}
+
+function countClaudePlugins(home: string): number {
+  const pluginsRoot = join(home, '.claude', 'plugins')
+  const receiptsDir = join(pluginsRoot, '.jstack-receipts')
+  const cacheRoot = join(pluginsRoot, 'cache')
+  let count = 0
+  try {
+    for (const marketplace of readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (marketplace.name.startsWith('.') || !marketplace.isDirectory()) continue
+      const mpDir = join(cacheRoot, marketplace.name)
+      for (const plugin of readdirSync(mpDir, { withFileTypes: true })) {
+        if (plugin.name.startsWith('.') || !plugin.isDirectory()) continue
+        if (
+          marketplace.name === 'jstack' &&
+          isUnregisteredLegacyJstackV5Plugin(plugin.name, receiptsDir)
+        ) {
+          continue
+        }
+        const pluginDir = join(mpDir, plugin.name)
+        const hasActiveVersion = readdirSync(pluginDir, { withFileTypes: true }).some((ver) => {
+          if (ver.name.startsWith('.')) return false
+          if (!ver.isDirectory() && !ver.isSymbolicLink()) return false
+          return !isClaudeOrphanedVersionDir(join(pluginDir, ver.name))
+        })
+        if (hasActiveVersion) count += 1
+      }
+    }
+  } catch {
+    // 忽略不存在或不可读的缓存目录
+  }
+  try {
+    for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || !entry.isDirectory()) continue
+      if (entry.name === 'cache' || entry.name === 'marketplaces') continue
+      count += 1
+    }
+  } catch {
+    // 忽略不存在或不可读的插件目录
+  }
+  return count
+}
+
+function countOmpCachedPlugins(home: string): number {
+  const pluginsRoot = join(home, '.omp', 'plugins')
+  const receiptsDir = join(pluginsRoot, '.jstack-receipts')
+  const cacheDir = join(pluginsRoot, 'cache', 'plugins')
+  let count = 0
+  try {
+    for (const entry of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      const legacyMatch = /^jstack___(flow|spec)___/.exec(entry.name)
+      if (legacyMatch?.[1] && isUnregisteredLegacyJstackV5Plugin(legacyMatch[1], receiptsDir)) {
+        continue
+      }
+      count += 1
+    }
+  } catch {
+    return 0
+  }
+  return count
+}
+
+function countCodexCachedPlugins(home: string): number {
+  const pluginsRoot = join(home, '.codex', 'plugins')
+  const receiptsDir = join(pluginsRoot, '.jstack-receipts')
+  const cacheDir = join(pluginsRoot, 'cache')
+  let count = 0
+  try {
+    for (const marketplace of readdirSync(cacheDir, { withFileTypes: true })) {
+      if (marketplace.name.startsWith('.') || !marketplace.isDirectory()) continue
+      const mpDir = join(cacheDir, marketplace.name)
+      for (const plugin of readdirSync(mpDir, { withFileTypes: true })) {
+        if (plugin.name.startsWith('.')) continue
+        if (
+          marketplace.name === 'jstack' &&
+          isUnregisteredLegacyJstackV5Plugin(plugin.name, receiptsDir)
+        ) {
+          continue
+        }
+        count += 1
+      }
+    }
+  } catch {
+    return 0
+  }
+  return count
+}
+
 function readJsonRecord(filePath: string): Record<string, unknown> | null {
   try {
     if (!existsSync(filePath)) return null
@@ -487,7 +594,8 @@ function inspectHarnessConfig(
       skills_count: sharedSkills + countDirEntries(join(dir, 'skills')),
       mcp_count: 0,
       hooks_configured: false,
-      extensions_count: countDirEntries(join(dir, 'plugins')),
+      extensions_count:
+        countDirEntries(join(dir, 'plugins')) + countDirEntries(join(dir, 'jstack')),
       hints: ['只探测默认目录和 CLI 版本；不读取供应商凭据。托管时不加载项目级插件/配置。'],
     }
   }
@@ -503,7 +611,8 @@ function inspectHarnessConfig(
     const skillsCount = countDirEntries(join(home, '.omp', 'agent', 'skills')) + sharedSkills
     const extensionsCount =
       countDirEntries(join(home, '.omp', 'agent', 'extensions')) +
-      countDirEntries(join(home, '.omp', 'extensions'))
+      countDirEntries(join(home, '.omp', 'extensions')) +
+      countOmpCachedPlugins(home)
     const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
     const hooksConfigured =
       existsSync(join(home, '.omp', 'agent', 'hooks.json')) || objectKeysCount(settings?.hooks) > 0
@@ -531,7 +640,9 @@ function inspectHarnessConfig(
     const settings = readJsonRecord(join(home, '.pi', 'agent', 'settings.json'))
     const mcpDoc = readJsonRecord(join(home, '.pi', 'agent', 'mcp.json'))
     const skillsCount = countDirEntries(join(home, '.pi', 'agent', 'skills')) + sharedSkills
-    const extensionsCount = countDirEntries(join(home, '.pi', 'agent', 'extensions'))
+    const extensionsCount =
+      countDirEntries(join(home, '.pi', 'agent', 'extensions')) +
+      countDirEntries(join(home, '.pi', 'agent', 'jstack'))
     const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
     const hooksConfigured = objectKeysCount(settings?.hooks) > 0
     if (!available) hints.push('请安装 Pi coding agent（pi）并确认其位于 PATH 中。')
@@ -556,7 +667,7 @@ function inspectHarnessConfig(
     const settings = readJsonRecord(settingsPath)
     const claudeJson = readJsonRecord(join(home, '.claude.json'))
     const skillsCount = countDirEntries(join(home, '.claude', 'skills')) + sharedSkills
-    const extensionsCount = countDirEntries(join(home, '.claude', 'plugins'))
+    const extensionsCount = countClaudePlugins(home)
     const mcpCount = objectKeysCount(settings?.mcpServers) + objectKeysCount(claudeJson?.mcpServers)
     const hooksConfigured = objectKeysCount(settings?.hooks) > 0
     if (!available) hints.push('请安装 Claude Code CLI（claude）并确认其位于 PATH 中。')
@@ -581,6 +692,7 @@ function inspectHarnessConfig(
     ? inspectCodexToml(codexConfigPath)
     : { mcpCount: 0, deprecatedKeys: false }
   const skillsCount = countDirEntries(join(home, '.codex', 'skills')) + sharedSkills
+  const codexPluginsCount = countCodexCachedPlugins(home)
   const hooksConfigured = existsSync(join(home, '.codex', 'hooks.json'))
   if (!available) hints.push('请安装 Codex CLI（codex）并确认其位于 PATH 中。')
   if (!codexPresent) hints.push('未检测到 ~/.codex/config.toml，可先在宿主初始化 Codex 配置。')
@@ -596,7 +708,7 @@ function inspectHarnessConfig(
     skills_count: skillsCount,
     mcp_count: parsedToml.mcpCount,
     hooks_configured: hooksConfigured,
-    extensions_count: 0,
+    extensions_count: codexPluginsCount,
     hints,
   }
 }

@@ -1,17 +1,88 @@
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import { parseToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
-import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
 import {
-  JSTACK_MANAGED_VERIFY_POLICY,
-  JSTACK_SOURCE,
-  JSTACK_TOOL_POLICY_DIGEST,
-  MANAGED_SCHEMAS,
-} from '../../generated/managed.js'
+  parseToolPolicy,
+  type ToolCapability,
+  type ToolPolicyDocument,
+} from '../../execution/tool-policy.js'
+import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
+import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { sliceUtf8Head, sliceUtf8Tail, utf8ByteLength } from '../../shared/fault-capsule.js'
 
 export const TICKET_STAGE_ORDER = ['execute', 'verify', 'review', 'land'] as const
+export const MANAGED_PROTOCOL_VERSION_RE = /^2\.\d+$/
+
+/** 独立验证最低报告份数下界（控制面硬约束，外部包只允许调高不允许削弱）。 */
+export const MANAGED_MIN_VERIFY_REPORTS_BY_SIZE = {
+  XS: 1,
+  S: 1,
+  M: 1,
+  L: 2,
+  XL: 2,
+} as const
+
+const ALL_CAPABILITIES: readonly ToolCapability[] = [
+  'read',
+  'grep',
+  'find',
+  'ls',
+  'edit',
+  'write',
+  'bash',
+  'delegate',
+  'web_search',
+  'web_fetch',
+]
+
+/** 控制面各阶段工具能力天花板（同时约束 capabilities 与 optional_capabilities）。 */
+export const MANAGED_STAGE_CAPABILITY_CEILINGS: Readonly<
+  Record<'plan' | 'execute' | 'verify' | 'review' | 'land', ReadonlySet<ToolCapability>>
+> = {
+  plan: new Set<ToolCapability>(ALL_CAPABILITIES),
+  execute: new Set<ToolCapability>(ALL_CAPABILITIES),
+  verify: new Set<ToolCapability>(['read', 'grep', 'find', 'ls', 'bash', 'delegate']),
+  review: new Set<ToolCapability>(['read', 'grep', 'find', 'ls', 'bash', 'delegate']),
+  land: new Set<ToolCapability>(['read', 'grep', 'find', 'ls', 'bash']),
+}
+
+/** 控制面只读辅助角色工具能力天花板（严禁 edit/write/bash/delegate）。 */
+export const MANAGED_READONLY_ROLE_CEILINGS: Readonly<
+  Record<'tianwen' | 'router', ReadonlySet<ToolCapability>>
+> = {
+  tianwen: new Set<ToolCapability>(['read', 'grep', 'find', 'ls', 'web_search', 'web_fetch']),
+  router: new Set<ToolCapability>(['read', 'grep', 'find', 'ls']),
+}
+
+const VERIFY_REPORT_SIZES = ['XS', 'S', 'M', 'L', 'XL'] as const
+
+function checkProfileCeiling(
+  profileName: string,
+  profile: ToolPolicyDocument['profiles'][string] | undefined,
+  ceiling: ReadonlySet<ToolCapability>,
+  subject: string,
+  scopePrefix: string,
+): Result<true> {
+  if (profile === undefined) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}${subject} 引用的 profile 不存在：${profileName}`,
+      ),
+    )
+  }
+  for (const cap of [...profile.capabilities, ...profile.optional_capabilities]) {
+    if (!ceiling.has(cap)) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}${subject} 的 tool_profile (${profileName}) 含能力 ${cap}，超出控制面权限天花板`,
+        ),
+      )
+    }
+  }
+  return ok(true)
+}
 
 const ajv = new Ajv2020({ allErrors: true })
 const packageValidator = ajv.compile<JstackTicketPackage>(MANAGED_SCHEMAS.ticket_package)
@@ -94,28 +165,11 @@ export function validateManagedPackageCore(
   const parsedPolicy = parseToolPolicy(pkg.tool_policy)
   if (!parsedPolicy.ok) return parsedPolicy
   const policy = parsedPolicy.value
-  if (
-    policy.source_commit !== JSTACK_SOURCE.commit ||
-    policy.content_digest !== JSTACK_TOOL_POLICY_DIGEST
-  ) {
-    return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}工具策略与锁定的 JStack 导出不一致`))
-  }
 
   for (const stage of stages) {
     if (stage.content_digest !== sha256Text(stage.instructions)) {
       return err(
         makeError('SCHEMA_VIOLATION', `${scopePrefix}阶段 ${stage.stage} 的内容摘要不一致`),
-      )
-    }
-    if (
-      stage.provider !== `flow:${stage.stage}` ||
-      stage.provider_path !== `src/flow/skills/${stage.stage}/SKILL.md`
-    ) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `${scopePrefix}阶段 ${stage.stage} 不是锁定版本的 flow provider`,
-        ),
       )
     }
     if (policy.stages[stage.stage] !== stage.tool_profile) {
@@ -126,6 +180,14 @@ export function validateManagedPackageCore(
         ),
       )
     }
+    const ceilingCheck = checkProfileCeiling(
+      stage.tool_profile,
+      policy.profiles[stage.tool_profile],
+      MANAGED_STAGE_CAPABILITY_CEILINGS[stage.stage],
+      `阶段 ${stage.stage}`,
+      scopePrefix,
+    )
+    if (!ceilingCheck.ok) return ceilingCheck
     const source = findDigest(pkg.sources, stage.provider_path)
     if (source === undefined || source.sha256 !== stage.content_digest) {
       return err(
@@ -137,26 +199,29 @@ export function validateManagedPackageCore(
     }
   }
 
-  const sourceChecks = [
-    ['src/flow/skills/route/SKILL.md', pkg.instructions.route],
-    ['src/flow/skills/route/stages.md', pkg.instructions.stages],
-  ] as const
-  for (const [path, content] of sourceChecks) {
-    const source = findDigest(pkg.sources, path)
-    if (source === undefined || source.sha256 !== sha256Text(content)) {
-      return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}固定来源 ${path} 的摘要不一致`))
-    }
-  }
-  if (
-    !findDigest(pkg.sources, 'src/flow/skills/route/tool-policy.json') ||
-    findDigest(pkg.sources, 'src/flow/skills/route/must-stop.md')
-  ) {
-    return err(
-      makeError(
-        'SCHEMA_VIOLATION',
-        `${scopePrefix}来源清单须包含新版 tool-policy.json 且不得包含旧 must-stop.md`,
-      ),
+  for (const [roleName, ceiling] of Object.entries(MANAGED_READONLY_ROLE_CEILINGS)) {
+    const profile = policy.profiles[roleName]
+    if (profile === undefined) continue
+    const roleCheck = checkProfileCeiling(
+      roleName,
+      profile,
+      ceiling,
+      `只读角色 ${roleName}`,
+      scopePrefix,
     )
+    if (!roleCheck.ok) return roleCheck
+  }
+
+  for (const [label, content] of [
+    ['route', pkg.instructions.route],
+    ['stages', pkg.instructions.stages],
+  ] as const) {
+    const expectedDigest = sha256Text(content)
+    if (!pkg.sources.some((source) => source.sha256 === expectedDigest)) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `${scopePrefix}instructions.${label} 缺少匹配的固定来源摘要`),
+      )
+    }
   }
   if (new Set(pkg.sources.map((source) => source.path)).size !== pkg.sources.length) {
     return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}sources 路径重复`))
@@ -171,19 +236,14 @@ export function isAdvisoryPlanningPackage(pkg: { readonly planning_contract?: st
 export function checkProtocolVersionEnvelope(value: unknown, scopePrefix = ''): Result<true> {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     const pkg = value as Record<string, unknown>
-    if (typeof pkg.protocol_version === 'string' && pkg.protocol_version !== '2.0') {
+    if (
+      typeof pkg.protocol_version === 'string' &&
+      !MANAGED_PROTOCOL_VERSION_RE.test(pkg.protocol_version)
+    ) {
       return err(
         makeError(
           'SCHEMA_VIOLATION',
-          `${scopePrefix}不支持的 managed 协议版本：${pkg.protocol_version}，请使用 JStack ${JSTACK_SOURCE.version} managed-export --protocol-version 2.0 重新导出`,
-        ),
-      )
-    }
-    if (pkg.source_commit !== JSTACK_SOURCE.commit) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `${scopePrefix}来源不符，必须使用 JStack ${JSTACK_SOURCE.version}（${JSTACK_SOURCE.commit}）重新导出，新建任务后再执行`,
+          `${scopePrefix}不支持的 managed 协议版本：${pkg.protocol_version}，当前运行时仅支持 protocol_version 2.x（autonomous_cycle）`,
         ),
       )
     }
@@ -240,19 +300,50 @@ export function validateProtocolVersionSemantics(
     )
   }
 
+  if (options.isRoute === true) {
+    const planProfileName = policy.stages.plan
+    if (planProfileName === undefined) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `${scopePrefix}tool_policy.stages 缺少 plan 阶段映射`),
+      )
+    }
+    const planCheck = checkProfileCeiling(
+      planProfileName,
+      policy.profiles[planProfileName],
+      MANAGED_STAGE_CAPABILITY_CEILINGS.plan,
+      '阶段 plan',
+      scopePrefix,
+    )
+    if (!planCheck.ok) return planCheck
+  }
   const gateStages = new Set<string>()
   for (const gate of ob.independent_gates) {
     if (gateStages.has(gate.stage)) {
       return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}重复声明独立门禁：${gate.stage}`))
     }
-    if (
-      gate.stage === 'verify' &&
-      sha256CanonicalJson(managedVerifyPolicy(gate)) !==
-        sha256CanonicalJson(JSTACK_MANAGED_VERIFY_POLICY)
-    )
-      return err(
-        makeError('SCHEMA_VIOLATION', `${scopePrefix}独立验证策略与锁定的 JStack 导出不一致`),
-      )
+    if (gate.stage === 'verify') {
+      const requiredReports = gate.required_reports_by_size
+      if (requiredReports === undefined) {
+        return err(
+          makeError(
+            'SCHEMA_VIOLATION',
+            `${scopePrefix}独立验证门禁必须声明 required_reports_by_size（XS/S/M/L/XL）`,
+          ),
+        )
+      }
+      for (const size of VERIFY_REPORT_SIZES) {
+        const count = requiredReports[size]
+        const minCount = MANAGED_MIN_VERIFY_REPORTS_BY_SIZE[size]
+        if (typeof count !== 'number' || !Number.isInteger(count) || count < minCount) {
+          return err(
+            makeError(
+              'SCHEMA_VIOLATION',
+              `${scopePrefix}独立验证门禁 ${size} 所需报告份数（${String(count)}）低于控制面下界 ${minCount}`,
+            ),
+          )
+        }
+      }
+    }
     gateStages.add(gate.stage)
     const def = byStage.get(gate.stage)
     if (
@@ -270,18 +361,14 @@ export function validateProtocolVersionSemantics(
         makeError('SCHEMA_VIOLATION', `${scopePrefix}独立门禁 ${gate.stage} 必须依赖 execute 产出`),
       )
     }
-    const prof = policy.profiles[gate.tool_profile]
-    if (
-      prof !== undefined &&
-      (prof.capabilities.includes('edit') || prof.capabilities.includes('write'))
-    ) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `${scopePrefix}独立门禁 ${gate.stage} 的 tool_profile (${gate.tool_profile}) 不得包含作者写权限`,
-        ),
-      )
-    }
+    const gateCheck = checkProfileCeiling(
+      gate.tool_profile,
+      policy.profiles[gate.tool_profile],
+      MANAGED_STAGE_CAPABILITY_CEILINGS[gate.stage],
+      `独立门禁 ${gate.stage}`,
+      scopePrefix,
+    )
+    if (!gateCheck.ok) return gateCheck
   }
   if (!gateStages.has('verify') || !gateStages.has('review')) {
     return err(

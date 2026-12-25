@@ -571,6 +571,23 @@ describe('managed ingress 仓库配置', () => {
       route_package_path: pkgFile,
       default_scope_paths: ['src', 'docs'],
     })
+
+    // --route-package 与 --clear-route-package 互斥且不修改库
+    const conflict = await run([url, '--route-package', pkgFile, '--clear-route-package'])
+    expect(conflict.exitCode).toBe(1)
+    expect(await ingressRow(url)).toEqual({
+      route_package_path: pkgFile,
+      default_scope_paths: ['src', 'docs'],
+    })
+
+    // --clear-route-package 清回 NULL（恢复回退环境变量或内置默认包）
+    const cleared = await run([url, '--clear-route-package'])
+    expect(cleared.exitCode).toBeUndefined()
+    expect(cleared.stdout).toContain('routePackagePath: default')
+    expect(await ingressRow(url)).toEqual({
+      route_package_path: null,
+      default_scope_paths: ['src', 'docs'],
+    })
   })
 
   it('拒绝非法 route 包与非法 scope，且不写库', async () => {

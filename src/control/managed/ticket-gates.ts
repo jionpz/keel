@@ -812,6 +812,10 @@ export function isMustStopAction(
   actions: NonNullable<JstackTicketPackage['must_stop']>['actions'],
 ): boolean {
   const normalized = action.toLowerCase()
+  // 控制面硬红线基线：外部工作流包传空 actions: [] 也不能削弱危险命令拦截。
+  if (/\bsudo\b/.test(normalized)) return true
+  if (/\brm\s+.*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)/i.test(action)) return true
+  if (/\bgit\s+push\b.*(--force|-f\b|\+\S+)/i.test(action)) return true
   for (const entry of actions) {
     const hook = entry.hook.replaceAll('`', '').trim().toLowerCase()
     if (hook === 'sudo' && /\bsudo\b/.test(normalized)) return true

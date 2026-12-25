@@ -8,19 +8,19 @@
 
 ## 1. 固定包
 
-事实来源是锁定的 JStack `3.1.0` 导出命令 `jstack managed-export --protocol-version 2.0 --ticket-id ...`。包包含：
+默认由 Keel 内置 `config/default-route-package.json`（`advisory` + `pr_ready`）派生，也可由任意兼容 `protocol_version 2.x` 的外部路线包 JSON（含历史 JStack `3.x` `managed-export --protocol-version 2.0` 导出包或自定义 `2.x` 包）覆盖。包包含：
 
 - `ticket`：稳定 ticket id、标题与可选正文（`description`，1..20000 字符）；
 - `route`：`XS`/`S`/`M`/`L`/`XL` 与固定四阶段；route 图中的 managed 节点在 `strict` 模式下只取
   `XS`/`S`/`M`，整体 L/XL 由工作流拆成多个节点；
-- `stages`：每个阶段的锁定 `flow:<stage>` provider 引用、provider 源路径、门禁、`tool_profile`（与 `tool_policy.stages` 一一对应，旧过渡字段 `needs` 已移除）、完整 provider 指令与阶段内容摘要；
+- `stages`：每个阶段的 provider 引用、`provider_path`、门禁、`tool_profile`（与 `tool_policy.stages` 一一对应，须满足控制面权限天花板）、完整 provider 指令与阶段内容摘要；
 - `instructions`：route、阶段表，以及 `must_stop` 全文；
-- `tool_policy`（必需）：锁定 JStack 导出的阶段/能力/harness 映射；来源提交与摘要必须匹配仓库发布时的可信导出，不接受导入包重新计算摘要来改规则；
-- `must_stop`（必需）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；
-- `obligations`（必需）：声明 `author_turn`、`independent_gates` 和 `delivery_settlement`。验证份数与确定性检查资格取自锁定 JStack 的生成投影，不在 Keel 再手写一份。更新来源时，先用 `scripts/check-jstack.ts <JStack 路径> --write-verify-policy` 从干净的锁定检出生成，再执行全量检查；
+- `tool_policy`（必需，`harnesses` 可省略或为空）：控制面强制校验阶段与只读角色能力天花板（同时覆盖 `capabilities` 与 `optional_capabilities`），且已知内置 Harness（`opencode` / `omp` / `pi` / `claude-code` / `codex`）始终使用 Keel `BUILTIN_HARNESS_TOOL_MAPPINGS`；
+- `must_stop`（必需）：动作表（允许 `actions` 为空数组；控制面额外内置不可削弱的 `sudo` / `rm-rf` / `force-push` 基线）、hook 名与全文摘要；
+- `obligations`（必需）：声明 `author_turn`、`independent_gates` 和 `delivery_settlement`。`verify` 门禁必须完整声明 `XS`/`S`/`M`/`L`/`XL` 的 `required_reports_by_size`，且每档不得低于控制面下界（`1/1/1/2/2`，只允许调高）；
 - `completion_target`：`branch_ready`、`pr_ready` 或 `merged`；后两者必须继续经过受控网关；
-- `protocol_version`：固定为 `"2.0"`（`execution_model="autonomous_cycle"`，`source_commit` 须精确匹配锁定的 `JSTACK_SOURCE.commit`；旧 `1.0` 包与来源不匹配的包直接拒绝）；
-- `sources`：所有固定来源的路径、SHA256 与字节数（须包含 `src/flow/skills/route/tool-policy.json` 且不得包含已移除的 `src/flow/skills/route/must-stop.md`）；
+- `protocol_version`：匹配 `^2\.\d+$`（`execution_model="autonomous_cycle"`，非 `2.x` 包直接拒绝）；`source_commit` 与可选 `source_version` 仅作审计元数据记录；
+- `sources`：所有固定来源的路径、SHA256 与字节数（路径无重复且覆盖 `instructions.route`、`stages` 及各阶段 `provider_path` 摘要，不硬编码 JStack 内部目录结构）；
 - `content_digest`：对整个包（排除该字段本身）做 canonical JSON SHA256。
 
 jstack 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。验证阶段检查本地 shell 能力时读取 `tool_policy.profiles[stage.tool_profile].capabilities` 是否包含 `bash`。
@@ -179,8 +179,8 @@ verify 检查未通过时仍输出 `completed` 并保留失败项与退出码。
 HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败记录携带 result 与 evidence
 摘要供恢复决策，但不作为成功阶段或可复用证明；缺少检查证据或绑定过期时直接暂停。
 
-未配置项目验证契约、走 `flow:verify` 时，独立模型报告数量由锁定包的
-`required_reports_by_size` 决定（`XS`/`S`/`M` 一份，`L`/`XL` 两份）。
+未配置项目验证契约、走独立 `verify` 时，独立模型报告数量由固定包的
+`required_reports_by_size` 决定（控制面下界 `XS`/`S`/`M` 一份，`L`/`XL` 两份，允许外部包调高）。
 受信包声明 `allow_deterministic_project_contract`、且管理员绑定了项目验证契约时，
 由控制面在精确候选上隔离执行全部适用命令一次，生成一份机器验证证据；
 不把相同命令复制成多份独立报告。契约内明确配置的多条命令（包括多环境或重复检查）

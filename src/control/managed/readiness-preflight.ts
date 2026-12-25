@@ -1,4 +1,3 @@
-import { JSTACK_SOURCE } from '../../generated/managed.js'
 /**
  * 自治配置就绪预检、Git 能力探测缓存、故障去重退避与人工注意力统计（#392）。
  *
@@ -34,6 +33,7 @@ import { inspectActionPolicyScope } from './action-authorization.js'
 import type { QueryRunner } from './autonomy-metrics.js'
 import { hasSupervisorRecoveryPolicyCandidate } from './decision-acceptor.js'
 import { isDelegationPolicyActiveAt } from './decision-applicability.js'
+import { resolveEffectiveRoutePackageSource } from './default-route-package.js'
 import { DELEGATION_POLICY_SELECT } from './policy-store.js'
 import { validateRoutePackage } from './route-protocol.js'
 
@@ -292,62 +292,64 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     })
   }
 
-  // 3. jstack route package 与版本检验
+  // 3. route package 与版本检验（优先级：repo > env > 内置默认包；显式外部包损坏时 fail-closed）
   let completionTarget: JstackRoutePackage['completion_target'] | undefined
-  const routePath =
-    (repo.route_package_path?.trim() || '') !== ''
-      ? (repo.route_package_path?.trim() ?? '')
-      : (env.KEEL_JSTACK_ROUTE_PACKAGE?.trim() ?? '')
-  if (routePath === '') {
+  const routeSource = resolveEffectiveRoutePackageSource(repo.route_package_path, env)
+  const routePath = routeSource.path
+  const absPath = resolve(routePath)
+  const reader = input.readFileFn ?? ((p: string) => readFileSync(p, 'utf8'))
+  let parsedPkg: ReturnType<typeof validateRoutePackage> | undefined
+  try {
+    parsedPkg = validateRoutePackage(JSON.parse(reader(absPath)))
+  } catch (error) {
     pushFinding({
-      code: 'route_package_missing',
+      code: 'route_package_unreadable',
       severity: 'blocker',
-      fact: '仓库与环境变量均未配置 route_package_path（jstack 路线包）',
-      impact: '新 Issue 接单预检失败，无法构建 managed 工作流',
-      remediation: `通过 \`keel register-repo ${repo.remote_url} --route-package <route-package.json>\` 绑定有效路线包`,
+      fact: `无法读取或解析路线包（${routePath}）：${redactSecretsInText(
+        error instanceof Error ? error.message : String(error),
+      )}`,
+      impact: '无法接单或校验阶段规则',
+      remediation:
+        routeSource.source === 'builtin_default'
+          ? '内置默认路线包损坏或缺失，请重新安装 Keel 发行包或显式绑定 --route-package'
+          : '确认路线包路径存在且为合法 JSON，然后重新绑定或使用 --clear-route-package 回退内置默认包',
     })
-  } else {
-    const absPath = resolve(routePath)
-    const reader = input.readFileFn ?? ((p: string) => readFileSync(p, 'utf8'))
-    let parsedPkg: ReturnType<typeof validateRoutePackage> | undefined
-    try {
-      parsedPkg = validateRoutePackage(JSON.parse(reader(absPath)))
-    } catch (error) {
-      pushFinding({
-        code: 'route_package_unreadable',
-        severity: 'blocker',
-        fact: `无法读取或解析路线包（${routePath}）：${redactSecretsInText(
-          error instanceof Error ? error.message : String(error),
-        )}`,
-        impact: '无法接单或校验阶段规则',
-        remediation: '确认路线包路径存在且为合法 JSON，然后重新绑定',
-      })
-    }
-    if (parsedPkg?.ok) completionTarget = parsedPkg.value.package.completion_target
-    if (parsedPkg !== undefined && !parsedPkg.ok) {
-      pushFinding({
-        code: 'route_package_invalid',
-        severity: 'blocker',
-        fact: `路线包校验失败：${parsedPkg.error.detail}`,
-        impact: 'managed 接单预检会拒绝为该仓库建单',
-        remediation:
-          '使用锁定版本运行 ./jstack managed-export --route --protocol-version 2.0，保留原 completion-target 与规划设置，校验新文件后重新绑定',
-      })
-    } else if (
-      input.jstackVersion &&
-      input.jstackVersion.trim() !== '' &&
-      ![JSTACK_SOURCE.commit, JSTACK_SOURCE.version].some(
-        (version) => input.jstackVersion?.trim() === version,
-      )
-    ) {
-      pushFinding({
-        code: 'jstack_version_mismatch',
-        severity: 'degraded',
-        fact: `路线包版本标识为 ${JSTACK_SOURCE.version}，与当前环境 jstack ${input.jstackVersion} 不一致`,
-        impact: '可能出现新增阶段/字段行为差异，建议尽快重生成路线包',
-        remediation: `使用锁定版本 JStack ${JSTACK_SOURCE.version} 导出 managed 2.0 包并执行 \`keel register-repo ${repo.remote_url} --route-package <file>\``,
-      })
-    }
+  }
+  if (parsedPkg?.ok) completionTarget = parsedPkg.value.package.completion_target
+  if (parsedPkg !== undefined && !parsedPkg.ok) {
+    pushFinding({
+      code: 'route_package_invalid',
+      severity: 'blocker',
+      fact: `路线包校验失败：${parsedPkg.error.detail}`,
+      impact: 'managed 接单预检会拒绝为该仓库建单',
+      remediation:
+        '提供兼容 protocol_version 2.x 的外部路线包 JSON（含历史 JStack 3.x managed-export --protocol-version 2.0 导出包或自定义 2.x 包），保留原 completion-target 与规划设置，校验新文件后重新绑定，或使用 --clear-route-package 回退内置默认包',
+    })
+  } else if (parsedPkg?.ok && routeSource.source === 'builtin_default') {
+    pushFinding({
+      code: 'route_package_using_builtin_default',
+      severity: 'optional_unavailable',
+      fact: `未配置外部路线包，当前使用内置默认路线包（${parsedPkg.value.package.source_version ?? parsedPkg.value.package.source_commit}，completion_target=${parsedPkg.value.package.completion_target}）`,
+      impact:
+        '可直接运行无人值守 pr_ready 闭环；如需自动合并（merged）或自定义阶段提示词，请绑定外部路线包',
+      remediation: `如需覆盖默认策略，执行 \`keel register-repo ${repo.remote_url} --route-package <file>\` 或设置 KEEL_JSTACK_ROUTE_PACKAGE`,
+    })
+  } else if (
+    parsedPkg?.ok &&
+    input.jstackVersion &&
+    input.jstackVersion.trim() !== '' &&
+    ![parsedPkg.value.package.source_commit, parsedPkg.value.package.source_version].some(
+      (version) => version !== undefined && input.jstackVersion?.trim() === version,
+    )
+  ) {
+    const pkgLabel = parsedPkg.value.package.source_version ?? parsedPkg.value.package.source_commit
+    pushFinding({
+      code: 'jstack_version_mismatch',
+      severity: 'optional_unavailable',
+      fact: `外部路线包来源标识为 ${pkgLabel}，与当前环境 jstack ${input.jstackVersion} 不一致`,
+      impact: '协议 2.x 仍兼容运行；如需同步上游最新提示词与规则，可按需重新导出并覆盖',
+      remediation: `如需更新外部包，请提供兼容 2.x 的外部路线包 JSON 并执行 \`keel register-repo ${repo.remote_url} --route-package <file>\`，或使用 --clear-route-package 回退内置默认包`,
+    })
   }
 
   // 4. 存在有效策略不等于覆盖当前交付动作。仓库预检不会申请许可或推断某个任务已获授权。

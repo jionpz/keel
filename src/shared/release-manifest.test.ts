@@ -10,6 +10,7 @@ import {
   evaluateCiGateForRelease,
   evaluateReleasePublishImmutability,
   sha256FileHex,
+  validateReleaseManifest,
   verifyInstalledReleaseManifest,
 } from './release-manifest.js'
 import { readRuntimeIdentity, resetRuntimeIdentityCacheForTests } from './runtime-version.js'
@@ -48,7 +49,7 @@ function seedPayloadDir(
   writeFileSync(join(dir, 'VERSION'), `${tag}\n`)
   writeFileSync(join(dir, 'dist', 'cli', 'index.js'), opts.cliCode ?? 'console.log("ok")\n')
   writeFileSync(join(dir, 'dist', 'console-web', 'index.html'), '<html></html>\n')
-  writeFileSync(join(dir, 'config', 'jstack-tools.json'), '{"tools":[]}\n')
+  writeFileSync(join(dir, 'config', 'default-route-package.json'), '{"protocol_version":"2.0"}\n')
   writeFileSync(
     join(dir, 'migrations', '1000000000001_init.sql'),
     'CREATE TABLE IF NOT EXISTS demo (id uuid PRIMARY KEY);\n',
@@ -89,6 +90,23 @@ describe('release-manifest (#391)', () => {
     })
     expect(built.ok).toBe(true)
     if (!built.ok) return
+
+    expect(built.value.component_digests?.default_route_package_sha256).toMatch(
+      /^sha256:[a-f0-9]{64}$/,
+    )
+    expect(built.value.component_digests?.lockfile_sha256).toMatch(/^sha256:[a-f0-9]{64}$/)
+
+    // 兼容历史发布清单中的 jstack_tools_sha256 字段
+    const lockfileSha = built.value.component_digests?.lockfile_sha256
+    expect(lockfileSha).toMatch(/^sha256:[a-f0-9]{64}$/)
+    const legacyManifest = {
+      ...built.value,
+      component_digests: {
+        jstack_tools_sha256: `sha256:${'1'.repeat(64)}`,
+        lockfile_sha256: lockfileSha,
+      },
+    }
+    expect(validateReleaseManifest(legacyManifest).ok).toBe(true)
 
     writeFileSync(join(dirA, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
     expect(verifyInstalledReleaseManifest(dirA).status).toBe('verified')

@@ -13,7 +13,7 @@ import {
 import { OpenCodeAdapter, OpenCodeStream, supportedOpenCodeVersion } from './opencode.js'
 
 const f = (type: string, part: Record<string, unknown>, sid = 'one') =>
-  JSON.stringify({ type, sessionID: sid, part: { messageID: 'm', ...part } }) + '\n'
+  `${JSON.stringify({ type, sessionID: sid, part: { messageID: 'm', ...part } })}\n`
 const start = f('step_start', {}),
   text = f('text', { text: 'done' }),
   stop = f('step_finish', { reason: 'stop' })
@@ -196,11 +196,10 @@ it('先安装限制再注册本次 agent；保留宿主规则，只留下任务�
 it('按已发布的阶段映射选择工具：开发能写、只读天问不继承写和 shell', async () => {
   const d = createHarnessAdapter('opencode', undefined).describe()
   const inventory = d.tool_inventory ?? []
-  const doc = parseToolPolicy(
-    JSON.parse(
-      await readFile(new URL('../../../config/jstack-tools.json', import.meta.url), 'utf8'),
-    ),
-  )
+  const defaultRoutePkg = JSON.parse(
+    await readFile(new URL('../../../config/default-route-package.json', import.meta.url), 'utf8'),
+  ) as { readonly tool_policy: unknown }
+  const doc = parseToolPolicy(defaultRoutePkg.tool_policy)
   expect(doc.ok).toBe(true)
   if (!doc.ok) return
   for (const stage of ['execute', 'verify', 'review', 'land']) {

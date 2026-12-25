@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { ok } from '../contracts/errors.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import type { ManagedCheckTargetRecord } from '../control/managed/check-store.js'
+import { resolveDefaultRoutePackagePath } from '../control/managed/default-route-package.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
@@ -138,11 +139,31 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       if (!res.ok) expect(res.error.kind).toBe('WORKSPACE_ERROR')
     })
 
-    it('repo.route_package_path 与环境变量都缺失时返回 SCHEMA_VIOLATION', async () => {
+    it('repo.route_package_path 与环境变量都缺失时自动回退内置默认包并可通过预检', async () => {
       const f = await seedFixture({ routePackagePath: null })
       const res = await managedIngressPreflight(f.row, {})
-      expect(res.ok).toBe(false)
-      if (!res.ok) expect(res.error.kind).toBe('SCHEMA_VIOLATION')
+      expect(res).toEqual(
+        ok({
+          routePackagePath: resolveDefaultRoutePackagePath(),
+          scopePaths: ['*'],
+          worktreeRoot: expect.any(String),
+        }),
+      )
+    })
+
+    it('显式配置损坏或缺失的外部包路径时 fail-closed 返回 SCHEMA_VIOLATION，不静默回退默认包', async () => {
+      const missingPath = join((await seedFixture({ routePackagePath: null })).base, 'missing.json')
+      const fRepo = await seedFixture({ routePackagePath: missingPath })
+      const repoRes = await managedIngressPreflight(fRepo.row, {})
+      expect(repoRes.ok).toBe(false)
+      if (!repoRes.ok) expect(repoRes.error.kind).toBe('SCHEMA_VIOLATION')
+
+      const fEnv = await seedFixture({ routePackagePath: null })
+      const envRes = await managedIngressPreflight(fEnv.row, {
+        KEEL_JSTACK_ROUTE_PACKAGE: missingPath,
+      })
+      expect(envRes.ok).toBe(false)
+      if (!envRes.ok) expect(envRes.error.kind).toBe('SCHEMA_VIOLATION')
     })
 
     it('仅设置 KEEL_JSTACK_ROUTE_PACKAGE 时回退读取环境变量并校验通过', async () => {

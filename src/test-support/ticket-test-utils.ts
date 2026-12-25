@@ -1,12 +1,16 @@
-import { readFileSync } from 'node:fs'
 import type { PoolClient } from 'pg'
 import { expect } from 'vitest'
 import type { ManagedTicketStageInput, ManagedTicketStageName } from '../contracts/managed.js'
-import { ticketPackageDigest } from '../control/managed/ticket-protocol.js'
+import {
+  MANAGED_MIN_VERIFY_REPORTS_BY_SIZE,
+  ticketPackageDigest,
+} from '../control/managed/ticket-protocol.js'
 import type { ToolPolicyDocument } from '../execution/tool-policy.js'
 import type { JstackTicketPackage } from '../generated/managed.js'
-import { JSTACK_MANAGED_VERIFY_POLICY, JSTACK_SOURCE } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
+
+/** 存量 JStack 3.1.0 导出形态的固定来源提交（仅作向后兼容夹具使用，非运行时硬锁）。 */
+export const FIXTURE_LEGACY_SOURCE_COMMIT = '9e750ebdaf65b86b2b92ace4d25ba45b7c0cbb40'
 
 export async function waitForTicketLockWaiter(locker: PoolClient): Promise<void> {
   await expect
@@ -23,13 +27,6 @@ export async function waitForTicketLockWaiter(locker: PoolClient): Promise<void>
       { timeout: 5000 },
     )
     .toBe(1)
-}
-
-interface RawToolPolicy {
-  readonly protocol_version: '1.0'
-  readonly stages: Readonly<Record<string, string>>
-  readonly profiles: Readonly<Record<string, unknown>>
-  readonly harnesses: Readonly<Record<string, unknown>>
 }
 
 export const TICKET_PROVIDERS = [
@@ -56,15 +53,98 @@ export const TICKET_PROVIDERS = [
 ] as const
 
 export function fixtureToolPolicy(): ToolPolicyDocument {
-  const raw = JSON.parse(
-    readFileSync(new URL('../../config/jstack-tools.json', import.meta.url), 'utf8'),
-  ) as RawToolPolicy
   const policy = {
     protocol_version: '1.0' as const,
-    source_commit: JSTACK_SOURCE.commit,
-    stages: raw.stages,
-    profiles: raw.profiles,
-    harnesses: raw.harnesses,
+    source_commit: FIXTURE_LEGACY_SOURCE_COMMIT,
+    stages: {
+      size: 'router',
+      clarify: 'analyst',
+      plan: 'planner',
+      investigate: 'investigator',
+      execute: 'developer',
+      verify: 'verifier',
+      review: 'reviewer',
+      land: 'releaser',
+      archive: 'archivist',
+    },
+    profiles: {
+      router: {
+        role: 'router',
+        capabilities: ['read', 'grep', 'find', 'ls'],
+        optional_capabilities: [],
+      },
+      analyst: {
+        role: 'analyst',
+        capabilities: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'delegate'],
+        optional_capabilities: ['web_search', 'web_fetch'],
+      },
+      planner: {
+        role: 'planner',
+        capabilities: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'delegate'],
+        optional_capabilities: ['web_search', 'web_fetch'],
+      },
+      developer: {
+        role: 'developer',
+        capabilities: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'delegate'],
+        optional_capabilities: [],
+      },
+      verifier: {
+        role: 'verifier',
+        capabilities: ['read', 'grep', 'find', 'ls', 'bash'],
+        optional_capabilities: [],
+      },
+      reviewer: {
+        role: 'reviewer',
+        capabilities: ['read', 'grep', 'find', 'ls', 'bash', 'delegate'],
+        optional_capabilities: [],
+      },
+      releaser: {
+        role: 'releaser',
+        capabilities: ['read', 'grep', 'find', 'ls', 'bash'],
+        optional_capabilities: [],
+      },
+      archivist: {
+        role: 'archivist',
+        capabilities: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+        optional_capabilities: [],
+      },
+      investigator: {
+        role: 'investigator',
+        capabilities: ['read', 'grep', 'find', 'ls', 'bash'],
+        optional_capabilities: ['web_search', 'web_fetch'],
+      },
+      tianwen: {
+        role: 'tianwen',
+        capabilities: ['read', 'grep', 'find', 'ls'],
+        optional_capabilities: ['web_search', 'web_fetch'],
+      },
+    },
+    harnesses: {
+      pi: {
+        read: { native: ['read'] },
+        grep: { native: ['grep'], fallback: 'bash' },
+        find: { native: ['find'], fallback: 'bash' },
+        ls: { native: ['ls'], fallback: 'bash' },
+        edit: { native: ['edit'] },
+        write: { native: ['write'] },
+        bash: { native: ['bash'] },
+        delegate: { native: ['Agent'], extension: true },
+        web_search: { native: ['web_search'], extension: true },
+        web_fetch: { native: ['fetch_content'], extension: true },
+      },
+      'claude-code': {
+        read: { native: ['Read'] },
+        grep: { native: ['Grep'], fallback: 'Bash' },
+        find: { native: ['Glob'], fallback: 'Bash' },
+        ls: { native: ['LS'], fallback: 'Bash' },
+        edit: { native: ['Edit'] },
+        write: { native: ['Write'] },
+        bash: { native: ['Bash'] },
+        delegate: { native: ['Task', 'Agent'] },
+        web_search: { native: ['WebSearch'] },
+        web_fetch: { native: ['WebFetch'] },
+      },
+    },
   }
   return {
     ...policy,
@@ -101,7 +181,8 @@ export function fixtureAutonomousObligations(
         gate: verify.gate,
         fresh_context: true,
         author_self_report_excluded: true,
-        ...structuredClone(JSTACK_MANAGED_VERIFY_POLICY),
+        allow_deterministic_project_contract: true,
+        required_reports_by_size: { ...MANAGED_MIN_VERIFY_REPORTS_BY_SIZE },
       },
       {
         stage: 'review',
@@ -190,7 +271,7 @@ export function fixtureTicketPackage(
     obligations: fixtureAutonomousObligations(stages, completionTarget),
     workflow_id: 'jstack' as const,
     mode: 'ticket' as const,
-    source_commit: JSTACK_SOURCE.commit,
+    source_commit: FIXTURE_LEGACY_SOURCE_COMMIT,
     ticket: {
       id: overrides.ticketId ?? 'JT-TEST',
       title: overrides.ticketTitle ?? 'fixture ticket',

@@ -3,9 +3,9 @@ import type { Context } from '../contracts/types.js'
 import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
 import { type RouteSize, routePackageDigest } from '../control/managed/route-protocol.js'
 import type { JstackRoutePackage, JstackRoutePlan } from '../generated/managed.js'
-import { JSTACK_SOURCE } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import {
+  FIXTURE_LEGACY_SOURCE_COMMIT,
   fixtureAutonomousObligations,
   fixtureToolPolicy,
   TICKET_PROVIDERS,
@@ -88,7 +88,7 @@ export function fixtureRoutePackage(
     obligations: fixtureAutonomousObligations(stageTemplates, completionTarget),
     workflow_id: 'jstack' as const,
     mode: 'route' as const,
-    source_commit: JSTACK_SOURCE.commit,
+    source_commit: FIXTURE_LEGACY_SOURCE_COMMIT,
     completion_target: completionTarget,
     route_rules: ROUTE_RULES.map((rule) => ({
       ...rule,

@@ -252,19 +252,39 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
         .map((f) => f.code),
     ).toEqual(expect.arrayContaining(['verification_contract_unconfigured']))
 
-    // 缺路线包 → blocker
+    // 缺外部路线包 → 自动回退内置默认包（不阻塞、不降级 ready）
     const noRoute = evaluateRepoReadiness({
       repo: baseRepo({ route_package_path: null }),
+      policies: [
+        {
+          ...deliveryPreset,
+          rules: deliveryPreset.rules.filter((rule) => !rule.actions.includes('*')),
+        },
+      ],
+      routing,
+      env: validEnv,
+      now: NOW,
+      hostTokenAvailable: true,
+      availableBackupModels: new Set(['primary/model-1', 'backup/model-2']),
+    })
+    expect(noRoute.status).toBe('ready')
+    expect(noRoute.findings.some((f) => f.code === 'route_package_using_builtin_default')).toBe(
+      true,
+    )
+
+    // 显式外部路线包损坏 → fail-closed 报 blocker（不回退内置默认包）
+    const brokenRoute = evaluateRepoReadiness({
+      repo: baseRepo({ route_package_path: join(TEMP_DIR, 'nonexistent-route.json') }),
       policies: [makePolicy()],
       routing,
       env: validEnv,
       now: NOW,
       hostTokenAvailable: true,
     })
-    expect(noRoute.status).toBe('blocker')
-    expect(noRoute.findings.some((f) => f.code === 'route_package_missing')).toBe(true)
+    expect(brokenRoute.status).toBe('blocker')
+    expect(brokenRoute.findings.some((f) => f.code === 'route_package_unreadable')).toBe(true)
 
-    // jstack 版本不匹配 → degraded
+    // 外部包来源与环境 jstack 版本不同 → optional_unavailable 提示（不降级 ready）
     const mismatch = evaluateRepoReadiness({
       repo: baseRepo(),
       policies: [makePolicy()],
@@ -274,8 +294,9 @@ describe('readiness-preflight · 自治配置就绪预检（#392）', () => {
       hostTokenAvailable: true,
       jstackVersion: '2.0.0',
     })
-    expect(mismatch.status).toBe('degraded')
-    expect(mismatch.findings.some((f) => f.code === 'jstack_version_mismatch')).toBe(true)
+    expect(mismatch.findings.find((f) => f.code === 'jstack_version_mismatch')?.severity).toBe(
+      'optional_unavailable',
+    )
   })
 
   it('Git 2.34.1 在不具备 merge-tree --write-tree 时判定就绪且不诱导升级 OS', async () => {

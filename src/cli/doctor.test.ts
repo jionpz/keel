@@ -417,4 +417,89 @@ describe('JT-07 doctor', () => {
     expect(okReport.ok).toBe(true)
     expect(okReport.warnings.join('\n')).not.toContain('[budget-observability]')
   })
+
+  it('识别 JStack v6.0.3 各宿主插件与技能目录（过滤 Claude .orphaned_at 墓碑、未登记 v5 缓存与隐藏暂存目录）', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'keel-doctor-jstack-v6-'))
+    try {
+      mkdirSync(join(home, '.config', 'opencode', 'skills', 'route'), { recursive: true })
+      mkdirSync(join(home, '.config', 'opencode', 'jstack', 'pstack'), { recursive: true })
+      mkdirSync(join(home, '.config', 'opencode', 'jstack', 'matt'), { recursive: true })
+      mkdirSync(join(home, '.omp', 'plugins', 'cache', 'plugins', 'jstack___pstack___1.0.0'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.omp', 'plugins', 'cache', 'plugins', 'jstack___matt___1.0.0'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.omp', 'plugins', 'cache', 'plugins', 'jstack___flow___5.0.2'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.pi', 'agent', 'jstack', 'pstack'), { recursive: true })
+      mkdirSync(join(home, '.pi', 'agent', 'jstack', 'matt'), { recursive: true })
+      mkdirSync(join(home, '.claude', 'plugins', 'marketplaces', 'jstack'), { recursive: true })
+      writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), '{}', 'utf8')
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '6.0.3'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51'), {
+        recursive: true,
+      })
+      writeFileSync(
+        join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51', '.orphaned_at'),
+        '1798196409921\n',
+        'utf8',
+      )
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '6.0.3'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '6.0.3'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'other', 'old-plugin', '1.0.0'), {
+        recursive: true,
+      })
+      writeFileSync(
+        join(home, '.claude', 'plugins', 'cache', 'other', 'old-plugin', '1.0.0', '.orphaned_at'),
+        '1798196409921\n',
+        'utf8',
+      )
+      mkdirSync(join(home, '.codex', 'plugins', '.jstack-marketplace', 'tmp'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'jstack', 'pstack'), { recursive: true })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'jstack', 'matt'), { recursive: true })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'jstack', 'jstack'), { recursive: true })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'jstack', 'spec', '1.3.2'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', '.jstack-marketplace', 'tmp'), {
+        recursive: true,
+      })
+
+      const base = deps({ homeDir: home })
+      const report = await collectDoctorReport('omp', {
+        ...base,
+        run: (bin, args) => {
+          if (bin === 'opencode' && args[0] === '--version') {
+            return { ok: true, output: '2.5.0\n' }
+          }
+          return base.run?.(bin, args) ?? { ok: false, output: '' }
+        },
+      })
+      const byId = new Map(report.harnesses.map((entry) => [entry.id, entry]))
+      expect(byId.get('opencode')?.config.skills_count).toBe(1)
+      expect(byId.get('opencode')?.config.extensions_count).toBe(2)
+      expect(byId.get('omp')?.config.extensions_count).toBe(2)
+      expect(byId.get('pi')?.config.extensions_count).toBe(2)
+      expect(byId.get('claude')?.config.extensions_count).toBe(3)
+      expect(byId.get('codex')?.config.extensions_count).toBe(3)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })

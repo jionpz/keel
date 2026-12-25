@@ -29,8 +29,9 @@
 - 每个阶段先选 Harness，再使用该 Harness 的工具清单解析固定包中的工具策略，按该
   Harness 的模型配置和超时执行。租约按实际路由中最长的阶段上限计算，并覆盖天问的固定上限。
   远程交付仍由动作网关负责。
-- ticket 阶段可选的 Harness 取决于固定 jstack 包及实际工具能力。仓库随附的
-  工具策略包含 Pi、Claude Code 与 Codex 的映射，也内置了 OMP 工具映射兜底。
+- ticket 阶段可选的 Harness 取决于实际工具能力与控制面内置的
+  `BUILTIN_HARNESS_TOOL_MAPPINGS`（覆盖 `opencode` / `omp` / `pi` / `claude-code` / `codex`）；
+  已知内置 Harness 不接受外部工作流包覆写工具名映射。
 
 实现入口为 `src/cli/managed-harness-routing.ts` 和 `src/cli/managed.ts`。
 

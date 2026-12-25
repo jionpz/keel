@@ -5163,15 +5163,29 @@ describe('managed ticket runtime', () => {
       content_digest: sha256CanonicalJson(modified),
     } as typeof pkg.tool_policy
     pkg.content_digest = ticketPackageDigest(pkg)
-    const { root, repoId, base } = await seed({
+    const { root, taskId } = await seed({
       contract: { version: '1', checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }] },
+      ticketPackage: pkg,
     })
-    const path = join(base, 'modified-policy.json')
-    await writeFile(path, JSON.stringify(pkg))
-    expect(await createManagedTicketTask(repoId, path, root)).toMatchObject({
-      ok: false,
-      error: { kind: 'SCHEMA_VIOLATION', detail: '工具策略与锁定的 JStack 导出不一致' },
-    })
+    let verifyCalls = 0
+    const worker: ManagedTicketWorker = {
+      ...happyWorker(root),
+      verifyProject: async () => {
+        verifyCalls += 1
+        throw new Error('不应在未授予 bash 能力时执行宿主本地命令')
+      },
+    }
+    await tickManagedTicket(worker, taskId)
+    expect(verifyCalls).toBe(0)
+    const task = await getManagedTicket(taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('PAUSED')
+    expect(task.value.last_error).toContain('PERMISSION_DENIED')
+    expect(task.value.last_error).toContain('verify 工具策略没有授予命令执行能力')
+    const stages = await listManagedTicketStages(taskId)
+    expect(stages.find((stage) => stage.stage === 'verify')?.status).toBe('FAILED')
+    expect(stages.some((stage) => stage.stage === 'land')).toBe(false)
   })
 })
 

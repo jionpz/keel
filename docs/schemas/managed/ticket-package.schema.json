@@ -21,7 +21,7 @@
     "content_digest"
   ],
   "properties": {
-    "protocol_version": {"const": "2.0"},
+    "protocol_version": {"type": "string", "pattern": "^2\\.\\d+$"},
     "execution_model": {"const": "autonomous_cycle"},
     "planning_contract": {"enum": ["strict", "advisory"]},
     "obligations": {
@@ -138,6 +138,7 @@
     "mode": {"const": "ticket"},
     "project_verification_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "source_commit": {"type": "string", "minLength": 1, "maxLength": 100},
+    "source_version": {"type": "string", "minLength": 1, "maxLength": 64},
     "ticket": {
       "type": "object",
       "additionalProperties": false,
@@ -213,7 +214,6 @@
         "source_commit",
         "stages",
         "profiles",
-        "harnesses",
         "content_digest"
       ],
       "properties": {
@@ -231,7 +231,6 @@
         },
         "harnesses": {
           "type": "object",
-          "minProperties": 1,
           "additionalProperties": {"type": "object"}
         },
         "content_digest": {

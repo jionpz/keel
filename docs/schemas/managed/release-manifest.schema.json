@@ -87,8 +87,9 @@
     "component_digests": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["jstack_tools_sha256", "lockfile_sha256"],
+      "required": ["lockfile_sha256"],
       "properties": {
+        "default_route_package_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
         "jstack_tools_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
         "lockfile_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
       }

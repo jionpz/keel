@@ -82,4 +82,4 @@ Used by `/wayfinder`. The **map** is a single issue with **child** issues as tic
 
 ## Switching trackers
 
-GitHub Issues is the default. To switch to local markdown, re-run `/spec:setup-matt-pocock-skills` and choose local markdown, or replace this file with the local-tracker template. Keep the `## Agent skills` block in `CLAUDE.md` in sync.
+GitHub Issues is the default. To switch to local markdown, re-run the JStack v6 `matt` skill `setup-matt-pocock-skills` and choose local markdown, or replace this file with the local-tracker template. Keep the `## Agent skills` block in `CLAUDE.md` in sync.

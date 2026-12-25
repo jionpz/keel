@@ -167,10 +167,10 @@ export interface BuildReleaseManifestInput {
 }
 
 export function buildReleaseManifest(input: BuildReleaseManifestInput): Result<ReleaseManifest> {
-  const jstackToolsPath = join(input.stageDir, 'config', 'jstack-tools.json')
+  const defaultRoutePkgPath = join(input.stageDir, 'config', 'default-route-package.json')
   const lockfilePath = join(input.stageDir, 'pnpm-lock.yaml')
-  const jstackToolsSha = existsSync(jstackToolsPath)
-    ? `sha256:${sha256FileHex(jstackToolsPath)}`
+  const defaultRoutePkgSha = existsSync(defaultRoutePkgPath)
+    ? `sha256:${sha256FileHex(defaultRoutePkgPath)}`
     : `sha256:${createHash('sha256').update('', 'utf8').digest('hex')}`
   const lockfileSha = existsSync(lockfilePath)
     ? `sha256:${sha256FileHex(lockfilePath)}`
@@ -193,7 +193,7 @@ export function buildReleaseManifest(input: BuildReleaseManifestInput): Result<R
     runtime_digest: computeDirectoryRuntimeDigest(input.stageDir),
     migrations: analyzeMigrationFiles(join(input.stageDir, 'migrations')),
     component_digests: {
-      jstack_tools_sha256: jstackToolsSha,
+      default_route_package_sha256: defaultRoutePkgSha,
       lockfile_sha256: lockfileSha,
     },
     ...(input.archive === undefined ? {} : { archive: input.archive }),
