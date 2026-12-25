@@ -33,7 +33,7 @@ export interface ToolPolicyDocument {
   readonly source_commit: string
   readonly stages: Readonly<Record<string, string>>
   readonly profiles: Readonly<Record<string, ToolProfile>>
-  readonly harnesses: Readonly<Record<string, Readonly<Record<string, HarnessToolMapping>>>>
+  readonly harnesses?: Readonly<Record<string, Readonly<Record<string, HarnessToolMapping>>>>
   readonly content_digest: string
 }
 
@@ -248,8 +248,8 @@ export function parseToolPolicy(value: unknown): Result<ToolPolicyDocument> {
   if (!isRecord(value.profiles) || Object.keys(value.profiles).length === 0) {
     return err(makeError('SCHEMA_VIOLATION', 'profiles 必须是非空对象'))
   }
-  if (!isRecord(value.harnesses) || Object.keys(value.harnesses).length === 0) {
-    return err(makeError('SCHEMA_VIOLATION', 'harnesses 必须是非空对象'))
+  if (value.harnesses !== undefined && !isRecord(value.harnesses)) {
+    return err(makeError('SCHEMA_VIOLATION', 'harnesses 必须是对象'))
   }
 
   const stages: Record<string, string> = {}
@@ -295,81 +295,88 @@ export function parseToolPolicy(value: unknown): Result<ToolPolicyDocument> {
   }
 
   const harnesses: Record<string, Record<string, HarnessToolMapping>> = {}
-  for (const [harness, raw] of Object.entries(value.harnesses)) {
-    if (!isRecord(raw)) {
-      return err(makeError('SCHEMA_VIOLATION', `harnesses.${harness} 必须是对象`))
-    }
-    const mapping: Record<string, HarnessToolMapping> = {}
-    for (const [capability, rawMapping] of Object.entries(raw)) {
-      if (!CAPABILITY_SET.has(capability)) {
-        return err(makeError('SCHEMA_VIOLATION', `harnesses.${harness} 含未知能力：${capability}`))
+  if (value.harnesses !== undefined) {
+    for (const [harness, raw] of Object.entries(value.harnesses)) {
+      if (!isRecord(raw)) {
+        return err(makeError('SCHEMA_VIOLATION', `harnesses.${harness} 必须是对象`))
       }
-      if (!isRecord(rawMapping)) {
-        return err(makeError('SCHEMA_VIOLATION', `harnesses.${harness}.${capability} 必须是对象`))
-      }
-      const keys = rejectUnknownKeys(
-        rawMapping,
-        HARNESS_TOOL_KEYS,
-        `harnesses.${harness}.${capability}`,
-      )
-      if (!keys.ok) return keys
-      const native = parseStringList(rawMapping.native, `harnesses.${harness}.${capability}.native`)
-      if (!native.ok) return native
-      let fallback: string | undefined
-      if (rawMapping.fallback !== undefined) {
-        if (typeof rawMapping.fallback !== 'string' || rawMapping.fallback.trim() === '') {
+      const mapping: Record<string, HarnessToolMapping> = {}
+      for (const [capability, rawMapping] of Object.entries(raw)) {
+        if (!CAPABILITY_SET.has(capability)) {
           return err(
-            makeError(
-              'SCHEMA_VIOLATION',
-              `harnesses.${harness}.${capability}.fallback 必须是非空字符串`,
-            ),
+            makeError('SCHEMA_VIOLATION', `harnesses.${harness} 含未知能力：${capability}`),
           )
         }
-        if (capability === 'bash') {
-          return err(
-            makeError('SCHEMA_VIOLATION', `harnesses.${harness}.bash 不能有 shell fallback`),
-          )
+        if (!isRecord(rawMapping)) {
+          return err(makeError('SCHEMA_VIOLATION', `harnesses.${harness}.${capability} 必须是对象`))
         }
-        if (native.value.includes(rawMapping.fallback)) {
-          return err(
-            makeError(
-              'SCHEMA_VIOLATION',
-              `harnesses.${harness}.${capability}.fallback 不能同时是原生候选`,
-            ),
-          )
-        }
-        fallback = rawMapping.fallback
-      }
-      let extension: boolean | undefined
-      if (rawMapping.extension !== undefined) {
-        if (typeof rawMapping.extension !== 'boolean') {
-          return err(
-            makeError(
-              'SCHEMA_VIOLATION',
-              `harnesses.${harness}.${capability}.extension 必须是布尔值`,
-            ),
-          )
-        }
-        extension = rawMapping.extension
-      }
-      mapping[capability] = {
-        native: native.value,
-        ...(fallback === undefined ? {} : { fallback }),
-        ...(extension === undefined ? {} : { extension }),
-      }
-    }
-    const shellTools = mapping.bash?.native ?? []
-    for (const [capability, mappingValue] of Object.entries(mapping)) {
-      if (mappingValue.fallback !== undefined && !shellTools.includes(mappingValue.fallback)) {
-        return err(
-          makeError(
-            'SCHEMA_VIOLATION',
-            `harnesses.${harness}.${capability}.fallback 必须是该 harness 的 shell 工具`,
-          ),
+        const keys = rejectUnknownKeys(
+          rawMapping,
+          HARNESS_TOOL_KEYS,
+          `harnesses.${harness}.${capability}`,
         )
+        if (!keys.ok) return keys
+        const native = parseStringList(
+          rawMapping.native,
+          `harnesses.${harness}.${capability}.native`,
+        )
+        if (!native.ok) return native
+        let fallback: string | undefined
+        if (rawMapping.fallback !== undefined) {
+          if (typeof rawMapping.fallback !== 'string' || rawMapping.fallback.trim() === '') {
+            return err(
+              makeError(
+                'SCHEMA_VIOLATION',
+                `harnesses.${harness}.${capability}.fallback 必须是非空字符串`,
+              ),
+            )
+          }
+          if (capability === 'bash') {
+            return err(
+              makeError('SCHEMA_VIOLATION', `harnesses.${harness}.bash 不能有 shell fallback`),
+            )
+          }
+          if (native.value.includes(rawMapping.fallback)) {
+            return err(
+              makeError(
+                'SCHEMA_VIOLATION',
+                `harnesses.${harness}.${capability}.fallback 不能同时是原生候选`,
+              ),
+            )
+          }
+          fallback = rawMapping.fallback
+        }
+        let extension: boolean | undefined
+        if (rawMapping.extension !== undefined) {
+          if (typeof rawMapping.extension !== 'boolean') {
+            return err(
+              makeError(
+                'SCHEMA_VIOLATION',
+                `harnesses.${harness}.${capability}.extension 必须是布尔值`,
+              ),
+            )
+          }
+          extension = rawMapping.extension
+        }
+        mapping[capability] = {
+          native: native.value,
+          ...(fallback === undefined ? {} : { fallback }),
+          ...(extension === undefined ? {} : { extension }),
+        }
       }
+      const shellTools = mapping.bash?.native ?? []
+      for (const [capability, mappingValue] of Object.entries(mapping)) {
+        if (mappingValue.fallback !== undefined && !shellTools.includes(mappingValue.fallback)) {
+          return err(
+            makeError(
+              'SCHEMA_VIOLATION',
+              `harnesses.${harness}.${capability}.fallback 必须是该 harness 的 shell 工具`,
+            ),
+          )
+        }
+      }
+      harnesses[harness] = mapping
     }
-    harnesses[harness] = mapping
   }
 
   const { content_digest: digest, ...body } = value
@@ -382,7 +389,7 @@ export function parseToolPolicy(value: unknown): Result<ToolPolicyDocument> {
     source_commit: value.source_commit,
     stages,
     profiles,
-    harnesses,
+    ...(value.harnesses === undefined ? {} : { harnesses }),
     content_digest: digest,
   })
 }
@@ -409,10 +416,12 @@ function harnessMapping(
   policy: ToolPolicyDocument | null | undefined,
   harness: string,
 ): Result<Readonly<Record<string, HarnessToolMapping>>> {
-  const mapped = policy?.harnesses[harness]
-  if (mapped !== undefined) return ok(mapped)
+  // 防止外部工作流包通过覆写 harnesses 将只读能力偷渡为写或 shell 工具：
+  // 已知内置 Harness 一律以控制面 BUILTIN_HARNESS_TOOL_MAPPINGS 为唯一权威。
   const builtin = BUILTIN_HARNESS_TOOL_MAPPINGS[harness]
   if (builtin !== undefined) return ok(builtin)
+  const mapped = policy?.harnesses?.[harness]
+  if (mapped !== undefined) return ok(mapped)
   return err(makeError('CAPABILITY_UNSUPPORTED', `工具策略没有 harness 映射：${harness}`))
 }
 

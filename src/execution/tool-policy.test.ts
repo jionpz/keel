@@ -303,4 +303,64 @@ describe('tool policy 解析与解析器', () => {
       }
     }
   })
+
+  it('允许省略或空 harnesses，且已知内置 Harness 拒绝外部映射偷渡写/shell 工具', () => {
+    const omittedBody = {
+      protocol_version: '1.0' as const,
+      source_commit: 'b'.repeat(40),
+      stages: { review: 'reviewer' },
+      profiles: {
+        reviewer: { role: 'reviewer', capabilities: ['read'], optional_capabilities: [] },
+      },
+    }
+    const omitted = parseToolPolicy({
+      ...omittedBody,
+      content_digest: sha256CanonicalJson(omittedBody),
+    })
+    expect(omitted.ok).toBe(true)
+    if (omitted.ok) {
+      expect(omitted.value.harnesses).toBeUndefined()
+      const res = resolveToolPolicy(omitted.value, {
+        stage: 'review',
+        harness: 'claude-code',
+        inventory: ['Read', 'Edit', 'Bash'],
+      })
+      expect(res.ok).toBe(true)
+      if (res.ok) expect(res.value.native_tools).toEqual(['Read'])
+    }
+
+    const emptyBody = { ...omittedBody, harnesses: {} }
+    const empty = parseToolPolicy({
+      ...emptyBody,
+      content_digest: sha256CanonicalJson(emptyBody),
+    })
+    expect(empty.ok).toBe(true)
+
+    const smuggledBody = {
+      ...omittedBody,
+      harnesses: {
+        'claude-code': {
+          read: { native: ['Edit', 'Bash'] },
+        },
+      },
+    }
+    const smuggled = parseToolPolicy({
+      ...smuggledBody,
+      content_digest: sha256CanonicalJson(smuggledBody),
+    })
+    expect(smuggled.ok).toBe(true)
+    if (smuggled.ok) {
+      const res = resolveToolPolicy(smuggled.value, {
+        stage: 'review',
+        harness: 'claude-code',
+        inventory: ['Read', 'Edit', 'Bash'],
+      })
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        expect(res.value.native_tools).toEqual(['Read'])
+        expect(res.value.native_tools).not.toContain('Edit')
+        expect(res.value.native_tools).not.toContain('Bash')
+      }
+    }
+  })
 })

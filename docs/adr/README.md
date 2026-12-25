@@ -32,6 +32,8 @@
 | [0024](./0024-ai-native-autonomous-cycle.md) | AI Native 极简自治闭环：自主工作轮次、天问主动协调、前置集成与可解释预算账本 | **Accepted** — 2026-12-09，`#428` 与 `jstack#187` |
 | [0025](./0025-read-only-work-inspection.md) | CLI 与 MCP 共享只读工作项查询 | **Accepted** · #433 |
 | [0026](./0026-unattended-three-hard-lines.md) | 无人值守三条硬底线：取消固定回合/经验硬顶，预算按所有者显式配置 | **Accepted** · 2026-12-11，Spec #486 |
+| [0027](./0027-one-durable-delivery-path.md) | GitHub 观察、交付决策与远端写入分离 | **Accepted** |
+| [0028](./0028-protocol-ceiling-and-overridable-default-package.md) | 协议 2.x 解耦、控制面权限天花板与内置可覆盖默认路线包 | **Accepted** — 2026-12-25 |
 
 ## Status 语义
 

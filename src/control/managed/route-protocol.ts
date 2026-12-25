@@ -48,11 +48,8 @@ export function routePlanDigest(value: JstackRoutePlan): string {
   return sha256CanonicalJson(value)
 }
 
-function sourceFor(
-  sources: JstackRoutePackage['sources'],
-  path: string,
-): JstackRoutePackage['sources'][number] | undefined {
-  return sources.find((source) => source.path === path)
+function hasSourceDigest(sources: JstackRoutePackage['sources'], digest: string): boolean {
+  return sources.some((source) => source.sha256 === digest)
 }
 
 function validateRouteRules(
@@ -117,13 +114,8 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
     { isRoute: true, scopePrefix: 'route ' },
   )
   if (!sem.ok) return sem
-  const expectedPlanPath = advisory ? 'src/managed/plan-advisory.md' : 'src/managed/plan.md'
-  const planSource = sourceFor(routePackage.sources, expectedPlanPath)
-  if (
-    planSource === undefined ||
-    planSource.sha256 !== sha256Text(routePackage.instructions.plan)
-  ) {
-    return err(makeError('SCHEMA_VIOLATION', 'route plan 指令来源摘要不一致'))
+  if (!hasSourceDigest(routePackage.sources, sha256Text(routePackage.instructions.plan))) {
+    return err(makeError('SCHEMA_VIOLATION', 'route plan 指令缺少匹配的固定来源摘要'))
   }
   return ok({ package: routePackage, toolPolicy: core.value })
 }
@@ -257,6 +249,9 @@ export function buildTicketPackageForNode(
     workflow_id: 'jstack',
     mode: 'ticket',
     source_commit: routePackage.source_commit,
+    ...(routePackage.source_version === undefined
+      ? {}
+      : { source_version: routePackage.source_version }),
     ticket: {
       id: ticket.ticket_id,
       title: ticket.title,

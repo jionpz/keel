@@ -16,7 +16,6 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -35,7 +34,7 @@ import type {
   PullRequestMergeInput,
   PullRequestMergeResult,
 } from '../src/contracts/git-provider.js'
-import type { ManagedTicketStageInput, ManagedTicketStageName } from '../src/contracts/managed.js'
+import type { ManagedTicketStageInput } from '../src/contracts/managed.js'
 import type {
   PullRequestFile,
   PullRequestState,
@@ -53,13 +52,14 @@ import {
   pruneClosedOrUnlabeledIntakeStatuses,
 } from '../src/control/intake-visibility.js'
 import { runCheckGatewayOnce } from '../src/control/managed/check-gateway.js'
+import { loadDefaultRoutePackage } from '../src/control/managed/default-route-package.js'
 import {
   type OriginalIssueManifestReport,
   reconcileOriginalIssueManifest,
 } from '../src/control/managed/original-issue-metrics.js'
 import { recordDelegationPolicy } from '../src/control/managed/policy-store.js'
 import { extractStageObligationSnapshot } from '../src/control/managed/requirement-obligations.js'
-import { type RouteSize, routePackageDigest } from '../src/control/managed/route-protocol.js'
+import { routePackageDigest } from '../src/control/managed/route-protocol.js'
 import { syncManagedSpecSupplements } from '../src/control/managed/spec-supplement-sync.js'
 import { diffDigest } from '../src/control/managed/ticket-workspace.js'
 import {
@@ -71,17 +71,11 @@ import {
   createOutboxComponent,
 } from '../src/control/service/components.js'
 import { readServiceStatus, recordServiceHealth } from '../src/control/service/health.js'
-import type { ToolPolicyDocument } from '../src/execution/tool-policy.js'
 import { asOwner, asRole, closePool } from '../src/fact/db.js'
 import { computeIntegrationProof } from '../src/fact/git-merge-proof.js'
 import { GitCliPushGateway } from '../src/fact/git-push.js'
 import type { ListedIssue } from '../src/fact/github-provider.js'
-import {
-  type DelegationPolicyVersion,
-  JSTACK_MANAGED_VERIFY_POLICY,
-  JSTACK_SOURCE,
-  type JstackRoutePackage,
-} from '../src/generated/managed.js'
+import type { DelegationPolicyVersion, JstackRoutePackage } from '../src/generated/managed.js'
 import {
   createStopToken,
   interruptibleSleep,
@@ -93,156 +87,26 @@ import { sha256CanonicalJson, sha256Text } from '../src/shared/canonical-json.js
 
 const run = promisify(execFile)
 
-const BENCH_PROVIDERS = [
-  { stage: 'execute', provider: 'flow:execute', provider_path: 'src/flow/skills/execute/SKILL.md' },
-  { stage: 'verify', provider: 'flow:verify', provider_path: 'src/flow/skills/verify/SKILL.md' },
-  { stage: 'review', provider: 'flow:review', provider_path: 'src/flow/skills/review/SKILL.md' },
-  { stage: 'land', provider: 'flow:land', provider_path: 'src/flow/skills/land/SKILL.md' },
-] as const
-
-const ROUTE_RULES: readonly {
-  readonly size: RouteSize
-  readonly min_tickets: number
-  readonly max_tickets: number
-  readonly description: string
-}[] = [
-  { size: 'XS', min_tickets: 1, max_tickets: 1, description: 'single tiny ticket' },
-  { size: 'S', min_tickets: 1, max_tickets: 1, description: 'single small ticket' },
-  { size: 'M', min_tickets: 1, max_tickets: 3, description: 'one to three tickets' },
-  { size: 'L', min_tickets: 2, max_tickets: 12, description: 'dependency graph' },
-  { size: 'XL', min_tickets: 2, max_tickets: 20, description: 'large dependency graph' },
-]
-
 function buildBenchmarkRoutePackage(): JstackRoutePackage {
-  const rawTools = JSON.parse(
-    readFileSync(new URL('../config/jstack-tools.json', import.meta.url), 'utf8'),
-  ) as {
-    readonly stages: Readonly<Record<string, string>>
-    readonly profiles: Readonly<Record<string, unknown>>
-    readonly harnesses: Readonly<Record<string, unknown>>
+  const loaded = loadDefaultRoutePackage()
+  if (!loaded.ok) {
+    throw new Error(`加载内置默认路线包失败：${loaded.error.detail}`)
   }
-  const toolPolicyBody = {
-    protocol_version: '1.0' as const,
-    source_commit: JSTACK_SOURCE.commit,
-    stages: rawTools.stages,
-    profiles: rawTools.profiles,
-    harnesses: rawTools.harnesses,
-  }
-  const toolPolicy = {
-    ...toolPolicyBody,
-    content_digest: sha256CanonicalJson(toolPolicyBody),
-  } as ToolPolicyDocument
-
-  const profileMap: Readonly<Record<ManagedTicketStageName, string>> = {
-    execute: 'developer',
-    verify: 'verifier',
-    review: 'reviewer',
-    land: 'releaser',
-  }
-  const stageTemplates = BENCH_PROVIDERS.map((p) => {
-    const instructions = `${p.stage} benchmark instructions\n`
-    return {
-      stage: p.stage,
-      provider: p.provider,
-      provider_path: p.provider_path,
-      gate: `${p.stage} gate`,
-      tool_profile: profileMap[p.stage],
-      instructions,
-      content_digest: sha256Text(instructions),
-    }
-  }) as JstackRoutePackage['stage_templates']
-
-  const mustStopText = '# must stop\n'
-  const instructions = {
-    route: '# route\n',
-    stages: '# stages\n',
-    plan: '# plan\n',
-    must_stop: mustStopText,
-  }
-  const sources: Array<[string, string]> = [
-    ['src/flow/skills/route/SKILL.md', instructions.route],
-    ['src/flow/skills/route/stages.md', instructions.stages],
-    ['src/flow/skills/route/tool-policy.json', JSON.stringify(toolPolicy)],
-    ['src/managed/plan.md', instructions.plan],
-    ...stageTemplates.map((s): [string, string] => [s.provider_path, s.instructions]),
-  ]
-
-  const pkg = {
-    protocol_version: '2.0',
-    execution_model: 'autonomous_cycle' as const,
-    direct_single_ticket_sizes: ['XS', 'S'] as const,
+  const cloned = structuredClone(loaded.value.package)
+  const pkg: JstackRoutePackage = {
+    ...cloned,
+    completion_target: 'merged',
     obligations: {
-      recommended_order: ['execute', 'verify', 'review', 'land'] as const,
-      author_turn: {
-        stage: 'execute' as const,
-        provider: 'flow:execute',
-        tool_profile: 'developer',
-        composable_capabilities: ['investigate', 'implement', 'self_test', 'self_repair'] as const,
-        settlement: 'clean_worktree_commit_in_scope' as const,
-        receipt_policy: 'optional_on_clean_commit' as const,
-      },
-      independent_gates: [
-        {
-          stage: 'verify' as const,
-          after: ['execute'] as const,
-          provider: 'flow:verify',
-          tool_profile: 'verifier',
-          gate: 'verify gate',
-          fresh_context: true,
-          author_self_report_excluded: true,
-          ...structuredClone(JSTACK_MANAGED_VERIFY_POLICY),
-        },
-        {
-          stage: 'review' as const,
-          after: ['execute'] as const,
-          provider: 'flow:review',
-          tool_profile: 'reviewer',
-          gate: 'review gate',
-          fresh_context: true,
-          author_self_report_excluded: true,
-          parallel_with: ['verify'] as const,
-        },
-      ],
+      ...cloned.obligations,
       delivery_settlement: {
-        stage: 'land' as const,
-        after: ['verify', 'review'] as const,
-        provider: 'flow:land',
-        tool_profile: 'releaser',
-        mode: 'deterministic_control' as const,
-        completion_target: 'merged' as const,
+        ...cloned.obligations.delivery_settlement,
+        completion_target: 'merged',
       },
     },
-    workflow_id: 'jstack' as const,
-    mode: 'route' as const,
-    source_commit: JSTACK_SOURCE.commit,
-    completion_target: 'merged' as const,
-    route_rules: ROUTE_RULES.map((rule) => ({
-      ...rule,
-      stage_path: ['execute', 'verify', 'review', 'land'],
-    })) as JstackRoutePackage['route_rules'],
-    stage_templates: stageTemplates,
-    instructions,
-    tool_policy: toolPolicy,
-    must_stop: {
-      content: mustStopText,
-      actions: [{ action: 'sudo', hook: 'sudo' }],
-      content_digest: sha256Text(mustStopText),
-    },
-    archive_gate: 'archive requires all stage evidence',
-    sources: sources.map(([path, content]) => ({
-      path,
-      sha256: sha256Text(content),
-      bytes: Buffer.byteLength(content),
-    })),
+    content_digest: '',
   }
-
-  return {
-    ...pkg,
-    content_digest: routePackageDigest({
-      ...pkg,
-      content_digest: '',
-    } as unknown as JstackRoutePackage),
-  } as unknown as JstackRoutePackage
+  pkg.content_digest = routePackageDigest(pkg)
+  return pkg
 }
 
 function createMulberry32(seed: number): () => number {

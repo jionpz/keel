@@ -3,9 +3,14 @@
 ## 工作流路由
 
 - **仓库工作流自足**：本仓研发规则与验证门禁（`pnpm run check`、C1–C4、`PR-ready` 交付边界）在 `AGENTS.md` 与 `docs/` 中完整自足，不再维护项目级 `.jstack/` 锁、`.jstack/vendor/` 水合或仓内技能软链。
-- **个人按需插件（Claude Code / Pi / OMP / Cursor / Codex）**：若开发者在个人端按需安装了 JStack v5（`jstack install --harness <harness>`，默认装 `flow` 的 `route` / `verify` / `archive`，可选装 `spec` / `pstack`），可先调用 `route` 并按任务复杂度配合 `spec`（澄清、领域建模、拆票）与 `pstack`（调查、设计、实现、审查）。
+- **个人按需插件（JStack v6）**：若开发者在个人端按需安装了 JStack v6（支持 `Claude Code / Codex / Pi / OMP / Cursor / OpenCode 2` 及 `generic --dest <dir>`；通过 `./jstack install --harness <harness>` 安装、 `./jstack update` 更新），统一从 `route` 技能进入并经同目录 `here.md` 读取 `matt`（原 `spec`：澄清、领域建模、规格、拆票、交接）与 `pstack`（架构方案、影响面、质询评审、`poteto-mode` 剧本）方法文件；验证、交付与收尾规则已内置于 `route`。
+- **仓库自足门禁口径**：
+  - **先问再做**：权限/隔离边界、数据库迁移与持久化契约、对外 CLI/MCP/Schema 破坏性变更、推翻已采纳 ADR 等未决问题必须先停手提问，不擅自拍板。
+  - **必过门禁**：提交前必跑 `pnpm run check`（含 lint / typecheck / boundaries / C1–C4 / 单测 / build / CLI 烟测）；涉及依赖、打包或发行流程时加跑 `pnpm run check:package`。
+  - **连续两轮失败停手**：同一验证或复核连续两轮未过时先停手检验共同假设，再继续修改。
+  - **合并边界**：默认止步于 `PR-ready`；仅在当前消息明确授权且 CI 必需检查全绿时按 `--match-head-commit` 合并，绝不直推默认分支。
 - **无插件环境（含 DSH / CI / 洁净工作树）**：直接依据本文件、`docs/spec/`、GitHub Issues 与 `pnpm run check` 推进；自动交付止步于 `PR-ready`（除非当前消息明确授权，绝不合并、开启 auto-merge 或直推默认分支）。
-- **研发工作流与产品运行时解耦**：产品运行中的 managed 2.0 协议由 `config/jstack-tools.json` 与 `config/jstack-managed-verify.json` 独立固定，本仓研发工作流变更不改写它们。
+- **研发工作流与产品运行时解耦**：产品运行侧采用协议 `2.x`（`autonomous_cycle`）+ 控制面权限天花板与内置默认 `pr_ready` 路线包（`config/default-route-package.json`），不再锁死单个 JStack 历史提交；外部兼容 `2.x` 包可按仓库或 `KEEL_JSTACK_ROUTE_PACKAGE` 覆盖，详见 [ADR-0028](./docs/adr/0028-protocol-ceiling-and-overridable-default-package.md)。
 - Trellis 已在本仓库退役，不运行 `trellis update`。
 
 ## 项目规范（所有 harness）

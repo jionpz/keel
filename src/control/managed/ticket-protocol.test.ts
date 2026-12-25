@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { fixtureTicketPackage, fixtureToolPolicy } from '../../test-support/ticket-test-utils.js'
+import { isMustStopAction } from './ticket-gates.js'
 import {
   stageHasShellCapability,
   ticketPackageDigest,
@@ -20,18 +21,51 @@ describe('managed ticket protocol', () => {
     expect(ticketPackage.tool_policy?.content_digest).toMatch(/^[a-f0-9]{64}$/)
   })
 
-  it('拒绝旧来源、旧 provider、缺失策略和试图降低验证份数的重签包', () => {
+  it('兼容任意新来源、重构路径、协议 2.1、空 harnesses 与更高验证份数', () => {
     const original = fixtureTicketPackage()
-    const oldProvider = structuredClone(original)
-    oldProvider.stages[1]!.provider = 'pstack:principle-prove-it-works'
+    const upgraded = structuredClone(original)
+    upgraded.protocol_version = '2.1'
+    upgraded.source_commit = 'f'.repeat(40)
+    upgraded.source_version = '5.2.0'
+    const verifyStage = upgraded.stages[1]
+    const verifyGate = upgraded.obligations.independent_gates[0]
+    expect(verifyStage).toBeDefined()
+    expect(verifyGate?.required_reports_by_size).toBeDefined()
+    if (verifyStage && verifyGate?.required_reports_by_size) {
+      verifyStage.provider = 'custom:verify'
+      verifyStage.provider_path = 'plugins/flow/skills/verify/SKILL.md'
+      verifyGate.provider = 'custom:verify'
+      verifyGate.required_reports_by_size.L = 3
+    }
+    upgraded.sources = upgraded.sources.map((s) =>
+      s.path === 'src/flow/skills/verify/SKILL.md'
+        ? { ...s, path: 'plugins/flow/skills/verify/SKILL.md' }
+        : s,
+    )
+    const { content_digest: _, ...policyBody } = fixtureToolPolicy()
+    const emptyHarnessPolicy = { ...policyBody, source_commit: 'f'.repeat(40), harnesses: {} }
+    upgraded.tool_policy = {
+      ...emptyHarnessPolicy,
+      content_digest: sha256CanonicalJson(emptyHarnessPolicy),
+    } as typeof upgraded.tool_policy
+    upgraded.content_digest = ticketPackageDigest(upgraded)
+    expect(validateTicketPackage(upgraded).ok).toBe(true)
+  })
+
+  it('拒绝 1.0/3.0 协议、缺失策略、降低或缺失验证份数以及只读角色/门禁越权能力', () => {
+    const original = fixtureTicketPackage()
     const weak = structuredClone(original)
-    weak.obligations.independent_gates[0]!.required_reports_by_size!.L = 1
+    const weakReports = weak.obligations.independent_gates[0]?.required_reports_by_size
+    if (weakReports) weakReports.L = 1
+    const missingSize = structuredClone(original)
+    const missingReports = missingSize.obligations.independent_gates[0]?.required_reports_by_size
+    if (missingReports) delete missingReports.XL
     for (const pkg of [
-      { ...original, source_commit: 'a'.repeat(40) },
       { ...original, protocol_version: '1.0' },
+      { ...original, protocol_version: '3.0' },
       { ...original, tool_policy: undefined },
-      oldProvider,
       weak,
+      missingSize,
     ]) {
       expect(
         validateTicketPackage({
@@ -40,11 +74,56 @@ describe('managed ticket protocol', () => {
         }).ok,
       ).toBe(false)
     }
+
+    // optional_capabilities 越权混入 edit/write 也必须被天花板拒绝
+    const optEscalated = structuredClone(original)
+    const { content_digest: _o, ...optBody } = fixtureToolPolicy()
+    const optModified = {
+      ...optBody,
+      profiles: {
+        ...optBody.profiles,
+        reviewer: { ...optBody.profiles.reviewer, optional_capabilities: ['edit'] },
+      },
+    }
+    optEscalated.tool_policy = {
+      ...optModified,
+      content_digest: sha256CanonicalJson(optModified),
+    } as typeof optEscalated.tool_policy
+    optEscalated.content_digest = ticketPackageDigest(optEscalated)
+    const optRes = validateTicketPackage(optEscalated)
+    expect(optRes.ok).toBe(false)
+    if (!optRes.ok) expect(optRes.error.detail).toContain('超出控制面权限天花板')
+
+    // 只读辅助角色 tianwen 混入 bash/edit 必须被天花板拒绝
+    const tianwenEscalated = structuredClone(original)
+    const { content_digest: _t, ...twBody } = fixtureToolPolicy()
+    const twModified = {
+      ...twBody,
+      profiles: {
+        ...twBody.profiles,
+        tianwen: { ...twBody.profiles.tianwen, capabilities: ['read', 'bash'] },
+      },
+    }
+    tianwenEscalated.tool_policy = {
+      ...twModified,
+      content_digest: sha256CanonicalJson(twModified),
+    } as typeof tianwenEscalated.tool_policy
+    tianwenEscalated.content_digest = ticketPackageDigest(tianwenEscalated)
+    const twRes = validateTicketPackage(tianwenEscalated)
+    expect(twRes.ok).toBe(false)
+    if (!twRes.ok) expect(twRes.error.detail).toContain('超出控制面权限天花板')
+
+    // 即使外部包传空 actions: []，硬红线基线仍须拦截 sudo / rm -rf / git push --force
+    expect(isMustStopAction('sudo reboot', [])).toBe(true)
+    expect(isMustStopAction('rm -rf /tmp/data', [])).toBe(true)
+    expect(isMustStopAction('git push --force origin main', [])).toBe(true)
+    expect(isMustStopAction('pnpm test', [])).toBe(false)
+
     expect(stageHasShellCapability({ tool_profile: 'verifier' }, fixtureToolPolicy())).toBe(true)
     expect(stageHasShellCapability({ tool_profile: 'router' }, fixtureToolPolicy())).toBe(false)
   })
 
-  it('拒绝篡改的 must_stop 和已移除的 must-stop.md', () => {
+  it('拒绝篡改的 must_stop digest', () => {
     const badMustStopDigest = fixtureTicketPackage()
     if (badMustStopDigest.must_stop === undefined) throw new Error('missing must_stop')
     badMustStopDigest.must_stop = {
@@ -53,15 +132,6 @@ describe('managed ticket protocol', () => {
     }
     badMustStopDigest.content_digest = ticketPackageDigest(badMustStopDigest)
     expect(validateTicketPackage(badMustStopDigest).ok).toBe(false)
-
-    const badMustStopSource = fixtureTicketPackage()
-    badMustStopSource.sources.push({
-      path: 'src/flow/skills/route/must-stop.md',
-      sha256: sha256Text('wrong'),
-      bytes: 5,
-    })
-    badMustStopSource.content_digest = ticketPackageDigest(badMustStopSource)
-    expect(validateTicketPackage(badMustStopSource).ok).toBe(false)
   })
 
   it('阶段内容变化会改变包摘要', () => {
@@ -227,7 +297,7 @@ describe('managed ticket protocol', () => {
     const pollutedRes = validateTicketPackage(polluted)
     expect(pollutedRes.ok).toBe(false)
     if (!pollutedRes.ok) {
-      expect(pollutedRes.error.detail).toContain('工具策略与锁定的 JStack 导出不一致')
+      expect(pollutedRes.error.detail).toContain('超出控制面权限天花板')
     }
 
     const v1WithAdvisory = {

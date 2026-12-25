@@ -1,6 +1,6 @@
 # 当前 managed 状态机与职责边界
 
-本页描述 Keel 唯一的 jstack managed 状态机（`legacy-v01` 引擎与旧 `task/run` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)）。工程会话入口是 `flow:route`；产品运行时消费 jstack 导出的固定包，两者共用工作流定义，但不共用会话状态。
+本页描述 Keel 唯一的 jstack managed 状态机（`legacy-v01` 引擎与旧 `task/run` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)）。研发侧可选入口为个人端 JStack v6 `route`（无插件时按 `AGENTS.md` 自足推进）；产品运行时默认消费内置 `config/default-route-package.json`（或按仓库/`KEEL_JSTACK_ROUTE_PACKAGE` 覆盖的兼容 `2.x` 固定路线包），两者解耦且不共用会话状态。
 
 ## 定义源与不变量
 

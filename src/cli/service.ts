@@ -160,7 +160,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   PR_READY 或按授权受控合并（merged）。未合并的 PR 关闭不会自动开启新工作流；
   需要重试时，参阅 keel managed --help 中的 workflow-retry 和 issue-redrive。
   outbox 同步投递 issue_delivery 中的 GitHub 评论回写。
-  KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
+  KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 route 包路径覆盖（未配置时回退内置默认 pr_ready 包）。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
   KEEL_WORKTREE_RETENTION_HOURS 配置终态工作流工作树保留时长（小时，缺省 24，设 off 关闭自动清理）。

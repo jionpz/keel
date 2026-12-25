@@ -1,140 +1,271 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { loadDefaultRoutePackage } from '../src/control/managed/default-route-package.js'
 import {
   buildTicketPackageForNode,
+  type ValidatedRoutePackage,
   validateRoutePackage,
 } from '../src/control/managed/route-protocol.js'
-import {
-  managedVerifyPolicy,
-  validateTicketPackage,
-} from '../src/control/managed/ticket-protocol.js'
+import { validateTicketPackage } from '../src/control/managed/ticket-protocol.js'
 import { BUILTIN_HARNESS_TOOL_MAPPINGS, resolveToolPolicy } from '../src/execution/tool-policy.js'
-import type { JstackRoutePackage } from '../src/generated/managed.js'
-import { JSTACK_SOURCE } from '../src/generated/managed.js'
 
-const jstackArg = process.argv[2]
-if (!jstackArg) {
-  throw new Error(
-    '用法：pnpm exec tsx scripts/check-jstack.ts <JStack 可执行文件路径> [--write-verify-policy]',
-  )
-}
-const jstackBin: string = jstackArg
+const REQUIRED_V6_HARNESSES = ['claude-code', 'codex', 'pi', 'omp', 'opencode'] as const
+const CHECKED_STAGES = ['plan', 'execute', 'verify', 'review', 'land'] as const
+const TICKET_SIZES = ['XS', 'S', 'M', 'L', 'XL'] as const
 
-function exported(...args: string[]): unknown {
-  return JSON.parse(execFileSync(jstackBin, args, { encoding: 'utf8' }))
-}
-
-const projectionPath = 'config/jstack-managed-verify.json'
-const sourceDir = dirname(realpathSync(jstackBin))
-
-function readJstackVersion(dir: string): string {
-  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
-    version: string
-  }
-  assert.match(pkg.version, /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/)
-  return pkg.version
-}
-
-function exportVerifyPolicy(expectedCommit: string, expectedVersion: string) {
-  const route = exported(
-    'managed-export',
-    '--route',
-    '--protocol-version',
-    '2.0',
-  ) as JstackRoutePackage
-  assert.equal(route.source_commit, expectedCommit)
-  const gate = route.obligations.independent_gates.find((item) => item.stage === 'verify')
-  assert.ok(gate?.required_reports_by_size !== undefined)
-  return {
-    source_version: expectedVersion,
-    source_commit: route.source_commit,
-    policy: managedVerifyPolicy(gate),
-  }
-}
-
-if (process.argv[3] === '--write-verify-policy') {
-  const git = (...args: string[]) =>
-    execFileSync('git', ['-C', sourceDir, ...args], { encoding: 'utf8' }).trim()
-  const tools = JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')) as {
-    source_commit: string
-  }
-  assert.match(tools.source_commit, /^[a-f0-9]{40}$/)
-  assert.equal(git('rev-parse', 'HEAD'), tools.source_commit)
-  assert.equal(git('status', '--porcelain', '--untracked-files=all'), '')
-  const version = readJstackVersion(sourceDir)
-  writeFileSync(
-    projectionPath,
-    `${JSON.stringify(exportVerifyPolicy(tools.source_commit, version), null, 2)}\n`,
-  )
-  console.log(`已从锁定 JStack 生成 ${projectionPath}；接着运行 pnpm run generate`)
-  process.exit(0)
-}
-assert.equal(readJstackVersion(sourceDir), JSTACK_SOURCE.version)
-assert.deepEqual(
-  exportVerifyPolicy(JSTACK_SOURCE.commit, JSTACK_SOURCE.version),
-  JSON.parse(readFileSync(projectionPath, 'utf8')),
-)
-
-const tools = exported('tools', 'export')
-assert.deepEqual(tools, JSON.parse(readFileSync('config/jstack-tools.json', 'utf8')))
-const ticket = ['--ticket-id', 'JT-KEEL', '--ticket-title', '检查固定包']
-assert.equal(validateRoutePackage(exported('managed-export', '--route')).ok, false)
-assert.equal(validateTicketPackage(exported('managed-export', ...ticket)).ok, false)
-let routes = 0
-let tickets = 0
-for (const target of ['branch_ready', 'pr_ready', 'merged']) {
-  for (const mode of ['strict', 'advisory']) {
-    const flags = [
-      '--protocol-version',
-      '2.0',
-      '--planning-contract',
-      mode,
-      '--completion-target',
-      target,
-    ]
-    if (mode === 'advisory') flags.push('--with-stage-tiers')
-    const route = validateRoutePackage(exported('managed-export', '--route', ...flags))
-    if (!route.ok) throw new Error(route.error.detail)
-    routes++
-    const { package: pkg, toolPolicy } = route.value
-    assert.deepEqual(pkg.tool_policy, tools)
-    for (const [harness, mapping] of Object.entries(BUILTIN_HARNESS_TOOL_MAPPINGS)) {
-      const inventory = Object.values(mapping).flatMap((tool) => tool.native)
-      for (const stage of ['investigate', 'plan', 'execute', 'verify', 'review']) {
-        const result = resolveToolPolicy(toolPolicy, {
-          stage,
-          harness,
-          inventory,
-          allowGrantedSearchFallback: true,
-        })
-        if (!result.ok) throw new Error(result.error.detail)
+function verifyRoutePackageMatrix(validated: ValidatedRoutePackage, label: string): number {
+  const { package: pkg, toolPolicy } = validated
+  for (const [harness, mapping] of Object.entries(BUILTIN_HARNESS_TOOL_MAPPINGS)) {
+    const inventory = Object.values(mapping).flatMap((tool) => tool.native)
+    for (const stage of CHECKED_STAGES) {
+      const result = resolveToolPolicy(toolPolicy, {
+        stage,
+        harness,
+        inventory,
+        allowGrantedSearchFallback: true,
+      })
+      if (!result.ok) {
+        throw new Error(`${label} ${harness}/${stage}: ${result.error.detail}`)
       }
     }
-    for (const size of ['XS', 'S', 'M', 'L', 'XL'] as const) {
-      if (mode === 'strict' && (size === 'L' || size === 'XL')) continue
-      const direct = validateTicketPackage(
-        exported('managed-export', ...ticket, ...flags, '--size', size),
-      )
-      if (!direct.ok) throw new Error(direct.error.detail)
-      const derived = buildTicketPackageForNode(pkg, {
-        key: 'keel',
-        ticket_id: 'JT-KEEL',
-        title: '检查固定包',
-        size,
-        scope_paths: ['src'],
-        acceptance: ['验证新协议'],
-        depends_on: [],
-      })
-      if (!derived.ok) throw new Error(derived.error.detail)
-      assert.deepEqual(derived.value.obligations, direct.value.package.obligations)
-      assert.deepEqual(derived.value.stage_tiers, direct.value.package.stage_tiers)
-      assert.equal(derived.value.completion_target, target)
-      tickets++
+  }
+  let tickets = 0
+  for (const size of TICKET_SIZES) {
+    const derived = buildTicketPackageForNode(pkg, {
+      key: `keel-${size.toLowerCase()}`,
+      ticket_id: `JT-KEEL-${size}`,
+      title: `检查兼容包 ${size}`,
+      size,
+      scope_paths: ['src'],
+      acceptance: ['验证协议 2.x 兼容'],
+      depends_on: [],
+    })
+    if (!derived.ok) {
+      throw new Error(`${label} ${size}: ${derived.error.detail}`)
     }
+    const checked = validateTicketPackage(derived.value)
+    if (!checked.ok) {
+      throw new Error(`${label} ticket ${size}: ${checked.error.detail}`)
+    }
+    assert.equal(derived.value.completion_target, pkg.completion_target)
+    tickets++
+  }
+  return tickets
+}
+
+function checkBuiltinDefaultPackage(): ValidatedRoutePackage {
+  const loaded = loadDefaultRoutePackage()
+  if (!loaded.ok) throw new Error(`内置默认 route 包校验失败：${loaded.error.detail}`)
+  const tickets = verifyRoutePackageMatrix(loaded.value, 'builtin-default')
+  console.log(
+    `内置默认 route 包兼容检查通过：protocol=${loaded.value.package.protocol_version}，` +
+      `target=${loaded.value.package.completion_target}，5 个内置 Harness × 5 阶段，${tickets} 个派生 ticket 包通过。`,
+  )
+  return loaded.value
+}
+
+function checkExternalRouteJson(filePath: string): void {
+  const absPath = resolve(filePath)
+  const raw = JSON.parse(readFileSync(absPath, 'utf8')) as unknown
+  const route = validateRoutePackage(raw)
+  if (!route.ok) throw new Error(`外部 route 包校验失败（${absPath}）：${route.error.detail}`)
+  const tickets = verifyRoutePackageMatrix(route.value, absPath)
+  console.log(
+    `外部 route JSON 兼容检查通过：${absPath}（protocol=${route.value.package.protocol_version}，${tickets} 个派生 ticket 包通过）。`,
+  )
+}
+
+function resolveV6Target(
+  targetPath: string,
+): { readonly bin: string; readonly root: string } | null {
+  const realTarget = realpathSync(targetPath)
+  const stat = statSync(realTarget)
+  if (stat.isDirectory()) {
+    const manifest = join(realTarget, 'jstack.json')
+    const bin = join(realTarget, 'jstack')
+    if (existsSync(manifest) && existsSync(bin)) {
+      return { bin, root: realTarget }
+    }
+    return null
+  }
+  const dir = dirname(realTarget)
+  if (existsSync(join(dir, 'jstack.json'))) {
+    return { bin: realTarget, root: dir }
+  }
+  return null
+}
+
+function checkJstackV6(bin: string, root: string): void {
+  checkBuiltinDefaultPackage()
+
+  const config = JSON.parse(readFileSync(join(root, 'jstack.json'), 'utf8')) as {
+    sources?: Record<string, unknown>
+    workflow?: unknown
+  }
+  assert.ok(config.sources && typeof config.sources === 'object', 'jstack.json 缺少 sources')
+  assert.ok('pstack' in config.sources, 'jstack.json sources 缺少 pstack')
+  assert.ok('matt' in config.sources, 'jstack.json sources 缺少 matt')
+  assert.ok(
+    Array.isArray(config.workflow) && config.workflow.length > 0,
+    'jstack.json workflow 必须为非空数组',
+  )
+
+  for (const harness of REQUIRED_V6_HARNESSES) {
+    const adapterPath = join(root, 'skills', 'route', 'harness', `${harness}.md`)
+    assert.ok(existsSync(adapterPath), `JStack v6 缺少宿主对照表：${adapterPath}`)
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'keel-jstack-v6-check-'))
+  try {
+    const exportedDir = join(tmpDir, 'exported')
+    const isolatedEnv = {
+      ...process.env,
+      HOME: join(tmpDir, 'home'),
+      XDG_CONFIG_HOME: join(tmpDir, 'xdg-config'),
+      JSTACK_CONFIG: join(tmpDir, 'jstack-config.json'),
+    }
+    execFileSync(bin, ['install', '--harness', 'generic', '--dest', exportedDir], {
+      encoding: 'utf8',
+      env: isolatedEnv,
+      stdio: 'pipe',
+    })
+    const routeSkill = join(exportedDir, 'route', 'SKILL.md')
+    const hereMd = join(exportedDir, 'route', 'here.md')
+    assert.ok(existsSync(routeSkill), `generic 导出缺少 ${routeSkill}`)
+    assert.ok(existsSync(hereMd), `generic 导出缺少 ${hereMd}`)
+
+    const doctorRaw = execFileSync(
+      bin,
+      ['doctor', '--harness', 'generic', '--dest', exportedDir, '--json'],
+      {
+        encoding: 'utf8',
+        env: isolatedEnv,
+        stdio: 'pipe',
+      },
+    )
+    const doctorJson = JSON.parse(doctorRaw) as Record<string, unknown>
+    const doctorText = JSON.stringify(doctorJson)
+    assert.ok(doctorText.length > 2, 'jstack doctor --json 输出为空')
+
+    const genericEntry = findGenericDoctorEntry(doctorJson)
+    if (genericEntry !== null) {
+      assert.notEqual(
+        genericEntry.status,
+        'broken',
+        `jstack doctor 报告 generic 导出损坏：${JSON.stringify(genericEntry)}`,
+      )
+      const here = genericEntry.here as { ok?: unknown } | undefined
+      if (here !== undefined && 'ok' in here) {
+        assert.equal(
+          here.ok,
+          true,
+          `jstack doctor 报告 here.md 校验未通过：${JSON.stringify(here)}`,
+        )
+      }
+    }
+    console.log(
+      `JStack v6 兼容检查通过：已校验 ${REQUIRED_V6_HARNESSES.join(', ')} 对照表、generic 隔离导出与 doctor --json 完整性。`,
+    )
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 }
-console.log(
-  `JStack ${JSTACK_SOURCE.version} @ ${JSTACK_SOURCE.commit}，${routes} 个 route 包、${tickets} 对直接导出与派生 ticket 包通过检查，默认 1.0 包已拒绝。`,
-)
+
+function findGenericDoctorEntry(doc: Record<string, unknown>): Record<string, unknown> | null {
+  const harnesses = doc.harnesses
+  if (Array.isArray(harnesses)) {
+    const found = harnesses.find(
+      (item): item is Record<string, unknown> =>
+        item !== null &&
+        typeof item === 'object' &&
+        (item as { harness?: unknown }).harness === 'generic',
+    )
+    if (found) return found
+  } else if (harnesses !== null && typeof harnesses === 'object') {
+    const entry = (harnesses as Record<string, unknown>).generic
+    if (entry !== null && typeof entry === 'object') return entry as Record<string, unknown>
+  }
+  return null
+}
+
+function checkLegacyJstack3x(jstackBin: string): void {
+  const exported = (...args: string[]): unknown =>
+    JSON.parse(execFileSync(jstackBin, args, { encoding: 'utf8' }))
+
+  const ticket = ['--ticket-id', 'JT-KEEL', '--ticket-title', '检查兼容包']
+  assert.equal(validateRoutePackage(exported('managed-export', '--route')).ok, false)
+  assert.equal(validateTicketPackage(exported('managed-export', ...ticket)).ok, false)
+
+  let routes = 0
+  let tickets = 0
+  for (const target of ['branch_ready', 'pr_ready', 'merged']) {
+    for (const mode of ['strict', 'advisory']) {
+      const flags = [
+        '--protocol-version',
+        '2.0',
+        '--planning-contract',
+        mode,
+        '--completion-target',
+        target,
+      ]
+      if (mode === 'advisory') flags.push('--with-stage-tiers')
+      const route = validateRoutePackage(exported('managed-export', '--route', ...flags))
+      if (!route.ok) throw new Error(route.error.detail)
+      routes++
+      const { package: pkg, toolPolicy } = route.value
+      for (const [harness, mapping] of Object.entries(BUILTIN_HARNESS_TOOL_MAPPINGS)) {
+        const inventory = Object.values(mapping).flatMap((tool) => tool.native)
+        for (const stage of CHECKED_STAGES) {
+          const result = resolveToolPolicy(toolPolicy, {
+            stage,
+            harness,
+            inventory,
+            allowGrantedSearchFallback: true,
+          })
+          if (!result.ok) throw new Error(`${harness}/${stage}: ${result.error.detail}`)
+        }
+      }
+      for (const size of TICKET_SIZES) {
+        if (mode === 'strict' && (size === 'L' || size === 'XL')) continue
+        const direct = validateTicketPackage(
+          exported('managed-export', ...ticket, ...flags, '--size', size),
+        )
+        if (!direct.ok) throw new Error(direct.error.detail)
+        const derived = buildTicketPackageForNode(pkg, {
+          key: 'keel',
+          ticket_id: 'JT-KEEL',
+          title: '检查兼容包',
+          size,
+          scope_paths: ['src'],
+          acceptance: ['验证协议 2.x 兼容'],
+          depends_on: [],
+        })
+        if (!derived.ok) throw new Error(derived.error.detail)
+        assert.deepEqual(derived.value.obligations, direct.value.package.obligations)
+        assert.deepEqual(derived.value.stage_tiers, direct.value.package.stage_tiers)
+        assert.equal(derived.value.completion_target, target)
+        tickets++
+      }
+    }
+  }
+  console.log(
+    `外部 JStack 3.x 兼容检查通过：${routes} 个 route 包、${tickets} 对直接导出与派生 ticket 包通过协议 2.x 校验，默认 1.0 包已拒绝。`,
+  )
+}
+
+const targetArg = process.argv[2]
+if (!targetArg) {
+  checkBuiltinDefaultPackage()
+} else if (targetArg.endsWith('.json')) {
+  checkExternalRouteJson(targetArg)
+} else {
+  const v6 = resolveV6Target(targetArg)
+  if (v6 !== null) {
+    checkJstackV6(v6.bin, v6.root)
+  } else {
+    checkLegacyJstack3x(targetArg)
+  }
+}

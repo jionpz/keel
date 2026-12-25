@@ -487,7 +487,8 @@ function inspectHarnessConfig(
       skills_count: sharedSkills + countDirEntries(join(dir, 'skills')),
       mcp_count: 0,
       hooks_configured: false,
-      extensions_count: countDirEntries(join(dir, 'plugins')),
+      extensions_count:
+        countDirEntries(join(dir, 'plugins')) + countDirEntries(join(dir, 'jstack')),
       hints: ['只探测默认目录和 CLI 版本；不读取供应商凭据。托管时不加载项目级插件/配置。'],
     }
   }
@@ -503,7 +504,8 @@ function inspectHarnessConfig(
     const skillsCount = countDirEntries(join(home, '.omp', 'agent', 'skills')) + sharedSkills
     const extensionsCount =
       countDirEntries(join(home, '.omp', 'agent', 'extensions')) +
-      countDirEntries(join(home, '.omp', 'extensions'))
+      countDirEntries(join(home, '.omp', 'extensions')) +
+      countDirEntries(join(home, '.omp', 'plugins', 'cache', 'plugins'))
     const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
     const hooksConfigured =
       existsSync(join(home, '.omp', 'agent', 'hooks.json')) || objectKeysCount(settings?.hooks) > 0
@@ -531,7 +533,9 @@ function inspectHarnessConfig(
     const settings = readJsonRecord(join(home, '.pi', 'agent', 'settings.json'))
     const mcpDoc = readJsonRecord(join(home, '.pi', 'agent', 'mcp.json'))
     const skillsCount = countDirEntries(join(home, '.pi', 'agent', 'skills')) + sharedSkills
-    const extensionsCount = countDirEntries(join(home, '.pi', 'agent', 'extensions'))
+    const extensionsCount =
+      countDirEntries(join(home, '.pi', 'agent', 'extensions')) +
+      countDirEntries(join(home, '.pi', 'agent', 'jstack'))
     const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
     const hooksConfigured = objectKeysCount(settings?.hooks) > 0
     if (!available) hints.push('请安装 Pi coding agent（pi）并确认其位于 PATH 中。')
@@ -581,6 +585,16 @@ function inspectHarnessConfig(
     ? inspectCodexToml(codexConfigPath)
     : { mcpCount: 0, deprecatedKeys: false }
   const skillsCount = countDirEntries(join(home, '.codex', 'skills')) + sharedSkills
+  const codexPluginCacheDir = join(home, '.codex', 'plugins', 'cache')
+  let codexPluginsCount = 0
+  try {
+    for (const marketplace of readdirSync(codexPluginCacheDir, { withFileTypes: true })) {
+      if (marketplace.name.startsWith('.') || !marketplace.isDirectory()) continue
+      codexPluginsCount += countDirEntries(join(codexPluginCacheDir, marketplace.name))
+    }
+  } catch {
+    codexPluginsCount = 0
+  }
   const hooksConfigured = existsSync(join(home, '.codex', 'hooks.json'))
   if (!available) hints.push('请安装 Codex CLI（codex）并确认其位于 PATH 中。')
   if (!codexPresent) hints.push('未检测到 ~/.codex/config.toml，可先在宿主初始化 Codex 配置。')
@@ -596,7 +610,7 @@ function inspectHarnessConfig(
     skills_count: skillsCount,
     mcp_count: parsedToml.mcpCount,
     hooks_configured: hooksConfigured,
-    extensions_count: 0,
+    extensions_count: codexPluginsCount,
     hints,
   }
 }

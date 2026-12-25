@@ -169,6 +169,7 @@ const REGISTER_REPO_ALLOWED_FLAGS = new Set([
   'issue-dependency-check',
   'deliverable-path-gate',
   'route-package',
+  'clear-route-package',
   'default-scope',
   'merge-method',
   'delete-branch-on-merge',
@@ -309,7 +310,7 @@ export async function registerRepoMain(
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
                           [--deliverable-path-gate strict|escalate_human|off]
-                          [--route-package FILE]
+                          [--route-package FILE | --clear-route-package]
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
                           [--delete-branch-on-merge true|false]
@@ -343,7 +344,8 @@ export async function registerRepoMain(
                            接单前检查 GitHub 原生 blocked_by 依赖（默认 on）
   --deliverable-path-gate strict|escalate_human|off
                            根验收缺失交付文件门禁（默认 strict；escalate_human 直接转人工；off 关闭；始终禁止提交 .gitignore 新增文件）
-  --route-package FILE     jstack 路线包 JSON 文件（≤ 2MiB）；未设置时使用全局 KEEL_JSTACK_ROUTE_PACKAGE
+  --route-package FILE     外部路线包 JSON 文件（≤ 2MiB，protocol_version 2.x）；未设置时优先使用 KEEL_JSTACK_ROUTE_PACKAGE，再回退内置默认包（pr_ready）
+  --clear-route-package    清空仓库级 route_package_path，恢复回退至环境变量或内置默认包
   --default-scope PATH[,PATH]|*
                            默认允许修改路径（逗号分隔相对路径或 *，未设置时默认全仓）
   --verification-contract FILE  管理员审核的项目验证 JSON（省略保留原值）
@@ -480,8 +482,20 @@ export async function registerRepoMain(
     }
     deliverablePathGate = rawDeliverableGate
   }
-  let routePackagePath: string | undefined
-  if (flags['route-package'] !== undefined) {
+  let routePackagePath: string | null | undefined
+  if (flags['clear-route-package'] !== undefined) {
+    if (flags['clear-route-package'] !== true) {
+      console.error('register-repo: --clear-route-package 不接受参数值')
+      process.exitCode = 1
+      return
+    }
+    if (flags['route-package'] !== undefined) {
+      console.error('register-repo: --route-package 与 --clear-route-package 不能同时指定')
+      process.exitCode = 1
+      return
+    }
+    routePackagePath = null
+  } else if (flags['route-package'] !== undefined) {
     const resolved = await readRoutePackagePath(flags['route-package'])
     if (!resolved.ok) {
       console.error(`register-repo: ${resolved.error.detail}`)
@@ -1089,7 +1103,9 @@ export async function registerRepoMain(
     if (deliverablePathGate !== undefined) {
       console.log(`deliverablePathGate: ${deliverablePathGate}`)
     }
-    if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
+    if (routePackagePath !== undefined) {
+      console.log(`routePackagePath: ${routePackagePath === null ? 'default' : routePackagePath}`)
+    }
     if (checkTimeoutMs !== undefined) {
       console.log(`checkTimeoutMs: ${checkTimeoutMs === null ? 'default' : checkTimeoutMs}`)
     }

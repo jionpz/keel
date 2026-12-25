@@ -8,14 +8,14 @@
 
 ### 1.1 route 包
 
-`jstack managed-export --route --protocol-version 2.0` 产出 `JstackRoutePackage`（`protocol_version` 固定 `"2.0"`、`execution_model="autonomous_cycle"`、`source_commit` 须精确匹配锁定的 `JSTACK_SOURCE.commit`）：
+默认使用内置 `config/default-route-package.json`（`protocol_version="2.0"`、`execution_model="autonomous_cycle"`、`planning_contract="advisory"`、`completion_target="pr_ready"`），也可按 `repo.route_package_path > KEEL_JSTACK_ROUTE_PACKAGE > 内置默认包` 优先级使用任意兼容 `2.x`（`^2\.\d+$`）的外部路线包 JSON（含历史 JStack `3.x` `managed-export --route --protocol-version 2.0` 导出包或自定义 `2.x` 包）覆盖；`source_commit` 与可选 `source_version` 仅作为审计元数据记录，不再做单提交硬锁：
 
 - `route_rules`：五档规模与 ticket 数量范围；
 - `direct_single_ticket_sizes`：允许零 planner 直通的单节点规模列表；
-- `stage_templates`：四个固定阶段及锁定 `flow:<stage>` provider、gate、`tool_profile`（与 `tool_policy.stages` 一致，旧 `needs` 字段已移除）；
+- `stage_templates`：四个固定阶段及对应 provider、`provider_path`、gate、`tool_profile`（与 `tool_policy.stages` 一致，须满足控制面阶段权限天花板）；
 - `instructions`：route、stages、`must_stop`、plan 全文；
-- `tool_policy`（必需）、`must_stop`（必需，允许 `actions` 为空数组）、`obligations`（必需）、`archive_gate`；
-- `sources`：所有来源路径、SHA256、字节数（须包含 `src/flow/skills/route/tool-policy.json` 且不得包含已移除的 `src/flow/skills/route/must-stop.md`）；
+- `tool_policy`（必需，其中 `harnesses` 可省略或为空对象；已知内置 Harness 一律以 Keel `BUILTIN_HARNESS_TOOL_MAPPINGS` 为唯一权威）、`must_stop`（必需，允许 `actions` 为空数组但控制面内置 `sudo` / `rm-rf` / `force-push` 不可削弱基线）、`obligations`（必需）、`archive_gate`；
+- `sources`：所有来源路径、SHA256、字节数（要求路径无重复，且 `instructions.route` / `stages` / `plan` 与各阶段 `provider_path` 均能匹配 `sources` 摘要，不再硬编码 JStack 内部目录名）；
 - `content_digest`：排除本字段后的 canonical JSON SHA256。
 
 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。
@@ -35,7 +35,7 @@
 
 ### 1.3 自主规划能力协商（`planning_contract: "advisory"`）
 
-当绑定包显式协商 `protocol_version="2.0"`、`execution_model="autonomous_cycle"` 且 `planning_contract="advisory"`（由 `jstack managed-export --route --protocol-version 2.0 --planning-contract advisory` 导出）时：
+当绑定包显式协商 `protocol_version="2.0"`、`execution_model="autonomous_cycle"` 且 `planning_contract="advisory"`（例如自定义 `2.x` 路线包或历史 JStack `3.x` `managed-export --route --protocol-version 2.0 --planning-contract advisory` 导出包）时：
 
 - `route_size`、`route_rules` 与 ticket `size`（`XS..XL`）仅作为参考估计，不再限制图节点数量范围，也不要求节点必须拆为 `XS/S/M` 或锁定 `XS/S` 直通；
 - `tryBuildDirectAutonomousPlan` 取消 `6000` 字符长度截断（仅保留 `[Epic]`/多节点显式拆票信号判断与工单请求 16000 字符系统容量上界），允许大型单一交付单节点直接入图；

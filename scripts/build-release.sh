@@ -64,7 +64,7 @@ pnpm exec tsx scripts/release-manifest.ts generate-stage "$stage" \
   pnpm install --prod --frozen-lockfile --ignore-scripts --config.node-linker=hoisted
   test -s dist/cli/index.js
   test -s dist/console-web/index.html
-  test -s config/jstack-tools.json
+  test -s config/default-route-package.json
   test -s config/opencode-stage/index.js
   test -s RELEASE_MANIFEST.json
   test -x node_modules/.bin/node-pg-migrate

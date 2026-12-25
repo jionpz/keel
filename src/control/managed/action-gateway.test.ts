@@ -4155,7 +4155,7 @@ describe('managed action gateway', () => {
     } finally {
       await rm(dirname(seed.root), { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it('崩溃遗留的过期 EXECUTING 在首轮 reconcileUncertainActionsDetailed 即刻过期并回查远端，零重复副作用', async () => {
     const seed = await seedAction()

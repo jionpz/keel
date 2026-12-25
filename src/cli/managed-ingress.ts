@@ -18,6 +18,7 @@ import {
 import { readRepoAutonomyCapabilitiesInTx } from '../control/managed/autonomy-runtime.js'
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
+import { resolveEffectiveRoutePackageSource } from '../control/managed/default-route-package.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
   recordIntakeSpecSupplements,
@@ -135,8 +136,8 @@ export async function resolveManagedWorktreeRoot(
  *
  * 依次校验：
  *   1. `local_path` 已绑定且本地目录可用；
- *   2. 存在可用 route 包路径（`repo.route_package_path` 优先，其次 `KEEL_JSTACK_ROUTE_PACKAGE`）；
- *   3. route 包文件 ≤ 2 MiB、为合法 JSON 且通过 `validateRoutePackage`；
+ *   2. 按 `repo.route_package_path > KEEL_JSTACK_ROUTE_PACKAGE > 内置默认包` 解析路线包路径；
+ *   3. route 包文件 ≤ 2 MiB、为合法 JSON 且通过 `validateRoutePackage`（显式配置损坏时 fail-closed，不回退默认包）；
  *   4. `completion_target` 为 `'pr_ready'` 或 `'merged'`；
  *   5. `worktree_root` 位于绑定仓库工作树之外（在仓内直接启动且未设 `KEEL_HOME` 时自动回退到外部状态目录）。
  */
@@ -161,18 +162,7 @@ export async function managedIngressPreflight(
     return err(makeError('WORKSPACE_ERROR', 'repo.local_path 不可用'))
   }
 
-  const envPackage = env.KEEL_JSTACK_ROUTE_PACKAGE?.trim()
-  const routePackagePath =
-    repo.route_package_path ??
-    (envPackage === undefined || envPackage === '' ? undefined : envPackage)
-  if (routePackagePath === undefined) {
-    return err(
-      makeError(
-        'SCHEMA_VIOLATION',
-        '缺少 route 包：repo.route_package_path 与 KEEL_JSTACK_ROUTE_PACKAGE 均未配置',
-      ),
-    )
-  }
+  const routePackagePath = resolveEffectiveRoutePackageSource(repo.route_package_path, env).path
 
   let raw: unknown
   try {

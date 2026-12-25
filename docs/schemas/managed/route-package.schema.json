@@ -22,7 +22,7 @@
     "content_digest"
   ],
   "properties": {
-    "protocol_version": {"const": "2.0"},
+    "protocol_version": {"type": "string", "pattern": "^2\\.\\d+$"},
     "execution_model": {"const": "autonomous_cycle"},
     "planning_contract": {"enum": ["strict", "advisory"]},
     "direct_single_ticket_sizes": {
@@ -144,6 +144,7 @@
     "workflow_id": {"const": "jstack"},
     "mode": {"const": "route"},
     "source_commit": {"type": "string", "minLength": 1, "maxLength": 100},
+    "source_version": {"type": "string", "minLength": 1, "maxLength": 64},
     "completion_target": {"enum": ["branch_ready", "pr_ready", "merged"]},
     "route_rules": {
       "type": "array",
@@ -219,7 +220,6 @@
         "source_commit",
         "stages",
         "profiles",
-        "harnesses",
         "content_digest"
       ],
       "properties": {
@@ -237,7 +237,6 @@
         },
         "harnesses": {
           "type": "object",
-          "minProperties": 1,
           "additionalProperties": {"type": "object"}
         },
         "content_digest": {
