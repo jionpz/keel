@@ -38,4 +38,4 @@ Keel 研发侧在 `#693` 退役了 `.jstack/lock.json` 与仓内技能投影，�
 - **开箱即用且持续追新**：零外部导出即可运行无人值守 `pr_ready` 闭环；任意兼容 `2.x` 的外部 JStack 更新提示词、规则或目录后无需修改或重发 Keel 即可直接覆盖。
 - **按仓灰度与历史冻结**：不同仓库可绑定不同版本的外部包或使用内置默认包；既有工作流与在途任务继续冻结在 `managed_package` 表中不漂移。
 - **默认保守边界**：内置默认包默认止步 `pr_ready`；需要自动 `merged` 的仓库显式绑定 `completion_target="merged"` 外部包。
-- **已验证上游版本**：已通过 `scripts/check-jstack.ts` 在隔离临时目录针对 JStack `v6.0.1`（`a6202ba`）与正式发布的 `v6.0.2`（`be45262c112b34d65526ad45e4f35b9b74e8b0d0`，`jstack#248`）完成 `generic` 隔离导出、`doctor --json` 与五宿主对照表兼容核验。
+- **已验证上游版本**：已通过 `scripts/check-jstack.ts` 在隔离临时目录针对 JStack `v6.0.1`（`a6202ba`）、`v6.0.2`（`be45262c112b34d65526ad45e4f35b9b74e8b0d0`，`jstack#248`）与正式发布的 `v6.0.3`（`f046bced1ea8d6d3cdddaeefb78490e9c078e3f7`，`jstack#249`）完成 `generic` 隔离导出、`doctor --json` 与五宿主对照表兼容核验。
