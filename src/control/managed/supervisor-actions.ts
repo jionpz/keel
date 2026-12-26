@@ -21,6 +21,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
+import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../../shared/jstack-session-directive.js'
 import {
   type AutonomyPreset,
   effectiveProtectedPaths,
@@ -120,6 +121,7 @@ import {
 
 function supervisorInstruction(): string {
   return (
+    `${MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE}\n` +
     '你是天问，本项目的自治监督者与用户代表（仅运行在 Execution Plane，只能提出结构化提案，' +
     '没有数据库与 GitHub 写权限）。你收到了经 Control Plane 脱敏的任务现场、失败历史、工作区评估与项目授权策略。\n' +
     '请诊断根因并仅在项目 DelegationPolicy 授权范围内推荐可逆修复方案（`supervision_plan`），填写：\n' +

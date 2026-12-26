@@ -259,11 +259,32 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
       `--project 缺少普通文件：${filePath}`,
     )
   }
-  assert.ok(
-    readFileSync(join(projectDir, '.claude', 'skills', 'route', 'here.md'), 'utf8').trim().length >
-      0,
-    '--project .claude/skills/route/here.md 为空',
+  const projectHereMd = readFileSync(
+    join(projectDir, '.claude', 'skills', 'route', 'here.md'),
+    'utf8',
   )
+  assert.ok(projectHereMd.trim().length > 0, '--project .claude/skills/route/here.md 为空')
+  for (const harnessDoc of [
+    'harness/claude-code.md',
+    'harness/omp.md',
+    'harness/pi.md',
+    'harness/opencode.md',
+    'harness/cursor.md',
+  ]) {
+    assert.ok(
+      projectHereMd.includes(harnessDoc),
+      `--project here.md 缺少宿主对照表引用：${harnessDoc}`,
+    )
+  }
+
+  const claudeRule = readFileSync(join(projectDir, '.claude', 'rules', 'jstack.md'), 'utf8').trim()
+  assert.ok(claudeRule.length > 0, '--project .claude/rules/jstack.md 为空')
+  if (claudeRule.includes('跳过 jstack')) {
+    assert.ok(
+      projectHereMd.includes('harness/codex.md'),
+      '--project v7.2+ here.md 缺少 harness/codex.md 引用',
+    )
+  }
 
   const piSettingsPath = join(projectDir, '.pi', 'settings.json')
   assert.ok(
@@ -291,8 +312,18 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     `--project 缺少普通文件：${agentsMdPath}`,
   )
   const agentsMd = readFileSync(agentsMdPath, 'utf8')
-  assert.ok(agentsMd.includes('<!-- jstack:start -->'), '--project AGENTS.md 缺少受管起始标记')
-  assert.ok(agentsMd.includes('<!-- jstack:end -->'), '--project AGENTS.md 缺少受管结束标记')
+  const startMarker = '<!-- jstack:start -->'
+  const endMarker = '<!-- jstack:end -->'
+  const startIdx = agentsMd.indexOf(startMarker)
+  const endIdx = agentsMd.indexOf(endMarker)
+  assert.ok(startIdx !== -1, '--project AGENTS.md 缺少受管起始标记')
+  assert.ok(endIdx !== -1 && endIdx > startIdx, '--project AGENTS.md 缺少受管结束标记')
+  const agentsRule = agentsMd.slice(startIdx + startMarker.length, endIdx).trim()
+  assert.equal(
+    agentsRule,
+    claudeRule,
+    '--project AGENTS.md 受管块正文与 .claude/rules/jstack.md 不一致',
+  )
 
   for (const rel of [
     ...lockedPaths,

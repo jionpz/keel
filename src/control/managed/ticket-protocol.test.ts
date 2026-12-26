@@ -260,6 +260,12 @@ describe('managed ticket protocol', () => {
     }
   })
 
+  it('四阶段顶层角色指令均以本次会话不用 jstack 开头，隔离项目级默认路由', () => {
+    for (const stage of ['execute', 'verify', 'review', 'land'] as const) {
+      expect(roleInstruction(stage).startsWith('本次会话不用 jstack')).toBe(true)
+    }
+  })
+
   it('校验协议 2.0 autonomous_cycle 包，显式拒绝未知协议版本与独立门禁越权写能力', () => {
     const v2 = fixtureTicketPackage({
       routeSize: 'M',

@@ -19,6 +19,7 @@ import type { JstackTicketPackage, RepoVerificationContract } from '../../genera
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson } from '../../shared/canonical-json.js'
 import type { RepoCommitPolicy } from '../../shared/commit-policy.js'
+import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../../shared/jstack-session-directive.js'
 import {
   applicableProjectChecks,
   parseProjectVerificationBinding,
@@ -155,6 +156,7 @@ export function roleInstruction(
   options?: { readonly advisoryPlanning?: boolean },
 ): string {
   const common =
+    `${MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE} ` +
     '你是 jstack managed ticket 阶段执行者。只执行当前阶段，不能切换阶段，不能修改固定工作流包。' +
     '包中的 provider 路径是来源标识，不保证在执行目录存在；stage.sh 阶段记账由 Keel 负责，不重复调用。' +
     '任何检查都不能连接宿主开发库或测试库。' +

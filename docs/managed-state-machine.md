@@ -1,6 +1,6 @@
 # 当前 managed 状态机与职责边界
 
-本页描述 Keel 唯一的 jstack managed 状态机（`legacy-v01` 引擎与旧 `task/run` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)）。研发侧可选个人端 JStack（v7 `route` 技能索引及直调 `pstack` / `matt` 技能；业务仓亦可按需启用 JStack `v7.1+` `--project` 单份 `.claude/` 安装，Keel 仓本身保持自足，无插件时按 `AGENTS.md` 自足推进）；产品运行时默认消费内置 `config/default-route-package.json`（或按仓库/`KEEL_JSTACK_ROUTE_PACKAGE` 覆盖的兼容 `2.x` 固定路线包），两者解耦且不共用会话状态。
+本页描述 Keel 唯一的 jstack managed 状态机（`legacy-v01` 引擎与旧 `task/run` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)）。研发侧可选个人端 JStack（v7 `route` 任务分流与技能索引及直调 `pstack` / `matt` 技能；业务仓亦可按需启用 JStack `v7.1+` `--project` 单份 `.claude/` 安装，Keel 仓本身保持自足，无插件时按 `AGENTS.md` 自足推进）；若目标业务仓启用了 JStack `v7.2+` `--project` 默认 `route` 分流，Keel 无人值守受管会话会在顶层角色提示词自动声明“本次会话不用 jstack”跳过交互路由。产品运行时默认消费内置 `config/default-route-package.json`（或按仓库/`KEEL_JSTACK_ROUTE_PACKAGE` 覆盖的兼容 `2.x` 固定路线包），两者解耦且不共用会话状态。
 
 ## 定义源与不变量
 
