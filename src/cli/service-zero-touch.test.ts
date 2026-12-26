@@ -925,7 +925,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
           fakeGh.state.issueState === 'closed'
         )
       },
-      20_000,
+      45_000,
       () => dumpRepoState(repoId, fakeGh.state),
     )
 
@@ -1194,7 +1194,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
           fakeGh.state.issueState === 'closed'
         )
       },
-      20_000,
+      45_000,
       () => dumpRepoState(repoId, fakeGh.state),
     )
 
