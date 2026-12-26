@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { loadDefaultRoutePackage } from '../src/control/managed/default-route-package.js'
@@ -184,12 +194,137 @@ function checkModernJstack(bin: string, root: string): void {
         )
       }
     }
+    const hasProjectInstall = existsSync(join(root, 'scripts', 'project-install.py'))
+    if (hasProjectInstall) {
+      checkModernProjectInstall(bin, tmpDir)
+    }
+    const projectSuffix = hasProjectInstall ? '、--project 隔离安装/诊断/卸载' : ''
     console.log(
-      `现代 JStack（v6/v7+）兼容检查通过：已校验 ${REQUIRED_MODERN_HARNESSES.join(', ')} 对照表、workflow 入口引用、generic 隔离导出与 doctor --json 完整性。`,
+      `现代 JStack（v6/v7+）兼容检查通过：已校验 ${REQUIRED_MODERN_HARNESSES.join(', ')} 对照表、workflow 入口引用、generic 隔离导出与 doctor --json 完整性${projectSuffix}。`,
     )
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
   }
+}
+
+const PROJECT_AGENT_DIRS = [
+  '.claude/agents',
+  '.cursor/agents',
+  '.omp/agents',
+  '.opencode/agents',
+  '.pi/agents',
+] as const
+
+function checkModernProjectInstall(bin: string, tmpDir: string): void {
+  const projectDir = join(tmpDir, 'project-repo')
+  mkdirSync(projectDir, { recursive: true })
+  const projectEnv = {
+    ...process.env,
+    HOME: join(tmpDir, 'project-home'),
+    XDG_CONFIG_HOME: join(tmpDir, 'project-xdg-config'),
+    JSTACK_CONFIG: join(tmpDir, 'project-jstack-config.json'),
+  }
+  execFileSync(bin, ['install', '--project', projectDir], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+  assert.equal(
+    existsSync(projectEnv.JSTACK_CONFIG),
+    false,
+    `--project 安装不应写入个人 JSTACK_CONFIG：${projectEnv.JSTACK_CONFIG}`,
+  )
+
+  const lockPath = join(projectDir, '.claude', 'jstack.lock.json')
+  assert.ok(
+    existsSync(lockPath) && lstatSync(lockPath).isFile(),
+    `--project 缺少普通文件锁：${lockPath}`,
+  )
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as { files?: unknown }
+  assert.ok(
+    lock.files !== null && typeof lock.files === 'object' && !Array.isArray(lock.files),
+    '--project 锁文件缺少 files 对象',
+  )
+  const lockedPaths = Object.keys(lock.files as Record<string, unknown>)
+  assert.ok(lockedPaths.length > 0, '--project 锁文件 files 为空')
+
+  for (const rel of [
+    '.claude/skills/route/SKILL.md',
+    '.claude/skills/route/here.md',
+    '.claude/rules/jstack.md',
+  ]) {
+    const filePath = join(projectDir, rel)
+    assert.ok(
+      existsSync(filePath) && lstatSync(filePath).isFile(),
+      `--project 缺少普通文件：${filePath}`,
+    )
+  }
+  assert.ok(
+    readFileSync(join(projectDir, '.claude', 'skills', 'route', 'here.md'), 'utf8').trim().length >
+      0,
+    '--project .claude/skills/route/here.md 为空',
+  )
+
+  const piSettingsPath = join(projectDir, '.pi', 'settings.json')
+  assert.ok(
+    existsSync(piSettingsPath) && lstatSync(piSettingsPath).isFile(),
+    `--project 缺少普通文件：${piSettingsPath}`,
+  )
+  const piSettings = JSON.parse(readFileSync(piSettingsPath, 'utf8')) as { skills?: unknown }
+  assert.ok(
+    Array.isArray(piSettings.skills) && piSettings.skills.includes('../.claude/skills'),
+    '--project .pi/settings.json skills 未包含 ../.claude/skills',
+  )
+
+  for (const relDir of PROJECT_AGENT_DIRS) {
+    const agentDir = join(projectDir, relDir)
+    assert.ok(
+      existsSync(agentDir) && lstatSync(agentDir).isDirectory(),
+      `--project 缺少子代理目录：${agentDir}`,
+    )
+    assert.ok(readdirSync(agentDir).length > 0, `--project 子代理目录为空：${agentDir}`)
+  }
+
+  const agentsMdPath = join(projectDir, 'AGENTS.md')
+  assert.ok(
+    existsSync(agentsMdPath) && lstatSync(agentsMdPath).isFile(),
+    `--project 缺少普通文件：${agentsMdPath}`,
+  )
+  const agentsMd = readFileSync(agentsMdPath, 'utf8')
+  assert.ok(agentsMd.includes('<!-- jstack:start -->'), '--project AGENTS.md 缺少受管起始标记')
+  assert.ok(agentsMd.includes('<!-- jstack:end -->'), '--project AGENTS.md 缺少受管结束标记')
+
+  for (const rel of [
+    ...lockedPaths,
+    '.claude',
+    '.claude/skills',
+    '.pi/settings.json',
+    'AGENTS.md',
+  ]) {
+    const target = join(projectDir, rel)
+    assert.equal(
+      lstatSync(target).isSymbolicLink(),
+      false,
+      `--project 产物不得包含符号链接：${target}`,
+    )
+  }
+
+  execFileSync(bin, ['doctor', '--project', projectDir], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+  execFileSync(bin, ['uninstall', '--project', projectDir], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+  assert.equal(existsSync(lockPath), false, `--project 卸载后不应保留锁文件：${lockPath}`)
+  assert.equal(
+    existsSync(join(projectDir, '.claude', 'skills', 'route', 'SKILL.md')),
+    false,
+    '--project 卸载后不应保留 route/SKILL.md',
+  )
 }
 
 function findGenericDoctorEntry(doc: Record<string, unknown>): Record<string, unknown> | null {

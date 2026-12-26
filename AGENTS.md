@@ -2,8 +2,8 @@
 
 ## 工作流路由
 
-- **仓库工作流自足**：本仓研发规则与验证门禁（`pnpm run check`、C1–C4、`PR-ready` 交付边界）在 `AGENTS.md` 与 `docs/` 中完整自足，不再维护项目级 `.jstack/` 锁、`.jstack/vendor/` 水合或仓内技能软链。
-- **个人按需插件（JStack v7）**：若开发者在个人端按需安装了 JStack v7（支持 `Claude Code / Codex / Pi / OMP / Cursor / OpenCode 2` 及 `generic --dest <dir>`；通过 `./jstack install --harness <harness>` 安装、`./jstack update` 更新），已知目标技能时可直接调用 `pstack`（`poteto-mode`、`poteto-help`、`architect`、`blast-radius`、`interrogate` 等）或 `matt`（`grill-with-docs`、`domain-modeling`、`wayfinder`、`prototype`、`to-spec`、`to-tickets`、`handoff` 等），需要选技能或查路径时再查 `route` 技能索引与同目录 `here.md`。JStack v7 `route` 仅作技能索引，验证、交付与合并门槛由本仓下文「仓库自足门禁口径」与 CI 规定。
+- **仓库工作流自足**：本仓研发规则与验证门禁（`pnpm run check`、C1–C4、`PR-ready` 交付边界）在 `AGENTS.md` 与 `docs/` 中完整自足，不在本仓提交项目级技能目录或锁文件（`.claude/jstack.lock.json`、旧版 `.jstack/`、`.jstack/vendor/` 或仓内技能软链）。
+- **个人按需插件（JStack v7）**：若开发者在个人端按需安装了 JStack v7（支持 `Claude Code / Codex / Pi / OMP / Cursor / OpenCode 2` 及 `generic --dest <dir>`；通过 `./jstack install --harness <harness>` 安装、`./jstack update` 更新），已知目标技能时可直接调用 `pstack`（`poteto-mode`、`poteto-help`、`architect`、`blast-radius`、`interrogate` 等）或 `matt`（`grill-with-docs`、`domain-modeling`、`wayfinder`、`prototype`、`to-spec`、`to-tickets`、`handoff` 等），需要选技能或查路径时再查 `route` 技能索引与同目录 `here.md`。JStack `v7.1+` 另提供面向业务仓的可选项目级安装（`./jstack install|update|doctor|uninstall --project <仓库>`，单份 `.claude/` 普通文件布局、无符号链接），但本仓保持自足不启用项目级安装。JStack v7 `route` 仅作技能索引，验证、交付与合并门槛由本仓下文「仓库自足门禁口径」与 CI 规定。
 - **仓库自足门禁口径**：
   - **先问再做**：权限/隔离边界、数据库迁移与持久化契约、对外 CLI/MCP/Schema 破坏性变更、推翻已采纳 ADR 等未决问题必须先停手提问，不擅自拍板。
   - **必过门禁**：提交前必跑 `pnpm run check`（含 lint / typecheck / boundaries / C1–C4 / 单测 / build / CLI 烟测）；涉及依赖、打包或发行流程时加跑 `pnpm run check:package`。

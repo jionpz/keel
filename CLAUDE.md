@@ -12,7 +12,7 @@ Single-context: `docs/02-glossary.md` + `docs/adr/`. See `docs/agents/domain.md`
 
 ## 工作流
 
-- 本仓研发规则自足（无项目级 `.jstack/` 锁）；若个人端已安装 JStack v7，已知目标技能时可直接调用 `pstack` 或 `matt` 技能，需要选技能或查找路径时再查 `route` 技能索引与同目录 `here.md`。验证、交付与合并门禁以 `AGENTS.md` 与 `pnpm run check` 为准。
+- 本仓研发规则自足（无项目级 `.jstack/` / `.claude/jstack.lock.json` 技能投影）；若个人端已安装 JStack v7，已知目标技能时可直接调用 `pstack` 或 `matt` 技能，需要选技能或查找路径时再查 `route` 技能索引与同目录 `here.md`。验证、交付与合并门禁以 `AGENTS.md` 与 `pnpm run check` 为准。
 - 常用上游技能：`matt`（`grill-with-docs`、`to-spec`、`to-tickets`、`wayfinder`、`domain-modeling`、`handoff`）与 `pstack`（`poteto-mode`、`poteto-help`、`architect`、`blast-radius`、`interrogate`）。未安装个人插件时直接按 `AGENTS.md` 与 `pnpm run check` 推进。
 - Trellis 已退役。
 - 项目规范读 `docs/spec/`。

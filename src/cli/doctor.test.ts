@@ -437,7 +437,7 @@ describe('JT-07 doctor', () => {
       mkdirSync(join(home, '.pi', 'agent', 'jstack', 'matt'), { recursive: true })
       mkdirSync(join(home, '.claude', 'plugins', 'marketplaces', 'jstack'), { recursive: true })
       writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), '{}', 'utf8')
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.0.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.1.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51'), {
@@ -448,10 +448,10 @@ describe('JT-07 doctor', () => {
         '1798196409921\n',
         'utf8',
       )
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.0.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.1.0'), {
         recursive: true,
       })
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.0.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.1.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
