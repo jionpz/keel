@@ -12,7 +12,7 @@ import {
 import { validateTicketPackage } from '../src/control/managed/ticket-protocol.js'
 import { BUILTIN_HARNESS_TOOL_MAPPINGS, resolveToolPolicy } from '../src/execution/tool-policy.js'
 
-const REQUIRED_V6_HARNESSES = ['claude-code', 'codex', 'pi', 'omp', 'opencode'] as const
+const REQUIRED_MODERN_HARNESSES = ['claude-code', 'codex', 'pi', 'omp', 'opencode'] as const
 const CHECKED_STAGES = ['plan', 'execute', 'verify', 'review', 'land'] as const
 const TICKET_SIZES = ['XS', 'S', 'M', 'L', 'XL'] as const
 
@@ -78,7 +78,7 @@ function checkExternalRouteJson(filePath: string): void {
   )
 }
 
-function resolveV6Target(
+function resolveModernJstackTarget(
   targetPath: string,
 ): { readonly bin: string; readonly root: string } | null {
   const realTarget = realpathSync(targetPath)
@@ -98,7 +98,7 @@ function resolveV6Target(
   return null
 }
 
-function checkJstackV6(bin: string, root: string): void {
+function checkModernJstack(bin: string, root: string): void {
   checkBuiltinDefaultPackage()
 
   const config = JSON.parse(readFileSync(join(root, 'jstack.json'), 'utf8')) as {
@@ -112,13 +112,30 @@ function checkJstackV6(bin: string, root: string): void {
     Array.isArray(config.workflow) && config.workflow.length > 0,
     'jstack.json workflow 必须为非空数组',
   )
-
-  for (const harness of REQUIRED_V6_HARNESSES) {
-    const adapterPath = join(root, 'skills', 'route', 'harness', `${harness}.md`)
-    assert.ok(existsSync(adapterPath), `JStack v6 缺少宿主对照表：${adapterPath}`)
+  for (const [index, entry] of config.workflow.entries()) {
+    assert.ok(
+      entry !== null && typeof entry === 'object',
+      `jstack.json workflow[${index}] 必须是对象`,
+    )
+    const use = (entry as { use?: unknown }).use
+    assert.ok(
+      Array.isArray(use) && use.length > 0,
+      `jstack.json workflow[${index}].use 必须为非空数组`,
+    )
+    for (const ref of use) {
+      assert.ok(
+        typeof ref === 'string' && (ref.startsWith('pstack:') || ref.startsWith('matt:')),
+        `jstack.json workflow[${index}].use 项必须以 pstack: 或 matt: 开头：${String(ref)}`,
+      )
+    }
   }
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'keel-jstack-v6-check-'))
+  for (const harness of REQUIRED_MODERN_HARNESSES) {
+    const adapterPath = join(root, 'skills', 'route', 'harness', `${harness}.md`)
+    assert.ok(existsSync(adapterPath), `现代 JStack 缺少宿主对照表：${adapterPath}`)
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'keel-jstack-modern-check-'))
   try {
     const exportedDir = join(tmpDir, 'exported')
     const isolatedEnv = {
@@ -136,6 +153,7 @@ function checkJstackV6(bin: string, root: string): void {
     const hereMd = join(exportedDir, 'route', 'here.md')
     assert.ok(existsSync(routeSkill), `generic 导出缺少 ${routeSkill}`)
     assert.ok(existsSync(hereMd), `generic 导出缺少 ${hereMd}`)
+    assert.ok(readFileSync(hereMd, 'utf8').trim().length > 0, `generic 导出 ${hereMd} 为空`)
 
     const doctorRaw = execFileSync(
       bin,
@@ -167,7 +185,7 @@ function checkJstackV6(bin: string, root: string): void {
       }
     }
     console.log(
-      `JStack v6 兼容检查通过：已校验 ${REQUIRED_V6_HARNESSES.join(', ')} 对照表、generic 隔离导出与 doctor --json 完整性。`,
+      `现代 JStack（v6/v7+）兼容检查通过：已校验 ${REQUIRED_MODERN_HARNESSES.join(', ')} 对照表、workflow 入口引用、generic 隔离导出与 doctor --json 完整性。`,
     )
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
@@ -262,9 +280,9 @@ if (!targetArg) {
 } else if (targetArg.endsWith('.json')) {
   checkExternalRouteJson(targetArg)
 } else {
-  const v6 = resolveV6Target(targetArg)
-  if (v6 !== null) {
-    checkJstackV6(v6.bin, v6.root)
+  const modern = resolveModernJstackTarget(targetArg)
+  if (modern !== null) {
+    checkModernJstack(modern.bin, modern.root)
   } else {
     checkLegacyJstack3x(targetArg)
   }
