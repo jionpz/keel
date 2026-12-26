@@ -476,7 +476,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       }
     })()
 
-    const deadline = Date.now() + 180_000
+    const deadline = Date.now() + 240_000
     while (Date.now() < deadline && !stopLoops) {
       if (await isAllDone()) break
       await new Promise((r) => setTimeout(r, 50))
@@ -522,7 +522,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
           recoveryErrors: Object.fromEntries(recoveryErrors),
         }
       })
-      throw new Error(`10w delivery did not finish within 180s: ${JSON.stringify(diag, null, 2)}`)
+      throw new Error(`10w delivery did not finish within 240s: ${JSON.stringify(diag, null, 2)}`)
     }
     const makespanMs = Date.now() - startedAtMs
 

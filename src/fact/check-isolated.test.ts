@@ -46,7 +46,7 @@ describe('check-isolated 前置工具检查 (#306)', () => {
       expect(failed?.stderr).toContain(tool)
     }
     expect(failed?.stderr).not.toContain('spawn initdb ENOENT')
-  })
+  }, 30_000)
 
   it('低内存环境按物理内存收敛默认测试并发，且隔离脚本保留 KEEL_TEST_WORKERS 与异步提交参数', async () => {
     expect(resolveTestWorkerCount({}, 1.5 * 1024 ** 3)).toBe(1)

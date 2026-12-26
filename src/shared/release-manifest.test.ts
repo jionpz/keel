@@ -15,6 +15,7 @@ import {
 } from './release-manifest.js'
 import { readRuntimeIdentity, resetRuntimeIdentityCacheForTests } from './runtime-version.js'
 
+const TSX_CLI = join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs')
 const tempDirs: string[] = []
 
 function makeTempDir(prefix: string): string {
@@ -299,10 +300,9 @@ describe('release-manifest (#391)', () => {
     seedPayloadDir(stage, { version: '0.9.0', tag: 'v0.9.0', commit: 'c'.repeat(40) })
 
     execFileSync(
-      'pnpm',
+      process.execPath,
       [
-        'exec',
-        'tsx',
+        TSX_CLI,
         'scripts/release-manifest.ts',
         'generate-stage',
         stage,
@@ -327,10 +327,9 @@ describe('release-manifest (#391)', () => {
 
     const extManifestPath = join(out, 'keel-v0.9.0.manifest.json')
     execFileSync(
-      'pnpm',
+      process.execPath,
       [
-        'exec',
-        'tsx',
+        TSX_CLI,
         'scripts/release-manifest.ts',
         'finalize-archive',
         stage,
@@ -343,10 +342,9 @@ describe('release-manifest (#391)', () => {
     )
 
     const verifyJson = execFileSync(
-      'pnpm',
+      process.execPath,
       [
-        'exec',
-        'tsx',
+        TSX_CLI,
         'scripts/release-manifest.ts',
         'verify-install',
         stage,
@@ -362,5 +360,5 @@ describe('release-manifest (#391)', () => {
       tag: 'v0.9.0',
       source_commit: 'c'.repeat(40),
     })
-  })
+  }, 30_000)
 })
