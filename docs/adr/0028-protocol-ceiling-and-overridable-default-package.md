@@ -5,7 +5,7 @@
 
 ## Context
 
-Keel 研发侧在 `#693` 退役了 `.jstack/lock.json` 与仓内技能投影，转为规则自足 + 个人端按需安装 JStack。上游 JStack 自 `v4.0.0`（`jstack#222`）起移除内置状态机与 `managed-export`，并演进至 **JStack v6**（纯个人多宿主 `jstack` / `matt` / `pstack` 工作流工具，不再存在 `flow` 与 `spec` 插件名）。但 Keel 产品运行时仍通过 `config/jstack-tools.json`、`config/jstack-managed-verify.json` 和 `src/generated/managed.ts` 内的三个硬锁常量（`JSTACK_SOURCE`、`JSTACK_TOOL_POLICY_DIGEST`、`JSTACK_MANAGED_VERIFY_POLICY`）将整个运行时锁死在单个历史提交（JStack `3.1.0 @ 9e750eb`）及 JStack 内部源码目录结构上：
+Keel 研发侧在 `#693` 退役了 `.jstack/lock.json` 与仓内技能投影，转为规则自足 + 个人端按需安装 JStack。上游 JStack 自 `v4.0.0`（`jstack#222`）起移除内置状态机与 `managed-export`，并演进至 **JStack v6 / v7**（纯个人多宿主 `jstack` / `matt` / `pstack` 工具，`v7` 进一步将 `route` 精简为纯技能索引并移除 `stats`，不再存在 `flow` 与 `spec` 插件名）。但 Keel 产品运行时仍通过 `config/jstack-tools.json`、`config/jstack-managed-verify.json` 和 `src/generated/managed.ts` 内的三个硬锁常量（`JSTACK_SOURCE`、`JSTACK_TOOL_POLICY_DIGEST`、`JSTACK_MANAGED_VERIFY_POLICY`）将整个运行时锁死在单个历史提交（JStack `3.1.0 @ 9e750eb`）及 JStack 内部源码目录结构上：
 
 1. **严重落后上游**：上游 JStack 修改提示词、调整目录或升级版本导致 `source_commit` 变动时，导出的包会被直接拒绝。
 2. **工具映射错位**：旧 `jstack-tools.json` 仅含 `pi` 与 `claude-code`，Keel 早已支持 `omp`、`codex`、`opencode` 并维护了权威 `BUILTIN_HARNESS_TOOL_MAPPINGS`。
@@ -38,4 +38,4 @@ Keel 研发侧在 `#693` 退役了 `.jstack/lock.json` 与仓内技能投影，�
 - **开箱即用且持续追新**：零外部导出即可运行无人值守 `pr_ready` 闭环；任意兼容 `2.x` 的外部 JStack 更新提示词、规则或目录后无需修改或重发 Keel 即可直接覆盖。
 - **按仓灰度与历史冻结**：不同仓库可绑定不同版本的外部包或使用内置默认包；既有工作流与在途任务继续冻结在 `managed_package` 表中不漂移。
 - **默认保守边界**：内置默认包默认止步 `pr_ready`；需要自动 `merged` 的仓库显式绑定 `completion_target="merged"` 外部包。
-- **已验证上游版本**：已通过 `scripts/check-jstack.ts` 在隔离临时目录针对 JStack `v6.0.1`（`a6202ba`）、`v6.0.2`（`be45262c112b34d65526ad45e4f35b9b74e8b0d0`，`jstack#248`）与正式发布的 `v6.0.3`（`f046bced1ea8d6d3cdddaeefb78490e9c078e3f7`，`jstack#249`）完成 `generic` 隔离导出、`doctor --json` 与五宿主对照表兼容核验。
+- **已验证上游版本**：已通过 `scripts/check-jstack.ts` 在隔离临时目录针对 JStack `v6.0.1`（`a6202ba`）、`v6.0.2`（`be45262c112b34d65526ad45e4f35b9b74e8b0d0`，`jstack#248`）、`v6.0.3`（`f046bced1ea8d6d3cdddaeefb78490e9c078e3f7`，`jstack#249`）与正式发布的 `v7.0.0`（`9aee5c134898c8f2501ca38c6d843b417cd58212`，`jstack#250`）完成 `generic` 隔离导出、`doctor --json` 与五宿主对照表兼容核验。

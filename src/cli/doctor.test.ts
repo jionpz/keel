@@ -418,7 +418,7 @@ describe('JT-07 doctor', () => {
     expect(okReport.warnings.join('\n')).not.toContain('[budget-observability]')
   })
 
-  it('识别 JStack v6.0.3 各宿主插件与技能目录（过滤 Claude .orphaned_at 墓碑、未登记 v5 缓存与隐藏暂存目录）', async () => {
+  it('识别 JStack v6/v7 各宿主插件与技能目录（过滤 Claude .orphaned_at 墓碑、未登记 v5 缓存与隐藏暂存目录）', async () => {
     const home = mkdtempSync(join(tmpdir(), 'keel-doctor-jstack-v6-'))
     try {
       mkdirSync(join(home, '.config', 'opencode', 'skills', 'route'), { recursive: true })
@@ -437,7 +437,7 @@ describe('JT-07 doctor', () => {
       mkdirSync(join(home, '.pi', 'agent', 'jstack', 'matt'), { recursive: true })
       mkdirSync(join(home, '.claude', 'plugins', 'marketplaces', 'jstack'), { recursive: true })
       writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), '{}', 'utf8')
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '6.0.3'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.0.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51'), {
@@ -448,10 +448,10 @@ describe('JT-07 doctor', () => {
         '1798196409921\n',
         'utf8',
       )
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '6.0.3'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.0.0'), {
         recursive: true,
       })
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '6.0.3'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.0.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
