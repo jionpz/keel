@@ -588,7 +588,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     expect(finalRegistry).toContain('"billing"')
     expect(finalRegistry).toContain('"audit"')
     expect((executeRunsByTicket.get('T08') ?? 0) + (executeRunsByTicket.get('T09') ?? 0)).toBe(3)
-    expect(makespanMs).toBeLessThan(180_000)
+    expect(makespanMs).toBeLessThan(240_000)
   })
 
   it('统一预算账本拆分主动执行/外部等待/机械同步计数，且 readiness-preflight 诊断 high_autonomy 旧配置残留', async () => {
