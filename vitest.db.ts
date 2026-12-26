@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { availableParallelism, totalmem } from 'node:os'
 
-export const DEFAULT_MAX_TEST_WORKERS = 4
+export const DEFAULT_MAX_TEST_WORKERS = 8
 const MAX_ALLOWED_TEST_WORKERS = 16
 const BYTES_PER_TEST_WORKER = 1024 ** 3
 export const DEFAULT_TEST_DATABASE_URL = 'postgres://localhost/keel_test'
@@ -12,7 +12,7 @@ export const RUN_PID_ENV = 'KEEL_TEST_RUN_PID'
 /**
  * 解析测试并发 worker 数。
  *
- * 默认最多取 4 个 worker，并按主机物理内存每 GiB 最多 1 个 worker 收敛，
+ * 默认最多取 8 个 worker（4 核 CI runner 仍受 CPU 上限约束为 4），并按主机物理内存每 GiB 最多 1 个 worker 收敛，
  * 避免 2 GB 左右小内存容器/WSL 并发跑满导致 PG 与 Vitest 争抢超时；
  * 设置 `KEEL_TEST_WORKERS=1` 可退回单线程串行执行。对非法值 fail-closed，避免静默忽略。
  */

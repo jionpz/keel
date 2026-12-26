@@ -13,7 +13,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -132,10 +132,44 @@ interface ExecGitOutput {
   readonly spawnErrorMessage?: string
 }
 
+interface FastCapabilityCacheEntry {
+  readonly capability: GitMergeProofCapability
+  readonly resolvedPath: string
+  readonly dev: number
+  readonly ino: number
+  readonly mtimeMs: number
+  readonly size: number
+}
+
 const capabilityCache = new Map<string, GitMergeProofCapability>()
+const fastCapabilityCache = new Map<string, FastCapabilityCacheEntry>()
 
 export function resetGitCapabilityCache(): void {
   capabilityCache.clear()
+  fastCapabilityCache.clear()
+}
+
+function recordCapabilityCache(
+  cacheKey: string,
+  fastKey: string,
+  cap: GitMergeProofCapability,
+): void {
+  capabilityCache.set(cacheKey, cap)
+  if (cap.resolvedPath !== null) {
+    try {
+      const st = statSync(cap.resolvedPath)
+      fastCapabilityCache.set(fastKey, {
+        capability: cap,
+        resolvedPath: cap.resolvedPath,
+        dev: st.dev,
+        ino: st.ino,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      })
+    } catch {
+      fastCapabilityCache.delete(fastKey)
+    }
+  }
 }
 
 export function parseGitVersion(raw: string): GitVersionInfo | null {
@@ -1135,6 +1169,27 @@ export async function probeGitMergeProofCapability(opts?: {
 }): Promise<GitMergeProofCapability> {
   const gitBin = opts?.gitBin ?? 'git'
   const pathEnv = opts?.env?.PATH ?? process.env.PATH ?? '/usr/bin:/bin'
+  const fastKey = JSON.stringify({ gitBin, pathEnv })
+  if (opts?.forceRefresh !== true) {
+    const fast = fastCapabilityCache.get(fastKey)
+    if (fast !== undefined) {
+      try {
+        const st = statSync(fast.resolvedPath)
+        if (
+          st.dev === fast.dev &&
+          st.ino === fast.ino &&
+          st.mtimeMs === fast.mtimeMs &&
+          st.size === fast.size
+        ) {
+          return fast.capability
+        }
+      } catch {
+        // 文件被移动/删除则穿透重新探测
+      }
+      fastCapabilityCache.delete(fastKey)
+    }
+  }
+
   const baseEnv = buildIsolatedBaseEnv(pathEnv)
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_PROOF_TIMEOUT_MS
   const probedAt = new Date().toISOString()
@@ -1147,7 +1202,10 @@ export async function probeGitMergeProofCapability(opts?: {
   const cacheKey = JSON.stringify({ gitBin, resolvedPath, versionText, pathEnv })
   if (opts?.forceRefresh !== true) {
     const cached = capabilityCache.get(cacheKey)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      recordCapabilityCache(cacheKey, fastKey, cached)
+      return cached
+    }
   }
 
   if (versionRes.exitCode !== 0 || version === null) {
@@ -1167,7 +1225,7 @@ export async function probeGitMergeProofCapability(opts?: {
       probedAt,
       detail,
     })
-    capabilityCache.set(cacheKey, cap)
+    recordCapabilityCache(cacheKey, fastKey, cap)
     return cap
   }
 
@@ -1229,7 +1287,7 @@ export async function probeGitMergeProofCapability(opts?: {
         probedAt,
         detail: `Git ${version.major}.${version.minor}.${version.patch} 不支持隔离 ort 合并证明：${mergeRes.stderr.trim()}`,
       })
-      capabilityCache.set(cacheKey, cap)
+      recordCapabilityCache(cacheKey, fastKey, cap)
       return cap
     }
     const pureMergeSha = (await runFixture(['rev-parse', 'HEAD'])).stdout.trim()
@@ -1322,7 +1380,7 @@ export async function probeGitMergeProofCapability(opts?: {
       probedAt,
       detail,
     })
-    capabilityCache.set(cacheKey, cap)
+    recordCapabilityCache(cacheKey, fastKey, cap)
     return cap
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true }).catch(() => undefined)

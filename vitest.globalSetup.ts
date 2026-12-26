@@ -66,6 +66,8 @@ export default async function setup(project?: GlobalSetupContext): Promise<() =>
     for (const workerDb of workerDbs) {
       await client.query(`DROP DATABASE IF EXISTS ${quotePgIdentifier(workerDb)} WITH (FORCE)`)
       await createFromTemplate(client, workerDb, baseDb)
+      // 仅对测试结束后即销毁的临时 worker 库关闭同步提交，与 CI / check-isolated 对齐，不修改基线库。
+      await client.query(`ALTER DATABASE ${quotePgIdentifier(workerDb)} SET synchronous_commit = off`)
     }
   } finally {
     await client.end()

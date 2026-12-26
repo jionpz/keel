@@ -84,6 +84,33 @@ async function gitMergeBase(worktreePath: string, a: string, b: string): Promise
   }
 }
 
+/** 批量解析引用到提交 SHA，缺失的引用不会输出且退出码为 0（1 次子进程替代 N 次 rev-parse）。 */
+async function resolveRefsInRepo(
+  worktreePath: string,
+  refs: readonly string[],
+): Promise<readonly string[]> {
+  if (refs.length === 0) return []
+  try {
+    const out = await gitStdout(worktreePath, [
+      'for-each-ref',
+      '--format=%(*objectname) %(objectname)',
+      '--',
+      ...refs,
+    ])
+    const shas: string[] = []
+    for (const line of out.split('\n')) {
+      const sha = line
+        .trim()
+        .split(/\s+/)
+        .find((token) => VALID_HEX_SHA.test(token))
+      if (sha !== undefined) shas.push(sha)
+    }
+    return shas
+  } catch {
+    return []
+  }
+}
+
 export interface ResolveEffectiveBaseShaInput {
   readonly worktreePath: string
   /** 任务创建时固定的不可变基线（兜底）。 */
@@ -106,50 +133,75 @@ export async function resolveEffectiveBaseSha(
   const { worktreePath, baselineCommit, headSha } = input
   if (!VALID_HEX_SHA.test(headSha)) return baselineCommit
 
-  const headExists = await commitExistsInRepo(worktreePath, headSha)
-  if (headExists === null) return baselineCommit
-
-  const ancestors = new Set<string>()
-  const addIfAncestor = async (sha: string): Promise<void> => {
-    if (!VALID_HEX_SHA.test(sha)) return
-    if (ancestors.has(sha)) return
-    if (await isAncestorCommit(worktreePath, sha, headSha)) {
-      ancestors.add(sha)
-    }
-  }
-
-  // baselineCommit 作为兜底基线先行入集（若它是 headSha 祖先）
-  await addIfAncestor(baselineCommit)
-
-  const seenCandidates = new Set<string>()
-  for (const raw of input.candidateBaseShas ?? []) {
-    if (typeof raw !== 'string') continue
-    const candidate = raw.trim()
-    if (!VALID_HEX_SHA.test(candidate) || seenCandidates.has(candidate)) continue
-    seenCandidates.add(candidate)
-    if (candidate === headSha) continue
-    if ((await commitExistsInRepo(worktreePath, candidate)) === null) continue
-    const mb = await gitMergeBase(worktreePath, candidate, headSha)
-    if (mb !== null && mb !== headSha) {
-      ancestors.add(mb)
-    } else if (await isAncestorCommit(worktreePath, candidate, headSha)) {
-      ancestors.add(candidate)
-    }
-  }
-
+  const uniqueRefs: string[] = []
   const seenRefs = new Set<string>()
   for (const rawRef of input.targetBranchRefs ?? []) {
     if (typeof rawRef !== 'string') continue
     const ref = rawRef.trim()
-    if (ref === '' || seenRefs.has(ref)) continue
+    if (ref === '' || ref.startsWith('-') || seenRefs.has(ref)) continue
     seenRefs.add(ref)
-    const refSha = await commitExistsInRepo(worktreePath, ref)
-    if (refSha === null || refSha === headSha) continue
-    const mb = await gitMergeBase(worktreePath, refSha, headSha)
-    if (mb !== null && mb !== headSha) {
-      ancestors.add(mb)
+    uniqueRefs.push(ref)
+  }
+
+  const baselineValid = VALID_HEX_SHA.test(baselineCommit)
+  const baselineIsHead = baselineValid && baselineCommit === headSha
+  const [resolvedRefShas, baselineProbe] = await Promise.all([
+    resolveRefsInRepo(worktreePath, uniqueRefs),
+    baselineValid
+      ? baselineIsHead
+        ? commitExistsInRepo(worktreePath, headSha)
+        : gitMergeBase(worktreePath, `${baselineCommit}^{commit}`, `${headSha}^{commit}`)
+      : Promise.resolve(null),
+  ])
+
+  const ancestors = new Set<string>()
+  if (baselineValid) {
+    if (baselineIsHead) {
+      if (baselineProbe === null) return baselineCommit
+      ancestors.add(baselineCommit)
+    } else if (baselineProbe !== null) {
+      if (baselineProbe === baselineCommit) ancestors.add(baselineCommit)
+    } else {
+      if ((await commitExistsInRepo(worktreePath, headSha)) === null) return baselineCommit
+    }
+  } else if ((await commitExistsInRepo(worktreePath, headSha)) === null) {
+    return baselineCommit
+  }
+
+  const allCandidates = new Set<string>()
+  for (const raw of input.candidateBaseShas ?? []) {
+    if (typeof raw !== 'string') continue
+    const candidate = raw.trim()
+    if (VALID_HEX_SHA.test(candidate) && candidate !== headSha) allCandidates.add(candidate)
+  }
+  for (const refSha of resolvedRefShas) {
+    if (VALID_HEX_SHA.test(refSha) && refSha !== headSha) allCandidates.add(refSha)
+  }
+
+  const remaining: string[] = []
+  for (const candidate of allCandidates) {
+    if (baselineValid && candidate === baselineCommit) {
+      if (!baselineIsHead && baselineProbe !== null && baselineProbe !== headSha) {
+        ancestors.add(baselineProbe)
+      }
+      continue
+    }
+    remaining.push(candidate)
+  }
+
+  if (remaining.length > 0) {
+    const mergeBases = await Promise.all(
+      remaining.map((candidate) =>
+        gitMergeBase(worktreePath, `${candidate}^{commit}`, `${headSha}^{commit}`),
+      ),
+    )
+    for (const mb of mergeBases) {
+      if (mb !== null && mb !== headSha) ancestors.add(mb)
     }
   }
+
+  if (ancestors.size === 0) return baselineCommit
+  if (ancestors.size === 1) return [...ancestors][0] ?? baselineCommit
 
   // 选取拓扑最晚（descendant of others）的共同祖先；
   // 特别保证不得退化到比 baselineCommit 更早的历史祖先。
@@ -388,13 +440,10 @@ export async function computeEffectiveBranchDelta(
   if (!VALID_HEX_SHA.test(effectiveBaseSha) || !VALID_HEX_SHA.test(headSha)) {
     return err(makeError('WORKSPACE_ERROR', '有效分支净改动计算需要完整的 40 位基线与目标 SHA'))
   }
-  if (
-    (await commitExistsInRepo(worktreePath, effectiveBaseSha)) === null ||
-    (await commitExistsInRepo(worktreePath, headSha)) === null
-  ) {
-    return err(makeError('WORKSPACE_ERROR', '有效分支净改动的基线或目标 commit 不存在'))
-  }
   if (effectiveBaseSha === headSha) {
+    if ((await commitExistsInRepo(worktreePath, headSha)) === null) {
+      return err(makeError('WORKSPACE_ERROR', '有效分支净改动的基线或目标 commit 不存在'))
+    }
     return ok({
       effectiveBaseSha,
       changedFiles: [],
@@ -406,27 +455,32 @@ export async function computeEffectiveBranchDelta(
     })
   }
 
-  const commitsRes = await listFirstParentCommits(worktreePath, effectiveBaseSha, headSha)
-  if (!commitsRes.ok) return commitsRes
+  const baseRef = `${effectiveBaseSha}^{commit}`
+  const headRef = `${headSha}^{commit}`
+  const [commitsRes, filesRes, unifiedRes] = await Promise.all([
+    listFirstParentCommits(worktreePath, baseRef, headRef),
+    diffNamesBetween(worktreePath, baseRef, headRef),
+    includeUnifiedDiff
+      ? diffUnifiedBetween(worktreePath, baseRef, headRef, maxUnifiedDiffBytes)
+      : Promise.resolve(ok('')),
+  ])
+  if (!commitsRes.ok) {
+    if (
+      (await commitExistsInRepo(worktreePath, effectiveBaseSha)) === null ||
+      (await commitExistsInRepo(worktreePath, headSha)) === null
+    ) {
+      return err(makeError('WORKSPACE_ERROR', '有效分支净改动的基线或目标 commit 不存在'))
+    }
+    return commitsRes
+  }
   const firstParentCommits = commitsRes.value
   const mergeCommits = firstParentCommits.filter((c) => c.parents.length >= 2)
   const ownCommits = firstParentCommits.filter((c) => c.parents.length < 2)
 
-  // 快速路径：主线上没有任何合并提交时直接计算 effectiveBaseSha..headSha
+  // 快速路径：主线上没有任何合并提交时直接复用已并发计算的 effectiveBaseSha..headSha
   if (mergeCommits.length === 0) {
-    const filesRes = await diffNamesBetween(worktreePath, effectiveBaseSha, headSha)
     if (!filesRes.ok) return filesRes
-    let unified = ''
-    if (includeUnifiedDiff) {
-      const diffRes = await diffUnifiedBetween(
-        worktreePath,
-        effectiveBaseSha,
-        headSha,
-        maxUnifiedDiffBytes,
-      )
-      if (!diffRes.ok) return diffRes
-      unified = diffRes.value
-    }
+    if (!unifiedRes.ok) return unifiedRes
     return ok({
       effectiveBaseSha,
       changedFiles: filesRes.value,
@@ -434,7 +488,7 @@ export async function computeEffectiveBranchDelta(
       firstParentCommitShas: firstParentCommits.map((c) => c.sha),
       mergeCommitShas: [],
       hasMergeCommits: false,
-      unifiedDiffForTestGate: unified,
+      unifiedDiffForTestGate: unifiedRes.value,
     })
   }
 

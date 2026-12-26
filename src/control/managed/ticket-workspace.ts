@@ -168,6 +168,8 @@ export async function inspectRepositorySource(path: string): Promise<Result<Tick
   return inspectGitWorktree(path, false)
 }
 
+const VALID_COMMIT_HEX_PREFIX = /^[a-f0-9]{7,40}$/
+
 async function inspectGitWorktree(
   path: string,
   privateGit: boolean,
@@ -191,17 +193,22 @@ async function inspectGitWorktree(
   let status: string
   try {
     if (privateGit) await assertPrivateGitDirectory(canonical)
-    topLevel = await git(canonical, ['rev-parse', '--show-toplevel'])
-    head = await git(canonical, ['rev-parse', 'HEAD'])
-    branch = await git(canonical, ['rev-parse', '--abbrev-ref', 'HEAD'])
-    if (privateGit) {
-      const entries = await git(canonical, ['ls-files', '-v', '-z'])
-      if (entries.split('\0').some((entry) => /^[a-zS] /.test(entry)))
-        return err(
-          makeError('WORKSPACE_ERROR', 'ticket worktree 的 index 不能使用隐藏工作区修改的标记'),
-        )
-    }
-    status = await git(canonical, ['status', '--porcelain', `--untracked-files=${untracked}`])
+    const [revOut, entries, statusOut] = await Promise.all([
+      git(canonical, ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD']),
+      privateGit ? git(canonical, ['ls-files', '-v', '-z']) : Promise.resolve(''),
+      git(canonical, ['status', '--porcelain', `--untracked-files=${untracked}`]),
+    ])
+    // --abbrev-ref 必须放在最后，否则会对后续修订参数粘滞生效
+    const revLines = revOut.split('\n')
+    if (revLines.length < 3) throw new Error('git rev-parse 输出不完整')
+    branch = (revLines.at(-1) ?? '').trim()
+    head = (revLines.at(-2) ?? '').trim()
+    topLevel = revLines.slice(0, -2).join('\n').trim()
+    if (privateGit && entries.split('\0').some((entry) => /^[a-zS] /.test(entry)))
+      return err(
+        makeError('WORKSPACE_ERROR', 'ticket worktree 的 index 不能使用隐藏工作区修改的标记'),
+      )
+    status = statusOut
   } catch (error) {
     return err(
       makeError(
@@ -249,10 +256,15 @@ export async function listCommitsInRange(
   base: string,
   head: string,
 ): Promise<Result<readonly ManagedBranchCommitRecord[]>> {
-  if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+  if (!VALID_COMMIT_HEX_PREFIX.test(base) || !VALID_COMMIT_HEX_PREFIX.test(head)) {
     return err(makeError('WORKSPACE_ERROR', '读取提交范围的基线或目标 commit 不存在'))
   }
-  if (base === head) return ok([])
+  if (base === head) {
+    if (!(await commitExists(path, base))) {
+      return err(makeError('WORKSPACE_ERROR', '读取提交范围的基线或目标 commit 不存在'))
+    }
+    return ok([])
+  }
   try {
     const raw = await git(
       path,
@@ -261,7 +273,7 @@ export async function listCommitsInRange(
         '--first-parent',
         '--no-merges',
         '--format=%H%x01%an%x01%ae%x01%s%x01%b%x02',
-        `${base}..${head}`,
+        `${base}^{commit}..${head}^{commit}`,
       ],
       true,
     )
@@ -282,6 +294,9 @@ export async function listCommitsInRange(
     }
     return ok(records)
   } catch {
+    if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+      return err(makeError('WORKSPACE_ERROR', '读取提交范围的基线或目标 commit 不存在'))
+    }
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 提交历史'))
   }
 }
@@ -446,10 +461,15 @@ export async function listCommitsWithProvenance(
   base: string,
   head: string,
 ): Promise<Result<readonly CommitProvenanceRecord[]>> {
-  if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+  if (!VALID_COMMIT_HEX_PREFIX.test(base) || !VALID_COMMIT_HEX_PREFIX.test(head)) {
     return err(makeError('WORKSPACE_ERROR', '读取提交来源的基线或目标 commit 不存在'))
   }
-  if (base === head) return ok([])
+  if (base === head) {
+    if (!(await commitExists(path, base))) {
+      return err(makeError('WORKSPACE_ERROR', '读取提交来源的基线或目标 commit 不存在'))
+    }
+    return ok([])
+  }
   try {
     // 使用 --first-parent 仅遍历本分支主线提交，避免将合入 main 的历史提交误判为本任务产出
     const raw = await git(
@@ -460,7 +480,7 @@ export async function listCommitsWithProvenance(
         '--reverse',
         '--topo-order',
         '--format=%H%x01%an%x01%ae%x01%cn%x01%ce%x01%aI%x01%cI%x01%P%x01%s%x01%b%x02',
-        `${base}..${head}`,
+        `${base}^{commit}..${head}^{commit}`,
       ],
       true,
     )
@@ -500,6 +520,9 @@ export async function listCommitsWithProvenance(
     }
     return ok(records)
   } catch {
+    if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+      return err(makeError('WORKSPACE_ERROR', '读取提交来源的基线或目标 commit 不存在'))
+    }
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 提交来源历史'))
   }
 }
@@ -519,9 +542,15 @@ export async function isAncestor(
   ancestor: string,
   descendant: string,
 ): Promise<boolean> {
-  if (!(await commitExists(path, ancestor)) || !(await commitExists(path, descendant))) return false
+  if (!VALID_COMMIT_HEX_PREFIX.test(ancestor) || !VALID_COMMIT_HEX_PREFIX.test(descendant))
+    return false
   try {
-    await git(path, ['merge-base', '--is-ancestor', ancestor, descendant])
+    await git(path, [
+      'merge-base',
+      '--is-ancestor',
+      `${ancestor}^{commit}`,
+      `${descendant}^{commit}`,
+    ])
     return true
   } catch {
     return false
@@ -555,9 +584,17 @@ export async function createTicketRepository(
   base: string,
   sourceBranch?: string,
 ): Promise<void> {
+  const localConfigArgs = [
+    '-c',
+    'user.name=Keel Managed Executor',
+    '-c',
+    'user.email=keel-managed@invalid',
+    '-c',
+    'commit.gpgsign=false',
+  ]
   const cloneArgs =
     sourceBranch === undefined
-      ? ['clone', '--no-local', '--no-checkout', '--', repoPath, path]
+      ? ['clone', '--no-local', '--no-checkout', ...localConfigArgs, '--', repoPath, path]
       : [
           'clone',
           '--no-local',
@@ -565,6 +602,7 @@ export async function createTicketRepository(
           '--single-branch',
           '--branch',
           sourceBranch,
+          ...localConfigArgs,
           '--',
           repoPath,
           path,
@@ -573,9 +611,6 @@ export async function createTicketRepository(
   // 指定 sourceBranch 时仅拉取基线引用，避免把同镜像下其他工作流的基线带入副本。
   await withTrustedGitDirectory((gitDir) => git(gitDir, cloneArgs))
   await git(path, ['checkout', '-b', branch, base])
-  await git(path, ['config', 'user.name', 'Keel Managed Executor'])
-  await git(path, ['config', 'user.email', 'keel-managed@invalid'])
-  await git(path, ['config', 'commit.gpgsign', 'false'])
 }
 
 export async function diffDigest(
@@ -583,7 +618,7 @@ export async function diffDigest(
   baseline: string,
   head: string,
 ): Promise<Result<string>> {
-  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+  if (!VALID_COMMIT_HEX_PREFIX.test(baseline) || !VALID_COMMIT_HEX_PREFIX.test(head))
     return err(makeError('WORKSPACE_ERROR', 'diff 基线或目标 commit 不存在'))
   // 保留历史 utf8 摘要定义；不把整个 diff 堆在内存中，也不对未读完的前缀签发摘要。
   return new Promise((resolve) => {
@@ -597,7 +632,7 @@ export async function diffDigest(
         '--no-ext-diff',
         '--no-textconv',
         '--binary',
-        `${baseline}..${head}`,
+        `${baseline}^{commit}..${head}^{commit}`,
       ],
       {
         env: safeGitEnv(),
@@ -608,8 +643,22 @@ export async function diffDigest(
     )
     const hash = createHash('sha256')
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => hash.update(chunk))
-    const failed = () =>
-      resolve(err(makeError('WORKSPACE_ERROR', 'ticket diff 未读完，未生成摘要')))
+    const failed = () => {
+      void Promise.all([commitExists(path, baseline), commitExists(path, head)]).then(
+        ([hasBase, hasHead]) =>
+          resolve(
+            err(
+              makeError(
+                'WORKSPACE_ERROR',
+                !hasBase || !hasHead
+                  ? 'diff 基线或目标 commit 不存在'
+                  : 'ticket diff 未读完，未生成摘要',
+              ),
+            ),
+          ),
+        () => resolve(err(makeError('WORKSPACE_ERROR', 'ticket diff 未读完，未生成摘要'))),
+      )
+    }
     child.stdout.once('error', () => {
       child.kill('SIGKILL')
       failed()
@@ -627,7 +676,7 @@ export async function changedFiles(
   baseline: string,
   head: string,
 ): Promise<Result<readonly string[]>> {
-  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+  if (!VALID_COMMIT_HEX_PREFIX.test(baseline) || !VALID_COMMIT_HEX_PREFIX.test(head))
     return err(makeError('WORKSPACE_ERROR', 'changed-files 基线或目标 commit 不存在'))
   try {
     const output = await git(path, [
@@ -637,10 +686,12 @@ export async function changedFiles(
       '--name-only',
       '--no-renames',
       '-z',
-      `${baseline}..${head}`,
+      `${baseline}^{commit}..${head}^{commit}`,
     ])
     return ok([...new Set(output.split('\0'))].filter((entry) => entry !== '').sort())
   } catch {
+    if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+      return err(makeError('WORKSPACE_ERROR', 'changed-files 基线或目标 commit 不存在'))
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket changed files'))
   }
 }
@@ -651,7 +702,7 @@ export async function addedFilesBetween(
   baseline: string,
   head: string,
 ): Promise<Result<readonly string[]>> {
-  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+  if (!VALID_COMMIT_HEX_PREFIX.test(baseline) || !VALID_COMMIT_HEX_PREFIX.test(head))
     return err(makeError('WORKSPACE_ERROR', 'added-files 基线或目标 commit 不存在'))
   try {
     const output = await git(path, [
@@ -662,10 +713,12 @@ export async function addedFilesBetween(
       '--name-only',
       '--no-renames',
       '-z',
-      `${baseline}..${head}`,
+      `${baseline}^{commit}..${head}^{commit}`,
     ])
     return ok([...new Set(output.split('\0'))].filter((entry) => entry !== '').sort())
   } catch {
+    if (!(await commitExists(path, baseline)) || !(await commitExists(path, head)))
+      return err(makeError('WORKSPACE_ERROR', 'added-files 基线或目标 commit 不存在'))
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 新增文件清单'))
   }
 }
@@ -681,7 +734,7 @@ export async function workingTreeChangedFiles(
   path: string,
   baseline: string,
 ): Promise<Result<readonly string[]>> {
-  if (!(await commitExists(path, baseline)))
+  if (!VALID_COMMIT_HEX_PREFIX.test(baseline))
     return err(makeError('WORKSPACE_ERROR', 'working-tree changed-files 基线不存在'))
   try {
     const [tracked, untracked] = await Promise.all([
@@ -692,7 +745,7 @@ export async function workingTreeChangedFiles(
         '--name-only',
         '--no-renames',
         '-z',
-        baseline,
+        `${baseline}^{commit}`,
         '--',
       ]),
       git(path, ['ls-files', '--others', '--exclude-standard', '-z']),
@@ -703,6 +756,8 @@ export async function workingTreeChangedFiles(
         .sort(),
     )
   } catch {
+    if (!(await commitExists(path, baseline)))
+      return err(makeError('WORKSPACE_ERROR', 'working-tree changed-files 基线不存在'))
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket working-tree changed files'))
   }
 }
@@ -1068,7 +1123,7 @@ export async function readUnifiedDiff(
   head: string,
   maxBytes = 2 * 1024 * 1024,
 ): Promise<Result<string>> {
-  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head))) {
+  if (!VALID_COMMIT_HEX_PREFIX.test(baseline) || !VALID_COMMIT_HEX_PREFIX.test(head)) {
     return err(makeError('WORKSPACE_ERROR', 'unified diff 基线或目标 commit 不存在'))
   }
   try {
@@ -1083,7 +1138,7 @@ export async function readUnifiedDiff(
         '--no-textconv',
         '--no-renames',
         '--unified=0',
-        `${baseline}..${head}`,
+        `${baseline}^{commit}..${head}^{commit}`,
       ],
       {
         encoding: 'utf8',
@@ -1101,6 +1156,9 @@ export async function readUnifiedDiff(
       error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
     ) {
       return ok('')
+    }
+    if (!(await commitExists(path, baseline)) || !(await commitExists(path, head))) {
+      return err(makeError('WORKSPACE_ERROR', 'unified diff 基线或目标 commit 不存在'))
     }
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket unified diff'))
   }

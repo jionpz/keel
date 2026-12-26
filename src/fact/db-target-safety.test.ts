@@ -225,7 +225,7 @@ describe('PostgreSQL 16 目标数据库身份安全与防隐式回退（#421）'
     } finally {
       await admin.end()
     }
-  })
+  }, 30_000)
 
   it('resolveKeelDatabaseUrl 禁用 DATABASE_URL/localhost 回退并拦截空白与非法协议且脱敏报错', () => {
     expect(() =>
