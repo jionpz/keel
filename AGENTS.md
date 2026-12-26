@@ -3,14 +3,14 @@
 ## 工作流路由
 
 - **仓库工作流自足**：本仓研发规则与验证门禁（`pnpm run check`、C1–C4、`PR-ready` 交付边界）在 `AGENTS.md` 与 `docs/` 中完整自足，不在本仓提交项目级技能目录或锁文件（`.claude/jstack.lock.json`、旧版 `.jstack/`、`.jstack/vendor/` 或仓内技能软链）。
-- **个人按需插件（JStack v7）**：若开发者在个人端按需安装了 JStack v7（支持 `Claude Code / Codex / Pi / OMP / Cursor / OpenCode 2` 及 `generic --dest <dir>`；通过 `./jstack install --harness <harness>` 安装、`./jstack update` 更新），已知目标技能时可直接调用 `pstack`（`poteto-mode`、`poteto-help`、`architect`、`blast-radius`、`interrogate` 等）或 `matt`（`grill-with-docs`、`domain-modeling`、`wayfinder`、`prototype`、`to-spec`、`to-tickets`、`handoff` 等），需要选技能或查路径时再查 `route` 技能索引与同目录 `here.md`。JStack `v7.1+` 另提供面向业务仓的可选项目级安装（`./jstack install|update|doctor|uninstall --project <仓库>`，单份 `.claude/` 普通文件布局、无符号链接），但本仓保持自足不启用项目级安装。JStack v7 `route` 仅作技能索引，验证、交付与合并门槛由本仓下文「仓库自足门禁口径」与 CI 规定。
+- **个人按需插件（JStack v7）**：若开发者在个人端按需安装了 JStack v7（支持 `Claude Code / Codex / Pi / OMP / Cursor / OpenCode 2` 及 `generic --dest <dir>`；通过 `./jstack install --harness <harness>` 安装、`./jstack update` 更新），已知目标技能时可直接调用 `pstack`（`poteto-mode`、`poteto-help`、`architect`、`blast-radius`、`interrogate`、`unslop`、`technical-writing`、`principle-prove-it-works` 等）或 `matt`（`grill-with-docs`、`domain-modeling`、`wayfinder`、`prototype`、`to-spec`、`to-tickets`、`handoff` 等），需要选技能或查路径时再查 `route` 任务分流与技能索引及同目录 `here.md`。JStack `v7.2+` 的 `route` 支持轻任务 / 日常工作 / 工程任务三档分流，其 `--project <仓库>` 安装会在业务仓 `AGENTS.md` 受管块与 `.claude/rules/jstack.md` 写入默认 `route` 分流规则（支持“这次不用 jstack”/“本次会话不用 jstack”跳过；个人安装不写全局说明）。JStack `v7.1+` 另提供面向业务仓的可选项目级安装（`./jstack install|update|doctor|uninstall --project <仓库>`，单份 `.claude/` 普通文件布局、无符号链接），但本仓保持自足不启用项目级安装。验证、交付与合并门槛由本仓下文「仓库自足门禁口径」与 CI 规定。
 - **仓库自足门禁口径**：
   - **先问再做**：权限/隔离边界、数据库迁移与持久化契约、对外 CLI/MCP/Schema 破坏性变更、推翻已采纳 ADR 等未决问题必须先停手提问，不擅自拍板。
   - **必过门禁**：提交前必跑 `pnpm run check`（含 lint / typecheck / boundaries / C1–C4 / 单测 / build / CLI 烟测）；涉及依赖、打包或发行流程时加跑 `pnpm run check:package`。
   - **连续两轮失败停手**：同一验证或复核连续两轮未过时先停手检验共同假设，再继续修改。
   - **合并边界**：默认止步于 `PR-ready`；仅在当前消息明确授权且 CI 必需检查全绿时按 `--match-head-commit` 合并，绝不直推默认分支。
 - **无插件环境（含 DSH / CI / 洁净工作树）**：直接依据本文件、`docs/spec/`、GitHub Issues 与 `pnpm run check` 推进；自动交付止步于 `PR-ready`（除非当前消息明确授权，绝不合并、开启 auto-merge 或直推默认分支）。
-- **研发工作流与产品运行时解耦**：产品运行侧采用协议 `2.x`（`autonomous_cycle`）+ 控制面权限天花板与内置默认 `pr_ready` 路线包（`config/default-route-package.json`），不再锁死单个 JStack 历史提交；外部兼容 `2.x` 包可按仓库或 `KEEL_JSTACK_ROUTE_PACKAGE` 覆盖，详见 [ADR-0028](./docs/adr/0028-protocol-ceiling-and-overridable-default-package.md)。
+- **研发工作流与产品运行时解耦**：产品运行侧采用协议 `2.x`（`autonomous_cycle`）+ 控制面权限天花板与内置默认 `pr_ready` 路线包（`config/default-route-package.json`），不再锁死单个 JStack 历史提交；外部兼容 `2.x` 包可按仓库或 `KEEL_JSTACK_ROUTE_PACKAGE` 覆盖，详见 [ADR-0028](./docs/adr/0028-protocol-ceiling-and-overridable-default-package.md)。此外，Keel 无人值守受管会话在顶层角色提示词自动声明“本次会话不用 jstack”（`src/shared/jstack-session-directive.ts`），确保启用 JStack `v7.2+` `--project` 默认路由的业务仓在受管执行时不误入交互式 `route`/`poteto-mode`。
 - Trellis 已在本仓库退役，不运行 `trellis update`。
 
 ## 项目规范（所有 harness）

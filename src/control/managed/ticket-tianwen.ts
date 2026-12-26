@@ -13,6 +13,7 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../../shared/jstack-session-directive.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { getRepoBinding } from './action-store.js'
 import {
@@ -147,6 +148,7 @@ function lastBlockedResult(
 
 function tianwenInstruction(): string {
   return (
+    `${MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE} ` +
     '你是天问，本项目的用户代表。你只能提交候选提案，不能自签授权、不能自报证据等级、' +
     '不能声称用户已批准。只有项目明确决定或项目委托策略能支撑自动接纳；' +
     '当 delegation_policies 中存在覆盖当前请求 kind、action_category、environment、reversibility 与资源范围的 delegated 规则时，' +

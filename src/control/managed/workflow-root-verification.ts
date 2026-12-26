@@ -41,6 +41,7 @@ import type {
 } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { objectRecord } from '../../shared/json-record.js'
+import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../../shared/jstack-session-directive.js'
 import {
   applicableProjectChecks,
   coversLocalProjectChecks,
@@ -3440,6 +3441,15 @@ export async function reconcileStalledRootVerificationWithTianwen(
     request_excerpt: wf.request.slice(0, 600),
     recent_root_events: candidate.recentEvents.map((e) => ({ type: e.type, payload: e.payload })),
   })
+  const roleContent = `${MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE} 你是天问根级验证监督者，只输出符合给定 JSON Schema 的 TianwenDecision 对象。`
+  const roleSection: ContextSection = {
+    id: 'role',
+    source_ref: 'fixed:managed/root-verification-supervisor-v1',
+    source_kind: 'fixed',
+    priority: 'required',
+    content: roleContent,
+    tokens: Math.ceil(roleContent.length / 4),
+  }
   const section: ContextSection = {
     id: 'root_verification_stall',
     source_ref: `artifact:workflow:${wf.id}`,
@@ -3452,8 +3462,8 @@ export async function reconcileStalledRootVerificationWithTianwen(
     context_id: `root-stall:${wf.id}:${wf.current_graph_version}`,
     recipe_id: 'root-verification-supervisor',
     recipe_version: '1.0',
-    sections: [section],
-    total_tokens: section.tokens,
+    sections: [roleSection, section],
+    total_tokens: roleSection.tokens + section.tokens,
     dropped: [],
   }
 
