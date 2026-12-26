@@ -691,6 +691,7 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
     }
     const pausedVm = projectWorkflowFallbackViewModel(wfDetail)
     expect(pausedVm.steps).toHaveLength(5)
+    expect(pausedVm.steps.find((s) => s.key === 'execute')?.status).toBe('paused')
     expect(pausedVm.objectiveMarkdown).toBe('正文章节')
     expect(pausedVm.sourceUrl).toBe('https://github.com/jionpz/keel/issues/300')
     expect(pausedVm.inspector.nextStep.inlineAction?.kind).toBe('retry_workflow')
@@ -699,7 +700,13 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
       ...wfDetail,
       workflow: { ...wfDetail.workflow, status: 'CANCELLED', last_error: null },
     })
-    expect(cancelledVm.steps.every((s) => s.status !== 'active')).toBe(true)
+    expect(cancelledVm.inspector.bannerTone).toBe('cancelled')
+    expect(cancelledVm.steps.find((s) => s.key === 'execute')?.status).toBe('cancelled')
+    const stoppedTicket = projectTicketViewModel(
+      makeTicketDetail({ ticket: { status: 'CANCELLED' } }),
+    )
+    expect(stoppedTicket.inspector.bannerTone).toBe('cancelled')
+    expect(stoppedTicket.steps.find((s) => s.key === 'verify')?.status).toBe('cancelled')
     expect(cancelledVm.inspector.nextStep.inlineAction).toBeFalsy()
   })
 

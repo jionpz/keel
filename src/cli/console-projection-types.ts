@@ -4,11 +4,13 @@
  * 保持纯类型、零运行时依赖，供服务端 `console-projection*.ts` 组装并输出给 SPA。
  */
 
+import type { StatusTone } from '../shared/console-status-tone.js'
+
 export type WorkItemType = 'ticket' | 'workflow'
 
 export type WorkItemKind = 'stage' | 'gate' | 'done' | 'bad'
 
-export type StatusTone = 'running' | 'waiting' | 'done' | 'failed' | 'paused' | 'neutral'
+export type { StatusTone } from '../shared/console-status-tone.js'
 
 export type LivenessTone = 'active' | 'silent' | 'stuck' | 'none'
 
@@ -554,7 +556,7 @@ export interface TeamChatMessage {
 export interface StepperNode {
   readonly key: string
   readonly label: string
-  readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting'
+  readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting' | 'cancelled' | 'paused'
 }
 
 export interface DialogueMessage {

@@ -63,6 +63,7 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
   let prChecking = 0
   let completed = 0
   let failed = 0
+  let stopped = 0
   for (const it of items) {
     if (it.item_type !== 'ticket') continue
     if (recordNeedsHuman(it)) {
@@ -76,6 +77,7 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
       it.status === 'PAUSED'
     ) {
       failed += 1
+      if (it.status === 'CANCELLED' || it.status === 'PAUSED') stopped += 1
     } else if (
       it.status === 'PR_OPENED' ||
       it.status === 'CHECKING' ||
@@ -101,6 +103,7 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
     pr_checking: prChecking,
     completed,
     failed,
+    stopped,
   }
 }
 
@@ -161,6 +164,12 @@ export function OverviewView({
     funnel.completed +
     funnel.failed
   const funnelTotal = Math.max(1, funnelRawTotal)
+  // 旧服务端只给合集，不推测其中失败与停止的比例。
+  const stopped = funnel.stopped
+  const splitStops = stopped !== undefined && stopped >= 0 && stopped <= funnel.failed
+  const failures = splitStops ? funnel.failed - stopped : funnel.failed
+  const stoppedCount = splitStops ? stopped : 0
+  const failureTone = splitStops ? 'failed' : 'waiting'
 
   const serviceHealth = stats?.service_health ?? []
   const unhealthyWorkers = useMemo(
@@ -298,7 +307,8 @@ export function OverviewView({
                 { key: 'waiting', count: funnel.waiting_human, cls: 'waiting' },
                 { key: 'pr', count: funnel.pr_checking, cls: 'pr' },
                 { key: 'done', count: funnel.completed, cls: 'done' },
-                { key: 'failed', count: funnel.failed, cls: 'failed' },
+                { key: 'failed', count: failures, cls: failureTone },
+                { key: 'stopped', count: stoppedCount, cls: 'neutral' },
               ]
                 .filter((seg) => seg.count > 0)
                 .map((seg) => (
@@ -332,64 +342,60 @@ export function OverviewView({
                   { label: 'PR 检查中', count: funnel.pr_checking, tone: 'pr', triageLane: null },
                   { label: '已完成', count: funnel.completed, tone: 'done', triageLane: null },
                   {
-                    label: '暂停 / 失败',
-                    count: funnel.failed,
-                    tone: 'failed',
-                    // 计入失败/CI 失败与异常/人工暂停：仅当全都在 failed 泳道时直达 failed，否则进「全部待处理」
-                    triageLane: (() => {
-                      const hasPaused = items.some((it) => it.status === 'PAUSED')
-                      const hasFailed = items.some(
-                        (it) =>
-                          it.status === 'FAILED' ||
-                          it.status === 'PR_CHECKS_FAILED' ||
-                          it.status === 'PR_CONFLICT',
-                      )
-                      return hasFailed && !hasPaused
-                        ? ('failed' as TriageLane)
-                        : ('all' as TriageLane)
-                    })(),
+                    label: splitStops ? '明确失败' : '暂停 / 取消 / 失败',
+                    count: failures,
+                    tone: failureTone,
+                    triageLane: splitStops ? ('failed' as TriageLane) : ('all' as TriageLane),
+                  },
+                  {
+                    label: '暂停 / 取消',
+                    count: stoppedCount,
+                    tone: 'neutral',
+                    triageLane: null,
                   },
                 ] as const
-              ).map((cell) => {
-                const interactive = Boolean(cell.triageLane && cell.count > 0 && onOpenTriageLane)
-                const content = (
-                  <>
-                    <span className="keel-funnel-label">
-                      <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
-                      <span>{cell.label}</span>
-                    </span>
-                    <strong className="keel-funnel-val tabular">{cell.count}</strong>
-                  </>
-                )
-                if (interactive && cell.triageLane && onOpenTriageLane) {
-                  const targetLane = cell.triageLane
+              )
+                .filter((cell) => splitStops || cell.label !== '暂停 / 取消')
+                .map((cell) => {
+                  const interactive = Boolean(cell.triageLane && cell.count > 0 && onOpenTriageLane)
+                  const content = (
+                    <>
+                      <span className="keel-funnel-label">
+                        <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
+                        <span>{cell.label}</span>
+                      </span>
+                      <strong className="keel-funnel-val tabular">{cell.count}</strong>
+                    </>
+                  )
+                  if (interactive && cell.triageLane && onOpenTriageLane) {
+                    const targetLane = cell.triageLane
+                    return (
+                      <button
+                        key={cell.label}
+                        type="button"
+                        className={`keel-funnel-cell ${cell.tone} has-value`}
+                        style={{
+                          cursor: 'pointer',
+                          background: 'transparent',
+                          border: 0,
+                          textAlign: 'left',
+                        }}
+                        title={`点击前往拍板中心查看「${cell.label}」`}
+                        onClick={() => onOpenTriageLane(targetLane)}
+                      >
+                        {content}
+                      </button>
+                    )
+                  }
                   return (
-                    <button
+                    <div
                       key={cell.label}
-                      type="button"
-                      className={`keel-funnel-cell ${cell.tone} has-value`}
-                      style={{
-                        cursor: 'pointer',
-                        background: 'transparent',
-                        border: 0,
-                        textAlign: 'left',
-                      }}
-                      title={`点击前往拍板中心查看「${cell.label}」`}
-                      onClick={() => onOpenTriageLane(targetLane)}
+                      className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
                     >
                       {content}
-                    </button>
+                    </div>
                   )
-                }
-                return (
-                  <div
-                    key={cell.label}
-                    className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
-                  >
-                    {content}
-                  </div>
-                )
-              })}
+                })}
             </div>
           </div>
 
@@ -623,7 +629,7 @@ export function OverviewView({
                       width: 68,
                       align: 'right',
                       render: (_v, p) => (
-                        <span className="tabular" style={{ color: 'var(--keel-emerald-ink)' }}>
+                        <span className="tabular" style={{ color: 'var(--keel-blue-ink)' }}>
                           {p.counts.stage}
                         </span>
                       ),

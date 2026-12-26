@@ -1462,17 +1462,18 @@ function managedStepStatus(
   }
   if (stepIdx < currentIdx) return 'done'
   if (stepIdx > currentIdx) return 'pending'
+  if (ticketStatus === 'CANCELLED') return 'cancelled'
+  if (ticketStatus === 'PAUSED') return 'paused'
   if (opts.reverificationScheduled) return 'active'
   if (opts.tianwenProcessing) return 'active'
   if (
     ticketStatus === 'FAILED' ||
-    ticketStatus === 'CANCELLED' ||
     ticketStatus === 'PR_CHECKS_FAILED' ||
     opts.latestStageStatus === 'FAILED'
   ) {
     return 'failed'
   }
-  if (ticketStatus === 'WAITING_HUMAN' || ticketStatus === 'PAUSED') return 'waiting'
+  if (ticketStatus === 'WAITING_HUMAN') return 'waiting'
   return 'active'
 }
 
@@ -2016,11 +2017,17 @@ export function projectTicketViewModel(
     redlineEvidence,
   )
 
-  const bannerTone: StatusTone = statusToneOf(ticket.status, {
-    needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
-    decisionStatus: activeDecision?.status ?? null,
-    completionTarget: effectiveTarget,
-  })
+  const bannerTone: StatusTone =
+    ticket.status === 'WAITING_HUMAN' &&
+    activeDecision?.status === 'WAITING_HUMAN' &&
+    redlineEvidence
+      ? 'failed'
+      : statusToneOf(ticket.status, {
+          needsHuman:
+            ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
+          decisionStatus: activeDecision?.status ?? null,
+          completionTarget: effectiveTarget,
+        })
   const bannerTitle = tianwenProcessing
     ? '天问正在处理当前决定'
     : ticket.status === 'WAITING_HUMAN' && redlineEvidence
@@ -2874,7 +2881,16 @@ export function projectWorkflowFallbackViewModel(
   const isGraphCommitted = data.graph ? data.graph.status === 'COMMITTED' : hasGraphVersion
   const isWaiting =
     wf.status === 'PAUSED' || wf.status === 'WAITING_HUMAN' || Number(wf.waiting_human ?? 0) > 0
-  const activeOrError: StepperNode['status'] = isBad ? 'failed' : isWaiting ? 'waiting' : 'active'
+  const activeOrError: StepperNode['status'] =
+    wf.status === 'CANCELLED'
+      ? 'cancelled'
+      : wf.status === 'FAILED'
+        ? 'failed'
+        : wf.status === 'PAUSED'
+          ? 'paused'
+          : isWaiting
+            ? 'waiting'
+            : 'active'
 
   const steps: StepperNode[] = [
     { key: 'plan', label: '计划', status: isDone || isGraphCommitted ? 'done' : activeOrError },

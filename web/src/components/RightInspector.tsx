@@ -237,7 +237,13 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
         ) : null}
       </div>
 
-      {gov.outboxAlert && <Alert type="error" showIcon title={gov.outboxAlert} />}
+      {gov.outboxAlert && (
+        <Alert
+          type={gov.outboxStatus === 'UNCERTAIN' ? 'warning' : 'error'}
+          showIcon
+          title={gov.outboxAlert}
+        />
+      )}
 
       {gov.headBranch && gov.baseBranch && (
         <div className="keel-branch-well" title={`${gov.headBranch} → ${gov.baseBranch}`}>
@@ -259,9 +265,11 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
           {gov.outboxActionLabel && gov.outboxStatusLabel && gov.outboxStatus !== 'SUCCEEDED' && (
             <span
               className={
-                gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED'
-                  ? 'keel-signal-pill failed'
-                  : 'keel-meta-pill'
+                gov.outboxStatus === 'UNCERTAIN'
+                  ? 'keel-signal-pill waiting'
+                  : gov.outboxStatus === 'FAILED'
+                    ? 'keel-signal-pill failed'
+                    : 'keel-meta-pill'
               }
             >
               {gov.outboxActionLabel} · {gov.outboxStatusLabel}
@@ -290,7 +298,9 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
                 ? 'done'
                 : gov.checkStatus === 'FAILED'
                   ? 'failed'
-                  : 'running'
+                  : gov.checkStatus === 'CHECKING' || gov.checkStatus === 'PENDING'
+                    ? 'running'
+                    : 'neutral'
             }`}
             style={{ fontSize: 11 }}
           >
@@ -315,11 +325,11 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
                   }}
                 >
                   {chk.status === 'passed' ? (
-                    <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
+                    <CheckCircleFilled style={{ color: 'var(--keel-success)' }} />
                   ) : chk.status === 'failed' ? (
                     <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
                   ) : (
-                    <ClockCircleOutlined style={{ color: 'var(--keel-amber)' }} />
+                    <ClockCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
                   )}
                   <span
                     className="mono"
@@ -341,7 +351,7 @@ function PrGovernanceBlock({ gov }: { readonly gov: PrGovernanceModel }) {
                         chk.status === 'failed'
                           ? 'var(--keel-red-ink)'
                           : chk.status === 'passed'
-                            ? 'var(--keel-emerald-ink)'
+                            ? 'var(--keel-success-ink)'
                             : 'var(--keel-ink-3)',
                     }}
                   >
@@ -1099,19 +1109,21 @@ export function RightInspector({
       ? 'failed'
       : inspector.nextStep.kind === 'waiting_human'
         ? 'waiting'
-        : inspector.bannerTone === 'done'
-          ? 'done'
-          : inspector.bannerTone === 'running'
-            ? 'running'
-            : 'waiting'
+        : inspector.bannerTone
 
   const pulseIcon =
-    inspector.bannerTone === 'running' ? (
+    pulseTone === 'failed' && redlineEvidence && inspector.nextStep.kind === 'waiting_human' ? (
+      <SafetyCertificateOutlined />
+    ) : pulseTone === 'running' ? (
       <SyncOutlined spin />
-    ) : inspector.bannerTone === 'done' ? (
+    ) : pulseTone === 'done' ? (
       <CheckCircleOutlined />
-    ) : inspector.bannerTone === 'failed' ? (
+    ) : pulseTone === 'failed' ? (
       <CloseCircleOutlined />
+    ) : pulseTone === 'cancelled' ? (
+      <StopOutlined />
+    ) : pulseTone === 'paused' ? (
+      <PauseCircleOutlined />
     ) : (
       <ClockCircleOutlined />
     )

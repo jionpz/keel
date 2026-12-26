@@ -21,7 +21,6 @@ import type {
   StageReceipt,
   StageReceiptFact,
   StageReceiptTone,
-  StatusTone,
   TeamChatMessage,
   TeamChatSenderKind,
   TicketDetailInput,
@@ -36,6 +35,8 @@ import type {
   WorkflowNodeSummary,
   WorkflowRecord,
 } from './console-projection-types.js'
+
+export { statusToneOf } from '../shared/console-status-tone.js'
 
 export interface ParsedWorkflowRequest {
   readonly title: string
@@ -339,50 +340,6 @@ export function humanStatusLabel(
     ...opts,
     fallbackLabels: meta?.managedStatusLabels ?? null,
   })
-}
-
-export function statusToneOf(
-  status: string,
-  opts?: {
-    readonly needsHuman?: boolean
-    readonly decisionStatus?: string | null
-    readonly controlMode?: string | null
-    readonly completionTarget?: string | null | undefined
-  },
-): StatusTone {
-  const key = status.trim()
-  if (key === 'FAILED' || key === 'PR_CHECKS_FAILED' || key === 'CANCELLED') {
-    return 'failed'
-  }
-  if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
-    return 'running'
-  }
-  if (
-    key === 'DONE' ||
-    key === 'PR_READY' ||
-    key === 'MERGED' ||
-    key === 'ARCHIVED' ||
-    key === 'SUCCEEDED'
-  ) {
-    return 'done'
-  }
-  if (opts?.needsHuman) return 'waiting'
-  if (opts?.controlMode === 'paused') return 'paused'
-  if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
-  if (key === 'PAUSED') return 'paused'
-  if (key === 'WAITING_HUMAN') return 'waiting'
-  if (key === 'PENDING' || key === 'READY') return 'neutral'
-  if (
-    key === 'RUNNING' ||
-    key === 'CHECKING' ||
-    key === 'PR_OPENED' ||
-    key === 'ROUTING' ||
-    key === 'WAITING_GATEWAY' ||
-    key === 'MERGING'
-  ) {
-    return 'running'
-  }
-  return 'neutral'
 }
 
 export function humanizeStatusPrefix(text: string): string {
