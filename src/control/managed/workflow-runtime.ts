@@ -299,7 +299,7 @@ export async function createManagedWorkflow(
     resolvedBaseline = resolved
     configDigest = await repoConfigDigest(repo.value.local_path)
   } else {
-    mirror = new GitWorkspace()
+    mirror = new GitWorkspace({ repoGitRemoteTimeoutMs: repo.value.git_remote_timeout_ms })
     const prepared = await mirror.prepareManagedBaseline(
       repoId,
       repo.value.remote_url,

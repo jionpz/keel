@@ -15,7 +15,10 @@ import {
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { objectRecord as asRecord } from '../../shared/json-record.js'
-import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
+import {
+  MANAGED_TICKET_CI_REWORK_LIMIT,
+  resolveGitRemoteTimeoutMs,
+} from '../../shared/managed-limits.js'
 import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { validateCheckWorktree } from './check-gateway.js'
@@ -402,11 +405,22 @@ async function syncCheckWorktree(
     return ok({ status: 'synced', baseSha, headSha: worktree.value.head })
   }
 
+  const repoRow = (
+    await asRole('keel_control', (c) =>
+      c.query<{ git_remote_timeout_ms: number | null }>(
+        'SELECT git_remote_timeout_ms FROM repo WHERE id=$1',
+        [task.repo_id],
+      ),
+    )
+  ).rows[0]
   const synced = await syncBranch({
     worktreePath: task.worktree_path,
     remoteUrl: target.remote_url,
     baseBranch: target.base_branch,
     headBranch: target.head_branch,
+    ...(repoRow?.git_remote_timeout_ms === null || repoRow?.git_remote_timeout_ms === undefined
+      ? {}
+      : { timeoutMs: resolveGitRemoteTimeoutMs(repoRow.git_remote_timeout_ms) }),
     // Git 可以已完成而数据库未结算；在工作树换头前固定基线与原授权身份。
     beforeMerge: ({ headSha, baseSha }) =>
       asRole('keel_control', async (c) => {

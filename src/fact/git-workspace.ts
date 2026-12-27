@@ -9,6 +9,11 @@ import { mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { err, ok, type Result } from '../contracts/errors.js'
+import {
+  resolveGitHttpLowSpeedTimeSeconds,
+  resolveGitMirrorLockTimeoutMs,
+  resolveGitRemoteTimeoutMs,
+} from '../shared/managed-limits.js'
 import { type FileLockOptions, withFileLock } from './file-lock.js'
 import {
   authEnvFor,
@@ -42,17 +47,24 @@ export type GitExec = (
 export interface GitWorkspaceOptions {
   readonly root?: string
   readonly remoteTimeoutMs?: number
+  readonly repoGitRemoteTimeoutMs?: number | null
   readonly exec?: GitExec
   readonly tokenResolver?: TokenResolver
   readonly lockOptions?: LockOpts
 }
 
-const DEFAULT_REMOTE_GIT_TIMEOUT_MS = 120_000
 const execAsync = promisify(execFile)
-const NON_INTERACTIVE_ENV = {
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_HTTP_LOW_SPEED_LIMIT: '1024',
-  GIT_HTTP_LOW_SPEED_TIME: '30',
+
+function buildNonInteractiveEnv(timeoutMs?: number): Record<string, string> {
+  const effectiveTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : resolveGitRemoteTimeoutMs(undefined)
+  return {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_HTTP_LOW_SPEED_LIMIT: '1024',
+    GIT_HTTP_LOW_SPEED_TIME: String(resolveGitHttpLowSpeedTimeSeconds(effectiveTimeoutMs)),
+  }
 }
 
 const defaultExec: GitExec = async (file, args, opts = {}) => {
@@ -61,7 +73,7 @@ const defaultExec: GitExec = async (file, args, opts = {}) => {
       ? undefined
       : {
           ...(opts.env ?? process.env),
-          ...(opts.nonInteractive === true ? NON_INTERACTIVE_ENV : {}),
+          ...(opts.nonInteractive === true ? buildNonInteractiveEnv(opts.timeoutMs) : {}),
         }
   const { stdout, stderr } = await execAsync(file, [...args], {
     encoding: 'utf8',
@@ -86,7 +98,12 @@ export class GitWorkspace {
 
   constructor(opts: GitWorkspaceOptions = {}) {
     this.root = opts.root ?? resolveKeelHome()
-    this.remoteTimeoutMs = opts.remoteTimeoutMs ?? DEFAULT_REMOTE_GIT_TIMEOUT_MS
+    this.remoteTimeoutMs =
+      typeof opts.remoteTimeoutMs === 'number' &&
+      Number.isSafeInteger(opts.remoteTimeoutMs) &&
+      opts.remoteTimeoutMs > 0
+        ? opts.remoteTimeoutMs
+        : resolveGitRemoteTimeoutMs(opts.repoGitRemoteTimeoutMs)
     this.exec = opts.exec ?? defaultExec
     this.tokenResolver = opts.tokenResolver ?? resolveGitHubToken
     this.lockOptions = opts.lockOptions ?? {}
@@ -306,7 +323,11 @@ export class GitWorkspace {
       return err(workspaceError('lock_failed', { lock: locks, op, detail: this.redact(e) }))
     }
     const lockDir = join(locks, `repo-${repoId}.lock`)
+    const defaultLockTimeoutMs = resolveGitMirrorLockTimeoutMs(this.remoteTimeoutMs)
+    const defaultStaleMs = Math.max(10 * 60_000, this.remoteTimeoutMs + 60_000)
     return withFileLock(lockDir, op, fn, {
+      timeoutMs: defaultLockTimeoutMs,
+      staleMs: defaultStaleMs,
       ...this.lockOptions,
       hintResolver: (status) => {
         if (status.liveness === 'alive')

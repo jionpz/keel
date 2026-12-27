@@ -34,6 +34,7 @@ import {
 import {
   MANAGED_UNCERTAIN_RECONCILE_INTERVAL_MS,
   resolveCheckTimeoutMs,
+  resolveGitRemoteTimeoutMs,
 } from '../../shared/managed-limits.js'
 import {
   parseProjectVerificationBinding,
@@ -926,6 +927,16 @@ async function cleanupBranchBestEffort(
   return deleted.ok && deleted.value
 }
 
+async function repoExplicitGitRemoteTimeoutOption(
+  repoId: string,
+): Promise<{ readonly timeoutMs?: number }> {
+  const repo = await getRepoBinding(repoId)
+  if (repo?.git_remote_timeout_ms === null || repo?.git_remote_timeout_ms === undefined) {
+    return {}
+  }
+  return { timeoutMs: resolveGitRemoteTimeoutMs(repo.git_remote_timeout_ms) }
+}
+
 async function handleMergeBranchBehind(
   claim: ManagedActionOutboxClaim,
   permit: ManagedExecutionPermit,
@@ -933,11 +944,13 @@ async function handleMergeBranchBehind(
   now: string,
   fallbackDetail: string,
 ): Promise<Result<ManagedActionGatewayResult>> {
+  const timeoutOpt = await repoExplicitGitRemoteTimeoutOption(claim.intent.repo_id)
   const synced = await syncTicketBranchWithBase({
     worktreePath,
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
+    ...timeoutOpt,
   })
   if (!synced.ok) {
     const status = definiteFailure(synced.error.kind) ? 'FAILED' : 'UNCERTAIN'
@@ -1752,6 +1765,7 @@ async function executeClaim(
     claim.intent.id,
   )
   const previousHeadSha = knownParentShas[0]
+  const timeoutOpt = await repoExplicitGitRemoteTimeoutOption(claim.intent.repo_id)
   const push = await deps.push.push({
     worktreePath,
     remoteUrl: claim.intent.remote_url,
@@ -1759,6 +1773,7 @@ async function executeClaim(
     headSha: claim.intent.head_sha,
     ...(previousHeadSha === undefined ? {} : { expectedParentSha: previousHeadSha }),
     ...(knownParentShas.length === 0 ? {} : { expectedParentShas: knownParentShas }),
+    ...timeoutOpt,
   })
   if (!push.ok) {
     const status = definiteFailure(push.error.kind) ? 'FAILED' : 'UNCERTAIN'
@@ -2737,10 +2752,12 @@ async function reconcileClaim(
     return ok(result(claim, 'UNCERTAIN', { error: '未配置只读 PR 回查，不能把未知结果当作未创建' }))
   }
 
+  const timeoutOpt = await repoExplicitGitRemoteTimeoutOption(claim.intent.repo_id)
   const inspect = await deps.push.inspect({
     worktreePath: task.worktree_path,
     remoteUrl: claim.intent.remote_url,
     headBranch: claim.intent.head_branch,
+    ...timeoutOpt,
   })
   if (!inspect.ok) {
     return ok(result(claim, 'UNCERTAIN', { error: inspect.error.detail }))
