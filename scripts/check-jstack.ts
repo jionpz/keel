@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -178,7 +179,7 @@ function checkModernJstack(bin: string, root: string): void {
     const doctorText = JSON.stringify(doctorJson)
     assert.ok(doctorText.length > 2, 'jstack doctor --json 输出为空')
 
-    const genericEntry = findGenericDoctorEntry(doctorJson)
+    const genericEntry = findHarnessDoctorEntry(doctorJson, 'generic')
     if (genericEntry !== null) {
       assert.notEqual(
         genericEntry.status,
@@ -194,13 +195,18 @@ function checkModernJstack(bin: string, root: string): void {
         )
       }
     }
+    const hasAgentsHarness = existsSync(join(root, 'skills', 'route', 'harness', 'agents.md'))
+    if (hasAgentsHarness) {
+      checkModernAgentsPersonalInstall(bin, tmpDir)
+    }
     const hasProjectInstall = existsSync(join(root, 'scripts', 'project-install.py'))
     if (hasProjectInstall) {
       checkModernProjectInstall(bin, tmpDir)
     }
+    const agentsSuffix = hasAgentsHarness ? '、--harness agents 平铺软链隔离安装/诊断/卸载' : ''
     const projectSuffix = hasProjectInstall ? '、--project 隔离安装/诊断/卸载' : ''
     console.log(
-      `现代 JStack（v6/v7+）兼容检查通过：已校验 ${REQUIRED_MODERN_HARNESSES.join(', ')} 对照表、workflow 入口引用、generic 隔离导出与 doctor --json 完整性${projectSuffix}。`,
+      `现代 JStack（v6/v7+）兼容检查通过：已校验 ${REQUIRED_MODERN_HARNESSES.join(', ')} 对照表、workflow 入口引用、generic 隔离导出与 doctor --json 完整性${agentsSuffix}${projectSuffix}。`,
     )
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
@@ -247,6 +253,7 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     state?: unknown
     harnesses?: unknown
     files?: unknown
+    symlinks?: unknown
   }
   assert.ok(
     lock.schema === 1 || lock.schema === 2,
@@ -378,7 +385,33 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     assert.equal(
       lstatSync(target).isSymbolicLink(),
       false,
-      `--project 产物不得包含符号链接：${target}`,
+      `--project 普通受管产物不得为符号链接：${target}`,
+    )
+  }
+
+  if (lock.symlinks !== undefined) {
+    assert.ok(
+      lock.symlinks !== null && typeof lock.symlinks === 'object' && !Array.isArray(lock.symlinks),
+      '--project v7.4+ 锁文件 symlinks 必须为对象',
+    )
+    const symlinkPaths = Object.keys(lock.symlinks as Record<string, unknown>)
+    assert.ok(
+      symlinkPaths.includes('.agents/skills/route'),
+      '--project v7.4+ symlinks 缺少 .agents/skills/route',
+    )
+    assert.ok(symlinkPaths.includes('.agents/docs'), '--project v7.4+ symlinks 缺少 .agents/docs')
+    for (const rel of symlinkPaths) {
+      const linkPath = join(projectDir, rel)
+      assert.equal(
+        lstatSync(linkPath).isSymbolicLink(),
+        true,
+        `--project v7.4+ symlinks 项必须为符号链接：${linkPath}`,
+      )
+      assert.equal(existsSync(linkPath), true, `--project v7.4+ 符号链接目标不可达：${linkPath}`)
+    }
+    assert.ok(
+      projectHereMd.includes('harness/agents.md'),
+      '--project v7.4+ here.md 缺少 harness/agents.md 引用',
     )
   }
 
@@ -397,6 +430,16 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     existsSync(join(projectDir, '.claude', 'skills', 'route', 'SKILL.md')),
     false,
     '--project 卸载后不应保留 route/SKILL.md',
+  )
+  assert.equal(
+    existsSync(join(projectDir, '.agents', 'skills', 'route')),
+    false,
+    '--project 卸载后不应保留 .agents/skills/route 软链',
+  )
+  assert.equal(
+    existsSync(join(projectDir, '.agents', 'docs')),
+    false,
+    '--project 卸载后不应保留 .agents/docs 软链',
   )
 
   if (lock.schema === 2) {
@@ -421,6 +464,7 @@ function checkModernCroppedProjectInstall(
   const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as {
     schema?: unknown
     harnesses?: unknown
+    symlinks?: unknown
   }
   assert.equal(lock.schema, 2, '--harnesses 裁剪安装锁 schema 必须为 2')
   assert.deepEqual(lock.harnesses, ['codex'], '--harnesses codex 锁文件 harnesses 必须仅为 [codex]')
@@ -442,6 +486,22 @@ function checkModernCroppedProjectInstall(
       readFileSync(join(croppedDir, 'AGENTS.md'), 'utf8').includes('<!-- jstack:start -->'),
     '--harnesses codex 缺少 AGENTS.md 受管块',
   )
+  if (lock.symlinks !== undefined) {
+    assert.ok(
+      hereMd.includes('harness/agents.md'),
+      '--harnesses codex v7.4+ here.md 缺少 harness/agents.md',
+    )
+    assert.equal(
+      lstatSync(join(croppedDir, '.agents', 'skills', 'route')).isSymbolicLink(),
+      true,
+      '--harnesses codex v7.4+ 缺少 .agents/skills/route 符号链接',
+    )
+    assert.equal(
+      lstatSync(join(croppedDir, '.agents', 'docs')).isSymbolicLink(),
+      true,
+      '--harnesses codex v7.4+ 缺少 .agents/docs 符号链接',
+    )
+  }
   for (const excluded of ['.claude/rules/jstack.md', '.pi/settings.json', ...PROJECT_AGENT_DIRS]) {
     assert.equal(
       existsSync(join(croppedDir, excluded)),
@@ -461,20 +521,135 @@ function checkModernCroppedProjectInstall(
     stdio: 'pipe',
   })
   assert.equal(existsSync(lockPath), false, '--harnesses codex 卸载后不应保留锁文件')
+  assert.equal(
+    existsSync(join(croppedDir, '.agents', 'skills', 'route')),
+    false,
+    '--harnesses codex 卸载后不应保留 .agents/skills/route 软链',
+  )
+
+  if (lock.symlinks !== undefined) {
+    const claudeOnlyDir = join(tmpDir, 'project-cropped-claude')
+    mkdirSync(claudeOnlyDir, { recursive: true })
+    execFileSync(bin, ['install', '--project', claudeOnlyDir, '--harnesses', 'claude-code'], {
+      encoding: 'utf8',
+      env: projectEnv,
+      stdio: 'pipe',
+    })
+    assert.equal(
+      existsSync(join(claudeOnlyDir, '.claude', 'rules', 'jstack.md')),
+      true,
+      '--harnesses claude-code 缺少 .claude/rules/jstack.md',
+    )
+    assert.equal(
+      existsSync(join(claudeOnlyDir, 'AGENTS.md')),
+      false,
+      '--harnesses claude-code 不应生成 AGENTS.md 受管块',
+    )
+    assert.equal(
+      existsSync(join(claudeOnlyDir, '.agents')),
+      false,
+      '--harnesses claude-code 不应生成 .agents 软链目录',
+    )
+    execFileSync(bin, ['doctor', '--project', claudeOnlyDir], {
+      encoding: 'utf8',
+      env: projectEnv,
+      stdio: 'pipe',
+    })
+    execFileSync(bin, ['uninstall', '--project', claudeOnlyDir], {
+      encoding: 'utf8',
+      env: projectEnv,
+      stdio: 'pipe',
+    })
+  }
 }
 
-function findGenericDoctorEntry(doc: Record<string, unknown>): Record<string, unknown> | null {
+function checkModernAgentsPersonalInstall(bin: string, tmpDir: string): void {
+  const agentsHome = join(tmpDir, 'agents-home')
+  const customSkillPath = join(agentsHome, 'skills', 'custom-user-skill', 'SKILL.md')
+  mkdirSync(dirname(customSkillPath), { recursive: true })
+  writeFileSync(customSkillPath, '# custom user skill\n', 'utf8')
+
+  const agentsEnv = {
+    ...process.env,
+    HOME: join(tmpDir, 'agents-user-home'),
+    AGENTS_HOME: agentsHome,
+    XDG_CONFIG_HOME: join(tmpDir, 'agents-xdg-config'),
+    JSTACK_CONFIG: join(tmpDir, 'agents-jstack-config.json'),
+  }
+  execFileSync(bin, ['install', '--harness', 'agents'], {
+    encoding: 'utf8',
+    env: agentsEnv,
+    stdio: 'pipe',
+  })
+  const routeSymlink = join(agentsHome, 'skills', 'route')
+  assert.equal(
+    lstatSync(routeSymlink).isSymbolicLink(),
+    true,
+    '--harness agents 未在 AGENTS_HOME/skills/route 建立符号链接',
+  )
+  assert.equal(
+    existsSync(join(routeSymlink, 'SKILL.md')),
+    true,
+    '--harness agents route/SKILL.md 不可达',
+  )
+  assert.equal(
+    existsSync(join(agentsHome, 'jstack', 'route', 'here.md')),
+    true,
+    '--harness agents 缺少 jstack/route/here.md',
+  )
+  assert.equal(existsSync(customSkillPath), true, '--harness agents 安装不应破坏用户自有技能目录')
+
+  const doctorRaw = execFileSync(bin, ['doctor', '--harness', 'agents', '--json'], {
+    encoding: 'utf8',
+    env: agentsEnv,
+    stdio: 'pipe',
+  })
+  const doctorJson = JSON.parse(doctorRaw) as Record<string, unknown>
+  const agentsEntry = findHarnessDoctorEntry(doctorJson, 'agents')
+  if (agentsEntry !== null) {
+    assert.notEqual(
+      agentsEntry.status,
+      'broken',
+      `jstack doctor 报告 agents 安装损坏：${JSON.stringify(agentsEntry)}`,
+    )
+    const here = agentsEntry.here as { ok?: unknown } | undefined
+    if (here !== undefined && 'ok' in here) {
+      assert.equal(
+        here.ok,
+        true,
+        `jstack doctor 报告 agents here.md 校验未通过：${JSON.stringify(here)}`,
+      )
+    }
+  }
+
+  execFileSync(bin, ['uninstall', '--harness', 'agents'], {
+    encoding: 'utf8',
+    env: agentsEnv,
+    stdio: 'pipe',
+  })
+  assert.equal(
+    existsSync(routeSymlink),
+    false,
+    '--harness agents 卸载后不应保留 skills/route 符号链接',
+  )
+  assert.equal(existsSync(customSkillPath), true, '--harness agents 卸载后必须保留用户自有技能目录')
+}
+
+function findHarnessDoctorEntry(
+  doc: Record<string, unknown>,
+  harnessName: string,
+): Record<string, unknown> | null {
   const harnesses = doc.harnesses
   if (Array.isArray(harnesses)) {
     const found = harnesses.find(
       (item): item is Record<string, unknown> =>
         item !== null &&
         typeof item === 'object' &&
-        (item as { harness?: unknown }).harness === 'generic',
+        (item as { harness?: unknown }).harness === harnessName,
     )
     if (found) return found
   } else if (harnesses !== null && typeof harnesses === 'object') {
-    const entry = (harnesses as Record<string, unknown>).generic
+    const entry = (harnesses as Record<string, unknown>)[harnessName]
     if (entry !== null && typeof entry === 'object') return entry as Record<string, unknown>
   }
   return null
