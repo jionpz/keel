@@ -24,16 +24,13 @@
   --keel-emerald-border: #f3d9ca;
   --keel-emerald-ink: #a44f31;
 
-  --keel-ok: #6b8a5a;
   /* 成功语义（CI 通过、Diff 新增）：与陶土 accent 分离 */
-  --keel-success: #6b8a5a;
+  --keel-success: #638153;
   --keel-success-wash: #e8eee0;
   --keel-success-border: #c9d6bb;
   --keel-success-ink: #4a6440;
-  --keel-done: #9d9582;
-  --keel-done-wash: #ece6da;
 
-  --keel-amber: #a08a48;
+  --keel-amber: #8d7534;
   --keel-amber-wash: #f2ead6;
   --keel-amber-border: #e3d3a8;
   --keel-amber-ink: #6b5a26;
@@ -82,13 +79,10 @@
   --keel-emerald-border: #4a3027;
   --keel-emerald-ink: #f0a184;
 
-  --keel-ok: #8fb07c;
   --keel-success: #8fb07c;
   --keel-success-wash: #263021;
   --keel-success-border: #3b4b31;
   --keel-success-ink: #b8d2a6;
-  --keel-done: #8a8374;
-  --keel-done-wash: #312d27;
 
   --keel-amber: #c9ad62;
   --keel-amber-wash: #36301f;
@@ -234,11 +228,16 @@ button {
   white-space: nowrap;
 }
 
-.keel-signal-pill.done,
 .keel-signal-pill.running {
-  border-color: var(--keel-emerald-border);
-  background: var(--keel-emerald-wash);
-  color: var(--keel-emerald-ink);
+  border-color: var(--keel-blue-border);
+  background: var(--keel-blue-wash);
+  color: var(--keel-blue-ink);
+}
+
+.keel-signal-pill.done {
+  border-color: var(--keel-success-border);
+  background: var(--keel-success-wash);
+  color: var(--keel-success-ink);
 }
 
 .keel-signal-pill.waiting {
@@ -1089,7 +1088,7 @@ button {
   display: block;
   height: 100%;
   border-radius: 2px;
-  background: var(--keel-emerald);
+  background: var(--keel-success);
 }
 
 .keel-issue-toggle {
@@ -1132,11 +1131,14 @@ button {
   color: var(--keel-ink-3);
 }
 
-.keel-issue-status.done,
 .keel-issue-status.running,
-.keel-recent-to.done,
 .keel-recent-to.running {
-  color: var(--keel-emerald-ink);
+  color: var(--keel-blue-ink);
+}
+
+.keel-issue-status.done,
+.keel-recent-to.done {
+  color: var(--keel-success-ink);
 }
 
 .keel-issue-status.waiting,
@@ -1163,9 +1165,17 @@ button {
   background: var(--keel-amber);
 }
 
-.keel-status-dot.running,
+.keel-status-dot.running {
+  background: var(--keel-blue);
+}
+
 .keel-status-dot.done {
-  background: var(--keel-emerald);
+  background: var(--keel-success);
+}
+
+.keel-status-dot.cancelled {
+  background: transparent;
+  border: 1.5px solid var(--keel-ink-3);
 }
 
 .keel-status-dot.failed {
@@ -1328,11 +1338,11 @@ button {
 }
 
 .keel-spine-node.done::before {
-  background: var(--keel-emerald);
+  background: var(--keel-success);
 }
 
 .keel-spine-node.active::before {
-  background: linear-gradient(90deg, var(--keel-emerald) 35%, var(--keel-border) 100%);
+  background: linear-gradient(90deg, var(--keel-blue) 35%, var(--keel-border) 100%);
 }
 
 .keel-spine-node.failed::before {
@@ -1355,21 +1365,26 @@ button {
 }
 
 .keel-spine-node.done .keel-spine-marker {
-  background: var(--keel-emerald);
-  border-color: var(--keel-emerald);
-  color: #ffffff;
+  background: var(--keel-success-wash);
+  border-color: var(--keel-success);
+  color: var(--keel-success-ink);
 }
 
 .keel-spine-node.active .keel-spine-marker {
-  border-color: var(--keel-emerald);
-  color: var(--keel-emerald);
-  box-shadow: 0 0 0 3px var(--keel-emerald-wash);
+  border-color: var(--keel-blue);
+  color: var(--keel-blue);
+  box-shadow: 0 0 0 3px var(--keel-blue-wash);
 }
 
 .keel-spine-node.waiting .keel-spine-marker {
   border-color: var(--keel-amber);
   background: var(--keel-amber-wash);
   color: var(--keel-amber-ink);
+}
+
+.keel-spine-node.cancelled .keel-spine-marker,
+.keel-spine-node.paused .keel-spine-marker {
+  border-color: var(--keel-ink-3);
 }
 
 .keel-spine-node.failed .keel-spine-marker {
@@ -1462,12 +1477,12 @@ button {
 }
 
 .keel-delivery-step.done {
-  border-color: var(--keel-emerald-border);
-  color: var(--keel-emerald-ink);
+  border-color: var(--keel-success-border);
+  color: var(--keel-success-ink);
 }
 
 .keel-delivery-step.active {
-  border-color: var(--keel-emerald);
+  border-color: var(--keel-blue);
   color: var(--keel-ink);
 }
 
@@ -1491,9 +1506,12 @@ button {
   flex-shrink: 0;
 }
 
-.keel-delivery-step.done .keel-delivery-dot,
 .keel-delivery-step.active .keel-delivery-dot {
-  background: var(--keel-emerald);
+  background: var(--keel-blue);
+}
+
+.keel-delivery-step.done .keel-delivery-dot {
+  background: var(--keel-success);
 }
 
 .keel-delivery-step.waiting .keel-delivery-dot {
@@ -1831,9 +1849,12 @@ button {
   overflow: hidden;
 }
 
-.keel-stage-collapse.ant-collapse > .ant-collapse-item.keel-stage-tone-success,
 .keel-stage-collapse.ant-collapse > .ant-collapse-item.keel-stage-tone-running {
-  border-left-color: var(--keel-emerald);
+  border-left-color: var(--keel-blue);
+}
+
+.keel-stage-collapse.ant-collapse > .ant-collapse-item.keel-stage-tone-success {
+  border-left-color: var(--keel-success);
 }
 
 .keel-stage-collapse.ant-collapse > .ant-collapse-item.keel-stage-tone-rework {
@@ -1951,10 +1972,14 @@ button {
   background: var(--keel-red-wash);
 }
 
-.keel-pulse-strip.done,
 .keel-pulse-strip.running {
-  border-color: var(--keel-emerald-border);
-  background: var(--keel-emerald-wash);
+  border-color: var(--keel-blue-border);
+  background: var(--keel-blue-wash);
+}
+
+.keel-pulse-strip.done {
+  border-color: var(--keel-success-border);
+  background: var(--keel-success-wash);
 }
 
 .keel-pulse-head {
@@ -1974,9 +1999,12 @@ button {
   color: var(--keel-red-ink);
 }
 
-.keel-pulse-strip.done .keel-pulse-head,
 .keel-pulse-strip.running .keel-pulse-head {
-  color: var(--keel-emerald-ink);
+  color: var(--keel-blue-ink);
+}
+
+.keel-pulse-strip.done .keel-pulse-head {
+  color: var(--keel-success-ink);
 }
 
 .keel-pulse-detail {
@@ -2463,7 +2491,7 @@ button {
 
 .keel-funnel-seg.running,
 .keel-funnel-dot.running {
-  background: var(--keel-emerald);
+  background: var(--keel-blue);
 }
 
 .keel-funnel-seg.pr,
@@ -2478,7 +2506,7 @@ button {
 
 .keel-funnel-seg.done,
 .keel-funnel-dot.done {
-  background: var(--keel-emerald-ink);
+  background: var(--keel-success-ink);
 }
 
 .keel-funnel-seg.failed,
@@ -2488,7 +2516,7 @@ button {
 
 .keel-funnel-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 8px;
 }
 
@@ -2503,10 +2531,14 @@ button {
   gap: 6px;
 }
 
-.keel-funnel-cell.has-value.running,
+.keel-funnel-cell.has-value.running {
+  border-color: var(--keel-blue-border);
+  background: var(--keel-blue-wash);
+}
+
 .keel-funnel-cell.has-value.done {
-  border-color: var(--keel-emerald-border);
-  background: var(--keel-emerald-wash);
+  border-color: var(--keel-success-border);
+  background: var(--keel-success-wash);
 }
 
 .keel-funnel-cell.has-value.pr {
@@ -2855,11 +2887,11 @@ button {
 }
 
 .keel-dag-node.tone-done .keel-dag-rect {
-  stroke: var(--keel-border-strong);
+  stroke: var(--keel-success-border);
 }
 
 .keel-dag-node.tone-done .keel-dag-spine {
-  fill: var(--keel-done);
+  fill: var(--keel-success);
 }
 
 .keel-dag-node.tone-running .keel-dag-rect {
@@ -2891,7 +2923,7 @@ button {
 }
 
 .keel-dag-node.tone-done .keel-dag-dot {
-  fill: var(--keel-done);
+  fill: var(--keel-success);
 }
 
 .keel-dag-node.tone-running .keel-dag-dot {
@@ -3180,4 +3212,28 @@ button {
     animation: none;
     opacity: 0.72;
   }
+}
+
+.ant-tag.keel-compact-tag.ant-tag-processing {
+  background: var(--keel-blue-wash);
+  border-color: var(--keel-blue-border);
+  color: var(--keel-blue-ink);
+}
+
+.ant-tag.keel-compact-tag.ant-tag-success {
+  background: var(--keel-success-wash);
+  border-color: var(--keel-success-border);
+  color: var(--keel-success-ink);
+}
+
+.ant-tag.keel-compact-tag.ant-tag-warning {
+  background: var(--keel-amber-wash);
+  border-color: var(--keel-amber-border);
+  color: var(--keel-amber-ink);
+}
+
+.ant-tag.keel-compact-tag.ant-tag-error {
+  background: var(--keel-red-wash);
+  border-color: var(--keel-red-border);
+  color: var(--keel-red-ink);
 }

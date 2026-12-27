@@ -416,7 +416,8 @@ const STATS_FUNNEL_SQL = `
            WHERE t.status IN ('DONE', 'MERGED')
               OR (t.status = 'PR_READY' AND t.completion_target = 'pr_ready')
          )::int AS completed,
-         count(*) FILTER (WHERE t.status IN ('FAILED', 'PR_CHECKS_FAILED', 'CANCELLED', 'PAUSED'))::int AS failed
+         count(*) FILTER (WHERE t.status IN ('FAILED', 'PR_CHECKS_FAILED', 'CANCELLED', 'PAUSED'))::int AS failed,
+         count(*) FILTER (WHERE t.status IN ('CANCELLED', 'PAUSED'))::int AS stopped
   FROM public.managed_ticket_task t
   LEFT JOIN public.managed_decision_request d
     ON d.id = t.pending_decision_id AND d.revision = t.pending_decision_revision`
@@ -1796,6 +1797,7 @@ export function createConsoleHandler(
             pr_checking: 0,
             completed: 0,
             failed: 0,
+            stopped: 0,
           },
           service_health: healthRows,
           runtime: {

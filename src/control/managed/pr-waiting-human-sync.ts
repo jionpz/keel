@@ -20,6 +20,7 @@ import {
   type LivePrObservationSnapshot,
   readLivePrObservation,
 } from '../../shared/live-pr-observation.js'
+import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { getManagedActionTask, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
@@ -1479,6 +1480,9 @@ export async function adoptCurrentPrHeadForWaitingHuman(
     headBranch: bound.headBranch,
     localHeadSha,
     expectedRemoteHeadSha: input.headSha,
+    ...(repo.git_remote_timeout_ms === null || repo.git_remote_timeout_ms === undefined
+      ? {}
+      : { timeoutMs: resolveGitRemoteTimeoutMs(repo.git_remote_timeout_ms) }),
   })
   if (!fetched.ok) return fetched
 

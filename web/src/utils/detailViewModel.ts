@@ -20,7 +20,7 @@ import { completionTargetLabel, evaluateWorkflowRetry, workflowStageLabel } from
 export interface StepperNode {
   readonly key: string
   readonly label: string
-  readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting'
+  readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting' | 'cancelled' | 'paused'
 }
 
 export interface TimelineRunSummary {
@@ -349,8 +349,8 @@ function defaultSteps(currentStage?: string, statusTone?: StatusTone): StepperNo
         : idx < curIdx
           ? 'done'
           : idx === curIdx
-            ? statusTone === 'failed'
-              ? 'failed'
+            ? statusTone === 'cancelled' || statusTone === 'paused' || statusTone === 'failed'
+              ? statusTone
               : statusTone === 'waiting'
                 ? 'waiting'
                 : 'active'

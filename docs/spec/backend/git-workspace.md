@@ -395,6 +395,7 @@ await this.exec('git', args, { env: { ...process.env, ...auth } })
 ## 运行前提与已知边界
 
 - `GIT_CONFIG_COUNT` 机制需要 **git ≥ 2.31**（本机 2.39.5 已验证注入被 git 采纳）。
+- **远端 Git 传输超时可配置**：全部远端 Git 传输操作（`GitWorkspace` 的 `clone` / `fetch` 以及 `git-push.ts` 中的 `push` / `ls-remote` / 分支同步 `fetch` / 漂移探查 `fetch` / 归档与 PR head 采纳 `fetch`）统一按 `repo.git_remote_timeout_ms > KEEL_GIT_REMOTE_TIMEOUT_MS > 默认 10 分钟（600000ms）` 解析（允许配置范围 10 秒 ~ 60 分钟，可通过 `keel register-repo --git-timeout-minutes <1..60>` / `--git-timeout-seconds <10..3600>` / `--git-timeout-ms <10000..3600000>` / `--clear-git-timeout` 按仓库覆盖）。同仓镜像文件锁默认等待上限（`remoteTimeoutMs + 30s`）、Git HTTP 低速保护窗口（`GIT_HTTP_LOW_SPEED_TIME`，30s ~ 600s）以及 Outbox `EXECUTING` 租约与一次性 `ExecutionPermit` 有效期（`max(5m, remoteTimeoutMs + 60s)`）均随该超时自动派生联动。
 - 认证失败仍映射 `WORKSPACE_ERROR`，不新增 ErrorKind。
 - 已知边界：`push` 失败 detail 会原样带 `remoteUrl`。若注册时 URL 自带 userinfo
   （`https://u:p@host/...`），它会出现在 detail 里；环境 token 不受影响。

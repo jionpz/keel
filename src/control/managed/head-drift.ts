@@ -23,6 +23,7 @@ import { parseAuthorIdentity } from '../../shared/commit-policy.js'
 import {
   MANAGED_HEAD_DRIFT_BACKOFF_SECONDS,
   MANAGED_TICKET_HEAD_DRIFT_LIMIT,
+  resolveGitRemoteTimeoutMs,
 } from '../../shared/managed-limits.js'
 import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import { authorizeAction } from './action-authorization.js'
@@ -1792,6 +1793,10 @@ export async function reconcileTicketHeadDrift(
     headBranch: input.headBranch,
     localHeadSha,
     previousPushedHeadSha,
+    ...(repoBinding.git_remote_timeout_ms === null ||
+    repoBinding.git_remote_timeout_ms === undefined
+      ? {}
+      : { timeoutMs: resolveGitRemoteTimeoutMs(repoBinding.git_remote_timeout_ms) }),
   })
   if (!inspected.ok) return inspected
   if (
@@ -2178,6 +2183,10 @@ export async function reconcileLocalStageHeadDrift(
     localHeadSha: actualHeadSha,
     baseBranch: repoBinding.default_branch,
     remoteUrl: repoBinding.remote_url,
+    ...(repoBinding.git_remote_timeout_ms === null ||
+    repoBinding.git_remote_timeout_ms === undefined
+      ? {}
+      : { timeoutMs: resolveGitRemoteTimeoutMs(repoBinding.git_remote_timeout_ms) }),
   })
   if (!inspected.ok) return inspected
   if (inspected.value.status === 'up_to_date') {

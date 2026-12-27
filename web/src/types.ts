@@ -505,7 +505,9 @@ export interface StatsFunnel {
   readonly waiting_human: number
   readonly pr_checking: number
   readonly completed: number
+  /** 历史合集口径，包含停止任务；stopped 仅为其子集，不能重复累加。 */
   readonly failed: number
+  readonly stopped?: number
 }
 
 export interface WorkerHealthItem {

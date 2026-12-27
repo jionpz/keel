@@ -14,6 +14,7 @@ import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
 import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
 import {
   effectiveProtectedPaths,
@@ -65,6 +66,7 @@ export interface RepoLocation {
   readonly local_path: string | null
   readonly remote_url: string
   readonly default_branch: string
+  readonly git_remote_timeout_ms?: number | null
 }
 
 export async function repoLocation(repoId: string): Promise<
@@ -73,12 +75,14 @@ export async function repoLocation(repoId: string): Promise<
     readonly local_path: string
     readonly remote_url: string
     readonly default_branch: string
+    readonly git_remote_timeout_ms: number | null
   }>
 > {
   const result = await asRole('keel_control', (c) =>
-    c.query<RepoLocation>('SELECT id,local_path,remote_url,default_branch FROM repo WHERE id=$1', [
-      repoId,
-    ]),
+    c.query<RepoLocation>(
+      'SELECT id,local_path,remote_url,default_branch,git_remote_timeout_ms FROM repo WHERE id=$1',
+      [repoId],
+    ),
   )
   const repo = result.rows[0]
   if (repo === undefined) return err(makeError('NOT_FOUND', '找不到 repo'))
@@ -95,6 +99,8 @@ export async function repoLocation(repoId: string): Promise<
     local_path: path,
     remote_url: repo.remote_url,
     default_branch: repo.default_branch,
+    git_remote_timeout_ms:
+      typeof repo.git_remote_timeout_ms === 'number' ? repo.git_remote_timeout_ms : null,
   })
 }
 
@@ -207,16 +213,26 @@ export async function cloneFromManagedSource(
   sourceBranch: string | undefined,
   fallbackDetail: string,
 ): Promise<Result<void>> {
+  const repo = await repoLocation(workflow.repo_id).catch(() => null)
+  const repoTimeoutMs = repo !== null && repo.ok ? repo.value.git_remote_timeout_ms : null
+  const resolvedTimeoutMs = resolveGitRemoteTimeoutMs(repoTimeoutMs)
   const runClone = async (): Promise<Result<void>> => {
     try {
-      await createTicketRepository(sourcePath, targetPath, branch, baseCommit, sourceBranch)
+      await createTicketRepository(
+        sourcePath,
+        targetPath,
+        branch,
+        baseCommit,
+        sourceBranch,
+        resolvedTimeoutMs,
+      )
       return ok(undefined)
     } catch (error) {
       return err(errorFrom(error, 'WORKSPACE_ERROR', fallbackDetail))
     }
   }
   if (sourceBranch === undefined) return runClone()
-  return new GitWorkspace().withManagedMirrorLock(
+  return new GitWorkspace({ repoGitRemoteTimeoutMs: repoTimeoutMs }).withManagedMirrorLock(
     workflow.repo_id,
     'managed-mirror-clone',
     runClone,
@@ -918,6 +934,7 @@ async function archiveNode(
               remoteUrl,
               baseBranch: repoPreview.value.default_branch,
               expectedSha: remote.mergeSha,
+              timeoutMs: resolveGitRemoteTimeoutMs(repoPreview.value.git_remote_timeout_ms),
             })
             reachable = await commitExists(ticketPreview.worktree_path, remote.mergeSha)
           }

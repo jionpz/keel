@@ -12,6 +12,10 @@ import type {
   GitPushInspectResult,
   GitPushResult,
 } from '../contracts/git-push.js'
+import {
+  resolveGitHttpLowSpeedTimeSeconds,
+  resolveGitRemoteTimeoutMs,
+} from '../shared/managed-limits.js'
 import { withTrustedGitDirectory } from '../shared/trusted-git.js'
 import { type MechanicalMergeProofVerdict, proveMechanicalMerge } from './git-merge-proof.js'
 import { authEnvFor, gitAuthSecrets, redactSecrets, resolveGitHubToken } from './github-auth.js'
@@ -48,9 +52,31 @@ function baseEnv(): NodeJS.ProcessEnv {
   }
 }
 
-function gitEnv(remoteUrl: string, token: string | undefined): NodeJS.ProcessEnv {
+function effectiveRemoteTimeoutMs(explicitTimeoutMs?: number | null): number {
+  if (
+    typeof explicitTimeoutMs === 'number' &&
+    Number.isSafeInteger(explicitTimeoutMs) &&
+    explicitTimeoutMs > 0
+  ) {
+    return explicitTimeoutMs
+  }
+  return resolveGitRemoteTimeoutMs(explicitTimeoutMs)
+}
+
+function gitEnv(
+  remoteUrl: string,
+  token: string | undefined,
+  timeoutMs?: number,
+): NodeJS.ProcessEnv {
   const env = baseEnv()
-  return { ...env, ...authEnvFor(remoteUrl, token, env) }
+  const lowSpeedEnv =
+    timeoutMs === undefined
+      ? {}
+      : {
+          GIT_HTTP_LOW_SPEED_LIMIT: '1024',
+          GIT_HTTP_LOW_SPEED_TIME: String(resolveGitHttpLowSpeedTimeSeconds(timeoutMs)),
+        }
+  return { ...env, ...lowSpeedEnv, ...authEnvFor(remoteUrl, token, env) }
 }
 
 async function gitObjectsPath(worktreePath: string): Promise<string> {
@@ -70,15 +96,16 @@ async function transport(
 ): Promise<string> {
   // rev-parse 只解析对象库路径，不运行源配置中的传输命令。
   const objects = push ? await gitObjectsPath(input.worktreePath) : undefined
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
   return withTrustedGitDirectory(async (gitDir) => {
     const result = await run('git', ['--git-dir', gitDir, ...args], {
       encoding: 'utf8',
       env: {
-        ...gitEnv(input.remoteUrl, token),
+        ...gitEnv(input.remoteUrl, token, timeoutMs),
         ...(objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects }),
       },
       maxBuffer: 8 * 1024 * 1024,
-      timeout: push ? 120_000 : 60_000,
+      timeout: timeoutMs,
     })
     return result.stdout
   })
@@ -254,6 +281,7 @@ export interface MergeBranchSyncInput {
   readonly baseBranch: string
   readonly headBranch: string
   readonly token?: string | null
+  readonly timeoutMs?: number
   /** 仅在有本地合并副作用时，先让调用方固定这次真正读到的输入。 */
   readonly beforeMerge?: (input: {
     readonly headSha: string
@@ -314,8 +342,9 @@ export async function syncTicketBranchWithBase(
     '-C',
     input.worktreePath,
   ]
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
   const env = {
-    ...gitEnv(input.remoteUrl, token),
+    ...gitEnv(input.remoteUrl, token, timeoutMs),
     GIT_AUTHOR_NAME: 'Keel Managed Gateway',
     GIT_AUTHOR_EMAIL: 'keel-managed@invalid',
     GIT_COMMITTER_NAME: 'Keel Managed Gateway',
@@ -326,7 +355,7 @@ export async function syncTicketBranchWithBase(
     await run(
       'git',
       [...safeArgs, 'fetch', '--no-tags', input.remoteUrl, `refs/heads/${input.baseBranch}`],
-      { encoding: 'utf8', env, maxBuffer: 8 * 1024 * 1024, timeout: 60_000 },
+      { encoding: 'utf8', env, maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs },
     )
   } catch (error) {
     return failure(error, token, 'git fetch base 分支失败')
@@ -491,6 +520,7 @@ export interface InspectRemoteBranchDriftInput {
   readonly localHeadSha: string
   readonly previousPushedHeadSha?: string | null
   readonly token?: string | null
+  readonly timeoutMs?: number
 }
 
 async function resolveGitRefSha(safeArgs: readonly string[], ref: string): Promise<string | null> {
@@ -805,13 +835,15 @@ export async function inspectRemoteBranchDrift(
     '-C',
     input.worktreePath,
   ]
-  const env = gitEnv(input.remoteUrl, token)
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
+  const env = gitEnv(input.remoteUrl, token, timeoutMs)
 
   const remoteInspect = await lsRemote(
     {
       worktreePath: input.worktreePath,
       remoteUrl: input.remoteUrl,
       headBranch: input.headBranch,
+      timeoutMs,
     },
     token,
   )
@@ -829,7 +861,7 @@ export async function inspectRemoteBranchDrift(
       encoding: 'utf8',
       env,
       maxBuffer: 8 * 1024 * 1024,
-      timeout: 60_000,
+      timeout: timeoutMs,
     })
   } catch (error) {
     return failure(error, token, 'git fetch 远端分支头失败')
@@ -993,12 +1025,13 @@ export type LocalBranchDriftInspection =
       readonly commits: readonly BranchDriftCommitInfo[]
     }
 
-interface InspectLocalBranchDriftInput {
+export interface InspectLocalBranchDriftInput {
   readonly worktreePath: string
   readonly expectedInputSha: string
   readonly localHeadSha: string
   readonly baseBranch: string
   readonly remoteUrl: string
+  readonly timeoutMs?: number
 }
 
 async function classifyAgainstBoundBase(
@@ -1009,6 +1042,7 @@ async function classifyAgainstBoundBase(
     return err(makeError('SCHEMA_VIOLATION', `不允许的 base 分支：${input.baseBranch}`))
   const remote = parseRemoteUrl(input.remoteUrl)
   const token = remote.ok ? await resolveGitHubToken(remote.value.host) : undefined
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
   try {
     const objects = await gitObjectsPath(input.worktreePath)
     return await withTrustedGitDirectory(async (gitDir) => {
@@ -1036,8 +1070,11 @@ async function classifyAgainstBoundBase(
           `refs/heads/${input.baseBranch}:${baseRef}`,
         ],
         {
-          env: { ...gitEnv(input.remoteUrl, token), GIT_ALLOW_PROTOCOL: 'http:https:ssh:file' },
-          timeout: 60_000,
+          env: {
+            ...gitEnv(input.remoteUrl, token, timeoutMs),
+            GIT_ALLOW_PROTOCOL: 'http:https:ssh:file',
+          },
+          timeout: timeoutMs,
         },
       )
       return ok(
@@ -1350,7 +1387,8 @@ export async function fetchMergedBaseIntoWorktree(input: FetchMergedBaseInput): 
     const parsed = parseRemoteUrl(input.remoteUrl)
     token = parsed.ok ? await resolveGitHubToken(parsed.value.host) : undefined
   }
-  const env = gitEnv(input.remoteUrl, token)
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
+  const env = gitEnv(input.remoteUrl, token, timeoutMs)
   const safeArgs = [
     '-c',
     'core.fsmonitor=false',
@@ -1368,7 +1406,7 @@ export async function fetchMergedBaseIntoWorktree(input: FetchMergedBaseInput): 
         encoding: 'utf8',
         env,
         maxBuffer: 8 * 1024 * 1024,
-        timeout: input.timeoutMs ?? 8_000,
+        timeout: timeoutMs,
       },
     )
     const rev = await run(
@@ -1385,7 +1423,7 @@ export async function fetchMergedBaseIntoWorktree(input: FetchMergedBaseInput): 
         encoding: 'utf8',
         env,
         maxBuffer: 8 * 1024 * 1024,
-        timeout: input.timeoutMs ?? 8_000,
+        timeout: timeoutMs,
       })
       await run('git', [...safeArgs, 'update-ref', targetRef, input.expectedSha], {
         encoding: 'utf8',
@@ -1407,6 +1445,7 @@ export interface FetchRemotePrHeadForAdoptionInput {
   readonly localHeadSha: string
   readonly expectedRemoteHeadSha: string
   readonly token?: string | null
+  readonly timeoutMs?: number
 }
 
 export interface FetchRemotePrHeadForAdoptionResult {
@@ -1465,8 +1504,9 @@ export async function fetchRemotePrHeadForAdoption(
     '-C',
     input.worktreePath,
   ]
+  const timeoutMs = effectiveRemoteTimeoutMs(input.timeoutMs)
   const env = {
-    ...gitEnv(input.remoteUrl, token),
+    ...gitEnv(input.remoteUrl, token, timeoutMs),
     GIT_ALLOW_PROTOCOL: 'http:https:ssh:file',
   }
   const nonce = randomUUID().slice(0, 12)
@@ -1491,7 +1531,7 @@ export async function fetchRemotePrHeadForAdoption(
           encoding: 'utf8',
           env,
           maxBuffer: 8 * 1024 * 1024,
-          timeout: 60_000,
+          timeout: timeoutMs,
         },
       )
     } catch (error) {

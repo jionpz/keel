@@ -21,6 +21,7 @@ import type {
   JstackRoutePlan,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import {
   effectiveProtectedPaths,
   HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
@@ -1948,6 +1949,9 @@ export async function reconcileReplanAndAdaptiveWaits(
                 remoteUrl: repo.remote_url,
                 baseBranch: repo.default_branch,
                 headBranch: wt.value.branch,
+                ...(repo.git_remote_timeout_ms === null || repo.git_remote_timeout_ms === undefined
+                  ? {}
+                  : { timeoutMs: resolveGitRemoteTimeoutMs(repo.git_remote_timeout_ms) }),
               })
               if (!synced.ok) {
                 await ticketEvent(c, locked.id, 'ManagedSupervisorDependencySyncFailed', {

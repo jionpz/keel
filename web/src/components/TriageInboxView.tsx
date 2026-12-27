@@ -666,9 +666,9 @@ export function TriageInboxView({
                   : isFailed
                     ? 'error'
                     : isPaused
-                      ? 'warning'
+                      ? 'default'
                       : isDone
-                        ? 'green'
+                        ? 'success'
                         : 'processing'
                 const tagText = isCancelled
                   ? '已停止执行'

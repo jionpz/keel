@@ -8,6 +8,7 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
 import { objectRecord } from '../../shared/json-record.js'
+import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { findWorkspaceHoldingPids, probeProcessIdentity } from '../../shared/process-reclamation.js'
 import { isRelativeScopePath } from '../../shared/scope-paths.js'
@@ -38,12 +39,17 @@ function safeGitEnv(): NodeJS.ProcessEnv {
   }
 }
 
-async function git(path: string, args: readonly string[], preserveOutput = false): Promise<string> {
+async function git(
+  path: string,
+  args: readonly string[],
+  preserveOutput = false,
+  timeoutMs = 15000,
+): Promise<string> {
   const result = await run('git', [...SAFE_GIT_ARGS, '-C', path, ...args], {
     encoding: 'utf8',
     env: safeGitEnv(),
     maxBuffer: 8 * 1024 * 1024,
-    timeout: 15000,
+    timeout: timeoutMs,
   })
   return preserveOutput || args.includes('-z') ? result.stdout : result.stdout.trim()
 }
@@ -583,7 +589,12 @@ export async function createTicketRepository(
   branch: string,
   base: string,
   sourceBranch?: string,
+  timeoutMs?: number,
 ): Promise<void> {
+  const effectiveCloneTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : resolveGitRemoteTimeoutMs(undefined)
   const localConfigArgs = [
     '-c',
     'user.name=Keel Managed Executor',
@@ -609,8 +620,8 @@ export async function createTicketRepository(
         ]
   // --no-local 走 Git 对象传输，不复制源仓库的硬链接、alternates、配置或 hooks；
   // 指定 sourceBranch 时仅拉取基线引用，避免把同镜像下其他工作流的基线带入副本。
-  await withTrustedGitDirectory((gitDir) => git(gitDir, cloneArgs))
-  await git(path, ['checkout', '-b', branch, base])
+  await withTrustedGitDirectory((gitDir) => git(gitDir, cloneArgs, false, effectiveCloneTimeoutMs))
+  await git(path, ['checkout', '-b', branch, base], false, effectiveCloneTimeoutMs)
 }
 
 export async function diffDigest(

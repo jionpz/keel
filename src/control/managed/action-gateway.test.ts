@@ -4383,4 +4383,39 @@ describe('managed action gateway', () => {
       for (const root of roots) await rm(dirname(root), { recursive: true, force: true })
     }
   })
+
+  it('仓库级 git_remote_timeout_ms 透传至 push 网关并同步延长 EXECUTING 租约与执行许可有效期', async () => {
+    const seed = await seedAction()
+    try {
+      await asOwner((c) =>
+        c.query('UPDATE repo SET git_remote_timeout_ms=$1 WHERE id=$2', [20 * 60_000, seed.repoId]),
+      )
+      let observedPushTimeoutMs: number | undefined
+      const real = new GitCliPushGateway(null)
+      const res = await runActionGatewayOnce({
+        push: {
+          inspect: (input) => real.inspect(input),
+          push: async (input) => {
+            observedPushTimeoutMs = input.timeoutMs
+            // 模拟慢速大仓 push 耗时 12 分钟：此时超过旧 5 分钟上限但仍在 20 分钟 + 60 秒租约期内，不得被误判过期
+            const midPushAt = new Date(Date.parse(NOW) + 12 * 60_000).toISOString()
+            expect(await expireExecutingActions(midPushAt)).toBe(0)
+            return real.push(input)
+          },
+        },
+        pullRequests: {
+          createPullRequest: async () =>
+            ok({ number: 88, url: 'https://example.test/pull/88', created: true }),
+        },
+        now: () => NOW,
+      })
+      expect(observedPushTimeoutMs).toBe(20 * 60_000)
+      expect(res).toMatchObject({
+        ok: true,
+        value: { outboxId: seed.outboxId, status: 'SUCCEEDED', prNumber: 88 },
+      })
+    } finally {
+      await rm(dirname(seed.root), { recursive: true, force: true })
+    }
+  })
 })

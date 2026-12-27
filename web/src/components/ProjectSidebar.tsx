@@ -95,7 +95,7 @@ function renderItemInlineBadges(item: WorkItem) {
       : checkSt === 'FAILED'
         ? 'var(--keel-red)'
         : checkSt === 'CHECKING' || checkSt === 'PENDING'
-          ? 'var(--keel-amber)'
+          ? 'var(--keel-blue)'
           : 'var(--keel-ink-3)'
   const prCheckLabel =
     checkSt === 'READY'
@@ -114,7 +114,7 @@ function renderItemInlineBadges(item: WorkItem) {
         </Tag>
       )}
       {uncertain && (
-        <Tag color="error" className="keel-compact-tag">
+        <Tag color="warning" className="keel-compact-tag">
           PR 待核对
         </Tag>
       )}
@@ -454,7 +454,7 @@ export function ProjectSidebar({
                     : pr.tone === 'failed'
                       ? 'failed'
                       : pr.tone === 'checking'
-                        ? 'waiting'
+                        ? 'running'
                         : ''
                 const inner = (
                   <>
@@ -752,7 +752,11 @@ export function ProjectSidebar({
                   controlMode: parentTarget.control_mode ?? null,
                   completionTarget: parentTarget.completion_target ?? null,
                 })
-                const parentDotTone = anySubRedline ? 'failed' : parentTone
+                const parentDotTone = anySubRedline
+                  ? 'failed'
+                  : anySubNeedsHuman
+                    ? 'waiting'
+                    : parentTone
                 const progressText = `${group.completedSubCount}/${group.totalSubCount}`
                 const progressPct =
                   group.totalSubCount > 0
