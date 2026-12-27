@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -437,7 +437,7 @@ describe('JT-07 doctor', () => {
       mkdirSync(join(home, '.pi', 'agent', 'jstack', 'matt'), { recursive: true })
       mkdirSync(join(home, '.claude', 'plugins', 'marketplaces', 'jstack'), { recursive: true })
       writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), '{}', 'utf8')
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.3.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.4.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51'), {
@@ -448,10 +448,10 @@ describe('JT-07 doctor', () => {
         '1798196409921\n',
         'utf8',
       )
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.3.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.4.0'), {
         recursive: true,
       })
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.3.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.4.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
@@ -498,6 +498,31 @@ describe('JT-07 doctor', () => {
       expect(byId.get('pi')?.config.extensions_count).toBe(2)
       expect(byId.get('claude')?.config.extensions_count).toBe(3)
       expect(byId.get('codex')?.config.extensions_count).toBe(3)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('识别 JStack v7.4+ --harness agents 在 ~/.agents/skills 下建立的平铺相对软链技能', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'keel-doctor-jstack-v74-agents-'))
+    try {
+      mkdirSync(join(home, '.agents', 'jstack', 'route'), { recursive: true })
+      mkdirSync(join(home, '.agents', 'jstack', 'pstack', 'skills', 'poteto-mode'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
+      symlinkSync('../jstack/route', join(home, '.agents', 'skills', 'route'))
+      symlinkSync(
+        '../jstack/pstack/skills/poteto-mode',
+        join(home, '.agents', 'skills', 'poteto-mode'),
+      )
+
+      const report = await collectDoctorReport('omp', deps({ homeDir: home }))
+      const byId = new Map(report.harnesses.map((entry) => [entry.id, entry]))
+      expect(byId.get('omp')?.config.skills_count).toBe(2)
+      expect(byId.get('pi')?.config.skills_count).toBe(2)
+      expect(byId.get('claude')?.config.skills_count).toBe(2)
+      expect(byId.get('codex')?.config.skills_count).toBe(2)
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
