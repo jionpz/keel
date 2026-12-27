@@ -207,6 +207,8 @@ function checkModernJstack(bin: string, root: string): void {
   }
 }
 
+const PROJECT_ALL_HARNESSES = ['claude-code', 'codex', 'cursor', 'omp', 'opencode', 'pi'] as const
+
 const PROJECT_AGENT_DIRS = [
   '.claude/agents',
   '.cursor/agents',
@@ -240,7 +242,16 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     existsSync(lockPath) && lstatSync(lockPath).isFile(),
     `--project 缺少普通文件锁：${lockPath}`,
   )
-  const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as { files?: unknown }
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+    schema?: unknown
+    state?: unknown
+    harnesses?: unknown
+    files?: unknown
+  }
+  assert.ok(
+    lock.schema === 1 || lock.schema === 2,
+    `--project 锁文件 schema 必须为 1 或 2，实际为：${String(lock.schema)}`,
+  )
   assert.ok(
     lock.files !== null && typeof lock.files === 'object' && !Array.isArray(lock.files),
     '--project 锁文件缺少 files 对象',
@@ -319,11 +330,42 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
   assert.ok(startIdx !== -1, '--project AGENTS.md 缺少受管起始标记')
   assert.ok(endIdx !== -1 && endIdx > startIdx, '--project AGENTS.md 缺少受管结束标记')
   const agentsRule = agentsMd.slice(startIdx + startMarker.length, endIdx).trim()
-  assert.equal(
-    agentsRule,
-    claudeRule,
-    '--project AGENTS.md 受管块正文与 .claude/rules/jstack.md 不一致',
+  assert.ok(agentsRule.length > 0, '--project AGENTS.md 受管块正文为空')
+  const isExactSameRule = claudeRule === agentsRule
+  const isClaudeSupplementedRule = claudeRule.startsWith(
+    `${agentsRule}\n\nClaude Code 项目布局补充：`,
   )
+  assert.ok(
+    isExactSameRule || isClaudeSupplementedRule,
+    '--project AGENTS.md 受管块正文与 .claude/rules/jstack.md 同源前缀不一致',
+  )
+
+  if (lock.schema === 2) {
+    assert.equal(lock.state, 'active', '--project schema 2 锁文件 state 必须为 active')
+    assert.deepEqual(
+      lock.harnesses,
+      [...PROJECT_ALL_HARNESSES],
+      '--project 默认全宿主安装 harnesses 列表不匹配',
+    )
+    const codexDocsAgentsDir = join(projectDir, '.claude', 'docs', 'agents')
+    assert.ok(
+      existsSync(codexDocsAgentsDir) && lstatSync(codexDocsAgentsDir).isDirectory(),
+      `--project v7.3+ 缺少 Codex 代理投影目录：${codexDocsAgentsDir}`,
+    )
+    assert.ok(
+      readdirSync(codexDocsAgentsDir).length > 0,
+      `--project v7.3+ Codex 代理投影目录为空：${codexDocsAgentsDir}`,
+    )
+    const projectRouteSkill = readFileSync(
+      join(projectDir, '.claude', 'skills', 'route', 'SKILL.md'),
+      'utf8',
+    )
+    assert.equal(
+      projectRouteSkill.includes('poteto-help'),
+      false,
+      '--project v7.3+ route/SKILL.md 不应包含已移除的 poteto-help',
+    )
+  }
 
   for (const rel of [
     ...lockedPaths,
@@ -356,6 +398,69 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     false,
     '--project 卸载后不应保留 route/SKILL.md',
   )
+
+  if (lock.schema === 2) {
+    checkModernCroppedProjectInstall(bin, tmpDir, projectEnv)
+  }
+}
+
+function checkModernCroppedProjectInstall(
+  bin: string,
+  tmpDir: string,
+  projectEnv: NodeJS.ProcessEnv,
+): void {
+  const croppedDir = join(tmpDir, 'project-cropped-codex')
+  mkdirSync(croppedDir, { recursive: true })
+  execFileSync(bin, ['install', '--project', croppedDir, '--harnesses', 'codex'], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+
+  const lockPath = join(croppedDir, '.claude', 'jstack.lock.json')
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+    schema?: unknown
+    harnesses?: unknown
+  }
+  assert.equal(lock.schema, 2, '--harnesses 裁剪安装锁 schema 必须为 2')
+  assert.deepEqual(lock.harnesses, ['codex'], '--harnesses codex 锁文件 harnesses 必须仅为 [codex]')
+
+  const hereMd = readFileSync(join(croppedDir, '.claude', 'skills', 'route', 'here.md'), 'utf8')
+  assert.ok(hereMd.includes('harness/codex.md'), '--harnesses codex here.md 缺少 harness/codex.md')
+  assert.equal(
+    hereMd.includes('harness/claude-code.md'),
+    false,
+    '--harnesses codex here.md 不应包含未启用的 harness/claude-code.md',
+  )
+  assert.ok(
+    existsSync(join(croppedDir, '.claude', 'docs', 'agents')) &&
+      readdirSync(join(croppedDir, '.claude', 'docs', 'agents')).length > 0,
+    '--harnesses codex 缺少 .claude/docs/agents 代理投影',
+  )
+  assert.ok(
+    existsSync(join(croppedDir, 'AGENTS.md')) &&
+      readFileSync(join(croppedDir, 'AGENTS.md'), 'utf8').includes('<!-- jstack:start -->'),
+    '--harnesses codex 缺少 AGENTS.md 受管块',
+  )
+  for (const excluded of ['.claude/rules/jstack.md', '.pi/settings.json', ...PROJECT_AGENT_DIRS]) {
+    assert.equal(
+      existsSync(join(croppedDir, excluded)),
+      false,
+      `--harnesses codex 不应生成裁剪外宿主产物：${excluded}`,
+    )
+  }
+
+  execFileSync(bin, ['doctor', '--project', croppedDir], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+  execFileSync(bin, ['uninstall', '--project', croppedDir], {
+    encoding: 'utf8',
+    env: projectEnv,
+    stdio: 'pipe',
+  })
+  assert.equal(existsSync(lockPath), false, '--harnesses codex 卸载后不应保留锁文件')
 }
 
 function findGenericDoctorEntry(doc: Record<string, unknown>): Record<string, unknown> | null {
