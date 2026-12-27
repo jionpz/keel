@@ -587,6 +587,55 @@ describe('managed baseline mirror', () => {
     }
   })
 
+  it('默认远端超时为 10 分钟，并支持 repoGitRemoteTimeoutMs > KEEL_GIT_REMOTE_TIMEOUT_MS 覆盖', async () => {
+    const prevEnv = process.env.KEEL_GIT_REMOTE_TIMEOUT_MS
+    const sha = 'f'.repeat(40)
+    const captureFetchTimeout = async (
+      wsOpts: ConstructorParameters<typeof GitWorkspace>[0],
+    ): Promise<number | undefined> => {
+      const rid = randomUUID()
+      mkdirSync(join(root, 'repos'), { recursive: true })
+      let observedTimeout: number | undefined
+      const ws = new GitWorkspace({
+        ...wsOpts,
+        root,
+        tokenResolver: async () => undefined,
+        exec: async (_file, args, opts) => {
+          if (args.includes('clone')) {
+            observedTimeout = opts?.timeoutMs
+            mkdirSync(args[args.length - 1] ?? '', { recursive: true })
+            return { stdout: '', stderr: '' }
+          }
+          if (args.includes('fetch') || args.includes('update-ref')) {
+            return { stdout: '', stderr: '' }
+          }
+          if (args.includes('rev-parse')) return { stdout: `${sha}\n`, stderr: '' }
+          return { stdout: '', stderr: '' }
+        },
+      })
+      const res = await ws.prepareManagedBaseline(
+        rid,
+        'https://github.com/acme/large-repo.git',
+        'main',
+        randomUUID(),
+      )
+      expect(res.ok).toBe(true)
+      return observedTimeout
+    }
+
+    try {
+      delete process.env.KEEL_GIT_REMOTE_TIMEOUT_MS
+      expect(await captureFetchTimeout({})).toBe(600_000)
+
+      process.env.KEEL_GIT_REMOTE_TIMEOUT_MS = '900000'
+      expect(await captureFetchTimeout({})).toBe(900_000)
+      expect(await captureFetchTimeout({ repoGitRemoteTimeoutMs: 1_200_000 })).toBe(1_200_000)
+    } finally {
+      if (prevEnv === undefined) delete process.env.KEEL_GIT_REMOTE_TIMEOUT_MS
+      else process.env.KEEL_GIT_REMOTE_TIMEOUT_MS = prevEnv
+    }
+  })
+
   it('withManagedMirrorLock 串行化共享 bare mirror 操作且半成品裸仓库拒绝复用', async () => {
     const badBare = join(root, 'repos', `${repoId}.git`)
     mkdirSync(badBare, { recursive: true })

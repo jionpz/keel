@@ -754,6 +754,55 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     expect(await checkTimeoutRow(url)).toBeNull()
   })
 
+  it('支持 --git-timeout-minutes / --git-timeout-seconds / --git-timeout-ms / --clear-git-timeout 并拒绝越界或互斥参数', async () => {
+    const url = remote('git-timeout')
+    const gitTimeoutRow = async (remoteUrl: string) => {
+      const r = await asOwner((c) =>
+        c.query<{ git_remote_timeout_ms: number | null }>(
+          `SELECT git_remote_timeout_ms FROM repo WHERE remote_url = $1`,
+          [remoteUrl],
+        ),
+      )
+      return r.rows[0]?.git_remote_timeout_ms
+    }
+
+    expect((await run([url, '--git-timeout-minutes', '20'])).exitCode).toBeUndefined()
+    expect(await gitTimeoutRow(url)).toBe(20 * 60_000)
+
+    expect((await run([url, '--git-timeout-seconds', '180'])).exitCode).toBeUndefined()
+    expect(await gitTimeoutRow(url)).toBe(180_000)
+
+    expect((await run([url, '--git-timeout-ms', '45000'])).exitCode).toBeUndefined()
+    expect(await gitTimeoutRow(url)).toBe(45_000)
+
+    // 传入相同值返回 status: unchanged，不传相关参数时保留原值
+    const sameRes = await run([url, '--git-timeout-ms', '45000'])
+    expect(sameRes.exitCode).toBeUndefined()
+    expect(sameRes.stdout).toContain('status: unchanged')
+    expect((await run([url, '--issue-label', 'ops'])).exitCode).toBeUndefined()
+    expect(await gitTimeoutRow(url)).toBe(45_000)
+
+    // 越界、非整数或互斥参数拒绝且保持原值
+    for (const args of [
+      [url, '--git-timeout-minutes', '0'],
+      [url, '--git-timeout-minutes', '61'],
+      [url, '--git-timeout-minutes', '1.5'],
+      [url, '--git-timeout-seconds', '9'],
+      [url, '--git-timeout-seconds', '3601'],
+      [url, '--git-timeout-ms', '9999'],
+      [url, '--git-timeout-ms', '3600001'],
+      [url, '--git-timeout-ms', 'abc'],
+      [url, '--git-timeout-ms', '60000', '--git-timeout-seconds', '60'],
+      [url, '--git-timeout-minutes', '10', '--clear-git-timeout'],
+    ]) {
+      expect((await run(args)).exitCode, args.join(' ')).toBe(1)
+    }
+    expect(await gitTimeoutRow(url)).toBe(45_000)
+
+    expect((await run([url, '--clear-git-timeout'])).exitCode).toBeUndefined()
+    expect(await gitTimeoutRow(url)).toBeNull()
+  })
+
   it('支持 --deliverable-path-gate strict|escalate_human|off 并拒绝非法值', async () => {
     const url = remote('deliverable-gate')
     const readGate = async (remoteUrl: string) =>

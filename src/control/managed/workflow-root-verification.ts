@@ -42,6 +42,7 @@ import type {
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { objectRecord } from '../../shared/json-record.js'
 import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../../shared/jstack-session-directive.js'
+import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import {
   applicableProjectChecks,
   coversLocalProjectChecks,
@@ -1170,6 +1171,7 @@ async function runCombinedCandidateVerification(
             remoteUrl: repoRes.value.remote_url,
             baseBranch: repoRes.value.default_branch,
             expectedSha: requiredSha,
+            timeoutMs: resolveGitRemoteTimeoutMs(repoRes.value.git_remote_timeout_ms),
           }).catch(() => undefined)
         }
         if (!(await commitExists(candidateWorkspace, requiredSha))) {
@@ -1200,6 +1202,7 @@ async function runCombinedCandidateVerification(
             remoteUrl: repoRes.value.remote_url,
             baseBranch: repoRes.value.default_branch,
             expectedSha: cSha,
+            timeoutMs: resolveGitRemoteTimeoutMs(repoRes.value.git_remote_timeout_ms),
           }).catch(() => undefined)
         }
         deps.push({

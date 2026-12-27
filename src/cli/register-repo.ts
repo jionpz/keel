@@ -35,7 +35,12 @@ import {
   commitPolicyFromRow,
   validateCommitPolicy,
 } from '../shared/commit-policy.js'
-import { MAX_CHECK_TIMEOUT_MS, MIN_CHECK_TIMEOUT_MS } from '../shared/managed-limits.js'
+import {
+  MAX_CHECK_TIMEOUT_MS,
+  MAX_GIT_REMOTE_TIMEOUT_MS,
+  MIN_CHECK_TIMEOUT_MS,
+  MIN_GIT_REMOTE_TIMEOUT_MS,
+} from '../shared/managed-limits.js'
 import { parseRepoVerification } from '../shared/project-verification.js'
 import {
   type AutonomyPreset,
@@ -183,6 +188,10 @@ const REGISTER_REPO_ALLOWED_FLAGS = new Set([
   'check-timeout-ms',
   'check-timeout-minutes',
   'clear-check-timeout',
+  'git-timeout-ms',
+  'git-timeout-seconds',
+  'git-timeout-minutes',
+  'clear-git-timeout',
   'elevated-review',
   'elevated-paths',
   'elevated-review-profile',
@@ -298,7 +307,9 @@ export async function registerRepoMain(
 ): Promise<void> {
   let parsedArgs: ReturnType<typeof parseArgs>
   try {
-    parsedArgs = parseArgs(argv, { booleanFlags: ['confirm'] })
+    parsedArgs = parseArgs(argv, {
+      booleanFlags: ['confirm', 'clear-route-package', 'clear-check-timeout', 'clear-git-timeout'],
+    })
   } catch (error) {
     console.error(`register-repo: ${error instanceof Error ? error.message : String(error)}`)
     process.exitCode = 1
@@ -318,6 +329,7 @@ export async function registerRepoMain(
                           [--protected-paths GLOB[,GLOB]|none]
                           [--max-auto-merge-files <0..1000>]
                           [--check-timeout-ms <60000..21600000>|--check-timeout-minutes <1..360>|--clear-check-timeout]
+                          [--git-timeout-ms <10000..3600000>|--git-timeout-seconds <10..3600>|--git-timeout-minutes <1..60>|--clear-git-timeout]
                           [--elevated-review off|on]
                           [--elevated-paths GLOB[,GLOB]|none]
                           [--elevated-review-profile <name>]
@@ -370,6 +382,13 @@ export async function registerRepoMain(
   --check-timeout-minutes <1..360>
                            仓库级必需检查等待时限（分钟，范围 1..360）
   --clear-check-timeout    清空仓库级 check_timeout_ms，恢复默认 30 分钟（或 KEEL_CHECK_TIMEOUT_MS）
+  --git-timeout-ms <10000..3600000>
+                           仓库级远端 Git 传输（clone/fetch/push/ls-remote）超时时限（毫秒，范围 10 秒..60 分钟）
+  --git-timeout-seconds <10..3600>
+                           仓库级远端 Git 传输超时时限（秒，范围 10..3600）
+  --git-timeout-minutes <1..60>
+                           仓库级远端 Git 传输超时时限（分钟，范围 1..60）
+  --clear-git-timeout      清空仓库级 git_remote_timeout_ms，恢复默认 10 分钟（或 KEEL_GIT_REMOTE_TIMEOUT_MS）
   --elevated-review off|on 高危路径加强评审开关（默认 off）
   --elevated-paths GLOB[,GLOB]|none
                            触发加强评审的路径规则（开启加审时须非空）
@@ -658,6 +677,64 @@ export async function registerRepoMain(
     }
     checkTimeoutMs = parsedMs
   }
+  const passedGitTimeoutFlags = [
+    flags['clear-git-timeout'] === true ? '--clear-git-timeout' : null,
+    flags['git-timeout-ms'] !== undefined ? '--git-timeout-ms' : null,
+    flags['git-timeout-seconds'] !== undefined ? '--git-timeout-seconds' : null,
+    flags['git-timeout-minutes'] !== undefined ? '--git-timeout-minutes' : null,
+  ].filter((item): item is string => item !== null)
+  if (passedGitTimeoutFlags.length > 1) {
+    console.error(`register-repo: ${passedGitTimeoutFlags.join(' 与 ')} 不能同时指定`)
+    process.exitCode = 1
+    return
+  }
+  let gitRemoteTimeoutMs: number | null | undefined
+  if (flags['clear-git-timeout'] === true) {
+    gitRemoteTimeoutMs = null
+  } else if (flags['git-timeout-ms'] !== undefined) {
+    const raw = String(flags['git-timeout-ms']).trim()
+    const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed < MIN_GIT_REMOTE_TIMEOUT_MS ||
+      parsed > MAX_GIT_REMOTE_TIMEOUT_MS
+    ) {
+      console.error(
+        `register-repo: --git-timeout-ms 必须是 ${MIN_GIT_REMOTE_TIMEOUT_MS}..${MAX_GIT_REMOTE_TIMEOUT_MS} 之间的整数毫秒`,
+      )
+      process.exitCode = 1
+      return
+    }
+    gitRemoteTimeoutMs = parsed
+  } else if (flags['git-timeout-seconds'] !== undefined) {
+    const raw = String(flags['git-timeout-seconds']).trim()
+    const parsedSec = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+    const parsedMs = parsedSec * 1_000
+    if (
+      !Number.isSafeInteger(parsedMs) ||
+      parsedMs < MIN_GIT_REMOTE_TIMEOUT_MS ||
+      parsedMs > MAX_GIT_REMOTE_TIMEOUT_MS
+    ) {
+      console.error('register-repo: --git-timeout-seconds 必须是 10..3600 之间的整数秒')
+      process.exitCode = 1
+      return
+    }
+    gitRemoteTimeoutMs = parsedMs
+  } else if (flags['git-timeout-minutes'] !== undefined) {
+    const raw = String(flags['git-timeout-minutes']).trim()
+    const parsedMin = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+    const parsedMs = parsedMin * 60_000
+    if (
+      !Number.isSafeInteger(parsedMs) ||
+      parsedMs < MIN_GIT_REMOTE_TIMEOUT_MS ||
+      parsedMs > MAX_GIT_REMOTE_TIMEOUT_MS
+    ) {
+      console.error('register-repo: --git-timeout-minutes 必须是 1..60 之间的整数分钟')
+      process.exitCode = 1
+      return
+    }
+    gitRemoteTimeoutMs = parsedMs
+  }
   let elevatedReview: ElevatedReviewMode | undefined
   if (flags['elevated-review'] !== undefined) {
     const validated = validateElevatedReviewMode(flags['elevated-review'])
@@ -800,13 +877,14 @@ export async function registerRepoMain(
           elevated_review_profile: string | null
           elevated_review_passes: number
           trusted_spec_authors: readonly string[]
+          git_remote_timeout_ms: number | null
         } & Record<string, unknown>
       >(
         `SELECT id, default_branch, local_path, issue_label, issue_dependency_check, deliverable_path_gate,
            route_package_path, default_scope_paths, autonomy_preset,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
-           trusted_spec_authors, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
+           trusted_spec_authors, git_remote_timeout_ms, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
          WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1
          FOR UPDATE`,
         [normalized],
@@ -856,16 +934,16 @@ export async function registerRepoMain(
           maxAutoMergeFiles ??
           (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${23 + index}`,
+          (_, index) => `$${24 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
-             autonomy_preset, check_timeout_ms, deliverable_path_gate,
+             autonomy_preset, check_timeout_ms, deliverable_path_gate, git_remote_timeout_ms,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, $21, $22, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14, $15, $16::jsonb, $17, $18, $19::jsonb, $20, $21, $22, $23, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -889,6 +967,7 @@ export async function registerRepoMain(
             targetAutonomyPreset,
             checkTimeoutMs ?? null,
             deliverablePathGate ?? 'strict',
+            gitRemoteTimeoutMs ?? null,
             ...commitValues,
           ],
         )
@@ -944,6 +1023,8 @@ export async function registerRepoMain(
       const nextTrustedSpecAuthors =
         trustedSpecAuthors !== undefined &&
         JSON.stringify(row.trusted_spec_authors ?? []) !== JSON.stringify(trustedSpecAuthors)
+      const nextGitRemoteTimeout =
+        gitRemoteTimeoutMs !== undefined && row.git_remote_timeout_ms !== gitRemoteTimeoutMs
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
       const finalLocalPath = explicitLocalPathPassed
         ? (canonicalPath ?? row.local_path)
@@ -969,7 +1050,8 @@ export async function registerRepoMain(
         issueWriteback === undefined &&
         !nextCommitPolicy &&
         verificationJson === undefined &&
-        checkTimeoutMs === undefined
+        checkTimeoutMs === undefined &&
+        !nextGitRemoteTimeout
       )
         return {
           id: row.id,
@@ -1074,6 +1156,12 @@ export async function registerRepoMain(
       if (checkTimeoutMs !== undefined) {
         await c.query('UPDATE repo SET check_timeout_ms=$1 WHERE id=$2', [checkTimeoutMs, row.id])
       }
+      if (nextGitRemoteTimeout) {
+        await c.query('UPDATE repo SET git_remote_timeout_ms=$1 WHERE id=$2', [
+          gitRemoteTimeoutMs,
+          row.id,
+        ])
+      }
       if (nextCommitPolicy) {
         await c.query(
           `UPDATE repo SET ${COMMIT_POLICY_COLUMNS.map((column, i) => `${column}=$${i + 1}`).join(', ')} WHERE id=$${COMMIT_POLICY_COLUMNS.length + 1}`,
@@ -1108,6 +1196,11 @@ export async function registerRepoMain(
     }
     if (checkTimeoutMs !== undefined) {
       console.log(`checkTimeoutMs: ${checkTimeoutMs === null ? 'default' : checkTimeoutMs}`)
+    }
+    if (gitRemoteTimeoutMs !== undefined) {
+      console.log(
+        `gitRemoteTimeoutMs: ${gitRemoteTimeoutMs === null ? 'default' : gitRemoteTimeoutMs}`,
+      )
     }
     if (autonomyPreset !== undefined) console.log(`autonomyPreset: ${autonomyPreset}`)
     if (defaultScopePaths !== undefined) {

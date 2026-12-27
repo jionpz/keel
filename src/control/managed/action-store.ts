@@ -27,7 +27,9 @@ import {
 } from '../../shared/commit-policy.js'
 import {
   MANAGED_MERGE_QUEUE_LEASE_SECONDS,
+  managedActionExecutionLeaseMs,
   resolveCheckTimeoutMs,
+  resolveGitRemoteTimeoutMs,
 } from '../../shared/managed-limits.js'
 import type {
   AutonomyPreset,
@@ -758,9 +760,20 @@ export interface RepoActionBinding {
   readonly elevated_review_passes: number
   readonly trusted_spec_authors: readonly string[]
   readonly check_timeout_ms?: number | null
+  readonly git_remote_timeout_ms?: number | null
   readonly deliverable_path_gate?: 'strict' | 'escalate_human' | 'off'
   readonly commit_policy: RepoCommitPolicy
   readonly commit_policy_error?: string | null
+}
+
+async function queryRepoActionExecutionLeaseMs(c: PoolClient, repoId: string): Promise<number> {
+  const row = (
+    await c.query<{ git_remote_timeout_ms: number | null }>(
+      'SELECT git_remote_timeout_ms FROM repo WHERE id=$1',
+      [repoId],
+    )
+  ).rows[0]
+  return managedActionExecutionLeaseMs(resolveGitRemoteTimeoutMs(row?.git_remote_timeout_ms))
 }
 
 export async function getRepoBinding(
@@ -776,7 +789,7 @@ export async function getRepoBinding(
         `SELECT remote_url, default_branch, default_scope_paths, autonomy_preset, merge_method, delete_branch_on_merge,
                 protected_paths, max_auto_merge_files,
                 elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
-                trusted_spec_authors, check_timeout_ms, deliverable_path_gate,
+                trusted_spec_authors, check_timeout_ms, git_remote_timeout_ms, deliverable_path_gate,
                 ${COMMIT_POLICY_COLUMNS.join(', ')}
          FROM repo WHERE id=$1`,
         [repoId],
@@ -799,6 +812,8 @@ export async function getRepoBinding(
       elevated_review_passes: row.elevated_review_passes,
       trusted_spec_authors: normalizeTrustedSpecAuthors(row.trusted_spec_authors),
       check_timeout_ms: typeof row.check_timeout_ms === 'number' ? row.check_timeout_ms : null,
+      git_remote_timeout_ms:
+        typeof row.git_remote_timeout_ms === 'number' ? row.git_remote_timeout_ms : null,
       deliverable_path_gate:
         row.deliverable_path_gate === 'escalate_human' || row.deliverable_path_gate === 'off'
           ? row.deliverable_path_gate
@@ -1066,7 +1081,8 @@ export async function issuePermit(
        WHERE action_intent_id=$1 AND status='VALID'`,
       [claim.intent.id],
     )
-    const expiresAt = new Date(Date.parse(now) + 300_000).toISOString()
+    const executionLeaseMs = await queryRepoActionExecutionLeaseMs(c, claim.intent.repo_id)
+    const expiresAt = new Date(Date.parse(now) + executionLeaseMs).toISOString()
     const permitId = randomUUID()
     const inserted = await c.query<Record<string, unknown>>(
       `INSERT INTO managed_execution_permit(
@@ -1427,7 +1443,8 @@ export async function reissueConsumedCheckPermitForCurrentGenerationInTx(
   }
 
   const permitId = randomUUID()
-  const expiresAt = new Date(Date.parse(now) + 300_000).toISOString()
+  const executionLeaseMs = await queryRepoActionExecutionLeaseMs(c, intent.repo_id)
+  const expiresAt = new Date(Date.parse(now) + executionLeaseMs).toISOString()
   await c.query(
     `INSERT INTO managed_execution_permit(
        id,action_intent_id,project_id,repo_id,action,authorization_kind,
@@ -1580,7 +1597,13 @@ export async function markActionExecuting(
     )
     if (available.rows[0]?.available !== true)
       return err(makeError('CONFLICT', '执行许可在开始动作前已失效'))
-    const leaseUntil = new Date(Date.parse(now) + 300_000).toISOString()
+    const nowMs = Date.parse(now)
+    const permitExpiresMs = Date.parse(permit.expires_at)
+    const executionLeaseMs =
+      Number.isFinite(nowMs) && Number.isFinite(permitExpiresMs) && permitExpiresMs > nowMs
+        ? Math.max(300_000, permitExpiresMs - nowMs)
+        : 300_000
+    const leaseUntil = new Date(nowMs + executionLeaseMs).toISOString()
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='EXECUTING',permit_id=$2,fence=$3,
          lease_until=$4,updated_at=$1,

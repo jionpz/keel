@@ -231,6 +231,7 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
 `action-retry` 只允许对 `BLOCKED` / `FAILED` 使用；`UNCERTAIN` 必须先回查。
 `action-gateway --check-timeout-ms` 设置新 check target 的等待上限；
 同时支持在仓库级配置 `register-repo --check-timeout-minutes <1..360>`（或 `--check-timeout-ms` / `--clear-check-timeout`），优先级为 `repo.check_timeout_ms > KEEL_CHECK_TIMEOUT_MS > 默认 30 分钟`。当抵达 `deadline_at` 时若尚有 required check 处于 `queued` / `in_progress` 且无明确失败项，网关在有界活跃上限内自动延长 `active_deadline_at` 而不消耗一次性 `reobserve_deadline_at` 重观测额度。
+远端 Git 传输（`clone` / `fetch` / `push` / `ls-remote`）超时同样支持在仓库级配置 `register-repo --git-timeout-minutes <1..60>`（或 `--git-timeout-seconds <10..3600>` / `--git-timeout-ms <10000..3600000>` / `--clear-git-timeout`），优先级为 `repo.git_remote_timeout_ms > KEEL_GIT_REMOTE_TIMEOUT_MS > 默认 10 分钟`，且 Outbox `EXECUTING` 租约与 `ExecutionPermit` 有效期同步按 `max(5m, gitRemoteTimeoutMs + 60s)` 派生。
 `action-checks` 输出 target 与全部观察历史，供审计和 02F 验收引用。
 
 `action-check-reconcile` 只读核对绑定的 PR。它可以在等待人工答复时执行，并区分

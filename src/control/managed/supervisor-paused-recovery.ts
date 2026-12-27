@@ -23,6 +23,7 @@ import {
   MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
   MANAGED_PURE_BASE_SYNC_LIMIT,
   resolveCheckTimeoutMs,
+  resolveGitRemoteTimeoutMs,
 } from '../../shared/managed-limits.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { hasConfiguredMergeGateway, reconcileAction } from './action-gateway.js'
@@ -1915,12 +1916,17 @@ async function recoverPausedMergeSyncNewBase(
     return null
   }
 
+  const repoForSync = await getRepoBinding(preflight.task.repo_id)
   const syncRunner = deps.syncBranch ?? syncTicketBranchWithBase
   const synced = await syncRunner({
     worktreePath: preflight.task.worktree_path,
     remoteUrl: preflight.ct.remote_url,
     baseBranch: preflight.ct.base_branch,
     headBranch: preflight.ct.head_branch,
+    ...(repoForSync?.git_remote_timeout_ms === null ||
+    repoForSync?.git_remote_timeout_ms === undefined
+      ? {}
+      : { timeoutMs: resolveGitRemoteTimeoutMs(repoForSync.git_remote_timeout_ms) }),
   })
   if (!synced.ok) return null
   if (synced.value.status === 'synced' && synced.value.baseSha !== remoteBaseSha) {
