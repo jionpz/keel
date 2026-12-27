@@ -1525,6 +1525,7 @@ export function projectTicketViewModel(
   const latestStage = stages[stages.length - 1] ?? null
   const tianwenProcessing =
     ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'PROCESSING'
+  const decisionPreparing = ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'OPEN'
   const reverificationScheduled =
     ticket.status === 'READY' &&
     ticket.current_stage === 'verify' &&
@@ -1540,7 +1541,7 @@ export function projectTicketViewModel(
       status: managedStepStatus(idx, curStageIdx >= 0 ? curStageIdx : 0, ticket.status, {
         isCompleted,
         latestStageStatus: latestStage?.stage === st ? latestStage.status : null,
-        tianwenProcessing,
+        tianwenProcessing: tianwenProcessing || decisionPreparing,
         reverificationScheduled: reverificationScheduled && st === 'verify',
         effectiveTarget,
       }),
@@ -2103,6 +2104,14 @@ export function projectTicketViewModel(
       kind: 'running',
       title: 'AI 顾问（天问）正在分析',
       detail: '系统正在评估当前风险并生成建议；如需立即自行决定，可点击「人工覆盖」。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (decisionPreparing) {
+    nextStep = {
+      kind: 'running',
+      title: '正在准备决策材料',
+      detail: '系统尚未进入等待人工答复的阶段。',
       href: null,
       linkLabel: null,
     }

@@ -710,6 +710,36 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
     expect(cancelledVm.inspector.nextStep.inlineAction).toBeFalsy()
   })
 
+  it('OPEN 决策准备中不显示为待人工处理，阶段与右栏状态保持一致', () => {
+    const preparingTicket = projectTicketViewModel(
+      makeTicketDetail({
+        ticket: {
+          status: 'WAITING_HUMAN',
+          pending_decision_id: DECISION_ID,
+          pending_decision_revision: 1,
+        },
+        decisions: [
+          {
+            id: DECISION_ID,
+            revision: 1,
+            decision_key: 'prepare',
+            kind: 'approval',
+            question: '准备决策问题',
+            action_category: 'ticket.spec-review',
+            options: [],
+            status: 'OPEN',
+            created_at: BASE_ISO,
+            updated_at: BASE_ISO,
+          },
+        ],
+      }),
+    )
+    expect(preparingTicket.statusTone).toBe('running')
+    expect(preparingTicket.statusLabel).toBe('准备决策中')
+    expect(preparingTicket.inspector.nextStep.kind).toBe('running')
+    expect(preparingTicket.steps.find((s) => s.key === 'verify')?.status).toBe('active')
+  })
+
   it('时间线合并 309 条同 stageId 心跳、去重 AttemptStarted 并过滤群聊非 http(s) 外链', () => {
     const raw: TimelineEntry[] = Array.from({ length: 309 }, (_, idx) => ({
       id: `hb-${idx}`,
