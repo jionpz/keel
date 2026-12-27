@@ -402,6 +402,26 @@ function mockConsoleApi(handlers: {
 }
 
 describe('前端 UI 辅助工具函数', () => {
+  it('颜色对应事实，不把自动处理当成人工等待，不把取消当成失败', () => {
+    for (const [status, tone] of Object.entries({
+      READY: 'neutral',
+      PAUSED: 'paused',
+      CANCELLED: 'cancelled',
+      CHECKING: 'running',
+      WAITING_HUMAN: 'waiting',
+      PR_CHECKS_FAILED: 'failed',
+      DONE: 'done',
+      UNKNOWN: 'neutral',
+    }))
+      expect(statusToneOf(status)).toBe(tone)
+    expect(statusToneOf('CANCELLED', { needsHuman: true })).toBe('cancelled')
+    expect(statusToneOf('WAITING_HUMAN', { needsHuman: true, decisionStatus: 'PROCESSING' })).toBe(
+      'running',
+    )
+    expect(statusToneOf('PR_READY', { completionTarget: 'pr_ready' })).toBe('done')
+    expect(antdTagColor(statusToneOf('CANCELLED'))).toBe('default')
+  })
+
   it('statusText / overviewStats / workflowRequest / parseSubTicketRef 与 timelineByDay 口径一致', () => {
     expect(statusToneOf('PR_READY', { completionTarget: 'merged' })).toBe('running')
     expect(humanStatusLabel('PR_READY', null, { completionTarget: 'merged' })).toBe('待自动合并')
@@ -1701,6 +1721,62 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(send)
     expect(postSpy).not.toHaveBeenCalled()
   }, 15000)
+
+  it('总览明确失败标红，取消与暂停不计作明确失败，历史总数不重复累加', () => {
+    const { rerender } = render(
+      <OverviewView
+        stats={{
+          days: [],
+          generated_at: NOW_ISO,
+          totals: { tasks: 8, tasks_done: 0, runs: 0, cost_usd: '0' },
+          funnel: {
+            queued: 1,
+            running: 1,
+            waiting_human: 1,
+            pr_checking: 1,
+            completed: 1,
+            failed: 3,
+            stopped: 2,
+          },
+        }}
+        items={[]}
+        projects={[]}
+        meta={null}
+        statsError={false}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+    const panel = screen.getByTestId('overview-pipeline-funnel')
+    expect(panel.textContent).toContain('共 8 项')
+    expect(panel.querySelector('.keel-funnel-cell.failed')?.textContent).toBe('明确失败1')
+    expect(panel.textContent).toContain('暂停 / 取消2')
+    rerender(
+      <OverviewView
+        stats={{
+          days: [],
+          generated_at: NOW_ISO,
+          totals: { tasks: 8, tasks_done: 0, runs: 0, cost_usd: '0' },
+          funnel: {
+            queued: 1,
+            running: 1,
+            waiting_human: 1,
+            pr_checking: 1,
+            completed: 1,
+            failed: 3,
+          },
+        }}
+        items={[]}
+        projects={[]}
+        meta={null}
+        statsError={false}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+    expect(panel.querySelector('.keel-funnel-cell.failed')).toBeNull()
+    expect(panel.textContent).toContain('暂停 / 取消 / 失败3')
+  })
 
   it('任务完成趋势只按交付数画柱；多次执行但零交付时仍显示零', () => {
     const day = (date: string, runs: number, completed: number) => ({

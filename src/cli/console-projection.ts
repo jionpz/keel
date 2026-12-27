@@ -1462,17 +1462,18 @@ function managedStepStatus(
   }
   if (stepIdx < currentIdx) return 'done'
   if (stepIdx > currentIdx) return 'pending'
+  if (ticketStatus === 'CANCELLED') return 'cancelled'
+  if (ticketStatus === 'PAUSED') return 'paused'
   if (opts.reverificationScheduled) return 'active'
   if (opts.tianwenProcessing) return 'active'
   if (
     ticketStatus === 'FAILED' ||
-    ticketStatus === 'CANCELLED' ||
     ticketStatus === 'PR_CHECKS_FAILED' ||
     opts.latestStageStatus === 'FAILED'
   ) {
     return 'failed'
   }
-  if (ticketStatus === 'WAITING_HUMAN' || ticketStatus === 'PAUSED') return 'waiting'
+  if (ticketStatus === 'WAITING_HUMAN') return 'waiting'
   return 'active'
 }
 
@@ -1524,6 +1525,7 @@ export function projectTicketViewModel(
   const latestStage = stages[stages.length - 1] ?? null
   const tianwenProcessing =
     ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'PROCESSING'
+  const decisionPreparing = ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'OPEN'
   const reverificationScheduled =
     ticket.status === 'READY' &&
     ticket.current_stage === 'verify' &&
@@ -1539,7 +1541,7 @@ export function projectTicketViewModel(
       status: managedStepStatus(idx, curStageIdx >= 0 ? curStageIdx : 0, ticket.status, {
         isCompleted,
         latestStageStatus: latestStage?.stage === st ? latestStage.status : null,
-        tianwenProcessing,
+        tianwenProcessing: tianwenProcessing || decisionPreparing,
         reverificationScheduled: reverificationScheduled && st === 'verify',
         effectiveTarget,
       }),
@@ -2016,11 +2018,17 @@ export function projectTicketViewModel(
     redlineEvidence,
   )
 
-  const bannerTone: StatusTone = statusToneOf(ticket.status, {
-    needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
-    decisionStatus: activeDecision?.status ?? null,
-    completionTarget: effectiveTarget,
-  })
+  const bannerTone: StatusTone =
+    ticket.status === 'WAITING_HUMAN' &&
+    activeDecision?.status === 'WAITING_HUMAN' &&
+    redlineEvidence
+      ? 'failed'
+      : statusToneOf(ticket.status, {
+          needsHuman:
+            ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
+          decisionStatus: activeDecision?.status ?? null,
+          completionTarget: effectiveTarget,
+        })
   const bannerTitle = tianwenProcessing
     ? '天问正在处理当前决定'
     : ticket.status === 'WAITING_HUMAN' && redlineEvidence
@@ -2096,6 +2104,14 @@ export function projectTicketViewModel(
       kind: 'running',
       title: 'AI 顾问（天问）正在分析',
       detail: '系统正在评估当前风险并生成建议；如需立即自行决定，可点击「人工覆盖」。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (decisionPreparing) {
+    nextStep = {
+      kind: 'running',
+      title: '正在准备决策材料',
+      detail: '系统尚未进入等待人工答复的阶段。',
       href: null,
       linkLabel: null,
     }
@@ -2874,7 +2890,16 @@ export function projectWorkflowFallbackViewModel(
   const isGraphCommitted = data.graph ? data.graph.status === 'COMMITTED' : hasGraphVersion
   const isWaiting =
     wf.status === 'PAUSED' || wf.status === 'WAITING_HUMAN' || Number(wf.waiting_human ?? 0) > 0
-  const activeOrError: StepperNode['status'] = isBad ? 'failed' : isWaiting ? 'waiting' : 'active'
+  const activeOrError: StepperNode['status'] =
+    wf.status === 'CANCELLED'
+      ? 'cancelled'
+      : wf.status === 'FAILED'
+        ? 'failed'
+        : wf.status === 'PAUSED'
+          ? 'paused'
+          : isWaiting
+            ? 'waiting'
+            : 'active'
 
   const steps: StepperNode[] = [
     { key: 'plan', label: '计划', status: isDone || isGraphCommitted ? 'done' : activeOrError },

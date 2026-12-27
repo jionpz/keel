@@ -1,3 +1,7 @@
+import type { StatusTone } from '../../../src/shared/console-status-tone.js'
+
+export { type StatusTone, statusToneOf } from '../../../src/shared/console-status-tone.js'
+
 import type { ConsoleMeta } from '../types.js'
 
 const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
@@ -405,6 +409,7 @@ export function humanStatusLabel(
   if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'PROCESSING') {
     return '天问处理中'
   }
+  if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'OPEN') return '准备决策中'
   if (key === 'PR_READY') {
     if (opts?.completionTarget === 'merged') return '待自动合并'
     if (opts?.completionTarget === 'pr_ready' || opts?.completionTarget === 'branch_ready') {
@@ -413,59 +418,6 @@ export function humanStatusLabel(
     return 'PR 检查已通过'
   }
   return MANAGED_STATUS_LABELS[key] ?? meta?.managedStatusLabels?.[key] ?? '状态未知'
-}
-
-export type StatusTone = 'running' | 'waiting' | 'done' | 'failed' | 'paused' | 'neutral'
-
-/** 统一工作项状态与视觉语义色映射，确保所有视图同一状态同一颜色。 */
-export function statusToneOf(
-  status: string,
-  opts?: {
-    readonly needsHuman?: boolean
-    readonly decisionStatus?: string | null
-    readonly controlMode?: string | null
-    readonly completionTarget?: string | null | undefined
-  },
-): StatusTone {
-  const key = status.trim()
-  if (key === 'FAILED' || key === 'PR_CHECKS_FAILED' || key === 'CANCELLED') {
-    return 'failed'
-  }
-  if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
-    return 'running'
-  }
-  if (
-    key === 'DONE' ||
-    key === 'PR_READY' ||
-    key === 'MERGED' ||
-    key === 'ARCHIVED' ||
-    key === 'SUCCEEDED'
-  ) {
-    return 'done'
-  }
-  if (opts?.needsHuman) return 'waiting'
-  if (opts?.controlMode === 'paused') return 'paused'
-  if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
-  if (key === 'PAUSED') {
-    return 'paused'
-  }
-  if (key === 'WAITING_HUMAN') {
-    return 'waiting'
-  }
-  if (key === 'PENDING' || key === 'READY') {
-    return 'neutral'
-  }
-  if (
-    key === 'RUNNING' ||
-    key === 'CHECKING' ||
-    key === 'PR_OPENED' ||
-    key === 'ROUTING' ||
-    key === 'WAITING_GATEWAY' ||
-    key === 'MERGING'
-  ) {
-    return 'running'
-  }
-  return 'neutral'
 }
 
 export function antdTagColor(tone: StatusTone): string {

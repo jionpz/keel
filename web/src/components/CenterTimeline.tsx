@@ -42,6 +42,8 @@ const STEP_STATUS_LABELS: Readonly<
   waiting: '等待人工',
   failed: '未通过',
   pending: '待开始',
+  cancelled: '已取消',
+  paused: '已暂停',
 }
 
 function stageActorKind(stage: string): TimelineEntry['actorKind'] {
@@ -99,7 +101,8 @@ function stageToneTagColor(tone: TimelineStageTone): string {
 function renderSpineMarker(status: WorkspaceDetailModel['steps'][number]['status'], idx: number) {
   if (status === 'done') return <CheckOutlined style={{ fontSize: 9 }} />
   if (status === 'active') return <SyncOutlined spin style={{ fontSize: 9 }} />
-  if (status === 'waiting') return <PauseOutlined style={{ fontSize: 9 }} />
+  if (status === 'cancelled') return <CloseOutlined style={{ fontSize: 9 }} />
+  if (status === 'waiting' || status === 'paused') return <PauseOutlined style={{ fontSize: 9 }} />
   if (status === 'failed') return <CloseOutlined style={{ fontSize: 9 }} />
   return <span style={{ fontSize: 9.5, fontFamily: 'var(--keel-mono)' }}>{idx + 1}</span>
 }
@@ -114,12 +117,13 @@ function buildTimelineItems(
     const hasFailure =
       entry.facts?.some((f) => f.tone === 'danger') ||
       entry.checks?.some((c) => !c.passed) ||
-      entry.summary.includes('失败')
+      entry.rawType === 'ManagedTicketStageFailed'
     const color = hasFailure
-      ? 'red'
-      : entry.actorKind === 'tianwen' || entry.actorKind === 'review' || entry.actorKind === 'human'
-        ? 'green'
-        : 'gray'
+      ? 'var(--keel-red)'
+      : entry.rawType === 'ManagedTicketStageCompleted' ||
+          entry.rawType === 'ManagedTicketCompleted'
+        ? 'var(--keel-success)'
+        : 'var(--keel-ink-3)'
     return {
       key: entry.id,
       color,
@@ -408,7 +412,7 @@ export function CenterTimeline({
                   <span key={st.key} className={`keel-delivery-step ${st.status}`}>
                     <span className="keel-delivery-dot" aria-hidden="true" />
                     <span style={{ fontWeight: 600 }}>{st.label}</span>
-                    <span style={{ opacity: 0.85 }}>{STEP_STATUS_LABELS[st.status]}</span>
+                    <span>{STEP_STATUS_LABELS[st.status]}</span>
                   </span>
                 ))}
               </div>

@@ -272,6 +272,7 @@ export function humanStatusLabel(
   if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'PROCESSING') {
     return '天问处理中'
   }
+  if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'OPEN') return '准备决策中'
   if (key === 'PR_READY') {
     if (opts?.completionTarget === 'merged') return '待自动合并'
     if (opts?.completionTarget === 'pr_ready' || opts?.completionTarget === 'branch_ready') {

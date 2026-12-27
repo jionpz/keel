@@ -83,6 +83,7 @@ function stageTone(
   stepStatus?: string,
 ): TimelineStageTone {
   if (!last) {
+    if (stepStatus === 'cancelled' || stepStatus === 'paused') return 'info'
     if (stepStatus === 'done') return 'success'
     if (stepStatus === 'failed') return 'failed'
     if (stepStatus === 'active' || stepStatus === 'waiting') {
