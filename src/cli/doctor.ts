@@ -575,6 +575,142 @@ function inspectCodexToml(filePath: string): {
   }
 }
 
+function collectLiveSkillNames(dir: string): Set<string> {
+  const names = new Set<string>()
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+      if (existsSync(join(dir, entry.name))) names.add(entry.name)
+    }
+  } catch {
+    // 忽略不存在或不可读的技能目录
+  }
+  return names
+}
+
+function countUniqueLiveSkills(...dirs: readonly string[]): number {
+  const unique = new Set<string>()
+  for (const dir of dirs) {
+    for (const name of collectLiveSkillNames(dir)) unique.add(name)
+  }
+  return unique.size
+}
+
+function collectDanglingSkillLinks(dir: string): string[] {
+  const dangling: string[] = []
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      const full = join(dir, entry.name)
+      try {
+        if (lstatSync(full).isSymbolicLink() && !existsSync(full)) {
+          dangling.push(entry.name)
+        }
+      } catch {
+        // 忽略竞态删除或不可读条目
+      }
+    }
+  } catch {
+    // 忽略不存在或不可读的技能目录
+  }
+  return dangling
+}
+
+function inspectJstackHereMd(herePath: string): {
+  readonly present: boolean
+  readonly missingTargets: readonly string[]
+} {
+  if (!existsSync(herePath)) return { present: false, missingTargets: [] }
+  const found = new Map<string, string>()
+  try {
+    const content = readFileSync(herePath, 'utf8')
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = /`<(pstack|matt)>`\s*[：:]\s*(.+)$/.exec(rawLine.trim())
+      if (match?.[1] && match[2]) found.set(match[1], match[2].trim())
+    }
+  } catch {
+    return { present: true, missingTargets: ['pstack', 'matt'] }
+  }
+  const missingTargets: string[] = []
+  for (const key of ['pstack', 'matt'] as const) {
+    const target = found.get(key)
+    if (!target || !existsSync(target)) missingTargets.push(key)
+  }
+  return { present: true, missingTargets }
+}
+
+function collectJstackHarnessHints(id: HarnessId, home: string): string[] {
+  const hints: string[] = []
+  const agentsSkillsDir = join(home, '.agents', 'skills')
+  const agentsHerePath = join(home, '.agents', 'jstack', 'route', 'here.md')
+  const codexHerePath = join(
+    home,
+    '.codex',
+    'plugins',
+    '.jstack-marketplace',
+    'jstack',
+    'skills',
+    'route',
+    'here.md',
+  )
+  const herePathsByHarness: Record<HarnessId, readonly string[]> = {
+    claude: [
+      join(
+        home,
+        '.claude',
+        'plugins',
+        '.jstack-marketplace',
+        'jstack',
+        'skills',
+        'route',
+        'here.md',
+      ),
+    ],
+    opencode: [join(home, '.config', 'opencode', 'skills', 'route', 'here.md'), agentsHerePath],
+    omp: [
+      join(home, '.omp', 'plugins', '.jstack-marketplace', 'jstack', 'skills', 'route', 'here.md'),
+      agentsHerePath,
+    ],
+    pi: [
+      join(home, '.pi', 'agent', 'jstack', 'jstack', 'skills', 'route', 'here.md'),
+      agentsHerePath,
+    ],
+    codex: [codexHerePath, agentsHerePath],
+  }
+
+  const hasBrokenHere = herePathsByHarness[id].some((herePath) => {
+    const inspected = inspectJstackHereMd(herePath)
+    return inspected.present && inspected.missingTargets.length > 0
+  })
+  if (hasBrokenHere) {
+    hints.push(
+      '检测到 JStack route/here.md 指向的上游技能目录缺失，建议在 JStack 仓库运行 `./jstack update` 或 `./jstack doctor` 修复。',
+    )
+  }
+
+  if (id !== 'claude' && collectDanglingSkillLinks(agentsSkillsDir).length > 0) {
+    hints.push(
+      '检测到 ~/.agents/skills 存在失效符号链接，建议运行 `./jstack doctor --harness agents` 或清理断链。',
+    )
+  }
+
+  if (id === 'codex') {
+    const hasCodexPersonalJstack =
+      existsSync(codexHerePath) ||
+      existsSync(join(home, '.codex', 'plugins', '.jstack-receipts', 'jstack.json'))
+    const hasAgentsPersonalJstack =
+      existsSync(join(agentsSkillsDir, 'route')) || existsSync(agentsHerePath)
+    if (hasCodexPersonalJstack && hasAgentsPersonalJstack) {
+      hints.push(
+        '检测到个人端同时启用了 JStack `--harness codex` 与 `--harness agents`（~/.agents/skills），Codex 会按真实路径重复加载技能；建议执行 `./jstack uninstall --harness codex` 仅保留其一。',
+      )
+    }
+  }
+
+  return hints
+}
+
 function inspectHarnessConfig(
   id: HarnessId,
   home: string,
@@ -582,7 +718,7 @@ function inspectHarnessConfig(
   credentials: HarnessReadiness['credentials'],
 ): HarnessConfigSummary {
   const hints: string[] = []
-  const sharedSkills = countDirEntries(join(home, '.agents', 'skills'))
+  const agentsSkillsDir = join(home, '.agents', 'skills')
 
   if (id === 'opencode') {
     const dir = join(home, '.config', 'opencode')
@@ -591,12 +727,15 @@ function inspectHarnessConfig(
     return {
       config_present: file !== null,
       config_path: file,
-      skills_count: sharedSkills + countDirEntries(join(dir, 'skills')),
+      skills_count: countUniqueLiveSkills(join(dir, 'skills'), agentsSkillsDir),
       mcp_count: 0,
       hooks_configured: false,
       extensions_count:
         countDirEntries(join(dir, 'plugins')) + countDirEntries(join(dir, 'jstack')),
-      hints: ['只探测默认目录和 CLI 版本；不读取供应商凭据。托管时不加载项目级插件/配置。'],
+      hints: [
+        '只探测默认目录和 CLI 版本；不读取供应商凭据。托管时不加载项目级插件/配置。',
+        ...collectJstackHarnessHints(id, home),
+      ],
     }
   }
   if (id === 'omp') {
@@ -608,7 +747,10 @@ function inspectHarnessConfig(
     const configPath = candidates.find((p) => existsSync(p)) ?? null
     const settings = readJsonRecord(join(home, '.omp', 'agent', 'settings.json'))
     const mcpDoc = readJsonRecord(join(home, '.omp', 'agent', 'mcp.json'))
-    const skillsCount = countDirEntries(join(home, '.omp', 'agent', 'skills')) + sharedSkills
+    const skillsCount = countUniqueLiveSkills(
+      join(home, '.omp', 'agent', 'skills'),
+      agentsSkillsDir,
+    )
     const extensionsCount =
       countDirEntries(join(home, '.omp', 'agent', 'extensions')) +
       countDirEntries(join(home, '.omp', 'extensions')) +
@@ -620,6 +762,7 @@ function inspectHarnessConfig(
     if (configPath === null)
       hints.push('未检测到 ~/.omp/agent 配置文件，可先在宿主初始化 OMP 配置与模型。')
     if (credentials.status === 'missing') hints.push('请检查 OMP 模型目录与 provider 凭据配置。')
+    hints.push(...collectJstackHarnessHints(id, home))
     return {
       config_present: configPath !== null,
       config_path: configPath,
@@ -639,7 +782,7 @@ function inspectHarnessConfig(
     const configPath = candidates.find((p) => existsSync(p)) ?? null
     const settings = readJsonRecord(join(home, '.pi', 'agent', 'settings.json'))
     const mcpDoc = readJsonRecord(join(home, '.pi', 'agent', 'mcp.json'))
-    const skillsCount = countDirEntries(join(home, '.pi', 'agent', 'skills')) + sharedSkills
+    const skillsCount = countUniqueLiveSkills(join(home, '.pi', 'agent', 'skills'), agentsSkillsDir)
     const extensionsCount =
       countDirEntries(join(home, '.pi', 'agent', 'extensions')) +
       countDirEntries(join(home, '.pi', 'agent', 'jstack'))
@@ -650,6 +793,7 @@ function inspectHarnessConfig(
       hints.push('未检测到 ~/.pi/agent/settings.json 或 models.json，建议先完善宿主配置。')
     if (credentials.status === 'missing')
       hints.push('请运行 `pi auth login` 或检查 ~/.pi/agent/models.json。')
+    hints.push(...collectJstackHarnessHints(id, home))
     return {
       config_present: configPath !== null,
       config_path: configPath,
@@ -666,7 +810,7 @@ function inspectHarnessConfig(
     const configPresent = existsSync(settingsPath)
     const settings = readJsonRecord(settingsPath)
     const claudeJson = readJsonRecord(join(home, '.claude.json'))
-    const skillsCount = countDirEntries(join(home, '.claude', 'skills')) + sharedSkills
+    const skillsCount = countUniqueLiveSkills(join(home, '.claude', 'skills'))
     const extensionsCount = countClaudePlugins(home)
     const mcpCount = objectKeysCount(settings?.mcpServers) + objectKeysCount(claudeJson?.mcpServers)
     const hooksConfigured = objectKeysCount(settings?.hooks) > 0
@@ -675,6 +819,7 @@ function inspectHarnessConfig(
       hints.push('未检测到 ~/.claude/settings.json，当前将按 Claude 默认配置运行。')
     if (credentials.status === 'missing')
       hints.push('请运行 `claude auth login` 或设置 ANTHROPIC_API_KEY。')
+    hints.push(...collectJstackHarnessHints(id, home))
     return {
       config_present: configPresent,
       config_path: configPresent ? settingsPath : null,
@@ -691,7 +836,7 @@ function inspectHarnessConfig(
   const parsedToml = codexPresent
     ? inspectCodexToml(codexConfigPath)
     : { mcpCount: 0, deprecatedKeys: false }
-  const skillsCount = countDirEntries(join(home, '.codex', 'skills')) + sharedSkills
+  const skillsCount = countUniqueLiveSkills(join(home, '.codex', 'skills'), agentsSkillsDir)
   const codexPluginsCount = countCodexCachedPlugins(home)
   const hooksConfigured = existsSync(join(home, '.codex', 'hooks.json'))
   if (!available) hints.push('请安装 Codex CLI（codex）并确认其位于 PATH 中。')
@@ -702,6 +847,7 @@ function inspectHarnessConfig(
     )
   }
   if (credentials.status === 'missing') hints.push('请运行 `codex login` 或设置 OPENAI_API_KEY。')
+  hints.push(...collectJstackHarnessHints(id, home))
   return {
     config_present: codexPresent,
     config_path: codexPresent ? codexConfigPath : null,

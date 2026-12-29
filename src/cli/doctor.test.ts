@@ -437,7 +437,7 @@ describe('JT-07 doctor', () => {
       mkdirSync(join(home, '.pi', 'agent', 'jstack', 'matt'), { recursive: true })
       mkdirSync(join(home, '.claude', 'plugins', 'marketplaces', 'jstack'), { recursive: true })
       writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), '{}', 'utf8')
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.4.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '7.5.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'pstack', '0.15.51'), {
@@ -448,10 +448,10 @@ describe('JT-07 doctor', () => {
         '1798196409921\n',
         'utf8',
       )
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.4.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'matt', '7.5.0'), {
         recursive: true,
       })
-      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.4.0'), {
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'jstack', '7.5.0'), {
         recursive: true,
       })
       mkdirSync(join(home, '.claude', 'plugins', 'cache', 'jstack', 'flow', '5.0.2'), {
@@ -517,12 +517,108 @@ describe('JT-07 doctor', () => {
         join(home, '.agents', 'skills', 'poteto-mode'),
       )
 
-      const report = await collectDoctorReport('omp', deps({ homeDir: home }))
+      const base = deps({ homeDir: home })
+      const report = await collectDoctorReport('omp', {
+        ...base,
+        run: (bin, args) => {
+          if (bin === 'opencode' && args[0] === '--version') {
+            return { ok: true, output: '2.5.0\n' }
+          }
+          return base.run?.(bin, args) ?? { ok: false, output: '' }
+        },
+      })
       const byId = new Map(report.harnesses.map((entry) => [entry.id, entry]))
       expect(byId.get('omp')?.config.skills_count).toBe(2)
       expect(byId.get('pi')?.config.skills_count).toBe(2)
-      expect(byId.get('claude')?.config.skills_count).toBe(2)
       expect(byId.get('codex')?.config.skills_count).toBe(2)
+      expect(byId.get('opencode')?.config.skills_count).toBe(2)
+      expect(byId.get('claude')?.config.skills_count).toBe(0)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('按宿主去重技能计数并给出 ~/.agents/skills 断链、here.md 失效路径与 codex/agents 重叠提示', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'keel-doctor-jstack-v75-hints-'))
+    try {
+      mkdirSync(join(home, '.agents', 'jstack', 'route'), { recursive: true })
+      mkdirSync(join(home, '.agents', 'jstack', 'pstack', 'skills', 'poteto-mode'), {
+        recursive: true,
+      })
+      mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
+      symlinkSync('../jstack/route', join(home, '.agents', 'skills', 'route'))
+      symlinkSync(
+        '../jstack/pstack/skills/poteto-mode',
+        join(home, '.agents', 'skills', 'poteto-mode'),
+      )
+      symlinkSync('../jstack/missing-skill', join(home, '.agents', 'skills', 'stale-skill'))
+      writeFileSync(
+        join(home, '.agents', 'jstack', 'route', 'here.md'),
+        [
+          '- 宿主：agents',
+          '- 对照表：harness/agents.md',
+          `- \`<pstack>\`：${join(home, '.agents', 'jstack', 'pstack')}`,
+          `- \`<matt>\`：${join(home, '.agents', 'jstack', 'missing-matt')}`,
+        ].join('\n'),
+        'utf8',
+      )
+
+      mkdirSync(join(home, '.config', 'opencode', 'skills', 'route'), { recursive: true })
+
+      const codexHereDir = join(
+        home,
+        '.codex',
+        'plugins',
+        '.jstack-marketplace',
+        'jstack',
+        'skills',
+        'route',
+      )
+      mkdirSync(codexHereDir, { recursive: true })
+      writeFileSync(
+        join(codexHereDir, 'here.md'),
+        [
+          '- 宿主：codex',
+          '- 对照表：harness/codex.md',
+          `- \`<pstack>\`：${join(home, '.agents', 'jstack', 'pstack')}`,
+          `- \`<matt>\`：${join(home, '.agents', 'jstack', 'missing-matt')}`,
+        ].join('\n'),
+        'utf8',
+      )
+
+      const base = deps({ homeDir: home })
+      const report = await collectDoctorReport('omp', {
+        ...base,
+        run: (bin, args) => {
+          if (bin === 'opencode' && args[0] === '--version') {
+            return { ok: true, output: '2.5.0\n' }
+          }
+          return base.run?.(bin, args) ?? { ok: false, output: '' }
+        },
+      })
+      const byId = new Map(report.harnesses.map((entry) => [entry.id, entry]))
+
+      // 同名 route 在 opencode/skills 与 ~/.agents/skills 去重后为 2；失效软链 stale-skill 不计入
+      expect(byId.get('opencode')?.config.skills_count).toBe(2)
+      expect(byId.get('omp')?.config.skills_count).toBe(2)
+      expect(byId.get('pi')?.config.skills_count).toBe(2)
+      expect(byId.get('codex')?.config.skills_count).toBe(2)
+      expect(byId.get('claude')?.config.skills_count).toBe(0)
+
+      for (const id of ['opencode', 'omp', 'pi', 'codex'] as const) {
+        const hintsText = byId.get(id)?.config.hints.join('\n') ?? ''
+        expect(hintsText).toContain('~/.agents/skills 存在失效符号链接')
+        expect(hintsText).toContain('here.md 指向的上游技能目录缺失')
+      }
+      expect(byId.get('claude')?.config.hints.join('\n') ?? '').not.toContain(
+        '~/.agents/skills 存在失效符号链接',
+      )
+      expect(byId.get('claude')?.config.hints.join('\n') ?? '').not.toContain(
+        'here.md 指向的上游技能目录缺失',
+      )
+      expect(byId.get('codex')?.config.hints.join('\n') ?? '').toContain(
+        '同时启用了 JStack `--harness codex` 与 `--harness agents`',
+      )
     } finally {
       rmSync(home, { recursive: true, force: true })
     }

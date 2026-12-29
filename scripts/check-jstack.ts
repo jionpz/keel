@@ -22,6 +22,7 @@ import {
 } from '../src/control/managed/route-protocol.js'
 import { validateTicketPackage } from '../src/control/managed/ticket-protocol.js'
 import { BUILTIN_HARNESS_TOOL_MAPPINGS, resolveToolPolicy } from '../src/execution/tool-policy.js'
+import { MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE } from '../src/shared/jstack-session-directive.js'
 
 const REQUIRED_MODERN_HARNESSES = ['claude-code', 'codex', 'pi', 'omp', 'opencode'] as const
 const CHECKED_STAGES = ['plan', 'execute', 'verify', 'review', 'land'] as const
@@ -111,9 +112,13 @@ function resolveModernJstackTarget(
 
 function checkModernJstack(bin: string, root: string): void {
   checkBuiltinDefaultPackage()
+  assert.ok(
+    MANAGED_SKIP_PROJECT_JSTACK_DIRECTIVE.startsWith('本次会话不用 jstack'),
+    '受管会话跳过指令必须以“本次会话不用 jstack”开头',
+  )
 
   const config = JSON.parse(readFileSync(join(root, 'jstack.json'), 'utf8')) as {
-    sources?: Record<string, unknown>
+    sources?: Record<string, { pick?: unknown }>
     workflow?: unknown
   }
   assert.ok(config.sources && typeof config.sources === 'object', 'jstack.json 缺少 sources')
@@ -123,6 +128,7 @@ function checkModernJstack(bin: string, root: string): void {
     Array.isArray(config.workflow) && config.workflow.length > 0,
     'jstack.json workflow 必须为非空数组',
   )
+  const workflowRefs = new Set<string>()
   for (const [index, entry] of config.workflow.entries()) {
     assert.ok(
       entry !== null && typeof entry === 'object',
@@ -138,6 +144,39 @@ function checkModernJstack(bin: string, root: string): void {
         typeof ref === 'string' && (ref.startsWith('pstack:') || ref.startsWith('matt:')),
         `jstack.json workflow[${index}].use 项必须以 pstack: 或 matt: 开头：${String(ref)}`,
       )
+      workflowRefs.add(ref)
+    }
+  }
+  const pstackPick = Array.isArray(config.sources.pstack?.pick)
+    ? config.sources.pstack.pick.filter((item): item is string => typeof item === 'string')
+    : []
+  const mattPick = Array.isArray(config.sources.matt?.pick)
+    ? config.sources.matt.pick.filter((item): item is string => typeof item === 'string')
+    : []
+  if (pstackPick.includes('skills/teach') || mattPick.includes('skills/engineering/code-review')) {
+    assert.ok(pstackPick.includes('skills/teach'), 'JStack v7.5+ pstack 缺少 skills/teach')
+    for (const mattRel of [
+      'skills/engineering/code-review',
+      'skills/engineering/triage',
+      'skills/engineering/retro',
+      'skills/productivity/writing-for-agents',
+    ]) {
+      assert.ok(mattPick.includes(mattRel), `JStack v7.5+ matt 缺少 ${mattRel}`)
+    }
+    const pstackSkills = pstackPick.filter((item) => item.startsWith('skills/'))
+    const mattSkills = mattPick.filter((item) => item.startsWith('skills/'))
+    assert.ok(
+      pstackSkills.length + mattSkills.length + 1 >= 62,
+      `JStack v7.5+ 精选技能总数必须 >= 62，实际为 ${pstackSkills.length + mattSkills.length + 1}`,
+    )
+    for (const ref of [
+      'pstack:skills/teach/SKILL.md',
+      'matt:skills/engineering/code-review/SKILL.md',
+      'matt:skills/engineering/triage/SKILL.md',
+      'matt:skills/engineering/retro/SKILL.md',
+      'matt:skills/productivity/writing-for-agents/SKILL.md',
+    ]) {
+      assert.ok(workflowRefs.has(ref), `JStack v7.5+ workflow 缺少入口引用：${ref}`)
     }
   }
 
@@ -346,6 +385,12 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
     isExactSameRule || isClaudeSupplementedRule,
     '--project AGENTS.md 受管块正文与 .claude/rules/jstack.md 同源前缀不一致',
   )
+  if (claudeRule.includes('跳过 jstack')) {
+    assert.ok(
+      agentsRule.includes('跳过 jstack'),
+      '--project AGENTS.md 受管块与 .claude/rules/jstack.md 跳过 jstack 规则不一致',
+    )
+  }
 
   if (lock.schema === 2) {
     assert.equal(lock.state, 'active', '--project schema 2 锁文件 state 必须为 active')
@@ -413,6 +458,29 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
       projectHereMd.includes('harness/agents.md'),
       '--project v7.4+ here.md 缺少 harness/agents.md 引用',
     )
+    if (existsSync(join(projectDir, '.claude', 'skills', 'teach', 'SKILL.md'))) {
+      assert.ok(
+        lockedPaths.length >= 159,
+        `--project v7.5+ 锁文件 files 数量必须 >= 159，实际为 ${lockedPaths.length}`,
+      )
+      assert.ok(
+        symlinkPaths.length >= 63,
+        `--project v7.5+ 锁文件 symlinks 数量必须 >= 63，实际为 ${symlinkPaths.length}`,
+      )
+      for (const skillName of ['teach', 'code-review', 'triage', 'retro', 'writing-for-agents']) {
+        const linkPath = join(projectDir, '.agents', 'skills', skillName)
+        assert.equal(
+          lstatSync(linkPath).isSymbolicLink(),
+          true,
+          `--project v7.5+ 缺少 .agents/skills/${skillName} 符号链接`,
+        )
+        assert.equal(
+          existsSync(join(linkPath, 'SKILL.md')),
+          true,
+          `--project v7.5+ .agents/skills/${skillName}/SKILL.md 不可达`,
+        )
+      }
+    }
   }
 
   execFileSync(bin, ['doctor', '--project', projectDir], {
@@ -597,6 +665,21 @@ function checkModernAgentsPersonalInstall(bin: string, tmpDir: string): void {
     true,
     '--harness agents 缺少 jstack/route/here.md',
   )
+  if (existsSync(join(agentsHome, 'jstack', 'pstack', 'skills', 'teach', 'SKILL.md'))) {
+    for (const skillName of ['teach', 'code-review', 'triage', 'retro', 'writing-for-agents']) {
+      const skillLink = join(agentsHome, 'skills', skillName)
+      assert.equal(
+        lstatSync(skillLink).isSymbolicLink(),
+        true,
+        `--harness agents v7.5+ 未建立 skills/${skillName} 符号链接`,
+      )
+      assert.equal(
+        existsSync(join(skillLink, 'SKILL.md')),
+        true,
+        `--harness agents v7.5+ skills/${skillName}/SKILL.md 不可达`,
+      )
+    }
+  }
   assert.equal(existsSync(customSkillPath), true, '--harness agents 安装不应破坏用户自有技能目录')
 
   const doctorRaw = execFileSync(bin, ['doctor', '--harness', 'agents', '--json'], {
