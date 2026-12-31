@@ -512,9 +512,13 @@ export async function serveMain(
               deps: { ...deps.intakeDeps, provider },
               now,
             })
+      const effectiveWorker: ManagedWorkflowWorker = {
+        ...worker,
+        ...(deps.worker?.pullRequests === undefined ? { pullRequests: provider } : {}),
+        ...(deps.worker?.requiredChecks === undefined ? { requiredChecks: provider } : {}),
+      }
       components = buildDefaultComponents({
-        worker:
-          deps.worker?.pullRequests === undefined ? { ...worker, pullRequests: provider } : worker,
+        worker: effectiveWorker,
         ...(deps.push === undefined ? {} : { push: deps.push }),
         provider,
         reviewRework: reviewRework.value,

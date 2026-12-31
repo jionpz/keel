@@ -73,7 +73,7 @@ function behindUntriggeredTimeout(deps: ManagedCheckGatewayDeps): number {
   return value
 }
 
-function isPullRequestConflicting(snapshot: RequiredCheckSnapshot): boolean {
+export function isPullRequestConflicting(snapshot: RequiredCheckSnapshot): boolean {
   return snapshot.prMergeableState?.toLowerCase() === 'dirty' || snapshot.prMergeable === false
 }
 
@@ -213,7 +213,7 @@ function result(
   }
 }
 
-function observationDrafts(
+export function observationDrafts(
   snapshot: RequiredCheckSnapshot,
   requiredChecks: readonly string[],
   resolvedIntegrationTreeSha?: string | null,
@@ -310,7 +310,7 @@ function snapshotMismatch(
   return null
 }
 
-function failedCheckSummaries(
+export function failedCheckSummaries(
   snapshot: RequiredCheckSnapshot,
   requiredChecks: readonly string[],
 ): readonly RequiredCheckFailureSummary[] {
@@ -347,13 +347,23 @@ function failedCheckSummaries(
       ...(summary === '' ? {} : { summary }),
       ...(excerpt === '' ? {} : { excerpt }),
       ...(failedSteps.length === 0 ? {} : { failedSteps: failedSteps.slice(0, 10) }),
+      ...(typeof fact.workflowRunId === 'number' ? { workflowRunId: fact.workflowRunId } : {}),
+      ...(typeof fact.workflowRunAttempt === 'number'
+        ? { workflowRunAttempt: fact.workflowRunAttempt }
+        : {}),
     })
   }
   return summaries.slice(0, 16)
 }
 
-function checkHandoff(
-  claim: ManagedCheckClaim,
+export function buildCheckGateHandoff(
+  context: {
+    readonly completionTarget: ManagedTicketTask['completion_target']
+    readonly target: Pick<
+      ManagedCheckTargetRecord,
+      'id' | 'action_intent_id' | 'permit_id' | 'required_checks'
+    >
+  },
   snapshot: RequiredCheckSnapshot,
   drafts: readonly ManagedCheckObservationDraft[],
   outcome: 'READY' | 'FAILED' | 'PENDING',
@@ -361,14 +371,14 @@ function checkHandoff(
   error: string | null,
   failedChecks: readonly RequiredCheckFailureSummary[] = [],
   resolvedIntegrationTreeSha?: string | null,
-): unknown {
+): Record<string, unknown> {
   const integrationTreeSha = resolvedIntegrationTreeSha ?? snapshot.integrationTreeSha ?? null
   return {
-    completion_target: claim.task.completion_target,
+    completion_target: context.completionTarget,
     check_gate: {
-      target_id: claim.target.id,
-      action_intent_id: claim.target.action_intent_id,
-      permit_id: claim.target.permit_id,
+      target_id: context.target.id,
+      action_intent_id: context.target.action_intent_id,
+      permit_id: context.target.permit_id,
       status: outcome,
       repo: snapshot.repo,
       remote_url: snapshot.remoteUrl,
@@ -386,11 +396,11 @@ function checkHandoff(
         ? {}
         : { base_sha: snapshot.baseSha }),
       ...(integrationTreeSha === null ? {} : { integration_tree_sha: integrationTreeSha }),
-      required_checks: [...claim.target.required_checks],
+      required_checks: [...context.target.required_checks],
       required_checks_contract_status:
-        claim.target.required_checks.length === 0 ? 'explicitly_empty_contract' : 'configured',
+        context.target.required_checks.length === 0 ? 'explicitly_empty_contract' : 'configured',
       required_checks_risk_level:
-        claim.target.required_checks.length === 0 ? 'unverified_remote_ci' : 'enforced',
+        context.target.required_checks.length === 0 ? 'unverified_remote_ci' : 'enforced',
       observed_at: snapshot.observedAt,
       evidence_digest: evidenceDigest,
       checks: drafts.map((draft) => ({
@@ -406,7 +416,29 @@ function checkHandoff(
   }
 }
 
-function evidenceDigest(
+function checkHandoff(
+  claim: ManagedCheckClaim,
+  snapshot: RequiredCheckSnapshot,
+  drafts: readonly ManagedCheckObservationDraft[],
+  outcome: 'READY' | 'FAILED' | 'PENDING',
+  evidenceDigest: string,
+  error: string | null,
+  failedChecks: readonly RequiredCheckFailureSummary[] = [],
+  resolvedIntegrationTreeSha?: string | null,
+): unknown {
+  return buildCheckGateHandoff(
+    { completionTarget: claim.task.completion_target, target: claim.target },
+    snapshot,
+    drafts,
+    outcome,
+    evidenceDigest,
+    error,
+    failedChecks,
+    resolvedIntegrationTreeSha,
+  )
+}
+
+export function evidenceDigest(
   target: ManagedCheckTargetRecord,
   snapshot: RequiredCheckSnapshot,
   drafts: readonly ManagedCheckObservationDraft[],

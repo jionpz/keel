@@ -14,6 +14,7 @@ import type {
 } from '../../contracts/managed.js'
 import type { ProjectVerificationRunner } from '../../contracts/project-verification.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import type { Usage } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import {
@@ -86,6 +87,7 @@ import {
 } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
+  ciReworkForInput,
   getManagedTicketTask,
   integrationConflictForTask,
   type ManagedTicketClaim,
@@ -117,6 +119,7 @@ export interface ManagedTicketWorker extends ManagedTicketStageWorker {
   readonly plan?: ManagedWorkflowPlanRunner
   readonly ciReworkLimit?: number
   readonly pullRequests?: PullRequestStateGateway
+  readonly requiredChecks?: RequiredCheckGateway
   readonly headDriftLimit?: number
 }
 
@@ -1318,6 +1321,18 @@ export async function pauseForDecision(
     isMustStopAction(requestedAction, ticketPackage.must_stop?.actions ?? [])
   const mustStop = status === 'must_stop' || requestedIsMustStop
   const decision = verifyRecovery === undefined ? result.decision : undefined
+  const gitEvidence = objectRecord(objectRecord(evidence)?.git)
+  const cleanSameHeadInput =
+    verifyRecovery === undefined &&
+    !mustStop &&
+    claim.task.current_stage === 'execute' &&
+    gitEvidence?.clean === true &&
+    typeof gitEvidence.input_commit === 'string' &&
+    gitEvidence.output_commit === gitEvidence.input_commit
+      ? gitEvidence.input_commit
+      : null
+  const pendingSameHeadCiRework =
+    cleanSameHeadInput === null ? null : ciReworkForInput(claim.task.handoff, cleanSameHeadInput)
   const question =
     (verifyRecovery === undefined
       ? decision?.question
@@ -1353,30 +1368,61 @@ export async function pauseForDecision(
             })),
             { text: '停止并等待人工处理', control_effect: 'stop_and_wait' as const },
           ]
+  const isScopeMeta =
+    verifyRecovery === undefined &&
+    isScopeExpansionDecisionMeta({
+      actionCategory: decision?.action_category,
+      decisionKey: decision?.decision_key,
+      requestedAction,
+      options: decision?.options,
+    })
+  const normalizeAsCiReobservation = pendingSameHeadCiRework !== null && !isScopeMeta
   const code = mustStop
     ? 'MUST_STOP'
-    : requestedAction !== null
+    : !normalizeAsCiReobservation && requestedAction !== null
       ? 'UNAUTHORIZED_ACTION'
       : 'DECISION_REQUIRED'
   try {
     const paused = await withManagedTicketClaim(claim, async (c) => {
-      const preparedScope =
-        verifyRecovery === undefined &&
-        isScopeExpansionDecisionMeta({
-          actionCategory: decision?.action_category,
-          decisionKey: decision?.decision_key,
-          requestedAction,
-          options: decision?.options,
-        })
-          ? await prepareScopeExpansionDecisionInTx(c, claim.task, {
-              question,
-              options,
-              affectedResources: decision?.impact.affected_resources ?? [],
-            })
+      const preparedScope = isScopeMeta
+        ? await prepareScopeExpansionDecisionInTx(c, claim.task, {
+            question,
+            options,
+            affectedResources: decision?.impact.affected_resources ?? [],
+          })
+        : null
+      const ciReobservationSpecs: readonly DecisionOptionLike[] | null =
+        normalizeAsCiReobservation && pendingSameHeadCiRework !== null
+          ? [
+              {
+                text: '重新观测当前 PR 同提交 required checks（若已转绿则直接继续交付）',
+                control_effect: 'business_choice',
+                action_kind: 'reobserve_checks',
+              },
+              {
+                text: '回到 execute 修改代码并生成新提交重跑 CI',
+                control_effect: 'business_choice',
+                action_kind: 'rework_execute',
+              },
+              {
+                text: '停止并等待人工处理',
+                control_effect: 'stop_and_wait',
+                action_kind: 'stop_and_wait',
+              },
+            ]
           : null
-      const effectiveQuestion = preparedScope?.question ?? question
-      const effectiveOptions = preparedScope?.options ?? options
-      const effectiveOptionSpecs = preparedScope?.optionSpecs ?? baseOptionSpecs
+      const effectiveQuestion =
+        ciReobservationSpecs !== null && pendingSameHeadCiRework !== null
+          ? `PR #${pendingSameHeadCiRework.pr_number}（${pendingSameHeadCiRework.head_sha.slice(0, 8)}）处于同提交 CI 返工且本地无代码改动：${question}`
+          : (preparedScope?.question ?? question)
+      const effectiveOptions =
+        ciReobservationSpecs !== null
+          ? ciReobservationSpecs.map((spec) => spec.text)
+          : (preparedScope?.options ?? options)
+      const effectiveOptionSpecs =
+        ciReobservationSpecs !== null
+          ? ciReobservationSpecs
+          : (preparedScope?.optionSpecs ?? baseOptionSpecs)
       const effectiveConstraints =
         verifyRecovery === undefined
           ? (preparedScope?.constraints ?? [])
@@ -1386,37 +1432,48 @@ export async function pauseForDecision(
               `evidence:${sha256CanonicalJson(evidence)}`,
             ]
       const resolvedKind =
-        verifyRecovery !== undefined
-          ? VERIFY_REWORK_DECISION.kind
-          : preparedScope?.expandable === true &&
-              !mustStop &&
-              (decision?.kind === undefined || decision.kind === 'approval')
-            ? 'design'
-            : (decision?.kind ?? (mustStop || requestedAction !== null ? 'approval' : 'recovery'))
+        ciReobservationSpecs !== null
+          ? ('recovery' as const)
+          : verifyRecovery !== undefined
+            ? VERIFY_REWORK_DECISION.kind
+            : preparedScope?.expandable === true &&
+                !mustStop &&
+                (decision?.kind === undefined || decision.kind === 'approval')
+              ? 'design'
+              : (decision?.kind ?? (mustStop || requestedAction !== null ? 'approval' : 'recovery'))
       const resolvedImpact =
-        verifyRecovery !== undefined
+        ciReobservationSpecs !== null && pendingSameHeadCiRework !== null
           ? {
               environment: 'local' as const,
               reversibility: 'reversible' as const,
-              affected_resources: [`verify:${verifyRecovery.failure.fingerprint}`],
+              affected_resources: [`check-target:${pendingSameHeadCiRework.target_id}`],
             }
-          : preparedScope?.expandable === true &&
-              preparedScope.scopedResources !== undefined &&
-              preparedScope.scopedResources.length > 0
+          : verifyRecovery !== undefined
             ? {
-                environment: decision?.impact.environment ?? ('local' as const),
-                reversibility: decision?.impact.reversibility ?? ('partially_reversible' as const),
-                affected_resources: preparedScope.scopedResources,
-              }
-            : (decision?.impact ?? {
                 environment: 'local' as const,
                 reversibility: 'reversible' as const,
-                affected_resources: [claim.task.worktree_path],
-              })
+                affected_resources: [`verify:${verifyRecovery.failure.fingerprint}`],
+              }
+            : preparedScope?.expandable === true &&
+                preparedScope.scopedResources !== undefined &&
+                preparedScope.scopedResources.length > 0
+              ? {
+                  environment: decision?.impact.environment ?? ('local' as const),
+                  reversibility:
+                    decision?.impact.reversibility ?? ('partially_reversible' as const),
+                  affected_resources: preparedScope.scopedResources,
+                }
+              : (decision?.impact ?? {
+                  environment: 'local' as const,
+                  reversibility: 'reversible' as const,
+                  affected_resources: [claim.task.worktree_path],
+                })
       const rawDecisionKey =
-        verifyRecovery === undefined
-          ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
-          : VERIFY_REWORK_DECISION.decision_key
+        ciReobservationSpecs !== null
+          ? 'ticket.ci.reobserve'
+          : verifyRecovery === undefined
+            ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
+            : VERIFY_REWORK_DECISION.decision_key
       const sanitizedDecisionKey =
         rawDecisionKey
           .toLowerCase()
@@ -1424,14 +1481,17 @@ export async function pauseForDecision(
           .replace(/^[^a-z0-9]+/, '')
           .slice(0, 128) || `ticket.${result.stage}.decision`
       const rawActionCategory =
-        verifyRecovery === undefined
-          ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
-          : VERIFY_REWORK_ACTION
+        ciReobservationSpecs !== null
+          ? 'ci_check_reobservation'
+          : verifyRecovery === undefined
+            ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
+            : VERIFY_REWORK_ACTION
       const normalizedCategory = normalizeDecisionActionCategory(rawActionCategory, {
         fallback: 'ticket_stage',
         mustStop,
       })
-      const actionCategory = normalizedCategory.actionCategory
+      const actionCategory =
+        ciReobservationSpecs !== null ? 'ci_check_reobservation' : normalizedCategory.actionCategory
       const questionWithOverflow =
         requestedAction !== null &&
         requestedAction.length > 128 &&
@@ -1444,7 +1504,7 @@ export async function pauseForDecision(
         actionCategory,
         decisionKey: sanitizedDecisionKey,
         mustStop,
-        requestedAction,
+        requestedAction: ciReobservationSpecs !== null ? null : requestedAction,
         nowIso: decisionNow,
       })
       const request = await openDecisionRequestForTicket(
@@ -1458,6 +1518,7 @@ export async function pauseForDecision(
           question: questionWithOverflow,
           options: effectiveOptions,
           option_specs: effectiveOptionSpecs,
+          ...(ciReobservationSpecs !== null ? { suggested_option_id: 'option-1' } : {}),
           action_category: actionCategory,
           impact: resolvedImpact,
           workflow_digest: claim.task.package_digest,
@@ -1557,7 +1618,14 @@ export async function resumeAfterDecision(
     )
     if (!fulfilled.ok) return fulfilled
     if (fulfilled.value !== null) {
-      return ok({ taskId, status: fulfilled.value.taskStatus, stage: paused.value.stage })
+      return ok({
+        taskId,
+        status: fulfilled.value.taskStatus,
+        stage:
+          fulfilled.value.taskStatus === 'CHECKING' || fulfilled.value.taskStatus === 'PR_READY'
+            ? 'land'
+            : paused.value.stage,
+      })
     }
     const escalated = await escalateDecisionRequest(
       request.id,
@@ -1578,5 +1646,12 @@ export async function resumeAfterDecision(
     }
     return decided
   }
-  return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
+  return ok({
+    taskId,
+    status: decided.value.status,
+    stage:
+      decided.value.status === 'CHECKING' || decided.value.status === 'PR_READY'
+        ? 'land'
+        : paused.value.stage,
+  })
 }

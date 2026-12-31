@@ -3,13 +3,8 @@ import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed
 import { asRole } from '../../fact/db.js'
 import type { DecisionRequest, DecisionResolution } from '../../generated/managed.js'
 import { blockPendingActionsInTx } from './action-control.js'
-import { rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import { settleRootDispatchBudgetInTx } from './budget-evidence.js'
-import {
-  checkAuthorizationAvailable,
-  closeOpenCheckTargetsOnTerminalInTx,
-  lockCheckTargetForRecovery,
-} from './check-store.js'
+import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
   type AnswerDecisionScopeOptions,
   applyInlineScopePromotionInTx,
@@ -33,6 +28,7 @@ import {
   type ObligationAssignmentMode,
   reassignWorkflowObligationsInTx,
 } from './requirement-obligations.js'
+import { fulfillDecisionReobserveChecksInTx } from './same-head-check-settlement.js'
 import {
   inferSupervisoryActionKindFromText,
   isInternalSupervisoryOptionText,
@@ -324,7 +320,9 @@ export async function answerManagedTicketDecision(
                     ? 'CANCELLED'
                     : taskRow.status === 'CHECKING'
                       ? 'CHECKING'
-                      : 'READY',
+                      : taskRow.status === 'PR_READY'
+                        ? 'PR_READY'
+                        : 'READY',
                 resolution: prevRes,
                 appliedScope: promo.appliedScope,
                 idempotentReplay: true,
@@ -968,155 +966,26 @@ export async function answerManagedTicketDecision(
             now,
           )
         } else if (wantsReobserveChecks) {
-          const checkTargetIdRow = (
-            await c.query<{ id: string }>(
-              `SELECT id
-               FROM managed_check_target
-               WHERE task_id=$1
-               ORDER BY updated_at DESC LIMIT 1`,
-              [request.managed_ticket_task_id],
-            )
-          ).rows[0]
-          const checkTarget =
-            checkTargetIdRow === undefined
-              ? null
-              : await lockCheckTargetForRecovery(c, checkTargetIdRow.id)
-          if (checkTarget === null) {
+          const fulfilledReobserve = await fulfillDecisionReobserveChecksInTx(c, {
+            task,
+            nextGeneration,
+            extendedMaxAttempts,
+            extraHandoffPatch: lastDecisionPatch,
+            decisionBinding: {
+              request_id: resolution.request_id,
+              request_revision: resolution.request_revision,
+              resolution_id: resolution.id,
+              digest: resolution.context_digest,
+            },
+            now,
+            actorId: 'local-operator',
+            reason: `所有者决策执行同提交检查重观测（${option.text}）`,
+          })
+          if (!fulfilledReobserve.ok) {
             await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
-            return err(
-              makeError(
-                'CONFLICT',
-                '当前任务没有绑定的 PR 检查目标，无法执行重新观测（reobserve_checks）',
-              ),
-            )
+            return fulfilledReobserve
           }
-          if (checkTarget.status === 'READY') {
-            assertManagedTicketStatusTransition(
-              task.status,
-              'PR_READY',
-              task.status === 'PAUSED' ? 'ReconcilePrReady' : 'PolicyReevalRequeueMerge',
-            )
-            await c.query(
-              `UPDATE managed_ticket_task
-               SET status='PR_READY',
-                   pending_decision_id=NULL,
-                   pending_decision_revision=NULL,
-                   control_generation=control_generation+1,
-                   lease_token=NULL,
-                   lease_until=NULL,
-                   last_error=NULL,
-                   max_attempts=COALESCE($4, max_attempts),
-                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
-                   updated_at=$2
-               WHERE id=$1`,
-              [
-                request.managed_ticket_task_id,
-                now,
-                JSON.stringify(lastDecisionPatch),
-                extendedMaxAttempts,
-              ],
-            )
-            taskStatus = 'PR_READY'
-            await moveWorkflowNodeAndSyncInTx(
-              c,
-              request.managed_ticket_task_id,
-              'WAITING_GATEWAY',
-              null,
-              now,
-            )
-          } else if (
-            checkTarget.status === 'FAILED' &&
-            checkTarget.reobserve_deadline_at !== null
-          ) {
-            await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
-            return err(
-              makeError(
-                'CONFLICT',
-                '当前绑定 PR 检查目标的单次重新观测配额已耗尽，请选择返工修复（rework）推送新提交',
-              ),
-            )
-          } else {
-            // 人工显式确认重观测：先推进 task 的 control_generation 再按新代次重绑 permit 并复核授权；
-            // 若授权仍不可用，整体回滚到 SAVEPOINT，绝不白白消耗窗口或误回 READY/execute。
-            assertManagedTicketStatusTransition(task.status, 'CHECKING', 'SupervisorReobserve')
-            await c.query(
-              `UPDATE managed_ticket_task
-               SET status='CHECKING',
-                   pending_decision_id=NULL,
-                   pending_decision_revision=NULL,
-                   control_generation=control_generation+1,
-                   lease_token=NULL,
-                   lease_until=NULL,
-                   last_error=NULL,
-                   max_attempts=COALESCE($4, max_attempts),
-                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
-                   updated_at=$2
-               WHERE id=$1`,
-              [
-                request.managed_ticket_task_id,
-                now,
-                JSON.stringify(lastDecisionPatch),
-                extendedMaxAttempts,
-              ],
-            )
-            const rebound = await rebindCheckTargetPermitIfNeededInTx(
-              c,
-              {
-                ...task,
-                status: 'CHECKING',
-                control_generation: nextGeneration,
-              },
-              checkTarget,
-              now,
-            )
-            const authAvailable = await checkAuthorizationAvailable(
-              c,
-              rebound.target,
-              nextGeneration,
-              now,
-            )
-            if (!authAvailable) {
-              await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
-              return err(
-                makeError(
-                  'PERMISSION_DENIED',
-                  '当前仓库委托授权仍不可用或已撤销，无法重新观测 PR checks；请先恢复授权策略或选择返工修复',
-                ),
-              )
-            }
-            if (rebound.target.status === 'FAILED') {
-              await c.query(
-                `UPDATE managed_check_target
-                 SET status='CHECKING',
-                     failure_kind=NULL,
-                     last_error=NULL,
-                     next_attempt_at=$2,
-                     reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
-                     updated_at=$2
-                 WHERE id=$1`,
-                [rebound.target.id, now, rebound.target.deadline_at, rebound.target.created_at],
-              )
-            } else {
-              await c.query(
-                `UPDATE managed_check_target
-                 SET status='CHECKING',
-                     failure_kind=NULL,
-                     last_error=NULL,
-                     next_attempt_at=$2,
-                     updated_at=$2
-                 WHERE id=$1`,
-                [rebound.target.id, now],
-              )
-            }
-            taskStatus = 'CHECKING'
-            await moveWorkflowNodeAndSyncInTx(
-              c,
-              request.managed_ticket_task_id,
-              'WAITING_GATEWAY',
-              null,
-              now,
-            )
-          }
+          taskStatus = fulfilledReobserve.value.taskStatus
         } else {
           assertManagedTicketStatusTransition(
             task.status,

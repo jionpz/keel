@@ -5,7 +5,8 @@ import type { ManagedTicketStatus, ManagedTicketTask } from '../../contracts/man
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
 import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
-import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
+import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 
 export type ManagedCheckTargetStatus = 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
 export type ManagedCheckSource = 'check_run' | 'commit_status' | 'none'
@@ -381,9 +382,10 @@ export async function claimCheckTarget(
   })
 }
 
-async function insertObservations(
+export async function insertCheckObservationsInTx(
   c: PoolClient,
-  claim: ManagedCheckClaim,
+  targetId: string,
+  attempt: number,
   observations: readonly ManagedCheckObservationDraft[],
 ): Promise<void> {
   for (const observation of observations) {
@@ -396,8 +398,8 @@ async function insertObservations(
       ON CONFLICT (target_id,attempt,check_name,source) DO NOTHING`,
       [
         randomUUID(),
-        claim.target.id,
-        claim.target.attempts,
+        targetId,
+        attempt,
         observation.repo,
         observation.repoUrl,
         observation.prNumber,
@@ -417,6 +419,14 @@ async function insertObservations(
       ],
     )
   }
+}
+
+async function insertObservations(
+  c: PoolClient,
+  claim: ManagedCheckClaim,
+  observations: readonly ManagedCheckObservationDraft[],
+): Promise<void> {
+  await insertCheckObservationsInTx(c, claim.target.id, claim.target.attempts, observations)
 }
 
 async function lockLease(c: PoolClient, claim: ManagedCheckClaim): Promise<void> {
@@ -611,15 +621,22 @@ export async function finalizeCheckReady(
           )
         ).rows[0]
         if (updated === undefined) throw makeError('CONFLICT', 'check target lease 已过期')
+        const restored = await restoreSameHeadStageAndWorkflowEvidenceInTx(c, {
+          taskId: claim.target.task_id,
+          headSha: activeTarget.head_sha,
+          diffDigest: activeTarget.diff_digest,
+          now,
+          extraHandoffPatch: objectRecord(effectiveHandoff) ?? {},
+        })
         assertManagedTicketStatusTransition(claim.task.status, 'PR_READY', 'ChecksPassed')
         const task = await c.query(
           `UPDATE managed_ticket_task
-           SET status='PR_READY',last_error=NULL,
-             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=$1
+           SET status='PR_READY',current_stage='land',last_error=NULL,
+             handoff=$2::jsonb,updated_at=$1
            WHERE id=$3 AND status='CHECKING' AND control_generation=$4`,
           [
             now,
-            JSON.stringify(effectiveHandoff),
+            JSON.stringify(restored.cleanedHandoff),
             claim.target.task_id,
             claim.task.control_generation,
           ],

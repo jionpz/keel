@@ -63,7 +63,7 @@
 
 天问通过 `supervision_plan`（`docs/schemas/managed/tianwen-decision.schema.json`）提交结构化诊断，Control 核验后分派至既有原语：
 
-- `reobserve_checks`：校验存在绑定 `managed_check_target`，刷新 `reobserve_deadline_at` 并经 `MT-063` 回到 `CHECKING`。
+- `reobserve_checks`：校验存在绑定 `managed_check_target`，恢复同一提交的阶段与工作流证据并将 `current_stage` 归位 `'land'`；若目标已 `READY` 则直达 `PR_READY`，否则（含已耗尽单次窗口后经授权刷新观测目标）回到 `CHECKING`。
 - `reverify`：失效 `verify`/`review`/`land` 证据，经 `MT-008` 回到 `READY/verify`。
 - `rework`：将脱敏诊断指导写入 `handoff.supervisor_guidance`（由 `ticket-context.ts` 注入下一轮上下文），在策略 `max_attempts` 上限内至多提供 1 次返工额度，回到 `READY/execute`。
 - `adopt_commit`：调用 `adoptManagedTicketCommitInTx` 完整校验 Clean、祖先关系、`scope_paths` 与 `commit_policy` 后进入 `READY/verify`。
@@ -120,7 +120,7 @@
    - **严格不变量**：绝不抢占活跃 `PROCESSING` 租约，绝不覆写已有 `human_confirmed` 裁决，绝不绕过 `explicit_operator_pause`、`must_stop`、显式 `protected_paths`、`revoked` 策略、过期请求或伪造 `input_digest`；
    - 根据 `recommendedExit` 分发：`fulfill_project_decision` 当存在唯一有效且作用域精确匹配的 `owner_confirmed` 项目决定且无 `deny`/`owner_required`/审批阻断时直接换版并以 `actor.type = 'policy'` 写入 `delegated / E3` 决议推进任务（无需天问模型参与；策略/项目决定/配置变更在超过常规 `MAX_HUMAN_REEVALS_PER_REQUEST` 与保守复查封顶时仍触发完整重评）；`requeue_merge_gate` 取消陈旧红线待决并经 `MT-064` 回到 `PR_READY`；`reobserve_merge_checks` 在有效合并委托且无红线、仅缺当前提交 READY 检查证据且绑定检查目标可观测时，取消旧待决并经 `MT-063` 回到 `CHECKING` 由系统继续观测（不归给所有者）；`requeue_elevated_review` 清降级标记后经 `MT-008` 回到 `READY/review` 补跑绑定精确 SHA 的加强评审；`cooldown_pause` / `terminate_failed` 按 `MT-035` / `MT-062` 干净退出；可委托技术决策经 `supersedeDecisionRequestForReevalInTx`（`SUPERSEDED → revision + 1`）交由 `runTicketTianwen` 在既有验收链重判。
    - 合并等待重评时，显式拒绝/撤权、操作者暂停、真实硬红线以及等待期间提交改变均保持 `ownerOnly = true`；工作树/差异或绑定检查事实暂未读全且授权仍有效时，归因为 `transient_resource_unavailable`（`ownerOnly = false`）并按退避节奏补查（`MAX_MERGE_MISSING_FACT_RECHECKS = 2`），持续缺失后转入静默技术阻塞 `PAUSED (MERGE_FACTS_UNAVAILABLE)`（记录 `missing_facts` 与 `blocked_sql_epoch_tag`，仅在 SQL epoch 变化后复查恢复至 `PR_READY` / `PR_OPENED`，绝不推断权限不存在或空转）。
-   - `deterministic_fact_recheck` 仅阻断调用天问 LLM，不阻断上述确定性零 LLM 出口（如检查变为 `READY` 后仍可直接恢复合并门禁）。
+   - `deterministic_fact_recheck` 仅阻断调用天问 LLM，不阻断上述确定性零 LLM 出口（如检查变为 `READY` 后仍可直接恢复合并门禁）。同时后台 `WAITING_HUMAN` PR 同步（`syncWaitingHumanPrState`）与 `PAUSED` 确定性巡检（`supervisor-paused-recovery`）会对绑定 `FAILED` `check_target` 且工作树干净同提交的非人工暂停任务执行节流只读探测：一旦远端同提交必需检查已在外部全部转绿且无冲突，自动结算 `target='READY'`、恢复同提交证据并推进至 `PR_READY`；`merge_controller` 在并发扫描遭遇 PostgreSQL `55P03`（`could not obtain lock on row`）行锁竞争时按 `SKIPPED (TASK_ROW_LOCKED)` 幂等跳过，绝不误抛 `CONFLICT` 触发 `PR_READY_STALLED` 暂停循环。
 3. **非业务故障与预算耗尽干净退出**：
    - 高自治下 `CHECK_REOBSERVE_EXHAUSTED`（授权有效时）、`HEAD_DRIFT_LIMIT` 先进入受控冷却 `PAUSED`（写入 `handoff.supervision.non_business_exit`）；`CI_REWORK_LIMIT`、`ATTEMPT_LIMIT`、冷却上限耗尽以及天问监督救援预算耗尽不再制造无意义 `WAITING_HUMAN` 或伪成功 `CANCELLED`，而是通过 `MT-061` / `MT-062` / `MT-007` / `MT-033` 安全终结为 `FAILED`（保留在 `evaluateAutonomy` 自治分母）并调用 `isolateWorkflowNodeOnNonBusinessExitInTx` 释放同工作流独立兄弟节点继续推进。
 4. **受控跨工作流技术扩圈（`spawnControlledScopeFollowupWorkflowInTx`）**：

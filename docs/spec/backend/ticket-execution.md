@@ -215,8 +215,11 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
   和重复审批保留已用额度。
-- 远端 PR required checks 明确失败（`PR_CHECKS_FAILED` 且 `failure_kind='CHECK_RED'`）时，
-  在 `conservative` 模式或显式传入 `ciReworkLimit` 时受 `MANAGED_TICKET_CI_REWORK_LIMIT`（默认 2 轮）约束；
+- 远端 PR required checks 明确失败（`PR_CHECKS_FAILED` 且 `failure_kind='CHECK_RED'`）时：
+  - 进入返工前先实时复核同一提交远端检查：若已在外部转绿且无冲突则直接结算 `READY`、恢复同提交证据并推进至 `PR_READY (current_stage='land')`；若仍在运行则回到 `CHECKING`；
+  - 若尚未消费单次重观测额度且失败特征命中偶发基础设施故障（`startup_failure` / `timed_out` / `cancelled` 或镜像拉取限流、网络超时、502-504、Runner 失联等），对首轮（`workflowRunAttempt === 1`）尝试调用 `rerunFailedCheckRun` 重跑失败工作流并带缓冲延迟进入 `MT-059` 自动重观测，仅真实代码/单测失败零延迟进入 `execute` 返工；
+  - 自动进入 CI 返工时保留原 `head_sha` 的 `verify` / `review` / `land` 工作流证据，仅在 `execute` 真正产出新提交（`HEAD !== input_commit`）或人工显式选择代码返工时作废旧提交证据；`execute` 认领前及同提交无改动 `blocked` / `completed` 时若探测到远端同提交已转绿或正在重跑，零 LLM 直接收敛至 `PR_READY` 或 `CHECKING`，而干净同提交 CI 返工期间的 `blocked` 请求统一归一化为 `ci_check_reobservation`（标准 `reobserve_checks` / `rework_execute` / `stop_and_wait` 选项，支持项目决定升级与全通道原子兑现）；
+  - 在 `conservative` 模式或显式传入 `ciReworkLimit` 时受 `MANAGED_TICKET_CI_REWORK_LIMIT`（默认 2 轮）约束；
   在 `high_autonomy` 且未显式覆盖上限时，按归一化 CI 故障签名、失败数量减少/集合缩小、未回滚 `diff_digest` 及根工作流所有者硬预算决定是否继续自动回流 `execute → verify → review → land`，基于新 `head_sha` 排队新一轮 `push_and_pr` 复用原 `ai/*` PR 进行 fast-forward 推送与新 `head_sha` check 观测，无进展/超预算/撤权时停在 `PAUSED`（保留诊断现场；`conservative` 升 `WAITING_HUMAN`）。
 - `facts.verify_failure` 将失败事实交给同提交重验或定向返工。上下文最多带 8 条，
   每条命令保留开头 500 字符，摘录保留末尾 4000 字符，按转义后长度计数并先脱敏。
@@ -363,7 +366,7 @@ pnpm keel managed workflow-obligation-reassign --workflow <workflow-uuid> --obli
 
 - `validateStageObligationVerifications` 在校验前先执行 `sanitizeObligationVerifications`：仅当去掉 `-PLACEHOLDER` 后缀后的 ID 属于当前分派集合时自动规范化；若所有分派义务均已覆盖，则安全剔除额外的未分派 ID；仍有未知/未分派 ID 时按 `PROTOCOL_ERROR` 返回并列出允许的 ID 集合，`verify` 与 `review` 在同一 `(stage, input_commit)` 上允许自动进行 1 次格式重试。当 `verify` 或 `review` 结束且工作树干净、真实 Git `HEAD === input_commit`（零漂移）时，若模型回填的 `worktree_head` / `review.reviewed_commit` 为非 40 位残缺抄写（7..39 位前缀或编辑距离 `<= 3` 的漏字），控制面自动修正为已核实的 40 位 `input_commit` 并写入 `evidence.normalized_commit_refs` 放行；若 `review` 误填了不同的合法 40 位旧 SHA，则在同一 `(review, input_commit)` 上自动触发 1 次重审（`#721-42`）。
 - `execute` 门禁（`validateExecuteStageResult`）与根验收（`workflow-root-verification.ts`）均调用 `addedFilesBetween` + `findGitIgnoredPaths`（`git check-ignore --no-index --stdin -z`，兼容 Git 2.34.1），禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件。
-- `ticket-resume` 支持显式 `--extend-attempts <1..20>` 在不越过所有者硬上限的前提下放宽单轮 `max_attempts`；已绑定 PR 的任务除在最新 check target 为 `FAILED` 且处于 `execute`/`verify` 返工时放行窄范围 `--adopt-commit` / `--reset-worktree` 外，对处于 `PAUSED` 或 `WAITING_HUMAN`（无活跃处理租约时自动取消挂起待决请求并升代）、无在途/不确定外部写动作且本地已有完成 `execute` 校验提交的任务，均支持 `ticket-resume --reverify` 失效旧 `verify`/`review`/`land` 证据并原地回到 `READY/verify` 重跑验证与评审（`#686-6` / `#686-21` / `#721-41`）。
+- `ticket-resume` 支持显式 `--extend-attempts <1..20>` 在不越过所有者硬上限的前提下放宽单轮 `max_attempts`；已绑定 PR 的任务除在最新 check target 为 `FAILED` 且处于 `execute`/`verify` 返工时放行窄范围 `--adopt-commit` / `--reset-worktree` 外，对处于 `PAUSED`、`WAITING_HUMAN` 或 `PR_CHECKS_FAILED`（无活跃处理租约时自动取消挂起待决请求并升代）、无在途/不确定外部写动作且本地已有完成 `execute` 校验提交（涵盖 `execute` / `verify` / `review` / `land` 各阶段）的任务，均支持 `ticket-resume --reverify` 自动清理同提交 `ci_rework` / `rework_envelope`、按需恢复同提交 `execute` 证据并失效旧 `verify`/`review`/`land` 证据后回到 `READY/verify` 重跑验证与评审（`#686-6` / `#686-21` / `#721-22` / `#721-41`）。同时 `ticket-recover [--task <id>] [--apply]` 支持只读探测同一干净提交远端必需检查：若已在外部转绿或重跑中，自动归类为 `tool_integration_fault` 并在 `--apply` 时一键恢复证据推进至 `PR_READY` 或 `CHECKING`。
 - 并行写入范围冲突扫描（`findParallelActiveScopeConflictsInTx`）仅把真正处于 `READY` / `RUNNING` 的兄弟任务视为活跃写冲突，`PAUSED` / `WAITING_HUMAN` / `CHECKING` / `PR_READY` / `MERGING` 任务不再误阻断扩圈或就地拆分（#686-16）。
 - `high_autonomy` 且未配置显式 `max_cost_usd` 时，预算不可观测下的默认救援上限从 `1` 放宽至 `3`（仍严格尊重 `zeroBudgetCap` 与显式 `maxUnobservableBudgetRescues: 0`）（#686-23）。
 

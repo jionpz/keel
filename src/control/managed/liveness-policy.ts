@@ -291,6 +291,8 @@ export const PAUSE_LIFECYCLE_EVENT_TYPES = [
   'ManagedTicketDecisionAnswered',
   'ManagedTicketDecisionOverridden',
   'ManagedTicketDecisionDelegated',
+  'ManagedCheckReobservationDecided',
+  'ManagedBatchRecoveryApplied',
   'ManagedSupervisorActionExecuted',
   'ManagedSupervisorDeterministicRecovery',
 ] as const

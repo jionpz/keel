@@ -6,6 +6,7 @@ import type {
   ManagedTicketStatus,
   ManagedTicketTask,
 } from '../../contracts/managed.js'
+import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole, isDatabaseInfraError } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { objectRecord, toIsoString } from '../../shared/json-record.js'
@@ -892,6 +893,33 @@ export function integrationConflictForTask(handoff: unknown): IntegrationConflic
       typeof entry.conflict_fingerprint === 'string' ? entry.conflict_fingerprint : '',
     inputs,
   }
+}
+
+export interface CiReworkHandoff {
+  readonly target_id: string
+  readonly pr_number: number
+  readonly pr_url: string
+  readonly head_sha: string
+  readonly round: number
+  readonly limit: number
+  readonly failed_checks: readonly RequiredCheckFailureSummary[]
+}
+
+export function ciReworkForInput(handoff: unknown, inputCommit: string): CiReworkHandoff | null {
+  const entry = objectRecord(objectRecord(handoff)?.ci_rework)
+  if (
+    entry === null ||
+    typeof entry.target_id !== 'string' ||
+    typeof entry.pr_number !== 'number' ||
+    typeof entry.pr_url !== 'string' ||
+    entry.head_sha !== inputCommit ||
+    typeof entry.round !== 'number' ||
+    typeof entry.limit !== 'number' ||
+    !Array.isArray(entry.failed_checks)
+  ) {
+    return null
+  }
+  return entry as unknown as CiReworkHandoff
 }
 
 export function buildConflictResolutionProvenance(

@@ -69,6 +69,7 @@ import {
   revokeProjectDecision,
   parseDecisionTimestamp as timestamp,
 } from './policy-store.js'
+import { fulfillDecisionReobserveChecksInTx } from './same-head-check-settlement.js'
 
 export { asKeelError, parseDecisionTimestamp } from './policy-store.js'
 
@@ -1147,6 +1148,7 @@ export interface ManagedTicketDecisionInput {
   readonly question: string
   readonly options: readonly string[]
   readonly option_specs?: readonly DecisionOptionLike[]
+  readonly suggested_option_id?: string
   readonly action_category: string
   readonly impact: {
     readonly environment: DecisionRequest['impact']['environment']
@@ -1261,6 +1263,9 @@ export async function openDecisionRequestForTicket(
       kind: input.kind,
       question: safeQuestion,
       options,
+      ...(input.suggested_option_id === undefined
+        ? {}
+        : { suggested_option_id: input.suggested_option_id }),
       constraints: [...(input.constraints ?? [])],
       missing_information: [...(input.missing_information ?? [])],
       impact: input.impact as unknown as DecisionRequest['impact'],
@@ -1280,10 +1285,10 @@ export async function openDecisionRequestForTicket(
       `INSERT INTO managed_decision_request(
         id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
         node_id, attempt_id, decision_key, kind, question, options,
-        constraints, missing_information, impact, action_category, workflow_digest,
+        suggested_option_id, constraints, missing_information, impact, action_category, workflow_digest,
         input_digest, status, expires_at, created_at, updated_at
       ) VALUES(
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$22,$13::jsonb,$14::jsonb,
         $15::jsonb,$16,$17,$18,$19,$20,$21,$21
       )`,
       [
@@ -1308,6 +1313,7 @@ export async function openDecisionRequestForTicket(
         request.status,
         request.expires_at ?? null,
         request.created_at,
+        request.suggested_option_id ?? null,
       ],
     )
     await c.query(
@@ -1832,13 +1838,15 @@ export async function autoFulfillWaitingSiblingDecisions(
           )
         }
       }
-      await syncNodeAndCancelWorkflowWritebackInTx(
-        c,
-        cand.task_id,
-        fulfilled.value.taskStatus,
-        '同范围项目决定自动兑现停止',
-        now,
-      )
+      if (fulfilled.value.taskStatus === 'READY' || fulfilled.value.taskStatus === 'CANCELLED') {
+        await syncNodeAndCancelWorkflowWritebackInTx(
+          c,
+          cand.task_id,
+          fulfilled.value.taskStatus,
+          '同范围项目决定自动兑现停止',
+          now,
+        )
+      }
       return true
     })
     if (resumed) resumedTaskIds.push(cand.task_id)
@@ -1961,7 +1969,14 @@ export async function overrideManagedTicketDecision(
           return ok({
             requestId,
             optionId,
-            taskStatus: taskRow.status === 'CANCELLED' ? 'CANCELLED' : 'READY',
+            taskStatus:
+              taskRow.status === 'CANCELLED'
+                ? 'CANCELLED'
+                : taskRow.status === 'CHECKING'
+                  ? 'CHECKING'
+                  : taskRow.status === 'PR_READY'
+                    ? 'PR_READY'
+                    : 'READY',
             resolution: replayRes,
             appliedScope: promo.appliedScope,
             idempotentReplay: true,
@@ -2024,7 +2039,9 @@ export async function overrideManagedTicketDecision(
       if (!eligCheck.ok) return eligCheck
 
       const shouldContinue = optionContinues(option, mustStop)
-      const taskStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
+      let taskStatus: ManagedTicketDecisionAnswer['taskStatus'] = shouldContinue
+        ? 'READY'
+        : 'CANCELLED'
       const nextGeneration = Number(task.control_generation) + 1
 
       await c.query('SAVEPOINT keel_decision_override')
@@ -2077,51 +2094,75 @@ export async function overrideManagedTicketDecision(
       const extendedMaxAttempts = shouldContinue
         ? await extendSliceAttemptsOnResumeInTx(c, task, request.project_id, now)
         : null
-
-      assertManagedTicketStatusTransition(task.status, taskStatus, undefined, {
-        allowSameNonTerminal: true,
-      })
-      await c.query(
-        `UPDATE managed_ticket_task
-       SET status=$2,control_generation=control_generation+1,
-           pending_decision_id=NULL,pending_decision_revision=NULL,
-           lease_token=NULL,lease_until=NULL,last_error=$5,
-           max_attempts=COALESCE($6,max_attempts),updated_at=$3,
-           handoff=((((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'active_writer' - 'infra_backoff' - 'repeated_failure') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,active_rescue}') || $4::jsonb
-       WHERE id=$1`,
-        [
-          request.managed_ticket_task_id,
-          taskStatus,
-          now,
-          JSON.stringify({
-            last_decision: {
-              request_id: resolution.request_id,
-              request_revision: resolution.request_revision,
-              resolution_id: resolution.id,
-              digest: resolution.context_digest,
-              control_generation: nextGeneration,
-              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
-            },
-          }),
-          shouldContinue ? null : 'STOPPED_BY_DECISION',
+      const lastDecisionPatch = {
+        last_decision: {
+          request_id: resolution.request_id,
+          request_revision: resolution.request_revision,
+          resolution_id: resolution.id,
+          digest: resolution.context_digest,
+          control_generation: nextGeneration,
+          ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
+        },
+      }
+      const overrideActionKind = (option as DecisionOptionLike).action_kind
+      if (shouldContinue && overrideActionKind === 'reobserve_checks') {
+        const fulfilledReobserve = await fulfillDecisionReobserveChecksInTx(c, {
+          task,
+          nextGeneration,
           extendedMaxAttempts,
-        ],
-      )
-      if (taskStatus === 'CANCELLED') {
-        await closeOpenCheckTargetsOnTerminalInTx(
+          extraHandoffPatch: lastDecisionPatch,
+          decisionBinding: {
+            request_id: resolution.request_id,
+            request_revision: resolution.request_revision,
+            resolution_id: resolution.id,
+            digest: resolution.context_digest,
+          },
+          now,
+          actorId: 'local-operator',
+          reason: `人工覆盖执行同提交检查重观测（${reason.trim()}）`,
+        })
+        if (!fulfilledReobserve.ok) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
+          return fulfilledReobserve
+        }
+        taskStatus = fulfilledReobserve.value.taskStatus
+      } else {
+        assertManagedTicketStatusTransition(task.status, taskStatus, undefined, {
+          allowSameNonTerminal: true,
+        })
+        await c.query(
+          `UPDATE managed_ticket_task
+         SET status=$2,control_generation=control_generation+1,
+             pending_decision_id=NULL,pending_decision_revision=NULL,
+             lease_token=NULL,lease_until=NULL,last_error=$5,
+             max_attempts=COALESCE($6,max_attempts),updated_at=$3,
+             handoff=((((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'active_writer' - 'infra_backoff' - 'repeated_failure') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,active_rescue}') || $4::jsonb
+         WHERE id=$1`,
+          [
+            request.managed_ticket_task_id,
+            taskStatus,
+            now,
+            JSON.stringify(lastDecisionPatch),
+            shouldContinue ? null : 'STOPPED_BY_DECISION',
+            extendedMaxAttempts,
+          ],
+        )
+        if (taskStatus === 'CANCELLED') {
+          await closeOpenCheckTargetsOnTerminalInTx(
+            c,
+            request.managed_ticket_task_id,
+            'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+            now,
+          )
+        }
+        await syncNodeAndCancelWorkflowWritebackInTx(
           c,
           request.managed_ticket_task_id,
-          'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+          taskStatus,
+          `人工覆盖决定了停止（${reason.trim()}）`,
           now,
         )
       }
-      await syncNodeAndCancelWorkflowWritebackInTx(
-        c,
-        request.managed_ticket_task_id,
-        taskStatus,
-        `人工覆盖决定了停止（${reason.trim()}）`,
-        now,
-      )
       const promo = await applyInlineScopePromotionInTx(c, {
         target: { ...target, status: 'RESOLVED' },
         now,
@@ -2366,7 +2407,7 @@ export async function hasHumanConfirmedResolutionInTx(
 export interface DeterministicDecisionFulfillmentResult {
   readonly request: DecisionRequest
   readonly resolution: DecisionResolution
-  readonly taskStatus: 'READY' | 'CANCELLED'
+  readonly taskStatus: 'READY' | 'CANCELLED' | 'CHECKING' | 'PR_READY'
   readonly expandedScopePaths: readonly string[] | null
 }
 
@@ -2499,41 +2540,67 @@ export async function tryFulfillDecisionDeterministicallyInTx(
     await maybeExtendHighAutonomyAttemptsInTx(c, task.id, policies, input.now)
   }
 
-  const taskStatus: 'READY' | 'CANCELLED' = shouldContinue ? 'READY' : 'CANCELLED'
-  assertManagedTicketStatusTransition(
-    task.status,
-    taskStatus,
-    shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
-  )
-  await c.query(
-    `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
-       pending_decision_revision=NULL,control_generation=control_generation+1,
-       lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
-       handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $5::jsonb WHERE id=$1`,
-    [
-      task.id,
+  const detActionKind = (answerOption as DecisionOptionLike).action_kind
+  const detLastDecisionPatch = {
+    last_decision: {
+      request_id: resolution.request_id,
+      request_revision: resolution.request_revision,
+      resolution_id: resolution.id,
+      digest: resolution.context_digest,
+      control_generation: nextGeneration,
+      ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
+    },
+  }
+  let taskStatus: DeterministicDecisionFulfillmentResult['taskStatus'] = shouldContinue
+    ? 'READY'
+    : 'CANCELLED'
+  if (shouldContinue && detActionKind === 'reobserve_checks') {
+    const fulfilledReobserve = await fulfillDecisionReobserveChecksInTx(c, {
+      task,
+      nextGeneration,
+      extraHandoffPatch: detLastDecisionPatch,
+      decisionBinding: {
+        request_id: resolution.request_id,
+        request_revision: resolution.request_revision,
+        resolution_id: resolution.id,
+        digest: resolution.context_digest,
+      },
+      now: input.now,
+      actorId: 'keel.decision-acceptor',
+      reason: '项目明确决定确定性兑现同提交检查重观测（E3）',
+    })
+    if (!fulfilledReobserve.ok) {
+      await c.query('ROLLBACK TO SAVEPOINT keel_det_fulfill')
+      return fulfilledReobserve
+    }
+    taskStatus = fulfilledReobserve.value.taskStatus
+  } else {
+    assertManagedTicketStatusTransition(
+      task.status,
       taskStatus,
-      input.now,
-      shouldContinue ? null : 'STOPPED_BY_DECISION',
-      JSON.stringify({
-        last_decision: {
-          request_id: resolution.request_id,
-          request_revision: resolution.request_revision,
-          resolution_id: resolution.id,
-          digest: resolution.context_digest,
-          control_generation: nextGeneration,
-          ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
-        },
-      }),
-    ],
-  )
-  if (taskStatus === 'CANCELLED') {
-    await closeOpenCheckTargetsOnTerminalInTx(
-      c,
-      task.id,
-      'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
-      input.now,
+      shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
     )
+    await c.query(
+      `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
+         pending_decision_revision=NULL,control_generation=control_generation+1,
+         lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
+         handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $5::jsonb WHERE id=$1`,
+      [
+        task.id,
+        taskStatus,
+        input.now,
+        shouldContinue ? null : 'STOPPED_BY_DECISION',
+        JSON.stringify(detLastDecisionPatch),
+      ],
+    )
+    if (taskStatus === 'CANCELLED') {
+      await closeOpenCheckTargetsOnTerminalInTx(
+        c,
+        task.id,
+        'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+        input.now,
+      )
+    }
   }
   await ticketEvent(
     c,

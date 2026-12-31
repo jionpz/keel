@@ -51,6 +51,7 @@ import {
   findGitIgnoredPaths,
   verifyTaskObligationsForDeliveryInTx,
 } from './requirement-obligations.js'
+import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
@@ -60,6 +61,15 @@ import {
   isAncestor,
   resolveEffectiveDiffBase,
 } from './ticket-workspace.js'
+
+function isPgRowLockContentionError(cause: unknown): boolean {
+  if (typeof cause !== 'object' || cause === null) return false
+  const rec = cause as { code?: unknown; message?: unknown; detail?: unknown }
+  if (rec.code === '55P03') return true
+  const msg = typeof rec.message === 'string' ? rec.message : ''
+  const det = typeof rec.detail === 'string' ? rec.detail : ''
+  return /could not obtain lock on row|lock not available|55P03/i.test(`${msg} ${det}`)
+}
 
 async function checkCurrentMergeTargetFreshInTx(
   c: PoolClient,
@@ -373,7 +383,7 @@ export function mergeChangedPathsWithPullRequest(
   const combined = new Set(localFiles)
   for (const file of prFiles) {
     combined.add(file.filename)
-    if (file.previousFilename !== null && file.previousFilename !== '') {
+    if (typeof file.previousFilename === 'string' && file.previousFilename !== '') {
       combined.add(file.previousFilename)
     }
   }
@@ -1380,6 +1390,14 @@ export async function evaluateAndQueueMergeForReadyTicket(
                   }
                 : undefined
 
+            await restoreSameHeadStageAndWorkflowEvidenceInTx(c, {
+              taskId: task.id,
+              headSha: candidate.head_sha,
+              diffDigest: candidate.diff_digest,
+              now,
+              syncTaskToLand: task.current_stage !== 'land',
+            })
+
             const review = await findQualifyingReviewStage(
               c,
               task.id,
@@ -1620,6 +1638,14 @@ export async function evaluateAndQueueMergeForReadyTicket(
         }
         decisions.push(settled.value)
       } catch (candidateError) {
+        if (isPgRowLockContentionError(candidateError)) {
+          decisions.push({
+            taskId: candidate.task_id,
+            outcome: 'SKIPPED',
+            reasons: ['TASK_ROW_LOCKED'],
+          })
+          continue
+        }
         const failure = errorFrom(
           candidateError,
           'CONFLICT',
@@ -1638,6 +1664,15 @@ export async function evaluateAndQueueMergeForReadyTicket(
     }
     return ok(decisions)
   } catch (error) {
+    if (isPgRowLockContentionError(error) && options.taskId !== undefined) {
+      return ok([
+        {
+          taskId: options.taskId,
+          outcome: 'SKIPPED',
+          reasons: ['TASK_ROW_LOCKED'],
+        },
+      ])
+    }
     return err(errorFrom(error, 'CONFLICT', '评估自动合并红线或入队 merge_pr 失败'))
   }
 }

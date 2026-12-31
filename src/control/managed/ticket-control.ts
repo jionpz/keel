@@ -60,7 +60,7 @@ const RESUME_HANDOFF_CLEANUP_SQL =
   "handoff=((((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation' - 'active_writer') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}'"
 
 const REVERIFY_RESUME_HANDOFF_CLEANUP_SQL =
-  "handoff=((((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation' - 'active_writer' - 'execute_checkpoint' - 'ci_rework' - 'rework_envelope' - 'supervisor_guidance') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}'"
+  "handoff=((((((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation' - 'active_writer' - 'execute_checkpoint' - 'ci_rework' - 'rework_envelope' - 'supervisor_guidance') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,non_business_exit}') #- '{supervision,human_reeval}'"
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -262,13 +262,14 @@ export async function resumeManagedTicket(
     )
     const row = task.rows[0]
     if (row === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    const allowWaitingHumanReverify = mode === 'reverify' && row.status === 'WAITING_HUMAN'
+    const allowWaitingHumanReverify =
+      mode === 'reverify' && (row.status === 'WAITING_HUMAN' || row.status === 'PR_CHECKS_FAILED')
     if (row.status !== 'PAUSED' && !allowWaitingHumanReverify)
       return err(
         makeError(
           'CONFLICT',
           mode === 'reverify'
-            ? `ticket task 当前是 ${row.status}，只有 PAUSED 或 WAITING_HUMAN 支持 --reverify`
+            ? `ticket task 当前是 ${row.status}，只有 PAUSED、WAITING_HUMAN 或 PR_CHECKS_FAILED 支持 --reverify`
             : `ticket task 当前是 ${row.status}，不是 PAUSED`,
         ),
       )
@@ -287,7 +288,11 @@ export async function resumeManagedTicket(
     assertManagedTicketStatusTransition(
       row.status,
       'READY',
-      row.status === 'WAITING_HUMAN' ? 'DecisionAccepted' : 'ResumeTicket',
+      row.status === 'WAITING_HUMAN'
+        ? 'DecisionAccepted'
+        : row.status === 'PR_CHECKS_FAILED'
+          ? 'AutoRework'
+          : 'ResumeTicket',
     )
     if (await ticketHasBoundCheckTarget(taskId, c)) {
       const latestTarget = (
@@ -435,7 +440,7 @@ export async function resumeManagedTicket(
     const keepAcceptedExecute =
       mode === 'reverify'
         ? options.expandScope === undefined &&
-          ['execute', 'verify', 'review'].includes(row.current_stage) &&
+          ['execute', 'verify', 'review', 'land'].includes(row.current_stage) &&
           (await reverifyAcceptedExecuteInTx(c, row, now, { explicitReverify: true }))
         : mode === 'default' &&
           options.expandScope === undefined &&
@@ -571,7 +576,7 @@ export async function resumeManagedTicket(
       return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
     }
 
-    if (allowWaitingHumanReverify) {
+    if (allowWaitingHumanReverify || (mode === 'reverify' && row.pending_decision_id !== null)) {
       await c.query(
         `UPDATE managed_decision_request
          SET status='CANCELLED', updated_at=$2

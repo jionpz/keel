@@ -13,11 +13,13 @@ import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { parseRemoteUrl } from '../../fact/github-remote.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { readLivePrObservation } from '../../shared/live-pr-observation.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-writeback.js'
 import { selectLatestValidReviewComment } from '../review-marker.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS } from './escalation-policy.js'
 import { syncWaitingHumanPrState } from './pr-waiting-human-sync.js'
 import {
   checkHighAutonomyRootBudgetInTx,
@@ -621,6 +623,49 @@ export async function pollManagedPrReviewReworkDetailedOnce(
             }
           }
           continue
+        }
+        if (
+          candidate.status === 'WAITING_HUMAN' &&
+          deps.requiredChecks !== undefined &&
+          prState.value.state === 'open' &&
+          prState.value.headSha === candidate.head_sha
+        ) {
+          const prevObs = readLivePrObservation(candidate.handoff)
+          const prevObservedMs = prevObs === null ? Number.NaN : Date.parse(prevObs.observed_at)
+          const obsFresh =
+            Number.isFinite(prevObservedMs) &&
+            nowMs - prevObservedMs < MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS
+          if (!obsFresh) {
+            try {
+              const synced = await syncWaitingHumanPrState({
+                taskId: candidate.task_id,
+                pullRequestStates: deps.pullRequestStates,
+                requiredChecks: deps.requiredChecks,
+                preObservedPr: prState.value,
+                now,
+              })
+              if (!synced.ok && isRateLimitError(synced.error)) {
+                const retryAt = extractRetryAtIso(synced.error.detail, nowMs)
+                prReviewDomainRateLimits.set(domain, Date.parse(retryAt) || nowMs + 60_000)
+                await recordCandidateFailure({
+                  candidate,
+                  domain,
+                  scope: 'domain_rate_limit',
+                  error: synced.error,
+                  retryAt,
+                  truncated: false,
+                  skippedByBackoff: false,
+                  now,
+                })
+                continue
+              }
+              if (synced.ok && synced.value.kind === 'settled_same_head_checks_ready') {
+                continue
+              }
+            } catch {
+              // 等待人工同提交检查同步为尽力而为，不阻断评审评论轮询
+            }
+          }
         }
       }
 

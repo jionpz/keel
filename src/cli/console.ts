@@ -565,6 +565,7 @@ interface ResolvedCheckTargetContext {
   readonly id: string
   readonly headSha: string
   readonly status: string
+  readonly taskStatus: string
   readonly failureKind: string | null
   readonly reobserveDeadlineAt: string | null
   readonly remoteUrl: string
@@ -599,13 +600,16 @@ async function resolveTicketCheckTargetContext(
               id: string
               head_sha: string
               status: string
+              task_status: string
               failure_kind: string | null
               reobserve_deadline_at: string | null
               remote_url: string
             }>(
-              `SELECT id, head_sha, status, failure_kind, reobserve_deadline_at::text, remote_url
-               FROM managed_check_target
-               WHERE id=$1 AND task_id=$2`,
+              `SELECT ct.id, ct.head_sha, ct.status, t.status AS task_status, ct.failure_kind,
+                      ct.reobserve_deadline_at::text, ct.remote_url
+               FROM managed_check_target ct
+               JOIN managed_ticket_task t ON t.id = ct.task_id
+               WHERE ct.id=$1 AND ct.task_id=$2`,
               [match[1], ticketTaskId],
             ),
           )
@@ -615,6 +619,7 @@ async function resolveTicketCheckTargetContext(
               id: row.id,
               headSha: row.head_sha,
               status: row.status,
+              taskStatus: row.task_status,
               failureKind: row.failure_kind,
               reobserveDeadlineAt: row.reobserve_deadline_at,
               remoteUrl: row.remote_url,
@@ -629,14 +634,17 @@ async function resolveTicketCheckTargetContext(
       id: string
       head_sha: string
       status: string
+      task_status: string
       failure_kind: string | null
       reobserve_deadline_at: string | null
       remote_url: string
     }>(
-      `SELECT id, head_sha, status, failure_kind, reobserve_deadline_at::text, remote_url
-       FROM managed_check_target
-       WHERE task_id=$1
-       ORDER BY created_at DESC, id DESC
+      `SELECT ct.id, ct.head_sha, ct.status, t.status AS task_status, ct.failure_kind,
+              ct.reobserve_deadline_at::text, ct.remote_url
+       FROM managed_check_target ct
+       JOIN managed_ticket_task t ON t.id = ct.task_id
+       WHERE ct.task_id=$1
+       ORDER BY ct.created_at DESC, ct.id DESC
        LIMIT 1`,
       [ticketTaskId],
     ),
@@ -647,6 +655,7 @@ async function resolveTicketCheckTargetContext(
     id: row.id,
     headSha: row.head_sha,
     status: row.status,
+    taskStatus: row.task_status,
     failureKind: row.failure_kind,
     reobserveDeadlineAt: row.reobserve_deadline_at,
     remoteUrl: row.remote_url,
@@ -859,6 +868,7 @@ const defaultActions: ConsoleActions = {
     }
     if (
       synced.value.kind === 'settled_external_merge' ||
+      synced.value.kind === 'settled_same_head_checks_ready' ||
       synced.value.kind === 'head_updated_waiting_human'
     ) {
       return {
@@ -940,7 +950,10 @@ const defaultActions: ConsoleActions = {
         },
       }
     }
-    if (targetCtx.status !== 'FAILED' || targetCtx.reobserveDeadlineAt !== null) {
+    if (
+      targetCtx.status !== 'FAILED' ||
+      (targetCtx.taskStatus === 'PR_CHECKS_FAILED' && targetCtx.reobserveDeadlineAt !== null)
+    ) {
       return {
         status: 409,
         body: {
@@ -1021,10 +1034,13 @@ const defaultActions: ConsoleActions = {
     }
   },
   async ticketRecover(ticketTaskId, input) {
+    const remoteUrl = await resolveTicketRemoteUrl(ticketTaskId)
+    const gateways = await resolveGitHubPrGateways(remoteUrl)
     const res = await applyManagedRecovery({
       taskIds: [ticketTaskId],
       dryRun: input?.dryRun !== false,
       maxApply: 1,
+      ...(gateways.requiredChecks === undefined ? {} : { requiredChecks: gateways.requiredChecks }),
     })
     if (!res.ok) {
       return {
