@@ -1,4 +1,4 @@
-import { mkdir, realpath, rm } from 'node:fs/promises'
+import { lstat, mkdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -43,11 +43,14 @@ import {
   commitExists,
   createTicketRepository,
   diffDigest,
+  formatWorkflowNodeBranch,
   inspectTicketWorktree,
   integrateDependencyCommits,
   isAncestor,
   populateConflictInputRefsAndSummary,
   probeAndIntegrateDependencyCommits,
+  reattachWorktreeToBoundBranch,
+  resolveExpectedTicketBranchInTx,
 } from './ticket-workspace.js'
 import {
   attachNodeTicket,
@@ -200,8 +203,7 @@ async function nodeBaseCommit(
 }
 
 function nodeBranch(workflow: ManagedWorkflow, node: ManagedWorkflowNode): string {
-  const suffix = node.node_key.replace(/[^A-Za-z0-9._-]/g, '-')
-  return `ai/wf-${workflow.id.slice(0, 8)}-${suffix}`
+  return formatWorkflowNodeBranch(workflow.id, node.node_key)
 }
 
 export async function cloneFromManagedSource(
@@ -426,6 +428,12 @@ async function ensureWorktree(
         )
           return err(makeError('CONFLICT', '既有 ticket worktree 与图基线不一致'))
         return ok({ path: existing.value.path, branch, baseCommit })
+      }
+    } else if (node.ticket_task_id === null) {
+      // #721-5：尚未绑定在途任务的节点工作树若残留上次 clone 中断的半成品目录，自动清理后重新克隆自愈
+      const stat = await lstat(path).catch(() => null)
+      if (stat !== null && !stat.isSymbolicLink()) {
+        await rm(path, { recursive: true, force: true })
       }
     }
   } catch {
@@ -985,10 +993,34 @@ async function archiveNode(
       const head = typeof handoff.head_sha === 'string' ? handoff.head_sha : null
       if (head === null || !/^[a-f0-9]{40}$/.test(head))
         return err(makeError('STALE_EVIDENCE', 'archive 缺少准确 head SHA'))
-      const inspected = await inspectTicketWorktree(ticket.worktree_path)
+      let inspected = await inspectTicketWorktree(ticket.worktree_path)
       if (!inspected.ok) return inspected
       if (!inspected.value.clean || inspected.value.head !== head)
         return err(makeError('STALE_EVIDENCE', 'archive 工作树不再匹配 handoff head'))
+      if (inspected.value.branch === 'HEAD' || !inspected.value.branch.startsWith('ai/')) {
+        const expectedBranch = await resolveExpectedTicketBranchInTx(c, ticket, {
+          workflowNode: { workflow_id: workflow.id, node_key: currentNode.node_key },
+          stages,
+        })
+        const reattached = await reattachWorktreeToBoundBranch({
+          worktreePath: ticket.worktree_path,
+          expectedBranch,
+          targetHeadSha: head,
+          baselineCommit: ticket.baseline_commit,
+          expectedInputCommit: head,
+        })
+        if (reattached.ok && reattached.value.reattached) {
+          inspected = {
+            ...inspected,
+            value: {
+              path: reattached.value.path,
+              head: reattached.value.head,
+              branch: reattached.value.branch,
+              clean: reattached.value.clean,
+            },
+          }
+        }
+      }
       const diff = await diffDigest(ticket.worktree_path, ticket.baseline_commit, head)
       if (!diff.ok) return diff
       if (handoff.diff_digest !== diff.value)

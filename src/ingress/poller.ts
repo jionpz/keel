@@ -102,6 +102,7 @@ export interface PollIssueInput {
     readonly worktreeRoot?: string
     readonly continuation?: InterruptedIssueContinuation
     readonly operatorRedrive?: true
+    readonly allowDuplicatePr?: true
     readonly firstEligibleAt?: string
     readonly backfill?: boolean
   }
@@ -150,6 +151,12 @@ export interface PollerDeps {
       repoId: string,
       externalRef: string,
     ) => Promise<InterruptedIssueContinuation | undefined>
+    /** 判定最新工作流已 DONE 的原单是否在完结后确系被重新打开（Reopen）且无开放 PR，支持开启新世代工作流续接（#721-4） */
+    readonly shouldRedriveReopenedDoneIssue?: (input: {
+      readonly repo: RepoRow
+      readonly externalRef: string
+      readonly issue: ListedIssue
+    }) => Promise<boolean>
   }
   readonly reconcile: ReconcileDeps
   readonly reconcileSources?: (
@@ -415,6 +422,7 @@ export async function scanOnce(
       claimed.add(issueUrl)
 
       let continuation: InterruptedIssueContinuation | undefined
+      let reopenedDoneRedrive = false
       const existingStatus =
         batchedStatuses !== undefined
           ? batchedStatuses.get(externalRef)
@@ -422,8 +430,17 @@ export async function scanOnce(
       if (existingStatus !== undefined) {
         if (existingStatus === 'CANCELLED' && deps.managed.interruptedContinuation !== undefined) {
           continuation = await deps.managed.interruptedContinuation(repo.id, externalRef)
+        } else if (
+          existingStatus === 'DONE' &&
+          deps.managed.shouldRedriveReopenedDoneIssue !== undefined
+        ) {
+          reopenedDoneRedrive = await deps.managed.shouldRedriveReopenedDoneIssue({
+            repo,
+            externalRef,
+            issue,
+          })
         }
-        if (continuation === undefined) {
+        if (continuation === undefined && !reopenedDoneRedrive) {
           stats.skipped += 1
           if (deps.intakeVisibility?.onAcceptedOrExistingBatch !== undefined) {
             existingIssueNumbersToClear.push(issue.number)
@@ -472,6 +489,7 @@ export async function scanOnce(
               ? {}
               : { worktreeRoot: managedConfig.worktreeRoot }),
             ...(continuation === undefined ? {} : { continuation }),
+            ...(reopenedDoneRedrive ? { operatorRedrive: true as const } : {}),
           },
         },
       }

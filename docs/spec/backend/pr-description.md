@@ -16,7 +16,7 @@
 模板字段来自已落库事实，不从 `land` 阶段的模型自报标题重新生成：
 
 - legacy：最新未取代的 `stage_outcome/develop` 产物里的 `commit_message`；
-- managed：land 时的语义提交首行；HEAD 是同步目标分支产生的 merge commit 时，读取票内实际提交。有模板时按模板解析。
+- managed：首先剥离接单信封前缀 `GitHub issue <ref>：`（兼容新单直通标题与存量 `ticket_title`），使原单本身符合 Conventional Commits 或仓库 `commit_policy` 的标题优先保留；当原单标题不满足规范需取语义提交首行时，`resolveSemanticCommitMessage` 在 `effectiveBase..HEAD` 区间按时间正序（`--reverse`）优先选取该分支最早符合 Conventional Commits 的主实现提交（无规范提交时回退首条非 merge 提交；HEAD 为 `merge_sync` 合并提交时同样排除上游合入提交），避免开 PR 前经历 `verify`/`review` 返工后误用末尾 `fix:`/`test:` 补丁提交覆盖整张 PR 主标题（`#721-26`）。有模板时按模板解析。
 
 渲染时先压缩字段空白，再截断到 100 个 Unicode 字符；`commit_message_check` 是正则时，
 最终标题还必须匹配该正则，否则退回来源标题。`hook` 无法在标题阶段执行，只按模板校验。

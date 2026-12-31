@@ -868,13 +868,28 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         if (
           existingStatus !== undefined &&
           existingStatus !== 'CANCELLED' &&
-          existingStatus !== 'FAILED'
+          existingStatus !== 'FAILED' &&
+          existingStatus !== 'DONE'
         ) {
           throw new Error(
             `issue ${externalRef} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
           )
         }
         const provider = new GitHubProvider()
+        let verifiedDoneIssue: Awaited<ReturnType<GitHubProvider['getIssue']>> | null = null
+        if (existingStatus === 'DONE') {
+          verifiedDoneIssue = await provider.getIssue(repo.remote_url, issueNumber)
+          if (!verifiedDoneIssue.ok) {
+            throw new Error(
+              `无法核对 issue ${externalRef} 的远端状态：${verifiedDoneIssue.error.detail}`,
+            )
+          }
+          if (verifiedDoneIssue.value.state !== 'open') {
+            throw new Error(
+              `issue ${externalRef} 对应工作流已 DONE 且远端原单当前已关闭（state=${verifiedDoneIssue.value.state}）；请先在 GitHub 重新打开（Reopen）原单后再执行 issue-redrive`,
+            )
+          }
+        }
         if (!allowDuplicatePr) {
           const liveOpenOrMerged = await findLiveOpenOrMergedPrsForExternalIssue({
             repoId: repo.id,
@@ -887,8 +902,12 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
               `无法核对 issue ${externalRef} 的历史绑定 PR 远端状态：${liveOpenOrMerged.error.detail}`,
             )
           }
-          if (liveOpenOrMerged.value.length > 0) {
-            const first = liveOpenOrMerged.value[0]
+          // #721-4：上代已终态 DONE 工作流正常合入的历史 merged PR 自动豁免；任何远端仍 open 的 PR 或 CANCELLED/FAILED 残留的已合并 PR 继续阻断
+          const blockingPrs = liveOpenOrMerged.value.filter(
+            (entry) => !(entry.liveState === 'merged' && entry.workflowStatus === 'DONE'),
+          )
+          if (blockingPrs.length > 0) {
+            const first = blockingPrs[0]
             throw new Error(
               `issue ${externalRef} 仍存在远端 ${first?.liveState ?? 'open'} PR #${first?.prNumber ?? '?'}（task=${first?.taskId ?? '?'}，status=${first?.taskStatus ?? '?'}）；请先运行 ticket-reconcile-pr / 关闭旧 PR，或显式传入 --allow-duplicate-pr`,
             )
@@ -903,6 +922,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
             label: repo.issue_label,
             managed: {
               operatorRedrive: true,
+              ...(allowDuplicatePr ? { allowDuplicatePr: true as const } : {}),
               externalRef,
               issueNumber,
               remoteUrl: repo.remote_url,
@@ -914,7 +934,10 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
             },
           },
           {
-            getIssue: (remoteUrl, num) => provider.getIssue(remoteUrl, num),
+            getIssue: (remoteUrl, num) =>
+              verifiedDoneIssue !== null && remoteUrl === repo.remote_url && num === issueNumber
+                ? Promise.resolve(verifiedDoneIssue)
+                : provider.getIssue(remoteUrl, num),
             listIssueComments: (remoteUrl, num) => provider.listIssueComments(remoteUrl, num),
           },
         )

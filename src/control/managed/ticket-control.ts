@@ -28,7 +28,11 @@ import {
   ticketEvent,
   validateManagedTicketStatusTransition,
 } from './ticket-store.js'
-import { snapshotAndResetWorktree } from './ticket-workspace.js'
+import {
+  reattachWorktreeToBoundBranch,
+  resolveExpectedTicketBranchInTx,
+  snapshotAndResetWorktree,
+} from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   lockWorkflowForTaskResumeInTx,
@@ -322,7 +326,7 @@ export async function resumeManagedTicket(
       const latestFailedOrRework =
         (latestTarget?.status === 'FAILED' || (hasPrRework && latestTarget?.status === 'READY')) &&
         ciReworkHeadAligned &&
-        (row.current_stage === 'execute' || row.current_stage === 'verify') &&
+        ['execute', 'verify', 'review', 'land'].includes(row.current_stage) &&
         row.pending_decision_id === null &&
         row.lease_token === null
       const resettable = await canResetBoundCiRework(c, row)
@@ -467,28 +471,29 @@ export async function resumeManagedTicket(
     if (mode === 'adopt-commit') {
       const adopted = await adoptManagedTicketCommitInTx(c, row, now)
       if (!adopted.ok) return failWithRollback(adopted)
+      const nextStage = adopted.value.nextStage ?? 'verify'
       await c.query(
         `UPDATE managed_ticket_task
-         SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
+         SET status='READY',current_stage=$6,attempts=GREATEST(attempts,$4),
              max_attempts=GREATEST(max_attempts, COALESCE($5, max_attempts)),
              ${RESUME_HANDOFF_CLEANUP_SQL},
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
-        [now, generation, taskId, adopted.value.attempt, extendedSliceMaxAttempts],
+        [now, generation, taskId, adopted.value.attempt, extendedSliceMaxAttempts, nextStage],
       )
       await ticketEvent(c, taskId, 'ManagedTicketResumed', {
         controlGeneration: generation,
         mode,
         adoptedCommit: adopted.value.commit,
-        nextStage: 'verify',
+        nextStage,
         ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       })
       await syncWorkflowOnTaskResumeInTx(c, taskId, now)
       return ok({
         taskId,
         status: 'READY',
-        stage: 'verify',
+        stage: nextStage,
         adoptedCommit: adopted.value.commit,
         ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
         controlGeneration: generation,
@@ -506,11 +511,13 @@ export async function resumeManagedTicket(
       }
       let worktreeBackupRef: string | undefined
       if (assessment.kind !== 'clean') {
+        const expectedBranch = await resolveExpectedTicketBranchInTx(c, row)
         const cleaned = await snapshotAndResetWorktree(
           row.worktree_path,
           assessment.expectedInput,
           taskId,
           now,
+          expectedBranch,
         )
         if (!cleaned.ok) return failWithRollback(cleaned)
         worktreeBackupRef = cleaned.value.backupRef
@@ -560,16 +567,29 @@ export async function resumeManagedTicket(
       )
     }
     if (assessment?.kind === 'drifted') {
-      return failWithRollback(
-        err(
-          makeError(
-            'CONFLICT',
-            `worktree 存在${assessment.clean ? '' : '未提交改动或'}漂移` +
-              `（HEAD=${assessment.head}，绑定输入=${assessment.expectedInput}）；` +
-              `直接恢复会被认领校验再次暂停，请使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 自动备份现场并重置后恢复`,
+      // #721-35：若仅因 detached HEAD / 脱离 ai/* 分支被判为 drifted，而工作树干净且 HEAD 精确等于 expectedInput，直接自动归位放行
+      if (assessment.clean && assessment.head === assessment.expectedInput) {
+        const expectedBranch = await resolveExpectedTicketBranchInTx(c, row)
+        const reattached = await reattachWorktreeToBoundBranch({
+          worktreePath: row.worktree_path,
+          expectedBranch,
+          targetHeadSha: assessment.expectedInput,
+          baselineCommit: row.baseline_commit,
+          expectedInputCommit: assessment.expectedInput,
+        })
+        if (!reattached.ok) return failWithRollback(reattached)
+      } else {
+        return failWithRollback(
+          err(
+            makeError(
+              'CONFLICT',
+              `worktree 存在${assessment.clean ? '' : '未提交改动或'}漂移` +
+                `（HEAD=${assessment.head}，绑定输入=${assessment.expectedInput}）；` +
+                `直接恢复会被认领校验再次暂停，请使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 自动备份现场并重置后恢复`,
+            ),
           ),
-        ),
-      )
+        )
+      }
     }
 
     if (assessment?.kind === 'missing_worktree' && mode === 'reverify') {

@@ -5,7 +5,7 @@
 
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, rename, rm } from 'node:fs/promises'
+import { lstat, mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { err, ok, type Result } from '../contracts/errors.js'
@@ -212,28 +212,42 @@ export class GitWorkspace {
 
   private async ensureGitDir(repoId: string, remoteUrl: string): Promise<Result<string>> {
     const bare = this.managedMirrorPath(repoId)
-    if (existsSync(bare)) {
+    const stat = await lstat(bare).catch(() => null)
+    if (stat !== null) {
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        return err(
+          workspaceError('git_dir_invalid', {
+            path: bare,
+            detail: '目标裸仓库缓存路径不是普通目录（拒绝符号链接或普通文件）',
+          }),
+        )
+      }
       const isBare = await this.execGit(['-C', bare, 'rev-parse', '--is-bare-repository'])
         .then((r) => r.stdout.trim() === 'true')
         .catch(() => false)
       if (isBare) return ok(bare)
-      return err(
-        workspaceError('git_dir_invalid', {
-          path: bare,
-          detail: '不是有效的裸仓库（可能是上次 clone 中断）；确认后可手动删除',
-        }),
-      )
+      if (existsSync(join(bare, '.git'))) {
+        return err(
+          workspaceError('git_dir_invalid', {
+            path: bare,
+            detail: '目标裸仓库缓存路径包含非裸工作树 .git，拒绝覆盖',
+          }),
+        )
+      }
+      // #721-5：受管裸仓缓存路径残留上次 clone 中断的半成品目录时，在 per-repo 锁内自动清理重建自愈
+      await rm(bare, { recursive: true, force: true })
     }
     await mkdir(join(this.root, 'repos'), { recursive: true })
-    const tmp = join(this.root, 'repos', `.tmp-${repoId}-${process.pid}`)
-    await rm(tmp, { recursive: true, force: true })
+    const tmp = join(this.root, 'repos', `.tmp-${repoId}-${process.pid}-${Date.now()}`)
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined)
     try {
       await this.execGit(['clone', '--bare', remoteUrl, tmp], { auth: remoteUrl })
       await rename(tmp, bare)
       return ok(bare)
     } catch (e) {
-      await rm(tmp, { recursive: true, force: true }).catch(() => undefined)
       return err(workspaceError('git_dir_invalid', { path: bare, detail: this.redact(e) }))
+    } finally {
+      await rm(tmp, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 

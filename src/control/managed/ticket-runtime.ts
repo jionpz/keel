@@ -144,6 +144,9 @@ import {
   confirmWriterProcessExited,
   diffDigest,
   inspectTicketWorktree,
+  isAncestor,
+  reattachWorktreeToBoundBranch,
+  resolveExpectedTicketBranchInTx,
   worktreeStateFingerprint,
 } from './ticket-workspace.js'
 import {
@@ -324,10 +327,38 @@ async function runClaimedManagedTicket(
         : 'ACTIVE_WRITER_UNCERTAIN: 无法确认前序执行进程已退出，隔离现场并暂停恢复',
     )
   }
-  const worktree = await inspectTicketWorktree(claim.task.worktree_path)
+  let worktree = await inspectTicketWorktree(claim.task.worktree_path)
   if (!worktree.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', worktree.error.detail)
   const isolated = await isolationViolations(worktree.value.path)
   if (!isolated.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', isolated.error.detail)
+  // #721-35：工作树干净且处于 detached HEAD（或非 execute 阶段偏离 ai/* 分支）时，核验基线后代关系后无损自动归位
+  if (
+    worktree.value.clean &&
+    (worktree.value.branch === 'HEAD' ||
+      (stage !== 'execute' && !worktree.value.branch.startsWith('ai/')))
+  ) {
+    const expectedBranch = await asRole('keel_control', (c) =>
+      resolveExpectedTicketBranchInTx(c, claim.task, { workflowNode, stages: previous }),
+    )
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: claim.task.worktree_path,
+      expectedBranch,
+      targetHeadSha: worktree.value.head,
+      baselineCommit: claim.task.baseline_commit,
+      expectedInputCommit: expectedInput,
+    })
+    if (reattached.ok && reattached.value.reattached) {
+      worktree = {
+        ...worktree,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
+  }
   const commitPolicyRework =
     stage === 'execute'
       ? commitPolicyReworkForTask(
@@ -1565,6 +1596,36 @@ async function runClaimedManagedTicket(
   let after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok)
     return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
+  // #721-35：execute 结束后若执行器把工作树留在 detached HEAD 或临时非 ai/* 分支，且工作树干净、HEAD 为合法后代，原地归位至绑定 ai/* 分支
+  if (
+    stage === 'execute' &&
+    after.value.clean &&
+    (after.value.branch === 'HEAD' || !after.value.branch.startsWith('ai/')) &&
+    (after.value.head === inputCommit ||
+      (await isAncestor(claim.task.worktree_path, claim.task.baseline_commit, after.value.head)))
+  ) {
+    const expectedBranch = await asRole('keel_control', (c) =>
+      resolveExpectedTicketBranchInTx(c, claim.task, { workflowNode, stages: previous }),
+    )
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: claim.task.worktree_path,
+      expectedBranch,
+      targetHeadSha: after.value.head,
+      baselineCommit: claim.task.baseline_commit,
+      expectedInputCommit: inputCommit,
+    })
+    if (reattached.ok && reattached.value.reattached) {
+      after = {
+        ...after,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
+  }
   const cleanStageRefNorm =
     (stage === 'verify' || stage === 'review') &&
     after.value.clean &&

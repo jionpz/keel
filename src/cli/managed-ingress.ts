@@ -19,6 +19,7 @@ import { readRepoAutonomyCapabilitiesInTx } from '../control/managed/autonomy-ru
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { resolveEffectiveRoutePackageSource } from '../control/managed/default-route-package.js'
+import { findLiveOpenOrMergedPrsForExternalIssue } from '../control/managed/pr-reality-reconciler.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
   recordIntakeSpecSupplements,
@@ -34,7 +35,13 @@ import {
 } from '../control/trusted-comments.js'
 import { asRole } from '../fact/db.js'
 import type { TokenResolver } from '../fact/github-auth.js'
-import { GitHubProvider, type IssueInfo, type IssueList } from '../fact/github-provider.js'
+import {
+  GitHubProvider,
+  type IssueInfo,
+  type IssueLifecycleEventList,
+  type IssueList,
+  type ListedIssue,
+} from '../fact/github-provider.js'
 import { resolveKeelHome } from '../fact/project-root.js'
 import {
   createSafeDetail,
@@ -334,6 +341,107 @@ export async function cancelManagedIssueWorkflow(
   return ok({ advanced: true, transitionId: 'ManagedWorkflowCancelled', reason: null })
 }
 
+/**
+ * 判定最新工作流为终态 `DONE` 的 open issue 是否在完结后确系被重新打开（Reopen）（#721-4）：
+ * - 普通从未关闭过的 `DONE` open issue（如 `pr_ready` / `comment` 回写完结后原单本就保持 `OPEN`）必须返回 `false` 防止死循环；
+ * - 必须无任何非终态工作流且无远端仍处于 `open` 的历史绑定 PR；
+ * - 必须满足以下两类零误报证据之一：
+ *   1. 证据 A：`issue_delivery` 中存在该最新 `DONE` 工作流 `w.id` 已成功投递的关单记录（`close_reason IS NOT NULL AND delivered_at IS NOT NULL`），而当前该单在 GitHub 为 `open`；
+ *   2. 证据 B：`issue.stateReason === 'reopened'`，且按需核查 `listIssueLifecycleEvents` 最新一条 `reopened` 事件发生时间严格晚于 `w.updated_at`。
+ */
+export async function shouldRedriveReopenedDoneIssue(
+  input: {
+    readonly repo: RepoRow
+    readonly externalRef: string
+    readonly issue: ListedIssue
+  },
+  deps: {
+    readonly pullRequestStates: PullRequestStateGateway
+    readonly listIssueLifecycleEvents: (
+      remoteUrl: string,
+      issueNumber: number,
+    ) => Promise<Result<IssueLifecycleEventList>>
+  },
+): Promise<boolean> {
+  const dbSnapshot = await asRole('keel_control', async (c) => {
+    const hasNonTerminal =
+      (
+        await c.query(
+          `SELECT 1 FROM managed_workflow
+           WHERE repo_id = $1
+             AND external_issue = $2
+             AND status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+           LIMIT 1`,
+          [input.repo.id, input.externalRef],
+        )
+      ).rowCount !== 0
+    if (hasNonTerminal) return null
+
+    const latest = (
+      await c.query<{
+        id: string
+        status: ManagedWorkflowStatus
+        updated_at: string
+        had_delivered_close: boolean
+      }>(
+        `SELECT w.id,
+                w.status,
+                w.updated_at::text AS updated_at,
+                EXISTS (
+                  SELECT 1 FROM issue_delivery d
+                  WHERE d.managed_workflow_id = w.id
+                    AND d.close_reason IS NOT NULL
+                    AND d.delivered_at IS NOT NULL
+                ) AS had_delivered_close
+         FROM managed_workflow w
+         WHERE w.repo_id = $1
+           AND w.external_issue = $2
+         ORDER BY w.created_at DESC, w.id DESC
+         LIMIT 1`,
+        [input.repo.id, input.externalRef],
+      )
+    ).rows[0]
+    if (latest === undefined || latest.status !== 'DONE') return null
+    return latest
+  })
+  if (dbSnapshot === null) return false
+
+  let verifiedReopenedAfterDone = dbSnapshot.had_delivered_close
+  if (!verifiedReopenedAfterDone) {
+    if (input.issue.stateReason !== 'reopened') {
+      return false
+    }
+    const wfUpdatedMs = Date.parse(dbSnapshot.updated_at)
+    if (!Number.isFinite(wfUpdatedMs)) return false
+    const lifecycle = await deps.listIssueLifecycleEvents(input.repo.remote_url, input.issue.number)
+    if (!lifecycle.ok) return false
+    let latestReopenedMs = Number.NEGATIVE_INFINITY
+    for (const ev of lifecycle.value.events) {
+      if (ev.event !== 'reopened') continue
+      const ts = Date.parse(ev.createdAt)
+      if (Number.isFinite(ts) && ts > latestReopenedMs) {
+        latestReopenedMs = ts
+      }
+    }
+    if (!Number.isFinite(latestReopenedMs) || !(latestReopenedMs > wfUpdatedMs)) {
+      return false
+    }
+    verifiedReopenedAfterDone = true
+  }
+
+  const livePrs = await findLiveOpenOrMergedPrsForExternalIssue({
+    repoId: input.repo.id,
+    remoteUrl: input.repo.remote_url,
+    externalIssue: input.externalRef,
+    pullRequestStates: deps.pullRequestStates,
+  })
+  if (!livePrs.ok) return false
+  if (livePrs.value.some((entry) => entry.liveState === 'open')) {
+    return false
+  }
+  return true
+}
+
 /** 历史台账已有的接续标记。不会以新发现的 PR 关闭创建重驱动。 */
 export const MANAGED_REDRIVE_CANCEL_MARKER = '未合并关闭，重驱动新 workflow'
 
@@ -587,6 +695,7 @@ export async function runManagedIssue(
     externalIssue: m.externalRef,
     ...(m.operatorRedrive || continuation ? {} : { skipExistingIssue: true as const }),
     ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
+    ...(m.allowDuplicatePr ? { allowDuplicatePr: true as const } : {}),
     ...(m.firstEligibleAt === undefined ? {} : { firstEligibleAt: m.firstEligibleAt }),
     ...(m.backfill === true ? { backfillOfMissedIntake: true } : {}),
     intakeIssueBodyDigest,
@@ -666,6 +775,11 @@ export interface IntakeReadDeps {
     repoId: string,
     externalRef: string,
   ) => Promise<InterruptedIssueContinuation | undefined>
+  readonly shouldRedriveReopenedDoneIssue?: (input: {
+    readonly repo: RepoRow
+    readonly externalRef: string
+    readonly issue: ListedIssue
+  }) => Promise<boolean>
   readonly runManagedIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
   readonly now?: () => string
   readonly log?: (line: Record<string, unknown>) => void
@@ -715,6 +829,14 @@ export function createIntakeDeps(options: {
       interruptedContinuation:
         deps.interruptedContinuation ??
         ((repoId, ref) => findInterruptedIssueContinuation(repoId, ref, { gateway: provider })),
+      shouldRedriveReopenedDoneIssue:
+        deps.shouldRedriveReopenedDoneIssue ??
+        ((item) =>
+          shouldRedriveReopenedDoneIssue(item, {
+            pullRequestStates: provider,
+            listIssueLifecycleEvents: (remoteUrl, issueNumber) =>
+              provider.listIssueLifecycleEvents(remoteUrl, issueNumber),
+          })),
     },
     runIssue:
       deps.runManagedIssue ??

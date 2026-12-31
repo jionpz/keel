@@ -636,11 +636,23 @@ describe('managed baseline mirror', () => {
     }
   })
 
-  it('withManagedMirrorLock 串行化共享 bare mirror 操作且半成品裸仓库拒绝复用', async () => {
+  it('withManagedMirrorLock 串行化共享 bare mirror 操作，半成品裸仓库自动清理自愈且非裸工作树拒绝覆盖 (#721-5)', async () => {
     const badBare = join(root, 'repos', `${repoId}.git`)
     mkdirSync(badBare, { recursive: true })
+    writeFileSync(join(badBare, 'partial.tmp'), 'interrupted clone\n')
     const g = new GitWorkspace({ root })
-    const failed = await g.prepareManagedBaseline(repoId, `file://${origin}`, 'main', randomUUID())
+    const healed = await g.prepareManagedBaseline(repoId, `file://${origin}`, 'main', randomUUID())
+    expect(healed.ok).toBe(true)
+
+    const nonBareRepoId = `${repoId}-worktree`
+    const nonBare = join(root, 'repos', `${nonBareRepoId}.git`)
+    mkdirSync(join(nonBare, '.git'), { recursive: true })
+    const failed = await g.prepareManagedBaseline(
+      nonBareRepoId,
+      `file://${origin}`,
+      'main',
+      randomUUID(),
+    )
     expect(failed.ok).toBe(false)
     if (!failed.ok) expect(failed.error.detail).toContain('[git_dir_invalid]')
 

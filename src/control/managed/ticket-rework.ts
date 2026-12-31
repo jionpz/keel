@@ -668,7 +668,8 @@ export async function verifyWorktreeCommitProvenance(input: {
             record.package_digest === task.package_digest,
         )) ||
       !expectedInputMatches ||
-      checkpoint.branch !== worktree.branch ||
+      (checkpoint.branch !== worktree.branch &&
+        !(checkpoint.branch === 'HEAD' && worktree.branch.startsWith('ai/'))) ||
       (checkpoint.head_commit !== effectiveHead &&
         checkpoint.head_commit !== normalizedCommitMetadata?.previousHeadSha) ||
       checkpoint.tree_sha !== liveTreeSha ||
@@ -1130,7 +1131,7 @@ export function hasExecuteEvidence(
     const git = objectRecord(objectRecord(record.evidence)?.git)
     return (
       git?.output_commit === binding.commit &&
-      git.branch === branch &&
+      (git.branch === branch || (git.branch === 'HEAD' && branch.startsWith('ai/'))) &&
       git.clean === true &&
       git.diff_digest === diff &&
       record.evidence_digest === sha256CanonicalJson(record.evidence)

@@ -21,6 +21,13 @@ import {
 
 const ABSOLUTE_REF = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
 const RELATIVE_REF = /^#([1-9]\d*)$/
+const MANAGED_ISSUE_TITLE_ENVELOPE_RE = /^GitHub\s+issue\s+\S+?[：:]\s*/i
+
+/** 剥离 managed 接单信封前缀（`GitHub issue owner/repo#N：...`），兼容新单与存量 `ticket_title`。 */
+export function stripManagedIssueTitleEnvelope(raw: string): string {
+  const stripped = raw.replace(MANAGED_ISSUE_TITLE_ENVELOPE_RE, '').trim()
+  return stripped !== '' ? stripped : raw
+}
 
 export type IssueReferenceClosingMode = 'closes' | 'refs'
 
@@ -217,7 +224,7 @@ export function pullRequestTitle(input: {
   readonly policy?: RepoCommitPolicy
   readonly commitMessage?: CommitMessageFields | string | null
 }): string {
-  const fallback = singleLineTitle(input.issueTitle)
+  const fallback = singleLineTitle(stripManagedIssueTitleEnvelope(input.issueTitle))
   const policy = input.policy
   const message = input.commitMessage
   const header = typeof message === 'string' ? (message.split('\n', 1)[0] ?? '').trimEnd() : ''
