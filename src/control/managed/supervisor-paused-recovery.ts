@@ -58,6 +58,7 @@ import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
   hasActiveDelegatedMergeAuthority,
   MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+  MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS,
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
@@ -69,6 +70,11 @@ import { classifyMergedObservation } from './merge-observation.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { lockGuardedTaskForRecoveryInTx } from './recovery-primitives.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
+import {
+  observeLiveSameHeadChecks,
+  settleSameHeadCheckTargetReadyInTx,
+} from './same-head-check-settlement.js'
+import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
 import { mergeSupervisionHandoffJson } from './supervisor-handoff.js'
 import {
   computeSqlEpochTagInTx,
@@ -84,6 +90,7 @@ import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
+  moveWorkflowNodeAndSyncInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
@@ -256,17 +263,31 @@ async function resumePausedTaskToPrReadyInTx(
   if (ct === null) return false
   const nextGen = Number(locked.control_generation) + 1
   assertManagedTicketStatusTransition(locked.status, 'PR_READY', 'ReconcilePrReady')
-  const taskForRebind = { ...locked, control_generation: nextGen }
+  const restored = await restoreSameHeadStageAndWorkflowEvidenceInTx(c, {
+    taskId: locked.id,
+    headSha: ct.head_sha,
+    diffDigest: ct.diff_digest,
+    now,
+    extraHandoffPatch: handoff,
+  })
+  const mergedHandoff = mergeSupervisionHandoffJson(restored.cleanedHandoff, {
+    clearInfraBackoff: true,
+    clearNonBusinessExit: true,
+  })
+  const taskForRebind = { ...locked, status: 'PR_READY' as const, control_generation: nextGen }
   await c.query(
     `UPDATE managed_ticket_task
-     SET status='PR_READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+     SET status='PR_READY', current_stage='land', control_generation=$2, lease_token=NULL, lease_until=NULL,
          last_error=NULL, handoff=$3::jsonb, updated_at=$4
      WHERE id=$1`,
-    [locked.id, nextGen, JSON.stringify(handoff), now],
+    [locked.id, nextGen, mergedHandoff, now],
   )
   const rebound = await rebindCheckTargetPermitIfNeededInTx(c, taskForRebind, ct, now)
-  if (!rebound.rebound) throw new Error('PR_READY_PERMIT_REBIND_FAILED')
+  if (!rebound.rebound && !(await checkAuthorizationAvailable(c, rebound.target, nextGen, now))) {
+    throw new Error('PR_READY_PERMIT_REBIND_FAILED')
+  }
   await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+  await moveWorkflowNodeAndSyncInTx(c, locked.id, 'PR_READY', null, now)
   await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
     anomaly,
     action,
@@ -1265,6 +1286,190 @@ async function lockPausedCiNoPathTaskInTx(
   return locked
 }
 
+/**
+ * 针对非人工暂停的 PAUSED 任务（含 CI 返工、检查超时或 CI 返工上限冷却），
+ * 节流只读探测同一提交远端必需检查：一旦远端同提交已全部通过且无冲突，直接结算 target='READY'、
+ * 恢复同提交阶段与工作流证据并经 MT-067 推进至 PR_READY。
+ */
+async function tryRecoverPausedSameHeadGreenChecks(
+  candidate: SelectedAnomalyCandidate,
+  deps: TianwenSupervisorDeps,
+  now: string,
+  options?: { readonly bypassThrottle?: boolean },
+): Promise<TianwenSupervisorTickResult | null> {
+  if (
+    deps.requiredChecks === undefined ||
+    candidate.task.status !== 'PAUSED' ||
+    candidate.task.pending_decision_id !== null ||
+    candidate.task.lease_token !== null ||
+    isManualPauseError(candidate.task.last_error) ||
+    (candidate.task.last_error ?? '').startsWith('MUST_STOP:') ||
+    (candidate.task.last_error ?? '').startsWith('UNAUTHORIZED_ACTION:')
+  ) {
+    return null
+  }
+  const expectedGen = Number(candidate.task.control_generation)
+  const failedTarget = await asRole('keel_control', async (c) => {
+    const locked = await lockPausedCiNoPathTaskInTx(c, candidate.task.id, expectedGen)
+    if (locked === null) return null
+    const targetRow = (
+      await c.query<{ id: string }>(
+        'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1',
+        [locked.id],
+      )
+    ).rows[0]
+    if (targetRow === undefined) return null
+    const ct = await lockCheckTargetForRecovery(c, targetRow.id)
+    if (ct === null || ct.status !== 'FAILED') return null
+    return { task: locked, target: ct }
+  })
+  if (failedTarget === null) return null
+
+  if (!options?.bypassThrottle) {
+    const probeMeta = objectRecord(objectRecord(failedTarget.task.handoff)?.same_head_ci_probe)
+    const lastProbedMs =
+      probeMeta !== null &&
+      probeMeta.head_sha === failedTarget.target.head_sha &&
+      typeof probeMeta.last_probed_at === 'string'
+        ? Date.parse(probeMeta.last_probed_at)
+        : Number.NaN
+    const nowMs = Date.parse(now)
+    if (
+      Number.isFinite(lastProbedMs) &&
+      Number.isFinite(nowMs) &&
+      nowMs - lastProbedMs < MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS
+    ) {
+      return null
+    }
+  }
+
+  const live = await observeLiveSameHeadChecks({
+    task: failedTarget.task,
+    target: failedTarget.target,
+    requiredChecks: deps.requiredChecks,
+    now,
+  })
+  if (live.kind !== 'ready') {
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object(
+           'same_head_ci_probe',
+           $3::jsonb
+         )
+         WHERE id=$1 AND status='PAUSED' AND control_generation=$2`,
+        [
+          candidate.task.id,
+          expectedGen,
+          JSON.stringify({
+            head_sha: failedTarget.target.head_sha,
+            last_probed_at: now,
+            status: live.kind,
+          }),
+        ],
+      )
+    })
+    return null
+  }
+
+  const settled = await asRole('keel_control', async (c) => {
+    const locked = await lockPausedCiNoPathTaskInTx(c, candidate.task.id, expectedGen)
+    if (locked === null) return null
+    const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    if (
+      isAnyPolicyRevocationBlocked(caps) ||
+      evaluateOwnerBudgetGate(caps, rootUsage, now).exhausted
+    ) {
+      return null
+    }
+    const target = await lockCheckTargetForRecovery(c, failedTarget.target.id)
+    if (
+      target === null ||
+      target.head_sha !== failedTarget.target.head_sha ||
+      (target.status !== 'FAILED' && target.status !== 'READY')
+    ) {
+      return null
+    }
+
+    const nextGen = Number(locked.control_generation) + 1
+    assertManagedTicketStatusTransition(locked.status, 'PR_READY', 'ReconcilePrReady')
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='PR_READY',
+           current_stage='land',
+           control_generation=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           last_error=NULL,
+           updated_at=$3
+       WHERE id=$1`,
+      [locked.id, nextGen, now],
+    )
+    const settledTarget = await settleSameHeadCheckTargetReadyInTx(c, {
+      task: {
+        ...locked,
+        status: 'PR_READY',
+        control_generation: nextGen,
+        last_error: null,
+      },
+      target,
+      snapshot: live.snapshot,
+      resolvedIntegrationTreeSha: live.resolvedIntegrationTreeSha,
+      now,
+      actorId: 'tianwen-supervisor',
+      reason: 'PAUSED 后台巡检确认同一提交远端必需检查已全部通过',
+    })
+    if (!settledTarget.ok) {
+      throw new Error('PAUSED_SAME_HEAD_SETTLE_FAILED')
+    }
+    const baseHandoff = { ...settledTarget.value.cleanedHandoff }
+    delete baseHandoff.same_head_ci_probe
+    const nextHandoff = mergeSupervisionHandoffJson(baseHandoff, {
+      clearInfraBackoff: true,
+      clearNonBusinessExit: true,
+      clearFailover: true,
+      clearActiveWriter: true,
+    })
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=$2::jsonb
+       WHERE id=$1`,
+      [locked.id, nextHandoff],
+    )
+    await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+    await moveWorkflowNodeAndSyncInTx(c, locked.id, 'PR_READY', null, now)
+    await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+      anomaly: 'paused_same_head_checks_green',
+      action: 'settle_same_head_green_checks_pr_ready',
+      targetId: settledTarget.value.target.id,
+      prNumber: settledTarget.value.target.pr_number,
+      headSha: settledTarget.value.target.head_sha,
+      controlGeneration: nextGen,
+    })
+    return {
+      prNumber: settledTarget.value.target.pr_number,
+      headSha: settledTarget.value.target.head_sha,
+    }
+  }).catch((error: unknown) =>
+    error instanceof Error && error.message === 'PAUSED_SAME_HEAD_SETTLE_FAILED'
+      ? null
+      : Promise.reject(error),
+  )
+
+  if (settled === null) return null
+  return {
+    kind: 'deterministic_recovery',
+    taskId: candidate.task.id,
+    action: 'settle_same_head_green_checks_pr_ready',
+    status: 'PR_READY',
+    detail: `发现 PR #${settled.prNumber} 同一提交（${settled.headSha.slice(0, 7)}）远端必需检查已全部通过，已自动恢复证据并推进至 PR_READY`,
+  }
+}
+
 /** 高自治 CI_REWORK_LIMIT 停在 PAUSED(no_feasible_path) 时，终结前复核是否存在新的 READY/CHECKING 检查或远端稳定新提交。 */
 export async function tryRecoverPausedCiNoPathOnNewFacts(
   candidate: SelectedAnomalyCandidate,
@@ -1272,6 +1477,11 @@ export async function tryRecoverPausedCiNoPathOnNewFacts(
   deps: TianwenSupervisorDeps,
   nowFn: () => string,
 ): Promise<TianwenSupervisorTickResult | null> {
+  const sameHeadGreen = await tryRecoverPausedSameHeadGreenChecks(candidate, deps, nowFn(), {
+    bypassThrottle: true,
+  })
+  if (sameHeadGreen !== null) return sameHeadGreen
+
   const precheck = await asRole('keel_control', async (c) => {
     const locked = await lockPausedCiNoPathTaskInTx(
       c,
@@ -1486,6 +1696,7 @@ export async function tryPausedTechnicalRecovery(
     const recovered = await recoverFailedPrChecks({
       taskId: candidate.task.id,
       ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+      ...(deps.requiredChecks === undefined ? {} : { requiredChecks: deps.requiredChecks }),
       ...(deps.syncBranch === undefined ? {} : { syncBranch: deps.syncBranch }),
       now: () => now,
     })
@@ -1494,16 +1705,21 @@ export async function tryPausedTechnicalRecovery(
         kind: 'deterministic_recovery',
         taskId: candidate.task.id,
         action:
-          recovered.value.status === 'PR_OPENED' || recovered.value.status === 'CHECKING'
-            ? 'auto_reobserve_checks'
-            : recovered.value.status === 'READY'
-              ? 'auto_ci_rework'
-              : 'ci_escalated',
+          recovered.value.status === 'PR_READY'
+            ? 'sync_ready_check_target'
+            : recovered.value.status === 'PR_OPENED' || recovered.value.status === 'CHECKING'
+              ? 'auto_reobserve_checks'
+              : recovered.value.status === 'READY'
+                ? 'auto_ci_rework'
+                : 'ci_escalated',
         status: recovered.value.status,
         detail: `PR_OPENED 检查超时暂停已确定性恢复 -> ${recovered.value.status}`,
       }
     }
   }
+
+  const sameHeadGreen = await tryRecoverPausedSameHeadGreenChecks(candidate, deps, now)
+  if (sameHeadGreen !== null) return sameHeadGreen
 
   if (errText.startsWith('MISSING_CHECK_TARGET:')) {
     return recoverPausedMissingCheckTarget(candidate, deps, now)

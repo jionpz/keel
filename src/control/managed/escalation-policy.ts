@@ -262,6 +262,7 @@ export function isPlatformGateOrTechnicalFaultContext(input: {
   if (
     cat === 'ticket.gate.technical_recovery' ||
     cat === 'check_reobservation' ||
+    cat === 'ci_check_reobservation' ||
     cat.startsWith('ticket.check.') ||
     cat.startsWith('ticket.ci.') ||
     cat.startsWith('ticket.verify.') ||

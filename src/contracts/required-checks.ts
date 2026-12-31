@@ -11,6 +11,8 @@ export interface RequiredCheckFailureSummary {
   readonly summary?: string
   readonly excerpt?: string
   readonly failedSteps?: readonly string[]
+  readonly workflowRunId?: number
+  readonly workflowRunAttempt?: number
 }
 
 export interface RequiredCheckFact {
@@ -23,6 +25,8 @@ export interface RequiredCheckFact {
   readonly failureSummary?: string
   readonly failureExcerpt?: string
   readonly failedSteps?: readonly string[]
+  readonly workflowRunId?: number
+  readonly workflowRunAttempt?: number
 }
 
 export interface RequiredCheckObservationInput {
@@ -57,8 +61,18 @@ export interface RequiredCheckSnapshot {
   readonly checks: readonly RequiredCheckFact[]
 }
 
+export interface RequiredCheckRerunInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+  readonly headSha: string
+  readonly workflowRunId: number
+  readonly workflowRunAttempt: number
+}
+
 export interface RequiredCheckGateway {
   observeRequiredChecks(
     input: RequiredCheckObservationInput,
   ): Promise<Result<RequiredCheckSnapshot>>
+  rerunFailedCheckRun?(input: RequiredCheckRerunInput): Promise<Result<boolean>>
 }

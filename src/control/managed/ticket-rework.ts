@@ -5,7 +5,6 @@ import type {
   ManagedTicketStageRecord,
   ManagedTicketTask,
 } from '../../contracts/managed.js'
-import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { computeEffectiveBranchDelta } from '../../fact/git-branch-delta.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
@@ -34,6 +33,7 @@ import {
 } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
+  ciReworkForInput,
   eventPayload,
   type ManagedTicketClaim,
   objectRecord,
@@ -800,16 +800,6 @@ export async function verifyWorktreeCommitProvenance(input: {
   }
 }
 
-export interface CiReworkHandoff {
-  readonly target_id: string
-  readonly pr_number: number
-  readonly pr_url: string
-  readonly head_sha: string
-  readonly round: number
-  readonly limit: number
-  readonly failed_checks: readonly RequiredCheckFailureSummary[]
-}
-
 export interface PrReworkHandoff {
   readonly pr_number: number
   readonly pr_url: string
@@ -958,25 +948,10 @@ export function commitPolicyReworkForTask(
   return entry as unknown as CommitPolicyReworkHandoff
 }
 
-export function ciReworkForInput(handoff: unknown, inputCommit: string): CiReworkHandoff | null {
-  const entry = objectRecord(objectRecord(handoff)?.ci_rework)
-  if (
-    entry === null ||
-    typeof entry.target_id !== 'string' ||
-    typeof entry.pr_number !== 'number' ||
-    typeof entry.pr_url !== 'string' ||
-    entry.head_sha !== inputCommit ||
-    typeof entry.round !== 'number' ||
-    typeof entry.limit !== 'number' ||
-    !Array.isArray(entry.failed_checks)
-  ) {
-    return null
-  }
-  return entry as unknown as CiReworkHandoff
-}
-
 export {
   buildConflictResolutionProvenance,
+  type CiReworkHandoff,
+  ciReworkForInput,
   type IntegrationConflictHandoff,
   type IntegrationConflictInputEntry,
   integrationConflictForTask,

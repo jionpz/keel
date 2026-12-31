@@ -231,7 +231,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-039` | `PAUSED` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
 | `MW-040` | `PR_READY` | `ExternalMergeSettled` | `DONE` | 只读对账确认全部节点绑定的远端 PR 已在外部合入默认分支，工作流按外部合并收口 |
 
-### Ticket 状态转移表（MT-001 ~ MT-083）
+### Ticket 状态转移表（MT-001 ~ MT-088）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -293,7 +293,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-056` | `PR_READY` | `HeadDriftReverify` | `READY` | PR 分支头或基线安全变更，失效旧证据并重跑验证门禁 |
 | `MT-057` | `MERGING` | `BranchSyncOrDriftReverify` | `READY` | 合并前分支落后或分支头安全变更，退回重验或解冲突 |
 | `MT-058` | `PAUSED` | `HeadDriftNeedsHuman` | `WAITING_HUMAN` | 暂停态对账发现分支头变更越权或超限，升级人工 |
-| `MT-059` | `PR_CHECKS_FAILED` | `AutoReobserve` | `CHECKING` | 检查未触发或观测超时在授权与现场有效时自动重观测一次 |
+| `MT-059` | `PR_CHECKS_FAILED` | `AutoReobserve` | `CHECKING` | 检查未触发、观测超时或首轮偶发基础设施失败在授权与现场有效时自动重观测一次 |
 | `MT-060` | `PAUSED` | `SupervisorNeedDecision` | `WAITING_HUMAN` | 自治监督识别停滞并创建去重诊断决策或升级人工 |
 | `MT-061` | `PAUSED` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并安全终结任务 |
 | `MT-062` | `WAITING_HUMAN` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并从待决状态安全终结任务 |
@@ -318,9 +318,14 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-081` | `PR_CHECKS_FAILED` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
 | `MT-082` | `MERGING` | `ExternalMergeSettled` | `DONE` | 只读对账确认绑定 PR 已在外部合入仓库默认分支，旁路预算耗尽直接收口并落审计事件 |
 | `MT-083` | `PAUSED` | `SupervisorReobserve` | `CHECKING` | 人工接管或自治监督授权对暂停任务绑定的开放 PR 重新观测 required checks |
+| `MT-084` | `PR_CHECKS_FAILED` | `ChecksPassed` | `PR_READY` | 只读复核确认同一提交 required checks 已全部显式 success 且绑定与证据有效 |
+| `MT-085` | `RUNNING` | `ChecksPassed` | `PR_READY` | CI 返工阶段确认同一提交远端 required checks 已全部显式 success，恢复交付证据直达 PR_READY |
+| `MT-086` | `RUNNING` | `AutoReobserve` | `CHECKING` | CI 返工阶段探测到同一提交远端 required checks 仍在运行，恢复交付证据转回 CHECKING |
+| `MT-087` | `READY` | `ManualReobserve` | `CHECKING` | 干净同提交 CI 返工态显式重观测或恢复探测确认远端检查运行中，恢复交付证据转回 CHECKING |
+| `MT-088` | `READY` | `ReconcilePrReady` | `PR_READY` | 干净同提交 CI 返工态只读探测确认远端 required checks 已全部通过，恢复交付证据直达 PR_READY |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-040`）和 Ticket（`MT-001`..`MT-083`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-040`）和 Ticket（`MT-001`..`MT-088`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)（历史方案与迁移过程文档已归档于 Git annotated tag `archive/legacy-v01-final`）。

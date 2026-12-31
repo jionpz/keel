@@ -535,6 +535,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
         const delayRaw = optional(flags, 'delay-ms')
         const batchDelayMs =
           delayRaw === undefined ? undefined : positiveInteger(delayRaw, '--delay-ms')
+        const provider = new GitHubProvider()
         const result = apply
           ? await applyManagedRecovery({
               ...(repoId === undefined ? {} : { repoId }),
@@ -542,10 +543,12 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
               dryRun: false,
               ...(maxApply === undefined ? {} : { maxApply }),
               ...(batchDelayMs === undefined ? {} : { batchDelayMs }),
+              requiredChecks: provider,
             })
           : await diagnoseManagedRecovery({
               ...(repoId === undefined ? {} : { repoId }),
               ...(taskIds === undefined ? {} : { taskIds }),
+              requiredChecks: provider,
             })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)

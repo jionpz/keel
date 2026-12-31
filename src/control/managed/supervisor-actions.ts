@@ -65,6 +65,7 @@ import {
 } from './decision-store.js'
 import { filterActiveDelegationPolicies, SCOPE_FOLLOWUP_ERROR_PREFIX } from './escalation-policy.js'
 import type { LivenessAnomalyKind } from './liveness-policy.js'
+import { fulfillDecisionReobserveChecksInTx } from './same-head-check-settlement.js'
 import {
   type ActiveRescueSnapshot,
   MAX_TECHNICAL_PROPOSAL_REJECTIONS,
@@ -920,86 +921,56 @@ export async function executeApprovedSupervisorActionInTx(
   const switchOutcome = await (async (): Promise<ApprovedSupervisorSettlementResult> => {
     switch (plan.recommended_action) {
       case 'reobserve_checks': {
-        const target = (
-          await c.query<{
-            id: string
-            status: string
-            reobserve_deadline_at: string | null
-            deadline_at: string
-            created_at: string
-          }>(
-            `SELECT id, status, reobserve_deadline_at::text, deadline_at::text, created_at::text
-             FROM managed_check_target
-             WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
+        const fulfilled = await fulfillDecisionReobserveChecksInTx(c, {
+          task: locked,
+          nextGeneration: nextGen,
+          extraHandoffPatch: {},
+          decisionBinding: {
+            request_id: currentReq.id,
+            request_revision: currentReq.revision,
+            resolution_id: resolution.id,
+            digest: resolution.context_digest,
+          },
+          now: settleTime,
+          actorId: 'tianwen-supervisor',
+          reason: '天问监督器授权重新观测同提交 PR required checks',
+        })
+        if (!fulfilled.ok) {
+          return rejectActionWithAudit(fulfilled.error.detail)
+        }
+        const currentHandoffRow = (
+          await c.query<{ handoff: unknown }>(
+            'SELECT handoff FROM managed_ticket_task WHERE id=$1',
             [locked.id],
           )
         ).rows[0]
-        if (target === undefined) {
-          return rejectActionWithAudit('当前任务没有绑定的 managed_check_target，无法重观测')
-        }
-        if (
-          (target.status === 'FAILED' && target.reobserve_deadline_at !== null) ||
-          target.status === 'READY'
-        ) {
-          return rejectActionWithAudit(
-            '该 check target 的一次性重观测配额已耗尽或已就绪，无法再次重观测',
-          )
-        }
-        if (target.status === 'FAILED' && target.reobserve_deadline_at === null) {
-          await c.query(
-            `UPDATE managed_check_target
-             SET status='CHECKING',
-                 failure_kind=NULL,
-                 next_attempt_at=$2,
-                 reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
-                 updated_at=$2
-             WHERE id=$1`,
-            [target.id, settleTime, target.deadline_at, target.created_at],
-          )
-        } else {
-          await c.query(
-            `UPDATE managed_check_target
-             SET next_attempt_at=$2,
-                 updated_at=$2
-             WHERE id=$1`,
-            [target.id, settleTime],
-          )
-        }
-        assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
         await c.query(
           `UPDATE managed_ticket_task
-           SET status='CHECKING', pending_decision_id=NULL, pending_decision_revision=NULL,
-               control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
-               handoff=$3::jsonb,
-               updated_at=$4
+           SET handoff=$2::jsonb
            WHERE id=$1`,
           [
             locked.id,
-            nextGen,
-            mergeSupervisionHandoffJson(locked.handoff, {
+            mergeSupervisionHandoffJson(currentHandoffRow?.handoff ?? locked.handoff, {
               clearFailover: true,
               activeRescue: activeRescueRecord,
             }),
-            settleTime,
           ],
-        )
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET handoff = COALESCE(handoff, '{}'::jsonb) - 'ci_rework' - 'rework_envelope'
-           WHERE id = $1`,
-          [locked.id],
         )
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: 'reobserve_checks',
-          targetId: target.id,
+          targetId: fulfilled.value.target.id,
+          taskStatus: fulfilled.value.taskStatus,
           requestId: currentReq.id,
           controlGeneration: nextGen,
         })
         return {
           kind: 'rescued',
-          status: 'CHECKING',
+          status: fulfilled.value.taskStatus,
           action: 'reobserve_checks',
-          detail: '已授权重新观测 PR required checks',
+          detail:
+            fulfilled.value.taskStatus === 'PR_READY'
+              ? '已确认同一提交 PR required checks 就绪并恢复至 PR_READY'
+              : '已授权重新观测 PR required checks',
           plan,
         }
       }

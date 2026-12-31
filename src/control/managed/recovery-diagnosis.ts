@@ -11,10 +11,16 @@
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { DecisionRequest } from '../../generated/managed.js'
-import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  canReissueCheckPermitForCurrentGenerationInTx,
+  getActionIntent,
+  getRepoBinding,
+  type RepoActionBinding,
+} from './action-store.js'
 import {
   checkAuthorizationAvailable,
   lockCheckTargetForRecovery,
@@ -27,6 +33,12 @@ import {
 } from './decision-store.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
+import {
+  type LiveSameHeadCheckProbeResult,
+  observeLiveSameHeadChecks,
+  rearmSameHeadCheckTargetCheckingInTx,
+  settleSameHeadCheckTargetReadyInTx,
+} from './same-head-check-settlement.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
 import { extractExecuteCheckpoint, verifyWorktreeCommitProvenance } from './ticket-rework.js'
 import { workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -42,7 +54,11 @@ import {
   confirmWriterProcessExited,
   inspectTicketWorktree,
 } from './ticket-workspace.js'
-import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
+import {
+  lockWorkflowForTaskResumeInTx,
+  moveWorkflowNodeAndSyncInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
 
 export type ManagedRecoveryCategory =
   | 'receipt_protocol_drift'
@@ -164,12 +180,71 @@ function emptySummary(): Record<ManagedRecoveryCategory, number> & { safeToAutoA
   }
 }
 
+async function hasRecoverableSameHeadAuthorityInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  target: ManagedCheckTargetRecord,
+  now: string,
+): Promise<boolean> {
+  if (await checkAuthorizationAvailable(c, target, Number(task.control_generation), now)) {
+    return true
+  }
+  const stages = await listManagedTicketStagesInTx(c, task.id)
+  for (const requiredStage of ['execute', 'verify', 'review'] as const) {
+    const okStage = stages.some(
+      (record) =>
+        record.stage === requiredStage &&
+        (record.status === 'SUCCEEDED' || record.status === 'REUSED') &&
+        record.output_commit === target.head_sha &&
+        record.evidence_digest !== null,
+    )
+    if (!okStage) return false
+  }
+  const intent = await getActionIntent(target.action_intent_id, c)
+  if (intent === null) return false
+  const repo = await getRepoBinding(intent.repo_id, c)
+  if (
+    repo === null ||
+    repo.remote_url !== intent.remote_url ||
+    repo.default_branch !== intent.base_branch
+  ) {
+    return false
+  }
+  const policyRow = await c.query<{ ok: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM managed_delegation_policy dp
+       CROSS JOIN LATERAL jsonb_array_elements(dp.policy->'rules') AS r(rule)
+       WHERE dp.project_id=$1
+         AND dp.revoked_at IS NULL
+         AND dp.superseded_by IS NULL
+         AND (dp.valid_from IS NULL OR dp.valid_from <= $2::timestamptz)
+         AND (dp.valid_until IS NULL OR dp.valid_until > $2::timestamptz)
+         AND r.rule->>'mode' = 'delegated'
+         AND (r.rule->'actions') @> '"push_and_pr"'::jsonb
+     ) AS ok`,
+    [intent.project_id, now],
+  )
+  if (policyRow.rows[0]?.ok === true) return true
+  return canReissueCheckPermitForCurrentGenerationInTx(c, {
+    task: {
+      id: task.id,
+      repo_id: task.repo_id,
+      status: 'CHECKING',
+      last_error: null,
+    },
+    intent,
+    now,
+  })
+}
+
 async function classifyTaskForRecoveryInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   repoBinding: RepoActionBinding | null,
   gitMergeProofReady: boolean,
   now: string,
+  liveSameHeadMap?: ReadonlyMap<string, LiveSameHeadCheckProbeResult>,
 ): Promise<ManagedRecoveryDiagnosticItem> {
   const stages = await listManagedTicketStagesInTx(c, task.id)
   const rawCheckpoint =
@@ -321,6 +396,27 @@ async function classifyTaskForRecoveryInTx(
     }
   }
 
+  // 3b. 同一提交远端必需检查已在外部转绿或正在重跑（优先于 CHECK_RED / rework-limit 历史标签收敛）
+  const liveSameHead = checkTarget !== null ? liveSameHeadMap?.get(task.id) : undefined
+  if (
+    checkTarget !== null &&
+    checkTarget.status === 'FAILED' &&
+    (liveSameHead?.kind === 'ready' || liveSameHead?.kind === 'pending') &&
+    (await hasRecoverableSameHeadAuthorityInTx(c, task, checkTarget, now))
+  ) {
+    return {
+      ...baseFields,
+      headCommit: checkTarget.head_sha,
+      category: 'tool_integration_fault',
+      recommendedAction: 'requeue_technical_recovery',
+      safeToAutoApply: true,
+      reason:
+        liveSameHead.kind === 'ready'
+          ? `远端 PR #${checkTarget.pr_number} 同一提交（${checkTarget.head_sha.slice(0, 8)}）必需检查已在外部全部通过，工作区干净且授权有效，可自动恢复证据并推进至 PR_READY。`
+          : `远端 PR #${checkTarget.pr_number} 同一提交（${checkTarget.head_sha.slice(0, 8)}）必需检查正在重跑（PENDING），工作区干净且授权有效，可自动恢复至 CHECKING 继续观测。`,
+    }
+  }
+
   // 4. 真实工程冲突与预算耗尽（拒绝冒充工具故障恢复）
   if (
     checkTarget?.failure_kind === 'BLOCKED' ||
@@ -374,7 +470,11 @@ async function classifyTaskForRecoveryInTx(
 
 async function selectCandidateTasksInTx(
   c: PoolClient,
-  options: { readonly repoId?: string; readonly taskIds?: readonly string[] },
+  options: {
+    readonly repoId?: string
+    readonly taskIds?: readonly string[]
+    readonly includeReadyCiRework?: boolean
+  },
 ): Promise<readonly ManagedTicketTask[]> {
   const validTaskIds =
     options.taskIds === undefined ? null : options.taskIds.filter((id) => UUID_PATTERN.test(id))
@@ -382,11 +482,22 @@ async function selectCandidateTasksInTx(
   return (
     await c.query<ManagedTicketTask>(
       `SELECT * FROM managed_ticket_task
-       WHERE status IN ('PAUSED', 'WAITING_HUMAN', 'PR_CHECKS_FAILED')
+       WHERE (
+         status IN ('PAUSED', 'WAITING_HUMAN', 'PR_CHECKS_FAILED')
+         OR (
+           $3::boolean = true
+           AND status = 'READY'
+           AND lease_token IS NULL
+           AND (
+             handoff ? 'ci_rework'
+             OR handoff->'rework_envelope'->>'kind' = 'ci_checks'
+           )
+         )
+       )
          AND ($1::uuid IS NULL OR repo_id = $1)
          AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
        ORDER BY updated_at ASC, id ASC`,
-      [options.repoId ?? null, validTaskIds],
+      [options.repoId ?? null, validTaskIds, options.includeReadyCiRework === true],
     )
   ).rows
 }
@@ -396,6 +507,7 @@ export async function diagnoseManagedRecovery(
   options: {
     readonly repoId?: string
     readonly taskIds?: readonly string[]
+    readonly requiredChecks?: RequiredCheckGateway
     readonly now?: string
   } = {},
 ): Promise<Result<ManagedRecoveryDiagnosisReport>> {
@@ -404,8 +516,59 @@ export async function diagnoseManagedRecovery(
   }
   const now = options.now ?? new Date().toISOString()
   const gitCap = await probeGitMergeProofCapability()
+  const liveSameHeadMap = new Map<string, LiveSameHeadCheckProbeResult>()
+  if (options.requiredChecks !== undefined) {
+    const probeTargets = await asRole('keel_control', async (c) => {
+      const tasks = await selectCandidateTasksInTx(c, {
+        ...options,
+        includeReadyCiRework: true,
+      })
+      const pairs: Array<{
+        readonly task: ManagedTicketTask
+        readonly target: ManagedCheckTargetRecord
+      }> = []
+      for (const task of tasks) {
+        if (
+          isManualPauseError(task.last_error) ||
+          task.last_error?.startsWith('MUST_STOP') === true ||
+          task.last_error?.startsWith('UNAUTHORIZED_ACTION') === true
+        ) {
+          continue
+        }
+        const ctRow = (
+          await c.query<{ id: string }>(
+            `SELECT id FROM managed_check_target
+             WHERE task_id=$1
+             ORDER BY created_at DESC, id DESC LIMIT 1`,
+            [task.id],
+          )
+        ).rows[0]
+        if (ctRow === undefined) continue
+        const ct = await lockCheckTargetForRecovery(c, ctRow.id)
+        if (ct !== null && ct.status === 'FAILED') {
+          pairs.push({ task, target: ct })
+        }
+      }
+      return pairs
+    })
+    for (const pair of probeTargets) {
+      const live = await observeLiveSameHeadChecks({
+        task: pair.task,
+        target: pair.target,
+        requiredChecks: options.requiredChecks,
+        now,
+      })
+      liveSameHeadMap.set(pair.task.id, live)
+    }
+  }
+
+  const explicitTaskIdSet =
+    options.taskIds === undefined ? null : new Set(options.taskIds.map((id) => id.toLowerCase()))
   const items = await asRole('keel_control', async (c) => {
-    const tasks = await selectCandidateTasksInTx(c, options)
+    const tasks = await selectCandidateTasksInTx(c, {
+      ...options,
+      includeReadyCiRework: options.requiredChecks !== undefined,
+    })
     const repoCache = new Map<string, RepoActionBinding | null>()
     const out: ManagedRecoveryDiagnosticItem[] = []
     for (const task of tasks) {
@@ -414,7 +577,22 @@ export async function diagnoseManagedRecovery(
         binding = await getRepoBinding(task.repo_id, c)
         repoCache.set(task.repo_id, binding)
       }
-      out.push(await classifyTaskForRecoveryInTx(c, task, binding, gitCap.ready, now))
+      const classified = await classifyTaskForRecoveryInTx(
+        c,
+        task,
+        binding,
+        gitCap.ready,
+        now,
+        liveSameHeadMap,
+      )
+      if (
+        task.status === 'READY' &&
+        !classified.safeToAutoApply &&
+        (explicitTaskIdSet === null || !explicitTaskIdSet.has(task.id.toLowerCase()))
+      ) {
+        continue
+      }
+      out.push(classified)
     }
     return out
   })
@@ -448,12 +626,14 @@ export async function applyManagedRecovery(
     readonly dryRun?: boolean
     readonly maxApply?: number
     readonly batchDelayMs?: number
+    readonly requiredChecks?: RequiredCheckGateway
     readonly now?: string
   } = {},
 ): Promise<Result<ManagedRecoveryApplyReport>> {
   const diagnosed = await diagnoseManagedRecovery({
     ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
     ...(options.taskIds === undefined ? {} : { taskIds: options.taskIds }),
+    ...(options.requiredChecks === undefined ? {} : { requiredChecks: options.requiredChecks }),
     ...(options.now === undefined ? {} : { now: options.now }),
   })
   if (!diagnosed.ok) return diagnosed
@@ -513,6 +693,47 @@ export async function applyManagedRecovery(
       await sleepMs(delayMs)
     }
 
+    let preObservedSameHead: {
+      readonly targetId: string
+      readonly headSha: string
+      readonly live: Extract<LiveSameHeadCheckProbeResult, { readonly kind: 'ready' | 'pending' }>
+    } | null = null
+    if (item.category === 'tool_integration_fault' && options.requiredChecks !== undefined) {
+      const preTarget = await asRole('keel_control', async (c) => {
+        const taskRow = (
+          await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+            item.taskId,
+          ])
+        ).rows[0]
+        if (taskRow === undefined) return null
+        const ctRow = (
+          await c.query<{ id: string }>(
+            'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1',
+            [item.taskId],
+          )
+        ).rows[0]
+        if (ctRow === undefined) return null
+        const ct = await lockCheckTargetForRecovery(c, ctRow.id)
+        if (ct === null || ct.status !== 'FAILED') return null
+        return { task: taskRow, target: ct }
+      })
+      if (preTarget !== null) {
+        const live = await observeLiveSameHeadChecks({
+          task: preTarget.task,
+          target: preTarget.target,
+          requiredChecks: options.requiredChecks,
+          now,
+        })
+        if (live.kind === 'ready' || live.kind === 'pending') {
+          preObservedSameHead = {
+            targetId: preTarget.target.id,
+            headSha: preTarget.target.head_sha,
+            live,
+          }
+        }
+      }
+    }
+
     const txRes = await asRole(
       'keel_control',
       async (c): Promise<ManagedRecoveryApplyItemResult> => {
@@ -528,6 +749,10 @@ export async function applyManagedRecovery(
             detail: `工作流锁冲突，已跳过：${wfLock.error.detail}`,
           }
         }
+        const allowedStatuses =
+          preObservedSameHead !== null
+            ? ['PAUSED', 'WAITING_HUMAN', 'PR_CHECKS_FAILED', 'READY']
+            : ['PAUSED', 'WAITING_HUMAN', 'PR_CHECKS_FAILED']
         const locked = (
           await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
@@ -536,7 +761,8 @@ export async function applyManagedRecovery(
         ).rows[0]
         if (
           locked === undefined ||
-          !['PAUSED', 'WAITING_HUMAN', 'PR_CHECKS_FAILED'].includes(locked.status)
+          !allowedStatuses.includes(locked.status) ||
+          (locked.status === 'READY' && locked.lease_token !== null)
         ) {
           return {
             taskId: item.taskId,
@@ -648,6 +874,147 @@ export async function applyManagedRecovery(
             status: 'READY',
             stage: 'verify',
             detail: `已采纳经验证的 execute 提交 ${adopted.value.commit} 并推进至 verify`,
+          }
+        }
+
+        if (preObservedSameHead !== null) {
+          const lockedTarget = await lockCheckTargetForRecovery(c, preObservedSameHead.targetId)
+          if (
+            lockedTarget !== null &&
+            lockedTarget.head_sha === preObservedSameHead.headSha &&
+            (lockedTarget.status === 'FAILED' || lockedTarget.status === 'READY')
+          ) {
+            const nextGen = Number(locked.control_generation) + 1
+            if (preObservedSameHead.live.kind === 'ready') {
+              const prReadyTrigger =
+                locked.status === 'WAITING_HUMAN'
+                  ? 'PolicyReevalRequeueMerge'
+                  : locked.status === 'PR_CHECKS_FAILED'
+                    ? 'ChecksPassed'
+                    : 'ReconcilePrReady'
+              assertManagedTicketStatusTransition(locked.status, 'PR_READY', prReadyTrigger)
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='PR_READY',
+                     current_stage='land',
+                     pending_decision_id=NULL,
+                     pending_decision_revision=NULL,
+                     control_generation=$2,
+                     lease_token=NULL,
+                     lease_until=NULL,
+                     last_error=NULL,
+                     updated_at=$3
+                 WHERE id=$1`,
+                [locked.id, nextGen, now],
+              )
+              const settled = await settleSameHeadCheckTargetReadyInTx(c, {
+                task: {
+                  ...locked,
+                  status: 'PR_READY',
+                  control_generation: nextGen,
+                  last_error: null,
+                },
+                target: lockedTarget,
+                snapshot: preObservedSameHead.live.snapshot,
+                resolvedIntegrationTreeSha: preObservedSameHead.live.resolvedIntegrationTreeSha,
+                now,
+                actorId: 'ticket-recover',
+                reason: 'ticket-recover 确认同一提交远端必需检查已全部通过',
+              })
+              if (!settled.ok) {
+                throw makeError(settled.error.kind, settled.error.detail)
+              }
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET handoff=((($2::jsonb - 'infra_backoff' - 'active_writer' - 'head_drift_rejection' - 'tianwen_failover' - 'live_pr_observation' - 'same_head_ci_probe')
+                   #- '{supervision,human_reeval}') #- '{supervision,non_business_exit}')
+                 WHERE id=$1`,
+                [locked.id, JSON.stringify(settled.value.cleanedHandoff)],
+              )
+              await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+              await moveWorkflowNodeAndSyncInTx(c, locked.id, 'PR_READY', null, now)
+              await ticketEvent(c, locked.id, 'ManagedBatchRecoveryApplied', {
+                category: item.category,
+                action: item.recommendedAction,
+                targetId: settled.value.target.id,
+                headSha: settled.value.target.head_sha,
+                toStatus: 'PR_READY',
+                controlGeneration: nextGen,
+              })
+              return {
+                taskId: item.taskId,
+                category: item.category,
+                action: item.recommendedAction,
+                applied: true,
+                status: 'PR_READY',
+                stage: 'land',
+                detail: `已确认同一提交（${settled.value.target.head_sha.slice(0, 8)}）远端必需检查全部通过，已恢复证据并推进至 PR_READY`,
+              }
+            }
+
+            const checkingTrigger =
+              locked.status === 'PR_CHECKS_FAILED'
+                ? 'AutoReobserve'
+                : locked.status === 'READY'
+                  ? 'ManualReobserve'
+                  : 'SupervisorReobserve'
+            assertManagedTicketStatusTransition(locked.status, 'CHECKING', checkingTrigger)
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='CHECKING',
+                   current_stage='land',
+                   pending_decision_id=NULL,
+                   pending_decision_revision=NULL,
+                   control_generation=$2,
+                   lease_token=NULL,
+                   lease_until=NULL,
+                   last_error=NULL,
+                   updated_at=$3
+               WHERE id=$1`,
+              [locked.id, nextGen, now],
+            )
+            const rearmed = await rearmSameHeadCheckTargetCheckingInTx(c, {
+              task: {
+                ...locked,
+                status: 'CHECKING',
+                control_generation: nextGen,
+                last_error: null,
+              },
+              target: lockedTarget,
+              now,
+              allowRefreshExhaustedWindow: true,
+              actorId: 'ticket-recover',
+              reason: 'ticket-recover 确认同一提交远端必需检查正在重跑',
+            })
+            if (!rearmed.ok) {
+              throw makeError(rearmed.error.kind, rearmed.error.detail)
+            }
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET handoff=((($2::jsonb - 'infra_backoff' - 'active_writer' - 'head_drift_rejection' - 'tianwen_failover' - 'live_pr_observation' - 'same_head_ci_probe')
+                 #- '{supervision,human_reeval}') #- '{supervision,non_business_exit}')
+               WHERE id=$1`,
+              [locked.id, JSON.stringify(rearmed.value.evidenceRestored.cleanedHandoff)],
+            )
+            await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'WAITING_GATEWAY', null, now)
+            await ticketEvent(c, locked.id, 'ManagedBatchRecoveryApplied', {
+              category: item.category,
+              action: item.recommendedAction,
+              targetId: rearmed.value.target.id,
+              headSha: rearmed.value.target.head_sha,
+              toStatus: 'CHECKING',
+              controlGeneration: nextGen,
+            })
+            return {
+              taskId: item.taskId,
+              category: item.category,
+              action: item.recommendedAction,
+              applied: true,
+              status: 'CHECKING',
+              stage: 'land',
+              detail: `已确认同一提交（${rearmed.value.target.head_sha.slice(0, 8)}）远端必需检查正在重跑，已恢复证据并进入 CHECKING`,
+            }
           }
         }
 

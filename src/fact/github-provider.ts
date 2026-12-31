@@ -526,6 +526,9 @@ interface RawCheckRun {
 
 interface RawActionsRun {
   readonly id: number
+  readonly workflow_id?: number
+  readonly path?: string
+  readonly name?: string
   readonly head_sha: string
   readonly check_suite_id: number
   readonly run_attempt: number
@@ -556,8 +559,96 @@ function actionsRunMatches(run: RawActionsRun, sha: string): boolean {
     Number.isSafeInteger(run.run_attempt) &&
     run.run_attempt > 0 &&
     run.status === 'completed' &&
-    run.conclusion === 'failure'
+    run.conclusion !== null &&
+    !['success', 'skipped', 'neutral'].includes(run.conclusion)
   )
+}
+
+function actionsWorkflowGroupKey(workflow: RawActionsRun): string {
+  if (positiveId(workflow.workflow_id)) return `wf_id:${workflow.workflow_id}`
+  if (typeof workflow.path === 'string' && workflow.path.trim() !== '') {
+    return `wf_path:${workflow.path.trim()}`
+  }
+  if (typeof workflow.name === 'string' && workflow.name.trim() !== '') {
+    return `wf_name:${workflow.name.trim()}`
+  }
+  return 'wf_default'
+}
+
+function compareActionsRunOrder(a: RawActionsRun, b: RawActionsRun): number {
+  if (a.id !== b.id) return a.id - b.id
+  return a.run_attempt - b.run_attempt
+}
+
+function compareActionsCheckOrder(
+  aWorkflow: RawActionsRun | undefined,
+  aCheck: RawCheckRun,
+  bWorkflow: RawActionsRun | undefined,
+  bCheck: RawCheckRun,
+): number {
+  const aRunId = aWorkflow?.id ?? 0
+  const bRunId = bWorkflow?.id ?? 0
+  if (aRunId !== bRunId) return aRunId - bRunId
+  const aAttempt = aWorkflow?.run_attempt ?? 0
+  const bAttempt = bWorkflow?.run_attempt ?? 0
+  if (aAttempt !== bAttempt) return aAttempt - bAttempt
+  return aCheck.id - bCheck.id
+}
+
+function checkFailClosedPriority(conclusion: string): number {
+  switch (conclusion) {
+    case 'failure':
+    case 'startup_failure':
+    case 'action_required':
+    case 'stale':
+    case 'error':
+    case 'unknown':
+      return 6
+    case 'neutral':
+    case 'skipped':
+      return 5
+    case 'timed_out':
+    case 'cancelled':
+      return 4
+    case 'pending':
+      return 3
+    case 'success':
+      return 1
+    default:
+      return 6
+  }
+}
+
+function aggregateRequiredCheckRuns(
+  checks: readonly RawCheckRun[],
+  suiteWorkflows: ReadonlyMap<number, RawActionsRun>,
+): readonly RawCheckRun[] {
+  const byName = new Map<string, RawCheckRun>()
+  for (const check of checks) {
+    const existing = byName.get(check.name)
+    if (existing === undefined) {
+      byName.set(check.name, check)
+      continue
+    }
+    const existRank = checkFailClosedPriority(checkConclusion(existing))
+    const candRank = checkFailClosedPriority(checkConclusion(check))
+    if (candRank > existRank) {
+      byName.set(check.name, check)
+      continue
+    }
+    if (candRank === existRank) {
+      const existWf =
+        existing.check_suite?.id !== undefined
+          ? suiteWorkflows.get(existing.check_suite.id)
+          : undefined
+      const candWf =
+        check.check_suite?.id !== undefined ? suiteWorkflows.get(check.check_suite.id) : undefined
+      if (compareActionsCheckOrder(existWf, existing, candWf, check) < 0) {
+        byName.set(check.name, check)
+      }
+    }
+  }
+  return [...byName.values()]
 }
 
 interface RawCommitStatus {
@@ -572,6 +663,7 @@ interface CommitCheckSnapshot {
   readonly checks: readonly RawCheckRun[]
   readonly statuses: readonly RawCommitStatus[]
   readonly workflows: ReadonlyMap<number, RawActionsRun>
+  readonly suiteWorkflows: ReadonlyMap<number, RawActionsRun>
   readonly actionsPending: boolean
   readonly activePullRequestWorkflow: boolean
 }
@@ -2835,6 +2927,28 @@ export class GitHubProvider
     return result.ok ? ok(result.value.status === 201) : result
   }
 
+  async rerunFailedCheckRun(input: {
+    readonly repoId: string
+    readonly remoteUrl: string
+    readonly prNumber: number
+    readonly headSha: string
+    readonly workflowRunId: number
+    readonly workflowRunAttempt: number
+  }): Promise<Result<boolean>> {
+    return this.rerunFailedCi(
+      {
+        repoId: input.repoId,
+        remoteUrl: input.remoteUrl,
+        prNumber: input.prNumber,
+        headSha: input.headSha,
+      },
+      {
+        runId: input.workflowRunId,
+        attempt: input.workflowRunAttempt,
+      },
+    )
+  }
+
   private async pullRequestObservation(
     target: RemoteTarget,
     slug: string,
@@ -3120,8 +3234,18 @@ export class GitHubProvider
       if (knownSuites.has(workflow.check_suite_id)) duplicateSuites.add(workflow.check_suite_id)
       knownSuites.set(workflow.check_suite_id, workflow)
     }
+    const latestScopedWorkflowByGroup = new Map<string, RawActionsRun>()
+    for (const workflow of scopedWorkflows) {
+      if (!positiveId(workflow.id) || !positiveId(workflow.run_attempt)) continue
+      const groupKey = actionsWorkflowGroupKey(workflow)
+      const prev = latestScopedWorkflowByGroup.get(groupKey)
+      if (prev === undefined || compareActionsRunOrder(prev, workflow) < 0) {
+        latestScopedWorkflowByGroup.set(groupKey, workflow)
+      }
+    }
 
     const latestChecks = new Map<string, RawCheckRun>()
+    const replacedSuites = new Set<number>()
     const checksByName = new Map<string, RawCheckRun[]>()
     const checkIds = new Set<number>()
     for (const check of candidates) {
@@ -3142,6 +3266,8 @@ export class GitHubProvider
       if (required !== undefined && !required.has(check.name)) continue
       const suiteId = check.check_suite?.id
       const isActions = check.app?.slug === 'github-actions'
+      let workflowGroupKey = ''
+      let matchedWorkflow: RawActionsRun | undefined
       if (isActions) {
         if (actionsUnavailable && recordCheckIssue(issues, check.name, 'unavailable')) continue
         if (!positiveId(suiteId)) {
@@ -3172,27 +3298,66 @@ export class GitHubProvider
           }
           continue
         }
+        matchedWorkflow = workflow
+        workflowGroupKey = actionsWorkflowGroupKey(workflow)
+        const latestInGroup = latestScopedWorkflowByGroup.get(workflowGroupKey)
+        if (
+          latestInGroup !== undefined &&
+          positiveId(workflow.id) &&
+          positiveId(workflow.run_attempt) &&
+          compareActionsRunOrder(workflow, latestInGroup) < 0 &&
+          latestInGroup.status !== 'completed'
+        ) {
+          // 同一工作流已有更新一轮正在运行/排队：旧轮次已完成的静态 check-run 由新轮次接管，不再回放陈旧结论
+          replacedSuites.add(suiteId)
+          continue
+        }
       }
-      const key = isActions ? `actions:${suiteId}:${check.name}` : `check:${check.name}`
+      const key = isActions ? `actions:${workflowGroupKey}:${check.name}` : `check:${check.name}`
       const previous = latestChecks.get(key)
-      if (
-        previous !== undefined &&
-        (!positiveId(check.check_suite?.id) ||
-          !positiveId(check.app?.id) ||
-          previous.check_suite?.id !== check.check_suite?.id ||
-          previous.app?.id !== check.app?.id)
-      ) {
-        if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
-        return err(makeError('CONFLICT', '同名 check-run 来自不同或未知来源'))
+      if (!isActions) {
+        if (
+          previous !== undefined &&
+          (!positiveId(check.check_suite?.id) ||
+            !positiveId(check.app?.id) ||
+            previous.check_suite?.id !== check.check_suite?.id ||
+            previous.app?.id !== check.app?.id)
+        ) {
+          if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
+          return err(makeError('CONFLICT', '同名 check-run 来自不同或未知来源'))
+        }
+        if (previous === undefined || previous.id < check.id) latestChecks.set(key, check)
+      } else {
+        if (
+          previous !== undefined &&
+          positiveId(previous.app?.id) &&
+          positiveId(check.app?.id) &&
+          previous.app.id !== check.app.id
+        ) {
+          if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
+          return err(makeError('CONFLICT', '同名 check-run 来自不同或未知来源'))
+        }
+        if (previous === undefined) {
+          latestChecks.set(key, check)
+        } else {
+          const prevSuiteId = previous.check_suite?.id
+          const prevWorkflow = prevSuiteId !== undefined ? knownSuites.get(prevSuiteId) : undefined
+          if (compareActionsCheckOrder(prevWorkflow, previous, matchedWorkflow, check) < 0) {
+            if (positiveId(prevSuiteId) && prevSuiteId !== suiteId) {
+              replacedSuites.add(prevSuiteId)
+            }
+            latestChecks.set(key, check)
+          } else if (positiveId(suiteId) && prevSuiteId !== suiteId) {
+            replacedSuites.add(suiteId)
+          }
+        }
       }
-      if (previous === undefined || previous.id < check.id) latestChecks.set(key, check)
     }
     for (const check of latestChecks.values()) {
       const sameName = checksByName.get(check.name) ?? []
       if (
         sameName.length > 0 &&
-        (required !== undefined ||
-          check.app?.slug !== 'github-actions' ||
+        (check.app?.slug !== 'github-actions' ||
           sameName.some((previous) => previous.app?.slug !== 'github-actions'))
       ) {
         if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
@@ -3251,7 +3416,8 @@ export class GitHubProvider
     const actionsPending =
       scopedWorkflows.some(
         ({ status, check_suite_id }) =>
-          status !== 'completed' || !observedSuites.has(check_suite_id),
+          status !== 'completed' ||
+          (!replacedSuites.has(check_suite_id) && !observedSuites.has(check_suite_id)),
       ) ||
       (prNumber !== undefined &&
         scopedWorkflows.length === 0 &&
@@ -3276,6 +3442,7 @@ export class GitHubProvider
         ({ context }) => required?.has(context) ?? true,
       ),
       workflows: verifiedWorkflows.value,
+      suiteWorkflows: knownSuites,
       actionsPending,
       activePullRequestWorkflow,
     })
@@ -3311,8 +3478,11 @@ export class GitHubProvider
     if (!snapshot.ok) return snapshot
 
     const evidence = new Map<string, [CheckEvidence, ...CheckEvidence[]]>()
-    for (const check of snapshot.value.checks) {
-      if (issues.has(check.name)) continue
+    const aggregatedChecks = aggregateRequiredCheckRuns(
+      snapshot.value.checks.filter((check) => !issues.has(check.name)),
+      snapshot.value.suiteWorkflows,
+    )
+    for (const check of aggregatedChecks) {
       evidence.set(check.name, [
         { source: 'check_run', id: String(check.id), conclusion: checkConclusion(check) },
       ])
@@ -3475,7 +3645,11 @@ export class GitHubProvider
         ...gitAuthSecrets(this.tokenCache.get(tokenKey) ?? this.explicitToken?.value),
         ...collectConfiguredGitHubSecrets(),
       ]
-      for (const check of snapshot.value.checks) {
+      const aggregatedChecks = aggregateRequiredCheckRuns(
+        snapshot.value.checks,
+        snapshot.value.suiteWorkflows,
+      )
+      for (const check of aggregatedChecks) {
         const conclusion = checkConclusion(check)
         const details = await this.failedCheckDetails(
           parsed.value,
@@ -3484,12 +3658,23 @@ export class GitHubProvider
           conclusion,
           snapshot.value.workflows,
         )
+        const suiteId = check.check_suite?.id
+        const failedWorkflow =
+          check.app?.slug === 'github-actions' && suiteId !== undefined
+            ? snapshot.value.workflows.get(suiteId)
+            : undefined
         facts.push({
           name: check.name,
           source: 'check_run',
           conclusion,
           externalId: String(check.id),
           detailsUrl: check.details_url ?? null,
+          ...(failedWorkflow !== undefined
+            ? {
+                workflowRunId: failedWorkflow.id,
+                workflowRunAttempt: failedWorkflow.run_attempt,
+              }
+            : {}),
           ...details,
         })
       }

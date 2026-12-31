@@ -1039,6 +1039,15 @@ export async function tryReevaluateWaitingHuman(
             detail: synced.value.detail,
           }
         }
+        if (synced.value.kind === 'settled_same_head_checks_ready') {
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: 'settle_same_head_checks_ready',
+            status: 'PR_READY',
+            detail: synced.value.detail,
+          }
+        }
         if (synced.value.kind === 'auto_adopted') {
           return {
             kind: 'deterministic_recovery',
@@ -1886,7 +1895,15 @@ export async function tryReevaluateWaitingHuman(
           now,
         )
       } else {
-        await moveWorkflowNodeAndSyncInTx(c, locked.id, fulfilled.value.taskStatus, null, now)
+        await moveWorkflowNodeAndSyncInTx(
+          c,
+          locked.id,
+          fulfilled.value.taskStatus === 'CHECKING'
+            ? 'WAITING_GATEWAY'
+            : fulfilled.value.taskStatus,
+          null,
+          now,
+        )
       }
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,

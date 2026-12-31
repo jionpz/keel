@@ -68,6 +68,7 @@ import {
   resumeTaskToReadyInTx,
   settleExpiredRunningLeaseInTx,
 } from './recovery-primitives.js'
+import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
@@ -851,20 +852,26 @@ async function recoverDesyncedCheckReady(
     })
     if (locked === null) return false
     const ct = (
-      await c.query<{ id: string; status: string }>(
-        'SELECT id, status FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE',
+      await c.query<{ id: string; status: string; head_sha: string; diff_digest: string }>(
+        'SELECT id, status, head_sha, diff_digest FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE',
         [locked.id],
       )
     ).rows[0]
     if (ct?.status !== 'READY') return false
+    const restored = await restoreSameHeadStageAndWorkflowEvidenceInTx(c, {
+      taskId: locked.id,
+      headSha: ct.head_sha,
+      diffDigest: ct.diff_digest,
+      now,
+    })
     assertManagedTicketStatusTransition(locked.status, 'PR_READY', 'ChecksPassed')
     const nextGen = Number(locked.control_generation) + 1
     await c.query(
       `UPDATE managed_ticket_task
-       SET status='PR_READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
-           last_error=NULL, updated_at=$3
+       SET status='PR_READY', current_stage='land', control_generation=$2, lease_token=NULL, lease_until=NULL,
+           last_error=NULL, handoff=$4::jsonb, updated_at=$3
        WHERE id=$1`,
-      [locked.id, nextGen, now],
+      [locked.id, nextGen, now, JSON.stringify(restored.cleanedHandoff)],
     )
     await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
       anomaly: 'desynced_check_ready',
@@ -1569,11 +1576,13 @@ async function recoverPrChecksFailed(
     typeof (rawPrGateway as Partial<PullRequestStateGateway>).getPullRequest === 'function'
       ? (rawPrGateway as PullRequestStateGateway)
       : undefined
+  const requiredChecks = deps.requiredChecks
   const recovered = await recoverFailedPrChecks({
     taskId: candidate.task.id,
     ...(pullRequestStates === undefined
       ? {}
       : { pullRequestStates: pullRequestStates as PullRequestStateGateway }),
+    ...(requiredChecks === undefined ? {} : { requiredChecks }),
     ...(deps.syncBranch === undefined ? {} : { syncBranch: deps.syncBranch }),
     now: () => now,
   })
@@ -1582,13 +1591,15 @@ async function recoverPrChecksFailed(
     kind: 'deterministic_recovery',
     taskId: candidate.task.id,
     action:
-      recovered.value.status === 'CHECKING'
-        ? 'auto_reobserve_checks'
-        : recovered.value.status === 'READY'
-          ? 'auto_ci_rework'
-          : recovered.value.status === 'CANCELLED'
-            ? 'converge_closed_unmerged_pr'
-            : 'ci_escalated',
+      recovered.value.status === 'PR_READY'
+        ? 'sync_ready_check_target'
+        : recovered.value.status === 'CHECKING'
+          ? 'auto_reobserve_checks'
+          : recovered.value.status === 'READY'
+            ? 'auto_ci_rework'
+            : recovered.value.status === 'CANCELLED'
+              ? 'converge_closed_unmerged_pr'
+              : 'ci_escalated',
     status: recovered.value.status,
     detail: `PR 检查失败走确定性恢复流程进入 ${recovered.value.status}`,
   }

@@ -3,7 +3,10 @@ import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
+import type {
+  RequiredCheckFailureSummary,
+  RequiredCheckGateway,
+} from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { proveMechanicalMerge } from '../../fact/git-merge-proof.js'
 import { type MergeBranchSyncResult, syncTicketBranchWithBase } from '../../fact/git-push.js'
@@ -47,6 +50,11 @@ import {
   evaluateCiReworkProgress,
   type PriorCiReworkRecord,
 } from './rework-progress.js'
+import {
+  observeLiveSameHeadChecks,
+  rearmSameHeadCheckTargetCheckingInTx,
+  settleSameHeadCheckTargetReadyInTx,
+} from './same-head-check-settlement.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
@@ -61,7 +69,14 @@ export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED' | 'PR_OPENED' | 'CANCELLED'
+  readonly status:
+    | 'READY'
+    | 'WAITING_HUMAN'
+    | 'CHECKING'
+    | 'PR_READY'
+    | 'PAUSED'
+    | 'PR_OPENED'
+    | 'CANCELLED'
   readonly stage: 'land'
 }
 
@@ -70,8 +85,45 @@ export interface RecoverFailedPrChecksOptions {
   readonly ciReworkLimit?: number
   readonly headDriftLimit?: number
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly requiredChecks?: RequiredCheckGateway
   readonly now?: () => string
   readonly syncBranch?: typeof syncTicketBranchWithBase
+}
+
+const TRANSIENT_INFRA_CONCLUSIONS = new Set(['startup_failure', 'timed_out', 'cancelled'])
+
+const TRANSIENT_INFRA_DIAGNOSTIC_RE =
+  /(?:toomanyrequests|rate[\s_-]*limit(?:ed|s)?|pull access denied|failed to pull image|manifest unknown|ghcr\.io.*(?:429|50[0234]|timeout)|docker.*(?:429|50[0234]|timeout|connection reset|eof)|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|TLS handshake timeout|unexpected EOF|remote end hung up unexpectedly|The requested URL returned error:\s*(?:429|50[0234])|\bHTTP[\s/1.2]*(?:502|503|504)\b|Bad Gateway|Service Unavailable|Gateway Timeout|runner.*(?:shut\s*down|lost communication|terminated|offline|disconnected)|lost communication with the server|The hosted runner.*lost communication|No space left on device|failed to set up runner)/i
+
+/**
+ * 识别偶发 CI 基础设施/容器拉取/网络/Runner 故障：
+ * 真实单测、编译或 Lint 代码失败保持 false 以 0 秒直入 execute 返工。
+ */
+export function isTransientInfraCiFailure(
+  failedChecks: readonly RequiredCheckFailureSummary[],
+  lastError?: string | null,
+): boolean {
+  if (failedChecks.length === 0) {
+    return typeof lastError === 'string' && TRANSIENT_INFRA_DIAGNOSTIC_RE.test(lastError)
+  }
+  return failedChecks.every((check) => {
+    const conclusion = check.conclusion.trim().toLowerCase()
+    if (TRANSIENT_INFRA_CONCLUSIONS.has(conclusion)) {
+      return true
+    }
+    const combinedText = [
+      check.title ?? '',
+      check.summary ?? '',
+      check.excerpt ?? '',
+      ...(check.failedSteps ?? []),
+    ]
+      .filter((part) => part !== '')
+      .join('\n')
+    if (combinedText !== '') {
+      return TRANSIENT_INFRA_DIAGNOSTIC_RE.test(combinedText)
+    }
+    return typeof lastError === 'string' && TRANSIENT_INFRA_DIAGNOSTIC_RE.test(lastError)
+  })
 }
 
 function sanitizeFailureSummary(
@@ -98,6 +150,12 @@ function sanitizeFailureSummary(
     ...(summary === '' ? {} : { summary }),
     ...(excerpt === '' ? {} : { excerpt }),
     ...(failedSteps.length === 0 ? {} : { failedSteps: failedSteps.slice(0, 10) }),
+    ...(typeof raw.workflowRunId === 'number' && Number.isSafeInteger(raw.workflowRunId)
+      ? { workflowRunId: raw.workflowRunId }
+      : {}),
+    ...(typeof raw.workflowRunAttempt === 'number' && Number.isSafeInteger(raw.workflowRunAttempt)
+      ? { workflowRunAttempt: raw.workflowRunAttempt }
+      : {}),
   }
 }
 
@@ -135,6 +193,12 @@ async function failedChecksForTarget(
                     (step): step is string => typeof step === 'string',
                   ),
                 }
+              : {}),
+            ...(typeof item.workflowRunId === 'number'
+              ? { workflowRunId: item.workflowRunId }
+              : {}),
+            ...(typeof item.workflowRunAttempt === 'number'
+              ? { workflowRunAttempt: item.workflowRunAttempt }
               : {}),
           },
           secrets,
@@ -531,6 +595,267 @@ export async function recoverFailedPrChecks(
         return ok({ taskId: candidate.task.id, status: 'PAUSED', stage: 'land' })
       }
       return ok(null)
+    }
+
+    if (
+      previewTarget.failure_kind === 'CHECK_RED' &&
+      candidate.task.status === 'PR_CHECKS_FAILED'
+    ) {
+      let liveFailedChecks: readonly RequiredCheckFailureSummary[] | null = null
+      if (options.requiredChecks !== undefined) {
+        const liveProbe = await observeLiveSameHeadChecks({
+          task: candidate.task,
+          target: previewTarget,
+          requiredChecks: options.requiredChecks,
+          now: nowFn(),
+        })
+        if (liveProbe.kind === 'ready') {
+          const settledReady = await asRole(
+            'keel_control',
+            async (c): Promise<Result<RecoverFailedPrChecksResult | null>> => {
+              const target = await lockCheckTargetForRecovery(c, candidate.targetId)
+              if (
+                target === null ||
+                target.status !== 'FAILED' ||
+                target.lease_token !== recoveryLeaseToken
+              ) {
+                return ok(null)
+              }
+              await c.query(
+                'UPDATE managed_check_target SET lease_token=NULL, lease_until=NULL WHERE id=$1 AND lease_token=$2',
+                [target.id, recoveryLeaseToken],
+              )
+              const task = (
+                await c.query<ManagedTicketTask>(
+                  'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+                  [target.task_id],
+                )
+              ).rows[0]
+              if (
+                task === undefined ||
+                task.status !== 'PR_CHECKS_FAILED' ||
+                task.pending_decision_id !== null ||
+                task.lease_token !== null ||
+                task.control_generation !== candidate.task.control_generation
+              ) {
+                return ok(null)
+              }
+              const checkedAt = nowFn()
+              const settled = await settleSameHeadCheckTargetReadyInTx(c, {
+                task,
+                target,
+                snapshot: liveProbe.snapshot,
+                resolvedIntegrationTreeSha: liveProbe.resolvedIntegrationTreeSha,
+                now: checkedAt,
+                actorId: 'check-rework-recheck',
+                reason: 'CHECK_RED 返工前实时复核确认同一提交 required checks 已全部通过',
+              })
+              if (!settled.ok) return settled
+              assertManagedTicketStatusTransition(task.status, 'PR_READY', 'ChecksPassed')
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='PR_READY',
+                     current_stage='land',
+                     last_error=NULL,
+                     handoff=$2::jsonb,
+                     updated_at=$3
+                 WHERE id=$1`,
+                [task.id, JSON.stringify(settled.value.cleanedHandoff), checkedAt],
+              )
+              await moveWorkflowNodeAndSyncInTx(c, task.id, 'PR_READY', null, checkedAt)
+              return ok({ taskId: task.id, status: 'PR_READY', stage: 'land' })
+            },
+          )
+          if (!settledReady.ok || settledReady.value !== null) return settledReady
+        } else if (liveProbe.kind === 'pending') {
+          const settledPending = await asRole(
+            'keel_control',
+            async (c): Promise<Result<RecoverFailedPrChecksResult | null>> => {
+              const target = await lockCheckTargetForRecovery(c, candidate.targetId)
+              if (
+                target === null ||
+                target.status !== 'FAILED' ||
+                target.lease_token !== recoveryLeaseToken
+              ) {
+                return ok(null)
+              }
+              await c.query(
+                'UPDATE managed_check_target SET lease_token=NULL, lease_until=NULL WHERE id=$1 AND lease_token=$2',
+                [target.id, recoveryLeaseToken],
+              )
+              const task = (
+                await c.query<ManagedTicketTask>(
+                  'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+                  [target.task_id],
+                )
+              ).rows[0]
+              if (
+                task === undefined ||
+                task.status !== 'PR_CHECKS_FAILED' ||
+                task.pending_decision_id !== null ||
+                task.lease_token !== null ||
+                task.control_generation !== candidate.task.control_generation
+              ) {
+                return ok(null)
+              }
+              const checkedAt = nowFn()
+              const rearmed = await rearmSameHeadCheckTargetCheckingInTx(c, {
+                task,
+                target,
+                now: checkedAt,
+                allowRefreshExhaustedWindow: true,
+                actorId: 'check-rework-recheck',
+                reason: 'CHECK_RED 返工前实时复核发现同一提交 required checks 正在重跑中',
+              })
+              if (!rearmed.ok) return rearmed
+              assertManagedTicketStatusTransition(task.status, 'CHECKING', 'AutoReobserve')
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='CHECKING',
+                     current_stage='land',
+                     last_error=NULL,
+                     handoff=$2::jsonb,
+                     updated_at=$3
+                 WHERE id=$1`,
+                [task.id, JSON.stringify(rearmed.value.evidenceRestored.cleanedHandoff), checkedAt],
+              )
+              await syncWorkflowOnTaskResumeInTx(c, task.id, checkedAt)
+              await ticketEvent(c, task.id, 'ManagedCheckAutoReobserved', {
+                targetId: rearmed.value.target.id,
+                prNumber: rearmed.value.target.pr_number,
+                headSha: rearmed.value.target.head_sha,
+                previousFailureKind: target.failure_kind,
+                reason: 'same_head_remote_pending',
+              })
+              return ok({ taskId: task.id, status: 'CHECKING', stage: 'land' })
+            },
+          )
+          if (!settledPending.ok || settledPending.value !== null) return settledPending
+        } else if (liveProbe.kind === 'failed') {
+          liveFailedChecks = liveProbe.failedChecks
+        }
+      }
+
+      if (previewTarget.reobserve_deadline_at === null) {
+        const previewFailedChecks =
+          liveFailedChecks ??
+          (await asRole('keel_control', (c) =>
+            failedChecksForTarget(c, candidate.task, previewTarget),
+          ))
+        if (isTransientInfraCiFailure(previewFailedChecks, previewTarget.last_error)) {
+          const wtOk = await validateCheckWorktree(candidate.task, previewTarget)
+          if (wtOk.ok) {
+            const firstAttemptRunIds = [
+              ...new Set(
+                previewFailedChecks
+                  .filter(
+                    (item) =>
+                      item.workflowRunAttempt === 1 &&
+                      typeof item.workflowRunId === 'number' &&
+                      Number.isSafeInteger(item.workflowRunId) &&
+                      item.workflowRunId > 0,
+                  )
+                  .map((item) => item.workflowRunId as number),
+              ),
+            ]
+            let rerunTriggered = false
+            if (
+              options.requiredChecks?.rerunFailedCheckRun !== undefined &&
+              firstAttemptRunIds.length > 0
+            ) {
+              for (const workflowRunId of firstAttemptRunIds) {
+                try {
+                  const rerunRes = await options.requiredChecks.rerunFailedCheckRun({
+                    repoId: previewTarget.repo_id,
+                    remoteUrl: previewTarget.remote_url,
+                    prNumber: previewTarget.pr_number,
+                    headSha: previewTarget.head_sha,
+                    workflowRunId,
+                    workflowRunAttempt: 1,
+                  })
+                  if (rerunRes.ok && rerunRes.value) {
+                    rerunTriggered = true
+                  }
+                } catch {
+                  // 远端重跑请求为尽力而为，失败时仍进入有界延迟重观测
+                }
+              }
+            }
+            const infraReobserved = await asRole(
+              'keel_control',
+              async (c): Promise<Result<RecoverFailedPrChecksResult | null>> => {
+                const target = await lockCheckTargetForRecovery(c, candidate.targetId)
+                if (
+                  target === null ||
+                  target.status !== 'FAILED' ||
+                  target.failure_kind !== 'CHECK_RED' ||
+                  target.reobserve_deadline_at !== null ||
+                  target.lease_token !== recoveryLeaseToken
+                ) {
+                  return ok(null)
+                }
+                const task = (
+                  await c.query<ManagedTicketTask>(
+                    'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+                    [target.task_id],
+                  )
+                ).rows[0]
+                if (
+                  task === undefined ||
+                  task.status !== 'PR_CHECKS_FAILED' ||
+                  task.pending_decision_id !== null ||
+                  task.lease_token !== null ||
+                  task.control_generation !== candidate.task.control_generation
+                ) {
+                  return ok(null)
+                }
+                const checkedAt = nowFn()
+                const bufferMs = rerunTriggered ? 15_000 : 30_000
+                const nextAttemptAt = new Date(Date.parse(checkedAt) + bufferMs).toISOString()
+                const rearmed = await rearmSameHeadCheckTargetCheckingInTx(c, {
+                  task,
+                  target,
+                  now: checkedAt,
+                  nextAttemptAt,
+                  allowRefreshExhaustedWindow: false,
+                })
+                if (!rearmed.ok) {
+                  return ok(null)
+                }
+                assertManagedTicketStatusTransition(task.status, 'CHECKING', 'AutoReobserve')
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status='CHECKING',
+                       current_stage='land',
+                       last_error=NULL,
+                       handoff=$2::jsonb,
+                       updated_at=$3
+                   WHERE id=$1`,
+                  [
+                    task.id,
+                    JSON.stringify(rearmed.value.evidenceRestored.cleanedHandoff),
+                    checkedAt,
+                  ],
+                )
+                await syncWorkflowOnTaskResumeInTx(c, task.id, checkedAt)
+                await ticketEvent(c, task.id, 'ManagedCheckAutoReobserved', {
+                  targetId: rearmed.value.target.id,
+                  prNumber: rearmed.value.target.pr_number,
+                  headSha: rearmed.value.target.head_sha,
+                  previousFailureKind: target.failure_kind,
+                  reason: 'transient_infra_failure',
+                  rerunTriggered,
+                  nextAttemptAt,
+                })
+                return ok({ taskId: task.id, status: 'CHECKING', stage: 'land' })
+              },
+            )
+            if (!infraReobserved.ok || infraReobserved.value !== null) {
+              return infraReobserved
+            }
+          }
+        }
+      }
     }
 
     let behindSyncedOutcome: MergeBranchSyncResult | null = null
@@ -1485,13 +1810,6 @@ export async function recoverFailedPrChecks(
           failed_checks: failedChecks,
         }
         if (workflowNode !== undefined) {
-          await invalidateNodeEvidence(
-            c,
-            workflowNode.workflow_id,
-            workflowNode.id,
-            'auto CI rework requested after PR_CHECKS_FAILED',
-            ['verify', 'review', 'land'],
-          )
           if (workflowNode.status === 'FAILED' || workflowNode.status === 'PR_READY') {
             await c.query(
               `UPDATE managed_workflow_node
