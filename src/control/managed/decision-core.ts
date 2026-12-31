@@ -2648,7 +2648,7 @@ export async function supersedeDecisionRequestForReevalInTx(
     readonly requestId: string
     readonly revision: number
     readonly now: string
-    readonly nextStatus?: 'OPEN' | 'PROCESSING'
+    readonly nextStatus?: 'OPEN' | 'PROCESSING' | 'WAITING_HUMAN'
     readonly overrides?: {
       readonly kind?: DecisionRequest['kind']
       readonly question?: string

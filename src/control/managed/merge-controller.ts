@@ -48,11 +48,20 @@ import {
 } from './merge-queue-store.js'
 import { convergeClosedUnmergedPrTask } from './pr-closed-convergence.js'
 import {
+  discoverManifestSubappDirs,
+  extractExplicitRepoFilePaths,
   findGitIgnoredPaths,
+  findMissingDeliverableFiles,
+  inferMonorepoSubappPrefixes,
+  listCommittedTreeFiles,
+  readLatestObligationLedgerInTx,
+  recordObligationEvidenceInTx,
   verifyTaskObligationsForDeliveryInTx,
 } from './requirement-obligations.js'
 import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
 import { readTaskWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
+import { buildReworkHandoffPatch } from './ticket-rework.js'
+import { effectiveNodeScopePathsInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   addedFilesBetween,
@@ -61,6 +70,7 @@ import {
   isAncestor,
   resolveEffectiveDiffBase,
 } from './ticket-workspace.js'
+import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 function isPgRowLockContentionError(cause: unknown): boolean {
   if (typeof cause !== 'object' || cause === null) return false
@@ -1505,7 +1515,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
             }
 
             if (approvedActionCategory !== 'merge_pr.spec_supplement_limit') {
-              const obligationCheck = await verifyTaskObligationsForDeliveryInTx(c, {
+              let obligationCheck = await verifyTaskObligationsForDeliveryInTx(c, {
                 taskId: task.id,
                 headSha: candidate.head_sha,
                 diffDigest: candidate.diff_digest,
@@ -1513,11 +1523,280 @@ export async function evaluateAndQueueMergeForReadyTicket(
                   ? { allowHumanApprovedMissingReceipt: true }
                   : {}),
               })
+              // #721-40：纵深自愈——若当前提交已通过 required checks + 0-finding review，仅因历史 review 漏填回执未写入账本，
+              // 先核查无 review 之后才到达的补充需求且显式交付文件全部齐备，满足则当场自动补齐满足记录并继续合并！
+              if (!obligationCheck.ok && review.ok) {
+                const nodeForObl = (
+                  await c.query<{
+                    id: string
+                    workflow_id: string
+                    graph_version: number
+                    node_key: string
+                    scope_paths: readonly string[]
+                    graph_node_count: number
+                  }>(
+                    `SELECT n.id,
+                            n.workflow_id,
+                            n.graph_version,
+                            n.node_key,
+                            n.scope_paths,
+                            (
+                              SELECT count(*)::int
+                              FROM managed_workflow_node wn
+                              WHERE wn.workflow_id = n.workflow_id
+                                AND wn.graph_version = n.graph_version
+                            ) AS graph_node_count
+                     FROM managed_workflow_node n
+                     WHERE n.ticket_task_id = $1
+                     ORDER BY n.graph_version DESC
+                     LIMIT 1`,
+                    [task.id],
+                  )
+                ).rows[0]
+                if (nodeForObl !== undefined) {
+                  const rawLedger = await readLatestObligationLedgerInTx(c, nodeForObl.workflow_id)
+                  const validReviewEv = await c.query<{
+                    evidence_digest: string
+                    created_at: Date | string
+                  }>(
+                    `SELECT evidence_digest, created_at
+                     FROM managed_workflow_evidence
+                     WHERE workflow_id = $1
+                       AND node_id = $2
+                       AND stage = 'review'
+                       AND status = 'VALID'
+                       AND input_commit = $3
+                       AND diff_digest = $4
+                     ORDER BY created_at DESC
+                     LIMIT 1`,
+                    [
+                      nodeForObl.workflow_id,
+                      nodeForObl.id,
+                      candidate.head_sha,
+                      candidate.diff_digest,
+                    ],
+                  )
+                  const latestReviewStage = await c.query<{ ended_at: Date | string | null }>(
+                    `SELECT ended_at
+                     FROM managed_ticket_stage
+                     WHERE id = $1
+                     LIMIT 1`,
+                    [review.value.stageId],
+                  )
+                  const revEvRow = validReviewEv.rows[0]
+                  if (rawLedger !== null && revEvRow !== undefined) {
+                    const reviewCompletedMs = Date.parse(
+                      String(latestReviewStage.rows[0]?.ended_at ?? revEvRow.created_at ?? now),
+                    )
+                    const ledgerUpdatedMs = Date.parse(rawLedger.updated_at)
+                    const hasPostReviewSupplement =
+                      (rawLedger.source_kind === 'trusted_body_edit' ||
+                        rawLedger.source_kind === 'trusted_comment') &&
+                      Number.isFinite(reviewCompletedMs) &&
+                      Number.isFinite(ledgerUpdatedMs) &&
+                      ledgerUpdatedMs > reviewCompletedMs + 50
+                    if (!hasPostReviewSupplement) {
+                      const effectiveScopes = await effectiveNodeScopePathsInTx(
+                        c,
+                        task.id,
+                        nodeForObl.scope_paths,
+                      )
+                      const candidateObls = rawLedger.obligations.filter((obl) => {
+                        if (obl.status !== 'ACTIVE' || obl.assignment_mode === 'waived')
+                          return false
+                        if (obl.assignment_mode === 'root_only') return false
+                        const assigned =
+                          obl.assigned_node_ids.includes(nodeForObl.id) ||
+                          obl.assigned_node_keys.includes(nodeForObl.node_key)
+                        const unassignedSingle =
+                          obl.assigned_node_ids.length === 0 &&
+                          obl.assigned_node_keys.length === 0 &&
+                          (obl.min_valid_ledger_revision > 1 ||
+                            obl.source_kind !== 'intake' ||
+                            nodeForObl.graph_node_count === 1)
+                        return assigned || unassignedSingle
+                      })
+                      const treeFiles =
+                        repo.deliverable_path_gate === 'off'
+                          ? null
+                          : await listCommittedTreeFiles(task.worktree_path, candidate.head_sha)
+                      let filesAllPresent = true
+                      for (const obl of candidateObls) {
+                        const reqFiles =
+                          repo.deliverable_path_gate === 'off'
+                            ? []
+                            : extractExplicitRepoFilePaths(obl.text)
+                        if (reqFiles.length === 0) continue
+                        if (treeFiles === null) {
+                          filesAllPresent = false
+                          break
+                        }
+                        const subPrefs = inferMonorepoSubappPrefixes({
+                          treeFiles,
+                          scopePaths: effectiveScopes,
+                          contextTexts: [obl.text],
+                        })
+                        const ignPrefs =
+                          subPrefs.length > 0 ? subPrefs : discoverManifestSubappDirs(treeFiles)
+                        const ignSet = new Set<string>(reqFiles)
+                        for (const rf of reqFiles) {
+                          for (const p of ignPrefs) ignSet.add(`${p}/${rf}`)
+                        }
+                        const ignRes = await findGitIgnoredPaths(task.worktree_path, [...ignSet])
+                        const missing = findMissingDeliverableFiles({
+                          requiredFiles: reqFiles,
+                          treeFiles,
+                          scopePaths: effectiveScopes,
+                          contextTexts: [obl.text],
+                          ...(ignRes.ok ? { ignoredPaths: ignRes.value } : {}),
+                        })
+                        if (missing.length > 0) {
+                          filesAllPresent = false
+                          break
+                        }
+                      }
+                      if (filesAllPresent && candidateObls.length > 0) {
+                        await recordObligationEvidenceInTx(c, {
+                          workflowId: nodeForObl.workflow_id,
+                          nodeId: nodeForObl.id,
+                          nodeKey: nodeForObl.node_key,
+                          verifications: candidateObls.map((obl) => ({
+                            obligationId: obl.obligation_id,
+                            basis:
+                              'auto_reconciled_at_merge_gate_with_clean_review_and_ready_checks',
+                          })),
+                          stage: 'review',
+                          commitSha: candidate.head_sha,
+                          diffDigest: candidate.diff_digest,
+                          evidenceDigest: revEvRow.evidence_digest,
+                          evidenceLedgerRevision: rawLedger.ledger_revision,
+                          verifiedAt: now,
+                        })
+                        obligationCheck = await verifyTaskObligationsForDeliveryInTx(c, {
+                          taskId: task.id,
+                          headSha: candidate.head_sha,
+                          diffDigest: candidate.diff_digest,
+                        })
+                      }
+                    }
+                  }
+                }
+              }
               if (!obligationCheck.ok) {
+                // 确系缺失交付文件或收到 review 后新增补充需求：显式经 MT-020 退回 READY/execute 返工，
+                // 绝不静默返回 SKIPPED 留在 PR_READY 触发 PR_READY_STALLED 行锁冲突死循环（#721-40）！
+                const nodeForRework = (
+                  await c.query<{ id: string; workflow_id: string }>(
+                    `SELECT id, workflow_id
+                     FROM managed_workflow_node
+                     WHERE ticket_task_id = $1
+                     ORDER BY graph_version DESC
+                     LIMIT 1`,
+                    [task.id],
+                  )
+                ).rows[0]
+                const reworkReason = `OBLIGATIONS_NOT_SATISFIED: ${obligationCheck.error.detail}`
+                const nextGen = Number(task.control_generation) + 1
+                const nextRound = Number(task.rework_count) + 1
+                await c.query(
+                  `UPDATE managed_check_target
+                   SET status = 'FAILED', last_error = $2, updated_at = $3
+                   WHERE task_id = $1 AND status IN ('PENDING', 'CHECKING')`,
+                  [task.id, reworkReason.slice(0, 500), now],
+                )
+                if (nodeForRework !== undefined) {
+                  await invalidateNodeEvidence(
+                    c,
+                    nodeForRework.workflow_id,
+                    nodeForRework.id,
+                    reworkReason,
+                    ['verify', 'review', 'land'],
+                  )
+                  await c.query(
+                    `UPDATE managed_workflow_node
+                     SET status = 'READY', last_error = $2, updated_at = $3
+                     WHERE id = $1 AND status NOT IN ('ARCHIVED', 'CANCELLED')`,
+                    [nodeForRework.id, reworkReason, now],
+                  )
+                  await syncManagedWorkflowStatusInTx(
+                    c,
+                    nodeForRework.workflow_id,
+                    'READY',
+                    undefined,
+                    {
+                      expectedFromStatuses: [
+                        'READY',
+                        'RUNNING',
+                        'WAITING_HUMAN',
+                        'WAITING_GATEWAY',
+                        'PAUSED',
+                      ],
+                      allowSameNonTerminal: true,
+                      lastError: null,
+                      clearLease: true,
+                      updatedAt: now,
+                    },
+                  )
+                }
+                assertManagedTicketStatusTransition(task.status, 'READY', 'PrReviewRework')
+                const prReworkFacts = {
+                  pr_number: candidate.pr_number,
+                  pr_url: candidate.pr_url,
+                  head_sha: candidate.head_sha,
+                  round: nextRound,
+                  limit: Math.max(3, nextRound),
+                  source: 'obligation_delivery_gate',
+                  reviewer: 'keel_merge_gate',
+                  feedback: `合并门禁核查发现未满足需求义务或缺失交付文件，请补齐后提交新 commit：${obligationCheck.error.detail}`,
+                  requested_at: now,
+                }
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status = 'READY',
+                       current_stage = 'execute',
+                       control_generation = $2,
+                       rework_count = $3,
+                       max_attempts = GREATEST(max_attempts, attempts + 4),
+                       lease_token = NULL,
+                       lease_until = NULL,
+                       last_error = $4,
+                       handoff = (COALESCE(handoff, '{}'::jsonb) - 'pr_decision_approval') || $5::jsonb,
+                       updated_at = $6
+                   WHERE id = $1`,
+                  [
+                    task.id,
+                    nextGen,
+                    nextRound,
+                    reworkReason,
+                    JSON.stringify(
+                      buildReworkHandoffPatch(
+                        {
+                          kind: 'pr_review',
+                          base_sha: task.baseline_commit,
+                          head_sha: candidate.head_sha,
+                          round: nextRound,
+                          limit: Math.max(3, nextRound),
+                          feedback_facts: prReworkFacts,
+                          requested_at: now,
+                        },
+                        { pr_rework: prReworkFacts },
+                      ),
+                    ),
+                    now,
+                  ],
+                )
+                await ticketEvent(c, task.id, 'ManagedTicketReworkRequested', {
+                  stage: 'land',
+                  reason: 'merge_gate_obligations_unsatisfied',
+                  detail: obligationCheck.error.detail,
+                  prNumber: candidate.pr_number,
+                  headSha: candidate.head_sha,
+                  controlGeneration: nextGen,
+                })
                 return ok({
                   taskId: task.id,
                   outcome: 'SKIPPED',
-                  reasons: ['OBLIGATIONS_NOT_SATISFIED', obligationCheck.error.detail],
+                  reasons: ['OBLIGATIONS_REWORK_DISPATCHED', obligationCheck.error.detail],
                 })
               }
             }

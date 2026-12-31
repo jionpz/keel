@@ -50,6 +50,10 @@ import {
   parseRepoVerification,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
+import {
+  detectTestWeakeningInDiff,
+  formatTestWeakeningDetail,
+} from '../../shared/test-weakening.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { verifyProjectCommit } from '../project-verification.js'
 import {
@@ -78,10 +82,13 @@ import {
   findGitIgnoredPaths,
   findMissingDeliverableFiles,
   inferMonorepoSubappPrefixes,
+  isAutoRootSatisfiableObligation,
   listCommittedTreeFiles,
   type ObligationEvidenceBinding,
   queryWorkflowObligationLedgerInTx,
   type RequirementObligationView,
+  readWorkflowSourceInTx,
+  satisfyRootOnlyObligationsInTx,
 } from './requirement-obligations.js'
 import { routePlanDigest } from './route-protocol.js'
 import { readWorkflowSpecSyncGateInTx } from './spec-supplement-sync.js'
@@ -297,6 +304,7 @@ async function detectTestWeakening(
   workspacePath: string,
   baselineCommit: string,
   headCommit: string,
+  requirementTexts?: readonly string[],
 ): Promise<string | null> {
   const effectiveBase = await resolveEffectiveBaseSha({
     worktreePath: workspacePath,
@@ -310,40 +318,11 @@ async function detectTestWeakening(
   const diffText = delta.ok ? delta.value.unifiedDiffForTestGate : null
   if (diffText === null || diffText.trim() === '') return null
 
-  let currentFile = ''
-  let addedSkips = 0
-  let addedExpects = 0
-  let removedExpects = 0
-  for (const line of diffText.split('\n')) {
-    if (line.startsWith('+++ b/')) {
-      currentFile = line.slice('+++ b/'.length)
-      continue
-    }
-    if (
-      currentFile !== '' &&
-      !/(?:^|\/)(?:__tests__|tests)\/|\.test\.|\.spec\./.test(currentFile)
-    ) {
-      continue
-    }
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      if (
-        /\b(?:it|test|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|\bit\.todo\s*\(/.test(line)
-      ) {
-        addedSkips += 1
-      }
-      if (/\b(?:expect|assert)\s*[.(]/.test(line)) {
-        addedExpects += 1
-      }
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      if (/\b(?:expect|assert)\s*[.(]/.test(line)) {
-        removedExpects += 1
-      }
-    }
-  }
-  if (addedSkips > 0 && addedExpects <= removedExpects) {
-    return `检测到新增禁用测试标记（skip/todo=${addedSkips}）且断言未增反减（-${removedExpects}/+${addedExpects}）`
-  }
-  return null
+  const report = detectTestWeakeningInDiff(
+    diffText,
+    requirementTexts === undefined ? undefined : { requirementTexts },
+  )
+  return report.weakened ? formatTestWeakeningDetail(report) : null
 }
 
 interface VerifiedNodeEvidenceRecord {
@@ -1057,10 +1036,15 @@ async function runCombinedCandidateVerification(
         })
       }
     }
+    const rootReqTexts = await asRole('keel_control', async (c) => {
+      const src = await readWorkflowSourceInTx(c, workflow.id)
+      return [src.text, workflow.request, ...nodes.flatMap((n) => n.acceptance)]
+    })
     const weakened = await detectTestWeakening(
       inspectionGitDir,
       workflow.baseline_commit,
       firstLeaf.output_commit,
+      rootReqTexts,
     )
     if (weakened !== null) {
       return ok({
@@ -1314,10 +1298,15 @@ async function runCombinedCandidateVerification(
       })
     }
 
+    const rootReqTexts = await asRole('keel_control', async (c) => {
+      const src = await readWorkflowSourceInTx(c, workflow.id)
+      return [src.text, workflow.request, ...nodes.flatMap((n) => n.acceptance)]
+    })
     const weakened = await detectTestWeakening(
       candidateWorkspace,
       workflow.baseline_commit,
       integratedCommit,
+      rootReqTexts,
     )
     if (weakened !== null) {
       return ok({
@@ -2519,6 +2508,11 @@ export async function reconcileWorkflowRootDelivery(
         missingOrStale.push(obl)
         continue
       }
+      // #721-37 / #721-30：明确交由根门负责的 root_only 义务（含人工改派 root_only、PR 元数据与柔性规划根级兜底）
+      // 由下方的根级组合验证 + 根级交付文件核查统一检验，前置不误判为缺失子票回执
+      if (obl.satisfied_by === null && isAutoRootSatisfiableObligation(obl)) {
+        continue
+      }
       if (obl.satisfied_by === null) {
         missingOrStale.push(obl)
         continue
@@ -2778,7 +2772,9 @@ export async function reconcileWorkflowRootDelivery(
     )
   }
   if (deliverableGateMode !== 'off' && combinedVal.treeFiles !== null) {
+    // 根验收站在整个合并候选提交上核查交付文件：始终包含通配 `*` 以允许 discoverManifestSubappDirs 解析子应用相对路径（#721-3）
     const workflowAllScopePaths = [
+      '*',
       ...claim.workflow.scope_paths,
       ...nodes.flatMap((node) => node.scope_paths),
     ]
@@ -2970,11 +2966,43 @@ export async function reconcileWorkflowRootDelivery(
     verified_at: now,
   }
   if (options.deferPassedSettlement === true) {
+    const anchorNode = nodes.at(-1) ?? firstNodeFallback
+    const anchorEv =
+      (anchorNode === undefined ? undefined : nodeEvidenceMap.get(anchorNode.node_key)) ??
+      firstEvidenceFallback
+    if (anchorNode !== undefined && anchorEv !== undefined) {
+      await asRole('keel_control', (c) =>
+        satisfyRootOnlyObligationsInTx(c, {
+          workflowId: workflow.id,
+          anchorNodeId: anchorNode.id,
+          anchorNodeKey: anchorNode.node_key,
+          stage: 'verify',
+          commitSha: combinedVal.integratedCommit,
+          evidenceDigest: anchorEv.verifyEv.evidence_digest,
+          verifiedAt: now,
+        }),
+      )
+    }
     return ok({ kind: 'passed', report, precheckSnapshot })
   }
   const settled = await asRole('keel_control', async (c) => {
     const check = await verifyRootSettlementSnapshotInTx(c, claim, precheckSnapshot)
     if (!check.ok) return check
+    const anchorNode = nodes.at(-1) ?? firstNodeFallback
+    const anchorEv =
+      (anchorNode === undefined ? undefined : nodeEvidenceMap.get(anchorNode.node_key)) ??
+      firstEvidenceFallback
+    if (anchorNode !== undefined && anchorEv !== undefined) {
+      await satisfyRootOnlyObligationsInTx(c, {
+        workflowId: workflow.id,
+        anchorNodeId: anchorNode.id,
+        anchorNodeKey: anchorNode.node_key,
+        stage: 'verify',
+        commitSha: combinedVal.integratedCommit,
+        evidenceDigest: anchorEv.verifyEv.evidence_digest,
+        verifiedAt: now,
+      })
+    }
     await workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationPassed', report)
     return ok(true)
   })

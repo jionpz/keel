@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { PoolClient } from 'pg'
@@ -34,7 +34,11 @@ import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
 import { redactSecretsInText } from '../../shared/redact.js'
 import { matchesProtectedPath } from '../../shared/redline-policy.js'
-import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
+import {
+  isCleanRepoPathCandidate,
+  stripRepoPathLineRef,
+  stripScopePathTrailingSlashes,
+} from '../../shared/scope-paths.js'
 import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
 import {
   deriveRepoOwnerBudgetCaps,
@@ -352,31 +356,91 @@ export function isSupportingOnlyPath(path: string): boolean {
   )
 }
 
-function extractRelativePathsFromText(text: string): readonly string[] {
+const PROSE_PATH_TOKEN_SPLIT_RE =
+  /[\s,，、;；。！？!?：:（）()[\]【】<>《》「」『』"'“”‘’|`\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+|(?:->|=>|→)/
+
+function normalizeExtractedRepoPathToken(raw: string): string | null {
+  let token = raw
+    .trim()
+    .replace(/^[`"'([{<「『【（《]+/, '')
+    .replace(/[`"')\]}>.,;:!?」』】）》。，；：！？]+$/, '')
+  token = stripRepoPathLineRef(token)
+  // 若中间拼接了 `:行号` + 中文散文（如 `src/a/b.ts:42中的逻辑`），先在首个 `:` 处截断再校验后缀是否为行号与散文
+  const colonIdx = token.indexOf(':')
+  if (colonIdx > 0) {
+    const afterColon = token.slice(colonIdx)
+    if (/^:L?\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?:[^A-Za-z0-9/_.-].*)?$/i.test(afterColon)) {
+      token = token.slice(0, colonIdx)
+    }
+  }
+  token = token.replace(/^\.\//, '')
+  token = stripScopePathTrailingSlashes(token)
+  if (
+    token === '' ||
+    !token.includes('/') ||
+    token.includes('://') ||
+    token.includes('..') ||
+    token.includes('*') ||
+    token.includes('\\')
+  ) {
+    return null
+  }
+  if (!isCleanRepoPathCandidate(token)) return null
+  return token
+}
+
+/**
+ * 从审查意见或错误诊断文本中提取纯净的仓库相对路径（#721-34）：
+ * 支持反引号包裹、无空格中英文标点与连续汉字粘连切分，剥除 `:行号`/`#L行号` 后缀，严禁夹带中文散文或非法字符。
+ */
+export function extractRelativePathsFromText(text: string): readonly string[] {
   const out: string[] = []
   const seen = new Set<string>()
-  for (const raw of text.split(/[\s,，、;；]+/)) {
-    let token = raw.replace(/^[`"'([{<「【（]+/, '').replace(/[`"')\]}>.,;:!?」】）]+$/, '')
-    token = token.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/, '')
-    token = token.replace(/^\.\//, '')
-    token = stripScopePathTrailingSlashes(token)
-    if (
-      token === '' ||
-      !token.includes('/') ||
-      token.includes('://') ||
-      token.includes('..') ||
-      token.includes('*') ||
-      token.includes('\\')
-    ) {
-      continue
-    }
-    if (!isRelativeScopePath(token)) continue
-    if (!seen.has(token)) {
-      seen.add(token)
-      out.push(token)
+  for (const raw of text.split(PROSE_PATH_TOKEN_SPLIT_RE)) {
+    const normalized = normalizeExtractedRepoPathToken(raw)
+    if (normalized !== null && !seen.has(normalized)) {
+      seen.add(normalized)
+      out.push(normalized)
     }
   }
   return out
+}
+
+/**
+ * 提取当前仍有效的历史返工记录（#721-24）：
+ * 1. 截断在最近一次 `SUCCEEDED` / `REUSED` 的 `review` 之后（开出 PR 前早已关闭的旧 REWORK finding 不再回灌）；
+ * 2. 若提供了 `excludedObligationIds`（已改派给兄弟节点 / `root_only` / `waived` 的义务 ID），自动剔除指向已迁出义务的条目。
+ */
+export function collectActiveReworkNotes(
+  stages: readonly ManagedTicketStageRecord[],
+  excludedObligationIds?: ReadonlySet<string>,
+): readonly string[] {
+  let lastPassedReviewIdx = -1
+  for (let i = 0; i < stages.length; i += 1) {
+    const rec = stages[i]
+    if (
+      rec !== undefined &&
+      rec.stage === 'review' &&
+      (rec.status === 'SUCCEEDED' || rec.status === 'REUSED')
+    ) {
+      lastPassedReviewIdx = i
+    }
+  }
+  const activeSlice = lastPassedReviewIdx >= 0 ? stages.slice(lastPassedReviewIdx + 1) : stages
+  const notes = activeSlice
+    .filter((record) => record.status === 'REWORK')
+    .flatMap((record) => openFindings(record.result))
+  if (excludedObligationIds === undefined || excludedObligationIds.size === 0) {
+    return notes
+  }
+  const excludedLower = new Set([...excludedObligationIds].map((id) => id.toLowerCase()))
+  return notes.filter((note) => {
+    const mentioned = [...note.matchAll(/\b(obl-[a-z0-9-]+)\b/gi)].map((m) =>
+      (m[1] ?? '').toLowerCase(),
+    )
+    if (mentioned.length === 0) return true
+    return !mentioned.every((id) => excludedLower.has(id))
+  })
 }
 
 const MONOREPO_SUBAPP_CONTAINERS = new Set([
@@ -409,6 +473,39 @@ function inferSubappPrefixesFromScopes(scopePaths?: readonly string[]): readonly
   return [...prefixes]
 }
 
+function discoverExistingSubappDirsOnDisk(worktreePath: string): readonly string[] {
+  const dirs: string[] = []
+  try {
+    for (const container of MONOREPO_SUBAPP_CONTAINERS) {
+      const containerFull = join(worktreePath, container)
+      if (!existsSync(containerFull)) continue
+      for (const entry of readdirSync(containerFull, { withFileTypes: true })) {
+        if (entry.isDirectory() && !entry.name.startsWith('.')) {
+          dirs.push(`${container}/${entry.name}`)
+        }
+      }
+    }
+    for (const topEntry of readdirSync(worktreePath, { withFileTypes: true })) {
+      if (
+        topEntry.isDirectory() &&
+        !topEntry.name.startsWith('.') &&
+        topEntry.name !== 'node_modules' &&
+        !MONOREPO_SUBAPP_CONTAINERS.has(topEntry.name) &&
+        (existsSync(join(worktreePath, topEntry.name, 'package.json')) ||
+          existsSync(join(worktreePath, topEntry.name, 'pyproject.toml')) ||
+          existsSync(join(worktreePath, topEntry.name, 'Cargo.toml')) ||
+          existsSync(join(worktreePath, topEntry.name, 'go.mod')) ||
+          existsSync(join(worktreePath, topEntry.name, 'pom.xml')))
+      ) {
+        dirs.push(topEntry.name)
+      }
+    }
+  } catch {
+    // 忽略只读或不存在的测试临时目录异常
+  }
+  return dirs
+}
+
 export function extractReviewFindingPaths(
   findings: readonly { readonly summary?: string; readonly reason?: string }[],
   worktreePath: string,
@@ -417,6 +514,7 @@ export function extractReviewFindingPaths(
   const out: string[] = []
   const seen = new Set<string>()
   const subappPrefixes = inferSubappPrefixesFromScopes(scopePaths)
+  const allDiskSubapps = discoverExistingSubappDirsOnDisk(worktreePath)
   const exactFileExists = (relPath: string): boolean => existsSync(join(worktreePath, relPath))
   const dirOrSupportExists = (relPath: string): boolean => {
     const topDir = relPath.split('/')[0] ?? ''
@@ -429,9 +527,11 @@ export function extractReviewFindingPaths(
     const combined = `${finding.summary ?? ''} ${finding.reason ?? ''}`
     for (const candidate of extractRelativePathsFromText(combined)) {
       const firstSeg = candidate.split('/')[0] ?? ''
-      const canTrySubapp = !MONOREPO_SUBAPP_CONTAINERS.has(firstSeg) && subappPrefixes.length > 0
+      const isBareCandidate = !MONOREPO_SUBAPP_CONTAINERS.has(firstSeg)
+      const canTrySubapp = isBareCandidate && subappPrefixes.length > 0
       let resolved: string | null = null
-      // 1. 优先精确文件存在匹配（仓库根 -> 授权子应用），防止仓库根存在同名空目录（如 src/）误吃子应用真实文件。
+      // 1. 优先精确文件存在匹配（仓库根 -> 授权子应用 -> 全仓唯一真实存在子应用），
+      // 防止文件实际存在于兄弟子应用时被误拼接到当前子应用的同名空 src/ 下（#721-34 / #721-38）。
       if (exactFileExists(candidate)) {
         resolved = candidate
       } else if (canTrySubapp) {
@@ -441,6 +541,14 @@ export function extractReviewFindingPaths(
             resolved = prefixed
             break
           }
+        }
+      }
+      if (resolved === null && isBareCandidate && allDiskSubapps.length > 0) {
+        const diskHits = allDiskSubapps
+          .map((dir) => `${dir}/${candidate}`)
+          .filter((prefixed) => exactFileExists(prefixed))
+        if (diskHits.length === 1) {
+          resolved = diskHits[0]!
         }
       }
       // 2. 文件尚未创建（例如 finding 要求新建测试/模块）时再按目录存在性匹配，且有子应用前缀时优先子应用目录。
@@ -469,7 +577,19 @@ export function extractPriorReviewFindingPaths(
   worktreePath: string,
   scopePaths?: readonly string[],
 ): readonly string[] {
-  const findings = previous
+  let lastPassedReviewIdx = -1
+  for (let i = 0; i < previous.length; i += 1) {
+    const rec = previous[i]
+    if (
+      rec !== undefined &&
+      rec.stage === 'review' &&
+      (rec.status === 'SUCCEEDED' || rec.status === 'REUSED')
+    ) {
+      lastPassedReviewIdx = i
+    }
+  }
+  const activeSlice = lastPassedReviewIdx >= 0 ? previous.slice(lastPassedReviewIdx + 1) : previous
+  const findings = activeSlice
     .filter((record) => record.stage === 'review' && record.status === 'REWORK')
     .flatMap((record) => openFindingEntries(record.result))
   return extractReviewFindingPaths(findings, worktreePath, scopePaths)

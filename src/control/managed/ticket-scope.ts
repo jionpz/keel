@@ -13,8 +13,10 @@ import {
   matchesProtectedPath,
 } from '../../shared/redline-policy.js'
 import {
+  isCleanRepoPathCandidate,
   isRelativeScopePath,
   normalizedScopePaths,
+  stripRepoPathLineRef,
   stripScopePathTrailingSlashes,
 } from '../../shared/scope-paths.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
@@ -24,11 +26,13 @@ import {
 } from './adaptive-rescue-policy.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
+import type { DecisionOptionActionKind } from './decision-applicability.js'
 import {
   findParallelScopeConflicts,
   hasDelegatedScopeExpansionAuthority,
   type ParallelScopeConflict,
   type ParallelTaskScope,
+  scopePathsOverlap,
 } from './escalation-policy.js'
 import type { DecisionOptionControlEffect } from './policy-store.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
@@ -190,9 +194,88 @@ export interface AutoScopeExpansionVerdict {
   readonly blockedReason?:
     | 'PROTECTED_PATH_TOUCHED'
     | 'OUTSIDE_OWNER_SCOPE'
+    | 'SIBLING_NODE_SCOPE_CONFLICT'
     | 'CONSERVATIVE_MODE_REQUIRES_APPROVAL'
     | 'POLICY_MISSING_OR_REVOKED'
   readonly blockedPaths?: readonly string[]
+}
+
+export interface SameWorkflowSiblingScopeConflict {
+  readonly siblingNodeId: string
+  readonly siblingNodeKey: string
+  readonly siblingTicketId: string
+  readonly siblingStatus: string
+  readonly candidatePath: string
+  readonly conflictingScope: string
+}
+
+/**
+ * 检查候选扩圈路径是否侵入同工作流当前图版本下未归档/未取消兄弟节点（含串行下游 `PENDING` 节点与并行在途节点）的专属 `scope_paths`（#721-38）。
+ * 排除泛化 `['*']` 节点，仅对明确划分了具体目录/文件职责的兄弟节点生效，防止当前子票通过自动扩圈把兄弟票的活做进本票。
+ */
+export async function findSameWorkflowSiblingScopeConflictsInTx(
+  c: PoolClient,
+  workflowId: string,
+  currentNodeId: string,
+  candidatePaths: readonly string[],
+  currentScopePaths: readonly string[] = [],
+): Promise<readonly SameWorkflowSiblingScopeConflict[]> {
+  const outsideCurrent = candidatePaths.filter(
+    (path) => !currentScopePaths.some((scope) => scopeAllows(scope, path)),
+  )
+  if (outsideCurrent.length === 0) return []
+
+  const siblingRows = (
+    await c.query<{
+      id: string
+      node_key: string
+      ticket_id: string
+      status: string
+      scope_paths: readonly string[]
+      ticket_task_id: string | null
+    }>(
+      `SELECT n.id, n.node_key, n.ticket_id, n.status, n.scope_paths, n.ticket_task_id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.workflow_id = $1
+         AND n.id <> $2
+         AND n.status NOT IN ('ARCHIVED', 'CANCELLED')`,
+      [workflowId, currentNodeId],
+    )
+  ).rows
+  if (siblingRows.length === 0) return []
+
+  const conflicts: SameWorkflowSiblingScopeConflict[] = []
+  const seen = new Set<string>()
+  for (const sib of siblingRows) {
+    const rawScopes =
+      sib.ticket_task_id !== null
+        ? await effectiveNodeScopePathsInTx(c, sib.ticket_task_id, sib.scope_paths)
+        : sib.scope_paths
+    const concreteScopes = rawScopes.filter((s) => s.trim() !== '' && s.trim() !== '*')
+    if (concreteScopes.length === 0) continue
+
+    for (const candidatePath of outsideCurrent) {
+      for (const conflictingScope of concreteScopes) {
+        if (scopePathsOverlap(candidatePath, conflictingScope)) {
+          const key = `${sib.id}|${candidatePath}|${conflictingScope}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            conflicts.push({
+              siblingNodeId: sib.id,
+              siblingNodeKey: sib.node_key,
+              siblingTicketId: sib.ticket_id,
+              siblingStatus: sib.status,
+              candidatePath,
+              conflictingScope,
+            })
+          }
+        }
+      }
+    }
+  }
+  return conflicts
 }
 
 export async function evaluateAutoScopeExpansionAuthorizationInTx(
@@ -243,6 +326,23 @@ export async function evaluateAutoScopeExpansionAuthorizationInTx(
       authority,
       blockedReason: 'OUTSIDE_OWNER_SCOPE',
       blockedPaths: outsideCeiling,
+    }
+  }
+  const siblingConflicts = await findSameWorkflowSiblingScopeConflictsInTx(
+    c,
+    input.workflowNode.workflow_id,
+    input.workflowNode.id,
+    outsideNodePaths,
+    input.workflowNode.scope_paths,
+  )
+  if (siblingConflicts.length > 0) {
+    return {
+      allowed: false,
+      reason: 'sibling_node_scope_conflict',
+      outsideNodePaths,
+      authority,
+      blockedReason: 'SIBLING_NODE_SCOPE_CONFLICT',
+      blockedPaths: [...new Set(siblingConflicts.map((item) => item.candidatePath))],
     }
   }
   if (
@@ -365,12 +465,46 @@ export async function expandManagedTicketScopeInTx(
   if (workflowNode === null) {
     return err(makeError('CONFLICT', '只有绑定到 workflow 节点的 ticket 支持 --expand-scope'))
   }
-  const normalized = normalizedScopePaths(rawPaths)
+  const cleanedInputs = rawPaths.map((raw) => {
+    const trimmed = stripScopePathTrailingSlashes(
+      stripRepoPathLineRef(raw.trim()).replace(/^\.\//, ''),
+    )
+    return trimmed
+  })
+  const dirtyInputs = cleanedInputs.filter((item) => !isCleanRepoPathCandidate(item))
+  if (dirtyInputs.length > 0) {
+    return err(
+      makeError('SCHEMA_VIOLATION', `非法或带行号/散文碎片的扩圈路径：${dirtyInputs.join(', ')}`),
+    )
+  }
+  const normalized = normalizedScopePaths(cleanedInputs)
   if (!normalized.ok) return normalized
   if (normalized.value.includes('*')) {
     return err(
       makeError('SCHEMA_VIOLATION', '--expand-scope 不允许通配符 *，请指定具体目录或文件前缀'),
     )
+  }
+  let candidateNormalized = normalized.value
+  // #721-38：自动扩圈（如 review_rework_finding / execute 自动扩圈）严禁吞并同工作流未归档兄弟票的专属范围
+  if (meta?.autoExpanded === true && meta.reason !== 'parallel_conflict_cleared_generated_files') {
+    const siblingConflicts = await findSameWorkflowSiblingScopeConflictsInTx(
+      c,
+      workflowNode.workflow_id,
+      workflowNode.id,
+      candidateNormalized,
+      workflowNode.scope_paths,
+    )
+    if (siblingConflicts.length > 0) {
+      const blockedSet = new Set(siblingConflicts.map((item) => item.candidatePath))
+      candidateNormalized = candidateNormalized.filter((p) => !blockedSet.has(p))
+      if (candidateNormalized.length === 0) {
+        return ok({
+          previousScopePaths: workflowNode.scope_paths,
+          addedPaths: [],
+          nextScopePaths: workflowNode.scope_paths,
+        })
+      }
+    }
   }
   const repoBinding = await getRepoBinding(task.repo_id, c)
   const authority = await resolveEffectiveScopeAuthorityInTx(c, {
@@ -380,7 +514,7 @@ export async function expandManagedTicketScopeInTx(
     repoId: task.repo_id,
     repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
   })
-  const outsideWorkflow = normalized.value.filter(
+  const outsideWorkflow = candidateNormalized.filter(
     (path) => !authority.ownerCeilingPaths.some((wfScope) => scopeAllows(wfScope, path)),
   )
   if (outsideWorkflow.length > 0) {
@@ -391,7 +525,7 @@ export async function expandManagedTicketScopeInTx(
       ),
     )
   }
-  const addedPaths = normalized.value.filter(
+  const addedPaths = candidateNormalized.filter(
     (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
   )
   const nextScopePaths = [...workflowNode.scope_paths, ...addedPaths]
@@ -477,8 +611,10 @@ export function extractCandidateScopePaths(
       }
     }
     trimmed = trimmed.replace(/^\.\//, '')
+    trimmed = stripRepoPathLineRef(trimmed)
     trimmed = stripScopePathTrailingSlashes(trimmed)
-    if (trimmed === '*' || !isRelativeScopePath(trimmed)) continue
+    if (trimmed === '*' || !isRelativeScopePath(trimmed) || !isCleanRepoPathCandidate(trimmed))
+      continue
     if (!seen.has(trimmed)) {
       seen.add(trimmed)
       out.push(trimmed)
@@ -494,6 +630,8 @@ export interface PreparedScopeExpansionDecision {
   readonly optionSpecs: ReadonlyArray<{
     readonly text: string
     readonly control_effect: DecisionOptionControlEffect
+    readonly action_kind?: DecisionOptionActionKind
+    readonly action_payload?: Record<string, unknown>
   }>
   readonly constraints: readonly string[]
   readonly expandable: boolean
@@ -667,9 +805,18 @@ export async function prepareScopeExpansionDecisionInTx(
       question: input.question,
       options: [primaryOption, ...secondary, '停止并等待人工处理'],
       optionSpecs: [
-        { text: primaryOption, control_effect: 'approve_once' },
+        {
+          text: primaryOption,
+          control_effect: 'approve_once',
+          action_kind: 'expand_scope',
+          action_payload: { expand_scope_paths: [...addedPaths] },
+        },
         ...secondary.map((text) => ({ text, control_effect: 'business_choice' as const })),
-        { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+        {
+          text: '停止并等待人工处理',
+          control_effect: 'stop_and_wait',
+          action_kind: 'stop_and_wait',
+        },
       ],
       constraints: [
         'scope_expansion:expandable',

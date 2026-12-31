@@ -65,6 +65,7 @@ import {
   toolPlan,
 } from './ticket-context.js'
 import {
+  collectActiveReworkNotes,
   failNonVerifyHarnessUnavailable,
   failStage,
   isMustStopAction,
@@ -1206,9 +1207,7 @@ async function runClaimedManagedTicket(
     tool_plan: plan.value,
     baseline_commit: claim.task.baseline_commit,
     input_commit: inputCommit,
-    rework_notes: previous
-      .filter((record) => record.status === 'REWORK')
-      .flatMap((record) => openFindings(record.result)),
+    rework_notes: collectActiveReworkNotes(previous),
     human_decisions: await asRole('keel_control', (c) => humanDecisions(c, claim.task.id)),
     ...(parsedCommitAuthor === null ? {} : { commit_author: parsedCommitAuthor }),
     ...(diagnosticProfileOverride === undefined

@@ -38,17 +38,21 @@ import {
 } from '../project-verification.js'
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { buildScopedRepoFileMap } from './repo-file-map.js'
-import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
+import {
+  readLatestObligationLedgerInTx,
+  readTrustedCommentSourcesInTx,
+  readWorkflowSourceInTx,
+} from './requirement-obligations.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
 } from './spec-supplement-sync.js'
 import {
+  collectActiveReworkNotes,
   failedChecks,
   isolationViolations,
   type ManagedTicketStageWorker,
   openFindingEntries,
-  openFindings,
   safeVerifyText,
   sanitizeErrorDetail,
   stageSummary,
@@ -140,6 +144,223 @@ export function buildReviewDiffSegments(
   return segments
 }
 
+export const MAX_WORKFLOW_SOURCE_SECTION_CHARS = 48_000
+
+const SOURCE_ACCEPTANCE_HEADING_RE =
+  /^(?:acceptance(?:\s+criteria)?|dod|definition\s+of\s+done|verification(?:\s+criteria)?|完成检查|验收(?:标准|条件)?|交付标准|完成标准|测试与验收)(?:$|[\s:：·—(-])/i
+
+interface SourceContentSegment {
+  readonly index: number
+  readonly kind: 'code_block' | 'acceptance' | 'intro' | 'relevant' | 'background'
+  readonly text: string
+  readonly charStart: number
+  readonly charEnd: number
+  readonly relevanceScore: number
+}
+
+/**
+ * 在给定字符预算内构建工作流完整需求原文上下文（#721-36 / #721-39）：
+ * - `<= maxChars`（默认 48000）时 100% 原样注入；
+ * - `> maxChars` 时按优先级完整保留所有 fenced code blocks（` ```...``` ` / `~~~...~~~`）、
+ *   所有验收标准章节、首部概览以及命中本票 `scopePaths` / 标题 / 验收关键词的相关段落，零篡改字面代码块。
+ */
+export function buildWorkflowSourceContextContent(input: {
+  readonly sourceText: string
+  readonly scopePaths?: readonly string[]
+  readonly ticketTitle?: string
+  readonly acceptance?: readonly string[]
+  readonly maxChars?: number
+}): string {
+  const maxChars = Math.max(2_000, input.maxChars ?? MAX_WORKFLOW_SOURCE_SECTION_CHARS)
+  const normalized = input.sourceText.replace(/\r\n?/g, '\n').trim()
+  if (normalized.length <= maxChars) {
+    return normalized
+  }
+
+  const keywords = new Set<string>()
+  for (const sp of input.scopePaths ?? []) {
+    const clean = sp
+      .trim()
+      .replace(/^\.\//, '')
+      .replace(/^\/+|\/+$/g, '')
+      .toLowerCase()
+    if (clean !== '' && clean !== '*') {
+      keywords.add(clean)
+      for (const part of clean.split('/')) {
+        if (part.length >= 3) keywords.add(part)
+      }
+    }
+  }
+  const seedText = `${input.ticketTitle ?? ''} ${(input.acceptance ?? []).join(' ')}`.toLowerCase()
+  for (const m of seedText.matchAll(/[a-z_][a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,6}/g)) {
+    const tok = m[0]
+    if (tok !== undefined && tok.length >= 2) keywords.add(tok)
+  }
+
+  const scoreRelevance = (chunk: string): number => {
+    if (keywords.size === 0) return 0
+    const lower = chunk.toLowerCase()
+    let hits = 0
+    for (const kw of keywords) {
+      if (lower.includes(kw)) hits += kw.includes('/') ? 3 : 1
+    }
+    return hits
+  }
+
+  const lines = normalized.split('\n')
+  const segments: SourceContentSegment[] = []
+  let offset = 0
+  let inAcceptanceSection = false
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i] ?? ''
+    const trimmed = line.trim()
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+    const fence = fenceMatch?.[1]
+    if (fence !== undefined) {
+      const blockLines: string[] = [line]
+      const startOffset = offset
+      offset += line.length + 1
+      i += 1
+      while (i < lines.length) {
+        const cur = lines[i] ?? ''
+        blockLines.push(cur)
+        offset += cur.length + 1
+        i += 1
+        const closeMatch = /^(`{3,}|~{3,})\s*$/.exec(cur.trim())
+        if (
+          closeMatch !== null &&
+          closeMatch[1]?.[0] === fence[0] &&
+          (closeMatch[1]?.length ?? 0) >= fence.length
+        ) {
+          break
+        }
+      }
+      const blockText = blockLines.join('\n')
+      segments.push({
+        index: segments.length,
+        kind: 'code_block',
+        text: blockText,
+        charStart: startOffset,
+        charEnd: Math.min(normalized.length, offset - 1),
+        relevanceScore: scoreRelevance(blockText),
+      })
+      continue
+    }
+
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed)
+    if (headingMatch !== null) {
+      const headingTitle = (headingMatch[2] ?? '').trim()
+      inAcceptanceSection = SOURCE_ACCEPTANCE_HEADING_RE.test(headingTitle)
+    }
+
+    // 收集连续的非围栏段落（最多约 1200 字符或遇到下一个围栏/标题分段）
+    const paraLines: string[] = [line]
+    const startOffset = offset
+    offset += line.length + 1
+    i += 1
+    while (i < lines.length) {
+      const peek = lines[i] ?? ''
+      const peekTrim = peek.trim()
+      if (/^(`{3,}|~{3,})/.test(peekTrim) || /^#{1,6}\s+/.test(peekTrim)) {
+        break
+      }
+      if (peekTrim === '' && paraLines.join('\n').length >= 600) {
+        paraLines.push(peek)
+        offset += peek.length + 1
+        i += 1
+        break
+      }
+      paraLines.push(peek)
+      offset += peek.length + 1
+      i += 1
+    }
+    const paraText = paraLines.join('\n')
+    const rel = scoreRelevance(paraText)
+    const kind: SourceContentSegment['kind'] = inAcceptanceSection
+      ? 'acceptance'
+      : startOffset < 3_000
+        ? 'intro'
+        : rel > 0
+          ? 'relevant'
+          : 'background'
+    segments.push({
+      index: segments.length,
+      kind,
+      text: paraText,
+      charStart: startOffset,
+      charEnd: Math.min(normalized.length, offset - 1),
+      relevanceScore: rel,
+    })
+  }
+
+  const omissionReserve = 1_600
+  let remaining = Math.max(1_000, maxChars - omissionReserve)
+  const selected = new Set<number>()
+
+  const tryPickList = (candidates: readonly SourceContentSegment[]) => {
+    for (const seg of candidates) {
+      if (selected.has(seg.index)) continue
+      const cost = seg.text.length + 2
+      if (cost <= remaining) {
+        selected.add(seg.index)
+        remaining -= cost
+      }
+    }
+  }
+
+  // 1. 优先保留所有 fenced code blocks（若总代码块本身超预算则优先高相关度代码块 + 首尾代码块）
+  const codeSegments = segments.filter((s) => s.kind === 'code_block')
+  const totalCodeChars = codeSegments.reduce((sum, s) => sum + s.text.length + 2, 0)
+  if (totalCodeChars <= remaining) {
+    tryPickList(codeSegments)
+  } else {
+    const rankedCodes = [...codeSegments].sort(
+      (a, b) => b.relevanceScore - a.relevanceScore || a.index - b.index,
+    )
+    tryPickList(rankedCodes)
+  }
+
+  // 2. 完整保留所有验收章节
+  tryPickList(segments.filter((s) => s.kind === 'acceptance'))
+  // 3. 保留原单首部背景概览
+  tryPickList(segments.filter((s) => s.kind === 'intro'))
+  // 4. 保留命中本票 scopePaths / 关键词的段落（按相关度降序）
+  tryPickList(
+    [...segments.filter((s) => s.kind === 'relevant')].sort(
+      (a, b) => b.relevanceScore - a.relevanceScore || a.index - b.index,
+    ),
+  )
+  // 5. 若仍有富余预算，按顺序填充普通背景
+  tryPickList(segments.filter((s) => s.kind === 'background'))
+
+  if (selected.size === 0) {
+    return `${normalized.slice(0, maxChars - 120)}\n[...已按上下文预算截断，共 ${normalized.length} 字符...]`
+  }
+
+  const outParts: string[] = []
+  let omittedStart: number | null = null
+  let omittedEnd = 0
+  for (const seg of segments) {
+    if (selected.has(seg.index)) {
+      if (omittedStart !== null) {
+        outParts.push(`[...已省略与本子票无关背景区间 chars ${omittedStart}..${omittedEnd}...]`)
+        omittedStart = null
+      }
+      outParts.push(seg.text)
+    } else {
+      if (omittedStart === null) omittedStart = seg.charStart
+      omittedEnd = seg.charEnd
+    }
+  }
+  if (omittedStart !== null) {
+    outParts.push(`[...已省略与本子票无关背景区间 chars ${omittedStart}..${omittedEnd}...]`)
+  }
+  const joined = outParts.join('\n')
+  return joined.length <= maxChars ? joined : joined.slice(0, maxChars)
+}
+
 function section(id: string, content: string, source: string): ContextSection {
   return {
     id,
@@ -200,6 +421,7 @@ export function roleInstruction(
         '非阻断的风格、命名、局部重构偏好或假想的额外测试用例不得设为 open，应标为 dismissed 并输出 status=completed，避免无效返工循环。' +
         ' claim 写评审关注点与判断依据（例如“重点检查事实与叙述边界，确认证据可回查”），不写 open finding 数量或“通过/打回”。' +
         ' 若上下文含 requirement_obligations，必须通过 obligation_verifications 逐条给出核验状态（satisfied/unsatisfied）与具体 basis（元素仅允许 obligation_id、status、basis、check_commands 四个键，证据依据写入 basis 字符串内，严禁新增 evidence 等未定义键）。' +
+        ' 注意：PR 标题、PR 正文描述、Closes/Refs 关联标记及变更摘要均由后续确定性 land 与网关阶段自动生成，当前代码评审阶段尚未创建 PR，切勿仅因尚无 PR 正文/标题而将 PR 元数据类需求义务标为 unsatisfied 或提出 open finding。' +
         ' 不修改代码；需要修改时输出 status=rework 并保留 open findings。' +
         ' reviewed_commit 必须等于当前 HEAD，diff_digest 必须等于实际 diff 摘要。'
       )
@@ -491,13 +713,11 @@ export async function buildTicketContext(
   },
 ): Promise<Context> {
   const stages = await listManagedTicketStagesInTx(c, claim.task.id)
-  const reworkNotes = stages
-    .filter((record) => record.status === 'REWORK')
-    .flatMap((r) => openFindings(r.result))
   const reverify = reverifyApproved(recovery, verifyFailure)
   const decisions = await humanDecisions(c, claim.task.id)
   const workflowNodeRow = (
     await c.query<{
+      id: string
       workflow_id: string
       node_key: string
       ticket_id: string
@@ -505,7 +725,7 @@ export async function buildTicketContext(
       acceptance: string[]
       depends_on: string[]
     }>(
-      `SELECT workflow_id,node_key,ticket_id,scope_paths,acceptance,depends_on
+      `SELECT id,workflow_id,node_key,ticket_id,scope_paths,acceptance,depends_on
        FROM managed_workflow_node WHERE ticket_task_id=$1 LIMIT 1`,
       [claim.task.id],
     )
@@ -522,12 +742,45 @@ export async function buildTicketContext(
           acceptance: workflowNodeRow.acceptance,
           depends_on: workflowNodeRow.depends_on,
         }
-  const specSupplements =
+  const rawSpecSupplements =
     workflowNodeRow === undefined
       ? []
       : selectActiveSpecSupplementsForContext(
           await listWorkflowSpecSupplementsInTx(c, workflowNodeRow.workflow_id),
         )
+  // #721-39：对在 managed_spec_supplement.body 中被 15.5k 预览截断的超长评论，从 ManagedWorkflowSourceChunk 重装并保真保留代码块与尾部验收要求
+  const commentIdsForChunks = rawSpecSupplements
+    .filter((s) => s.source_kind === 'comment' && s.comment_id !== null)
+    .map((s) => s.comment_id as number)
+  const fullCommentSources =
+    workflowNodeRow !== undefined && commentIdsForChunks.length > 0
+      ? await readTrustedCommentSourcesInTx(c, workflowNodeRow.workflow_id, commentIdsForChunks)
+      : new Map<number, string>()
+  const perCommentMaxChars = Math.max(
+    4_000,
+    Math.min(16_000, Math.floor(32_000 / Math.max(1, commentIdsForChunks.length))),
+  )
+  const specSupplements = rawSpecSupplements.map((s) => {
+    if (s.source_kind !== 'comment' || s.comment_id === null) return s
+    const fullComment = fullCommentSources.get(s.comment_id)
+    if (fullComment === undefined || fullComment.length <= s.body.length) return s
+    return {
+      ...s,
+      body: buildWorkflowSourceContextContent({
+        sourceText: fullComment,
+        ...(workflowNode === undefined ? {} : { scopePaths: workflowNode.scope_paths }),
+        ticketTitle: ticketPackage.ticket.title,
+        ...(workflowNode === undefined ? {} : { acceptance: workflowNode.acceptance }),
+        maxChars: perCommentMaxChars,
+      }),
+    }
+  })
+
+  const workflowSource =
+    (stage === 'execute' || stage === 'review') && workflowNodeRow !== undefined
+      ? await readWorkflowSourceInTx(c, workflowNodeRow.workflow_id)
+      : null
+
   const obligationLedger =
     workflowNodeRow === undefined
       ? null
@@ -539,6 +792,43 @@ export async function buildTicketContext(
       (o) =>
         o.status === 'ACTIVE' && o.assignment_mode !== 'waived' && o.assigned_node_keys.length > 0,
     ) === true
+  // #721-37：若历史台账存在任何悬空未分配条目，由当前未归档拓扑汇聚尾节点兜底暴露并核验，避免掉入无人核验黑洞
+  let isUnarchivedSinkNode = false
+  if (
+    !isDeltaNode &&
+    workflowNodeRow !== undefined &&
+    anyAssignedInLedger &&
+    obligationLedger?.obligations.some(
+      (o) =>
+        o.status === 'ACTIVE' &&
+        o.assignment_mode !== 'waived' &&
+        o.assignment_mode !== 'root_only' &&
+        o.assigned_node_keys.length === 0 &&
+        o.satisfied_by === null,
+    ) === true
+  ) {
+    const graphNodes = (
+      await c.query<{
+        id: string
+        node_key: string
+        depends_on: readonly string[]
+        status: string
+      }>(
+        `SELECT n.id, n.node_key, n.depends_on, n.status
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.workflow_id = $1 AND n.status NOT IN ('CANCELLED')`,
+        [workflowNodeRow.workflow_id],
+      )
+    ).rows
+    const unarchived = graphNodes.filter((n) => n.status !== 'ARCHIVED')
+    const dependedByUnarchived = new Set(unarchived.flatMap((n) => n.depends_on))
+    isUnarchivedSinkNode =
+      unarchived.some(
+        (n) => n.id === workflowNodeRow.id || n.node_key === workflowNodeRow.node_key,
+      ) && !dependedByUnarchived.has(workflowNodeRow.node_key)
+  }
+
   const activeObligations =
     obligationLedger === null || workflowNodeRow === undefined
       ? []
@@ -556,10 +846,19 @@ export async function buildTicketContext(
             o.assigned_node_keys.includes(workflowNodeRow.node_key) ||
             (o.assigned_node_keys.length === 0 &&
               (!anyAssignedInLedger ||
+                isUnarchivedSinkNode ||
                 o.source_kind !== 'intake' ||
                 o.min_valid_ledger_revision > 1))
           )
         })
+  const activeObligationIdSet = new Set(activeObligations.map((o) => o.obligation_id.toLowerCase()))
+  const excludedObligationIds = new Set(
+    (obligationLedger?.obligations ?? [])
+      .map((o) => o.obligation_id)
+      .filter((id) => !activeObligationIdSet.has(id.toLowerCase())),
+  )
+  // #721-24：截断在最近一次通过的 review 之后，并剔除已改派给兄弟节点 / root_only / waived 的旧义务返工记录
+  const reworkNotes = collectActiveReworkNotes(stages, excludedObligationIds)
   const obligationNonGoals = obligationLedger?.non_goals ?? []
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined) throw new Error(`固定包缺少阶段 ${stage}`)
@@ -610,20 +909,30 @@ export async function buildTicketContext(
       ? integrationConflictForTask(claim.task.handoff)
       : null
   const pendingReview = stage === 'execute' ? pendingReviewRework(stages) : null
-  const reviewReworkFacts =
+  const filteredPendingFindings =
     pendingReview === null
+      ? []
+      : openFindingEntries(pendingReview.result).filter((entry) => {
+          if (excludedObligationIds.size === 0) return true
+          const combined = `${entry.summary ?? ''} ${entry.reason ?? ''}`
+          const mentioned = [...combined.matchAll(/\b(obl-[a-z0-9-]+)\b/gi)].map((m) =>
+            (m[1] ?? '').toLowerCase(),
+          )
+          if (mentioned.length === 0) return true
+          return mentioned.some((id) => activeObligationIdSet.has(id))
+        })
+  const reviewReworkFacts =
+    pendingReview === null || filteredPendingFindings.length === 0
       ? null
       : {
           reviewed_commit: pendingReview.input_commit,
           summary: sanitizeErrorDetail(stageSummary(pendingReview) ?? '', 600),
-          open_findings: openFindingEntries(pendingReview.result)
-            .slice(0, 12)
-            .map((entry) => ({
-              summary: sanitizeErrorDetail(entry.summary ?? '', 500),
-              ...(entry.reason === undefined
-                ? {}
-                : { reason: sanitizeErrorDetail(entry.reason, 800) }),
-            })),
+          open_findings: filteredPendingFindings.slice(0, 12).map((entry) => ({
+            summary: sanitizeErrorDetail(entry.summary ?? '', 500),
+            ...(entry.reason === undefined
+              ? {}
+              : { reason: sanitizeErrorDetail(entry.reason, 800) }),
+          })),
         }
   const remoteOnlyVerifyRemoteChecks = (() => {
     if (stage !== 'review') return null
@@ -831,7 +1140,7 @@ export async function buildTicketContext(
     human_decisions: decisions,
   })
   const advisoryPlanning = isAdvisoryPlanningPackage(ticketPackage)
-  const sections = [
+  const baseSections: ContextSection[] = [
     section('role', roleInstruction(stage, { advisoryPlanning }), 'fixed:ticket/roles-v2'),
     ...(stage === 'execute' || stage === 'verify'
       ? [
@@ -1273,6 +1582,53 @@ export async function buildTicketContext(
       'fixed:ticket/output-v1',
     ),
   ]
+
+  // #721-36：在 execute / review 阶段为经规划拆分的子票（或正文已修订的单票）注入独立 workflow_source_request section，
+  // 确保字面指定代码块与完整原单上下文零丢失，同时通过动态安全余量硬保 total_tokens <= 58000 < 60000。
+  let workflowSourceSection: ContextSection | null = null
+  if (workflowSource !== null && workflowNode !== undefined && workflowNodeRow !== undefined) {
+    const normSrc = workflowSource.text.replace(/\r\n?/g, '\n').trim()
+    const normDesc = (ticketPackage.ticket.description ?? '').replace(/\r\n?/g, '\n').trim()
+    if (normSrc !== '' && !normDesc.includes(normSrc)) {
+      const baseTokens = baseSections.reduce((total, entry) => total + entry.tokens, 0)
+      const header =
+        `以下为源 Issue / 工作流的最新完整需求原文（source_revision=${workflowSource.sourceRevision}，供跨子票共享完整背景与字面代码规范参考）。\n` +
+        '若原文对本票负责范围内的数据结构、配置片段、接口协议或文案给出了字面指定代码块，必须严格按原文字面实现，禁止凭摘要自行改写。\n' +
+        `职责边界约束：本票仅负责 workflow_node.scope_paths [${workflowNode.scope_paths.join(', ')}] 与分派给本票的验收条目/需求义务，严禁越界实现其他兄弟子票负责的范围：\n\n`
+      const dynamicMaxChars = Math.min(
+        MAX_WORKFLOW_SOURCE_SECTION_CHARS,
+        Math.max(0, (57_500 - baseTokens) * 4 - header.length),
+      )
+      if (dynamicMaxChars >= 1_200) {
+        const body = buildWorkflowSourceContextContent({
+          sourceText: normSrc,
+          scopePaths: workflowNode.scope_paths,
+          ticketTitle: ticketPackage.ticket.title,
+          acceptance: workflowNode.acceptance,
+          maxChars: dynamicMaxChars,
+        })
+        const fullContent = `${header}${body}`
+        workflowSourceSection = {
+          id: 'workflow_source_request',
+          content: fullContent,
+          source_ref: `managed-workflow:${workflowNodeRow.workflow_id}/source:v${workflowSource.sourceRevision}`,
+          source_kind: 'artifact',
+          priority: 'required',
+          tokens: Math.ceil(fullContent.length / 4),
+        }
+      }
+    }
+  }
+
+  const sections: ContextSection[] =
+    workflowSourceSection === null
+      ? baseSections
+      : [
+          ...baseSections.slice(0, Math.max(0, baseSections.length - 2)),
+          workflowSourceSection,
+          ...baseSections.slice(Math.max(0, baseSections.length - 2)),
+        ]
+
   return {
     context_id: randomUUID(),
     recipe_id: `managed-ticket/${stage}`,

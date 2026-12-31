@@ -27,11 +27,20 @@ import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import {
+  discoverManifestSubappDirs,
+  extractExplicitRepoFilePaths,
   extractStageObligationSnapshot,
   findGitIgnoredPaths,
+  findMissingDeliverableFiles,
+  inferMonorepoSubappPrefixes,
+  listCommittedTreeFiles,
+  readLatestObligationLedgerInTx,
+  readWorkflowSourceInTx,
+  type ValidatedObligationVerificationItem,
   validateStageObligationVerifications,
 } from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
+import { listWorkflowSpecSupplementsInTx } from './spec-supplement-sync.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
   combineVerificationUsage,
@@ -61,6 +70,7 @@ import {
 } from './ticket-rework.js'
 import {
   evaluateAutoScopeExpansionAuthorizationInTx,
+  findSameWorkflowSiblingScopeConflictsInTx,
   scopeAllows,
   type WorkflowNodeReference,
 } from './ticket-scope.js'
@@ -590,9 +600,19 @@ export async function validateExecuteStageResult(input: {
       const hitsProtected = outside.some((path) =>
         protectedPatterns.some((pattern) => matchesProtectedPath(path, pattern)),
       )
+      const siblingConflicts = await asRole('keel_control', (c) =>
+        findSameWorkflowSiblingScopeConflictsInTx(
+          c,
+          workflowNode.workflow_id,
+          workflowNode.id,
+          outside,
+          workflowNode.scope_paths,
+        ),
+      )
       const allAllowableAutoExpand =
         allWithinWorkflow &&
         !hitsProtected &&
+        siblingConflicts.length === 0 &&
         outside.every(
           (path) =>
             isSupportingOnlyPath(path) || reviewFindingPaths.some((ref) => scopeAllows(ref, path)),
@@ -873,7 +893,43 @@ export async function validateExecuteStageResult(input: {
       },
     )
     if (deltaRes.ok && deltaRes.value.unifiedDiffForTestGate !== '') {
-      const weakening = detectTestWeakeningInDiff(deltaRes.value.unifiedDiffForTestGate)
+      let weakening = detectTestWeakeningInDiff(deltaRes.value.unifiedDiffForTestGate)
+      if (weakening.weakened) {
+        const requirementTexts = await asRole('keel_control', async (c) => {
+          const texts: string[] = [claim.task.ticket_title]
+          const pkgRow = (
+            await c.query<{ description: string | null }>(
+              `SELECT body->'ticket'->>'description' AS description
+               FROM managed_package WHERE digest = $1 LIMIT 1`,
+              [claim.task.package_digest],
+            )
+          ).rows[0]
+          if (typeof pkgRow?.description === 'string' && pkgRow.description.trim() !== '') {
+            texts.push(pkgRow.description)
+          }
+          if (workflowNode !== null) {
+            texts.push(...workflowNode.acceptance)
+            const [src, ledger, supplements] = await Promise.all([
+              readWorkflowSourceInTx(c, workflowNode.workflow_id),
+              readLatestObligationLedgerInTx(c, workflowNode.workflow_id),
+              listWorkflowSpecSupplementsInTx(c, workflowNode.workflow_id),
+            ])
+            if (src.text.trim() !== '') texts.push(src.text)
+            if (ledger !== null) {
+              for (const obl of ledger.obligations) {
+                if (obl.status === 'ACTIVE') texts.push(obl.text)
+              }
+            }
+            for (const sup of supplements) {
+              texts.push(sup.body)
+            }
+          }
+          return texts
+        })
+        weakening = detectTestWeakeningInDiff(deltaRes.value.unifiedDiffForTestGate, {
+          requirementTexts,
+        })
+      }
       if (weakening.weakened) {
         const failed = await failStage(
           claim,
@@ -1448,66 +1504,191 @@ export async function validateReviewStageResult(input: {
   let validatedObligationEv:
     | {
         readonly ledger_revision: number
-        readonly items: readonly {
-          readonly obligationId: string
-          readonly basis: string
-          readonly checkCommands?: readonly string[]
-        }[]
+        readonly items: readonly ValidatedObligationVerificationItem[]
       }
     | undefined
-  if (!rework && finalResult.obligation_verifications !== undefined) {
+  if (!rework) {
     const snapshot = extractStageObligationSnapshot(stageInput.context)
-    const checkedObl = await validateStageObligationVerifications({
-      stage: 'review',
-      result: finalResult,
-      afterHead: after.head,
-      worktreePath: claim.task.worktree_path,
-      projectResults: null,
-      snapshot,
-      openReviewFindingsCount: openFindingEntries(finalResult).length,
-      ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
-      ...(repoBinding?.deliverable_path_gate === undefined
-        ? {}
-        : { deliverablePathGate: repoBinding.deliverable_path_gate }),
-    })
-    if (!checkedObl.ok) {
-      const priorFormatError =
-        checkedObl.error.kind === 'PROTOCOL_ERROR' &&
-        (await asRole('keel_control', async (c) => {
-          const r = await c.query<{ exists: boolean }>(
-            `SELECT EXISTS (
-               SELECT 1 FROM managed_ticket_stage
-               WHERE task_id=$1 AND stage='review' AND input_commit=$2
-                 AND status='FAILED' AND error='PROTOCOL_ERROR' AND id <> $3
-             ) AS exists`,
-            [claim.task.id, inputCommit, stageId],
-          )
-          return r.rows[0]?.exists === true
-        }))
-      const shouldPause = checkedObl.error.kind === 'PROTOCOL_ERROR' ? priorFormatError : true
-      const failed = await failStage(
-        claim,
-        stageId,
-        checkedObl.error.kind,
-        stageUsage,
-        shouldPause,
-        checkedObl.error.detail,
-      )
-      return failed.ok
-        ? ok({
-            tickResult: failed.value,
-            finalResult,
-            stageUsage,
-            finalEvidence: evidence,
-            elevatedUnavailable,
-            reviewScopeDelta: [],
-          })
-        : failed
+    const openCount = openFindingEntries(finalResult).length
+    const verifiedItems: ValidatedObligationVerificationItem[] = []
+
+    if (finalResult.obligation_verifications !== undefined) {
+      const checkedObl = await validateStageObligationVerifications({
+        stage: 'review',
+        result: finalResult,
+        afterHead: after.head,
+        worktreePath: claim.task.worktree_path,
+        projectResults: null,
+        snapshot,
+        openReviewFindingsCount: openCount,
+        ...(workflowNode === null ? {} : { scopePaths: workflowNode.scope_paths }),
+        ...(repoBinding?.deliverable_path_gate === undefined
+          ? {}
+          : { deliverablePathGate: repoBinding.deliverable_path_gate }),
+      })
+      if (!checkedObl.ok) {
+        const priorFormatError =
+          checkedObl.error.kind === 'PROTOCOL_ERROR' &&
+          (await asRole('keel_control', async (c) => {
+            const r = await c.query<{ exists: boolean }>(
+              `SELECT EXISTS (
+                 SELECT 1 FROM managed_ticket_stage
+                 WHERE task_id=$1 AND stage='review' AND input_commit=$2
+                   AND status='FAILED' AND error='PROTOCOL_ERROR' AND id <> $3
+               ) AS exists`,
+              [claim.task.id, inputCommit, stageId],
+            )
+            return r.rows[0]?.exists === true
+          }))
+        const shouldPause = checkedObl.error.kind === 'PROTOCOL_ERROR' ? priorFormatError : true
+        const failed = await failStage(
+          claim,
+          stageId,
+          checkedObl.error.kind,
+          stageUsage,
+          shouldPause,
+          checkedObl.error.detail,
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              finalResult,
+              stageUsage,
+              finalEvidence: evidence,
+              elevatedUnavailable,
+              reviewScopeDelta: [],
+            })
+          : failed
+      }
+      verifiedItems.push(...checkedObl.value.satisfied)
     }
-    if (checkedObl.value.satisfied.length > 0) {
+
+    // #721-40：当独立 review 通过且 0 open findings，若 reviewer 已输出部分核验回执（漏填少数几条）或当前任务目标为自动合入（merged），
+    // 对漏填的本票分派义务先做交付文件存在性硬核验：文件齐备则自动补齐合成 satisfied，缺失显式交付文件则拦截返工防假绿。
+    const shouldAutoCompleteOmitted =
+      openCount === 0 &&
+      snapshot.obligations.length > 0 &&
+      (verifiedItems.length > 0 || claim.task.completion_target === 'merged')
+    if (shouldAutoCompleteOmitted) {
+      const coveredSet = new Set(verifiedItems.map((item) => item.obligationId))
+      const alreadySatisfiedOnHead =
+        workflowNode === null
+          ? new Set<string>()
+          : await asRole('keel_control', async (c) => {
+              const ledger = await readLatestObligationLedgerInTx(c, workflowNode.workflow_id)
+              const set = new Set<string>()
+              if (ledger !== null) {
+                for (const obl of ledger.obligations) {
+                  if (
+                    obl.status === 'ACTIVE' &&
+                    obl.satisfied_by !== null &&
+                    obl.satisfied_by.commit_sha === after.head &&
+                    obl.satisfied_by.ledger_revision >= obl.min_valid_ledger_revision
+                  ) {
+                    set.add(obl.obligation_id)
+                  }
+                }
+              }
+              return set
+            })
+      const omitted = snapshot.obligations.filter(
+        (obl) =>
+          !coveredSet.has(obl.obligation_id) && !alreadySatisfiedOnHead.has(obl.obligation_id),
+      )
+      if (omitted.length > 0) {
+        const gateMode = repoBinding?.deliverable_path_gate ?? 'strict'
+        const treeFiles =
+          gateMode === 'off'
+            ? null
+            : await listCommittedTreeFiles(claim.task.worktree_path, after.head)
+        const effectiveScopePaths = workflowNode?.scope_paths ?? snapshot.scopePaths
+        const effectiveContextTexts =
+          snapshot.contextTexts ?? snapshot.obligations.map((obl) => obl.text)
+        for (const obl of omitted) {
+          const requiredFiles = gateMode === 'off' ? [] : extractExplicitRepoFilePaths(obl.text)
+          if (requiredFiles.length > 0) {
+            if (treeFiles === null) {
+              const failed = await failStage(
+                claim,
+                stageId,
+                'STAGE_GATE_FAILED',
+                stageUsage,
+                true,
+                `无法读取提交 ${after.head.slice(0, 7)} 的 Git 文件树以核对漏填需求 ${obl.obligation_id} 交付文件`,
+              )
+              return failed.ok
+                ? ok({
+                    tickResult: failed.value,
+                    finalResult,
+                    stageUsage,
+                    finalEvidence: evidence,
+                    elevatedUnavailable,
+                    reviewScopeDelta: [],
+                  })
+                : failed
+            }
+            const subappPrefixes = inferMonorepoSubappPrefixes({
+              treeFiles,
+              ...(effectiveScopePaths === undefined ? {} : { scopePaths: effectiveScopePaths }),
+              contextTexts: effectiveContextTexts,
+              ...(snapshot.changedFiles === undefined
+                ? {}
+                : { changedFiles: snapshot.changedFiles }),
+            })
+            const ignorePrefixes =
+              subappPrefixes.length > 0 ? subappPrefixes : discoverManifestSubappDirs(treeFiles)
+            const ignoreCandidates = new Set<string>(requiredFiles)
+            for (const fp of requiredFiles) {
+              for (const pref of ignorePrefixes) {
+                ignoreCandidates.add(`${pref}/${fp}`)
+              }
+            }
+            const ignoredRes = await findGitIgnoredPaths(claim.task.worktree_path, [
+              ...ignoreCandidates,
+            ])
+            const missing = findMissingDeliverableFiles({
+              requiredFiles,
+              treeFiles,
+              ...(effectiveScopePaths === undefined ? {} : { scopePaths: effectiveScopePaths }),
+              ...(snapshot.changedFiles === undefined
+                ? {}
+                : { changedFiles: snapshot.changedFiles }),
+              contextTexts: effectiveContextTexts,
+              ...(ignoredRes.ok ? { ignoredPaths: ignoredRes.value } : {}),
+            })
+            if (missing.length > 0) {
+              const failed = await failStage(
+                claim,
+                stageId,
+                'STAGE_GATE_FAILED',
+                stageUsage,
+                true,
+                `需求 ${obl.obligation_id} 在 review 回执中被漏填且要求交付文件 [${missing.join(', ')}] 在提交 ${after.head.slice(0, 7)} 中缺失`,
+              )
+              return failed.ok
+                ? ok({
+                    tickResult: failed.value,
+                    finalResult,
+                    stageUsage,
+                    finalEvidence: evidence,
+                    elevatedUnavailable,
+                    reviewScopeDelta: [],
+                  })
+                : failed
+            }
+          }
+          verifiedItems.push({
+            obligationId: obl.obligation_id,
+            basis: 'auto_satisfied_by_clean_review_without_open_findings',
+          })
+        }
+      }
+    }
+
+    if (verifiedItems.length > 0) {
       validatedObligationEv = {
         ledger_revision: snapshot.ledgerRevision ?? 1,
-        items: checkedObl.value.satisfied,
+        items: verifiedItems,
       }
     }
   }
@@ -1580,7 +1761,7 @@ export async function validateReviewStageResult(input: {
       : commitRefNormalizations.length === 0
         ? evidence
         : { ...evidence, normalized_commit_refs: commitRefNormalizations }
-  const reviewScopeDelta =
+  const rawReviewScopeDelta =
     rework && workflowNode !== null
       ? filterAutoExpandablePaths(
           extractReviewFindingPaths(
@@ -1592,6 +1773,22 @@ export async function validateReviewStageResult(input: {
           effectiveProtectedPaths(repoBinding?.protected_paths),
         )
       : []
+  // #721-38：自动扩圈严禁吞并同工作流未归档兄弟节点（含串行 PENDING 与并行在途节点）的专属范围
+  const reviewScopeDelta =
+    rawReviewScopeDelta.length > 0 && workflowNode !== null
+      ? await asRole('keel_control', async (c) => {
+          const conflicts = await findSameWorkflowSiblingScopeConflictsInTx(
+            c,
+            workflowNode.workflow_id,
+            workflowNode.id,
+            rawReviewScopeDelta,
+            workflowNode.scope_paths,
+          )
+          if (conflicts.length === 0) return rawReviewScopeDelta
+          const blocked = new Set(conflicts.map((item) => item.candidatePath))
+          return rawReviewScopeDelta.filter((p) => !blocked.has(p))
+        })
+      : rawReviewScopeDelta
 
   return ok({ finalResult, stageUsage, finalEvidence, elevatedUnavailable, reviewScopeDelta })
 }

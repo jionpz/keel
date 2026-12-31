@@ -55,6 +55,7 @@ import {
   evaluateHumanReevalTrigger,
   filterActiveDelegationPolicies,
   hasActiveDelegatedMergeAuthority,
+  isDeterministicGeneratedOrLockPath,
   isPlatformGateOrTechnicalFaultContext,
   MAX_HUMAN_REEVALS_PER_REQUEST,
   type MergeGovernanceReevalFacts,
@@ -82,14 +83,19 @@ import {
   type TianwenSupervisorDeps,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
+import { extractRelativePathsFromText } from './ticket-gates.js'
 import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
 import { extractExecuteCheckpoint, verifyWorktreeCommitProvenance } from './ticket-rework.js'
 import {
+  expandManagedTicketScopeInTx,
   extractCandidateScopePaths,
   findParallelActiveScopeConflictsInTx,
+  findSameWorkflowSiblingScopeConflictsInTx,
   isScopeExpansionDecisionMeta,
   parseJsonConstraintPaths,
   prepareScopeExpansionDecisionInTx,
+  resolveEffectiveScopeAuthorityInTx,
+  scopeAllows,
   workflowNodeForTicketInTx,
 } from './ticket-scope.js'
 import {
@@ -187,7 +193,7 @@ export async function collectTaskRecoveryMenuFactsInTx(
   },
 ): Promise<TaskRecoveryMenuFacts> {
   const resolvedWorktreeKind =
-    extras?.worktreeKind !== undefined
+    extras?.worktreeKind !== undefined && extras.worktreeKind !== null
       ? extras.worktreeKind
       : task.worktree_path.trim() === ''
         ? 'missing_worktree'
@@ -809,12 +815,13 @@ export async function loadEscalationContextInTx(
   }
 
   let scopeExpansion: ScopeExpansionReevalFacts | null = null
-  const isScopeReq = isScopeExpansionDecisionMeta({
-    actionCategory: request.action_category,
-    decisionKey: request.decision_key,
-    constraints: request.constraints,
-    options: request.options.map((o) => o.text),
-  })
+  const isScopeReq =
+    isScopeExpansionDecisionMeta({
+      actionCategory: request.action_category,
+      decisionKey: request.decision_key,
+      constraints: request.constraints,
+      options: request.options.map((o) => o.text),
+    }) || task.last_error?.startsWith('SCOPE_VIOLATION:') === true
   if (isScopeReq) {
     const workflowNode = await workflowNodeForTicketInTx(c, task.id)
     const fromConstraints = parseJsonConstraintPaths(request.constraints, [
@@ -822,22 +829,67 @@ export async function loadEscalationContextInTx(
       'outside_workflow_paths:',
       'requested_scope_paths:',
     ])
+    const fromResources = extractCandidateScopePaths(
+      request.impact.affected_resources,
+      task.worktree_path,
+    )
+    const fromLastError =
+      fromConstraints.length === 0 &&
+      fromResources.length === 0 &&
+      typeof task.last_error === 'string'
+        ? (() => {
+            const m = /越界文件=\[([^\]]+)\]/.exec(task.last_error)
+            return extractRelativePathsFromText(m?.[1] ?? task.last_error).filter(
+              (p) =>
+                workflowNode === null || !workflowNode.scope_paths.some((sc) => scopeAllows(sc, p)),
+            )
+          })()
+        : []
     const requestedPaths =
       fromConstraints.length > 0
         ? fromConstraints
-        : extractCandidateScopePaths(request.impact.affected_resources, task.worktree_path)
-    const parallelConflicts = await findParallelActiveScopeConflictsInTx(
-      c,
-      task.repo_id,
-      task.id,
-      requestedPaths,
-    )
-    scopeExpansion = {
-      isScopeExpansion: true,
-      requestedPaths,
-      workflowScopePaths: workflowNode?.workflow_scope_paths ?? [],
-      repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
-      parallelConflicts,
+        : fromResources.length > 0
+          ? fromResources
+          : fromLastError
+    if (requestedPaths.length > 0 || !task.last_error?.startsWith('SCOPE_VIOLATION:')) {
+      const parallelConflicts = await findParallelActiveScopeConflictsInTx(
+        c,
+        task.repo_id,
+        task.id,
+        requestedPaths,
+      )
+      const authority =
+        workflowNode === null
+          ? null
+          : await resolveEffectiveScopeAuthorityInTx(c, {
+              workflowId: workflowNode.workflow_id,
+              workflowScopePaths: workflowNode.workflow_scope_paths,
+              nodeScopePaths: workflowNode.scope_paths,
+              repoId: task.repo_id,
+              repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
+            })
+      const siblingConflicts =
+        workflowNode === null || requestedPaths.length === 0
+          ? []
+          : await findSameWorkflowSiblingScopeConflictsInTx(
+              c,
+              workflowNode.workflow_id,
+              workflowNode.id,
+              requestedPaths,
+              workflowNode.scope_paths,
+            )
+      const hasNonGeneratedSiblingConflict = siblingConflicts.some(
+        (item) => !isDeterministicGeneratedOrLockPath(item.candidatePath),
+      )
+      scopeExpansion = {
+        isScopeExpansion: true,
+        requestedPaths,
+        workflowScopePaths: workflowNode?.workflow_scope_paths ?? [],
+        ...(authority === null ? {} : { ownerCeilingPaths: authority.ownerCeilingPaths }),
+        repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
+        parallelConflicts,
+        hasSiblingNodeScopeConflict: hasNonGeneratedSiblingConflict,
+      }
     }
   }
 
@@ -918,6 +970,16 @@ export async function loadEscalationContextInTx(
     }
   }
 
+  const parallelConflictsSignature =
+    scopeExpansion === null
+      ? null
+      : sha256CanonicalJson(
+          scopeExpansion.parallelConflicts.map((item) => ({
+            taskId: item.taskId,
+            candidatePath: item.candidatePath,
+            conflictingScope: item.conflictingScope,
+          })),
+        )
   const factEpochTag = computeFactEpochTag({
     controlGeneration: Number(task.control_generation),
     prHeadSha: checkTarget?.head_sha ?? null,
@@ -932,6 +994,7 @@ export async function loadEscalationContextInTx(
     checkpointProvenanceStatus,
     prBaseSha: repoBinding?.default_branch ?? null,
     checkConclusionDigest: checkTarget?.failure_kind ?? null,
+    ...(parallelConflictsSignature === null ? {} : { parallelConflictsSignature }),
   })
   const priorReeval = readHumanReevalState(task.handoff)
   const runtimeCapabilityChanged =
@@ -1153,7 +1216,10 @@ export async function tryReevaluateWaitingHuman(
       hasHumanConfirmed,
       highAutonomy: resolveAutonomyRuntimeCapabilities(ctx.repoBinding?.autonomy_preset)
         .unboundedDeterministicRecheck,
-      hasDeterministicDecision: ctx.attribution.recommendedExit === 'fulfill_project_decision',
+      hasDeterministicDecision:
+        ctx.attribution.recommendedExit === 'fulfill_project_decision' ||
+        ctx.attribution.recommendedExit === 'auto_expand_generated_scope' ||
+        ctx.attribution.recommendedExit === 'refresh_scope_expansion_options',
     })
     if (triggerMode === 'none') {
       if (priorReeval !== null) {
@@ -1188,6 +1254,239 @@ export async function tryReevaluateWaitingHuman(
           readonly impact?: DecisionRequest['impact']
         }
       | undefined
+
+    if (exit === 'auto_expand_generated_scope') {
+      const requestedPaths = parseJsonConstraintPaths(request.constraints, [
+        'scope_expansion_paths:',
+        'outside_workflow_paths:',
+        'requested_scope_paths:',
+      ])
+      const fallbackPaths =
+        requestedPaths.length > 0
+          ? requestedPaths
+          : (() => {
+              const fromRes = extractCandidateScopePaths(
+                request.impact.affected_resources,
+                locked.worktree_path,
+              )
+              if (fromRes.length > 0) return fromRes
+              if (typeof locked.last_error === 'string') {
+                const m = /越界文件=\[([^\]]+)\]/.exec(locked.last_error)
+                return extractRelativePathsFromText(m?.[1] ?? locked.last_error)
+              }
+              return []
+            })()
+      if (fallbackPaths.length > 0) {
+        await c.query('SAVEPOINT keel_reeval_auto_expand_generated')
+        const nextGen = Number(locked.control_generation) + 1
+        const expanded = await expandManagedTicketScopeInTx(c, locked, fallbackPaths, nextGen, {
+          autoExpanded: true,
+          reason: 'parallel_conflict_cleared_generated_files',
+        })
+        if (!expanded.ok) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_reeval_auto_expand_generated')
+          await c.query('RELEASE SAVEPOINT keel_reeval_auto_expand_generated')
+          return { kind: 'noop' as const }
+        }
+        const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+          c,
+          request.id,
+          request.revision,
+          now,
+        )
+        if (!cancelled.ok) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_reeval_auto_expand_generated')
+          await c.query('RELEASE SAVEPOINT keel_reeval_auto_expand_generated')
+          return { kind: 'noop' as const }
+        }
+        let nextStage = locked.current_stage
+        let nextAttempts = Number(locked.attempts)
+        if (locked.current_stage === 'execute') {
+          const adopted = await adoptManagedTicketCommitInTx(c, locked, now, { mode: 'autonomous' })
+          if (adopted.ok) {
+            nextStage = 'verify'
+            nextAttempts = Math.max(nextAttempts, adopted.value.attempt)
+          }
+        }
+        assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+        const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+          clearHumanReeval: true,
+          clearInfraBackoff: true,
+          clearHeadDrift: true,
+          clearExecuteCheckpoint: true,
+          clearTechnicalRejection: true,
+        })
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='READY',
+               current_stage=$2,
+               attempts=$3,
+               pending_decision_id=NULL,
+               pending_decision_revision=NULL,
+               control_generation=$4,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               handoff=$5::jsonb,
+               updated_at=$6
+           WHERE id=$1`,
+          [locked.id, nextStage, nextAttempts, nextGen, nextHandoff, now],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, now)
+        await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+          requestId: request.id,
+          revision: request.revision,
+          attribution: ctx.attribution.attribution,
+          ownerOnly: false,
+          ownerOnlyReason: reasonDetail,
+          evidenceSummary: ctx.attribution.evidenceSummary,
+          recommendedExit: exit,
+        })
+        await ticketEvent(c, locked.id, 'ManagedHumanEscalationReevaluated', {
+          requestId: request.id,
+          revision: request.revision,
+          exit,
+          toStatus: 'READY',
+          stage: nextStage,
+          expandedPaths: expanded.value.addedPaths,
+          controlGeneration: nextGen,
+          reevalCount: nextCount,
+          deterministicRecheck: triggerMode === 'deterministic_fact_recheck',
+        })
+        await c.query('RELEASE SAVEPOINT keel_reeval_auto_expand_generated')
+        return {
+          kind: 'done' as const,
+          result: {
+            kind: 'deterministic_recovery' as const,
+            taskId: locked.id,
+            requestId: request.id,
+            revision: request.revision,
+            action: 'auto_expand_generated_scope',
+            status: 'READY',
+            detail: reasonDetail,
+          },
+        }
+      }
+      exit = 'keep_waiting_human'
+    }
+
+    if (exit === 'refresh_scope_expansion_options') {
+      const requestedPaths = parseJsonConstraintPaths(request.constraints, [
+        'scope_expansion_paths:',
+        'outside_workflow_paths:',
+        'requested_scope_paths:',
+      ])
+      const fallbackPaths =
+        requestedPaths.length > 0
+          ? requestedPaths
+          : (() => {
+              const fromRes = extractCandidateScopePaths(
+                request.impact.affected_resources,
+                locked.worktree_path,
+              )
+              if (fromRes.length > 0) return fromRes
+              if (typeof locked.last_error === 'string') {
+                const m = /越界文件=\[([^\]]+)\]/.exec(locked.last_error)
+                return extractRelativePathsFromText(m?.[1] ?? locked.last_error)
+              }
+              return []
+            })()
+      const cleanedQuestion = request.question
+        .replace(/\n\n控制面核验：目标路径[\s\S]*?需由人工协调后处理。$/, '')
+        .trim()
+      const preparedScope = await prepareScopeExpansionDecisionInTx(c, locked, {
+        question: cleanedQuestion,
+        options: request.options.map((o) => o.text),
+        affectedResources:
+          fallbackPaths.length > 0 ? fallbackPaths : request.impact.affected_resources,
+      })
+      if (preparedScope.expandable) {
+        const superseded = await supersedeDecisionRequestForReevalInTx(c, {
+          requestId: request.id,
+          revision: request.revision,
+          now,
+          nextStatus: 'WAITING_HUMAN',
+          overrides: {
+            question: preparedScope.question,
+            options: preparedScope.options,
+            ...(preparedScope.optionSpecs === undefined
+              ? {}
+              : { option_specs: preparedScope.optionSpecs }),
+            constraints: preparedScope.constraints,
+            ...(preparedScope.scopedResources === undefined
+              ? {}
+              : {
+                  impact: {
+                    ...request.impact,
+                    affected_resources: [...preparedScope.scopedResources],
+                  },
+                }),
+          },
+        })
+        if (superseded.ok) {
+          const refreshedTag =
+            (await computeSqlEpochTagInTx(c, locked.id, ctx.runtimeCapabilityTag)) ??
+            candidate.task.reeval_epoch_tag
+          const stamped = mergeSupervisionHandoffJson(locked.handoff, {
+            humanReeval: buildHumanReevalStamp({
+              existing: priorReeval,
+              requestId: superseded.value.id,
+              revision: superseded.value.revision,
+              now,
+              attribution: ctx.attribution.attribution,
+              lastReason: reasonDetail,
+              ownerOnly: true,
+              repoConfigTag: ctx.repoConfigTag,
+              policyEpochTag: ctx.policyEpochTag,
+              factEpochTag: ctx.factEpochTag,
+              sqlEpochTag: refreshedTag,
+              reevalCount: nextCount,
+            }),
+          })
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET pending_decision_revision=$2,
+                 handoff=$3::jsonb,
+                 updated_at=$4
+             WHERE id=$1`,
+            [locked.id, superseded.value.revision, stamped, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+            requestId: superseded.value.id,
+            revision: superseded.value.revision,
+            attribution: ctx.attribution.attribution,
+            ownerOnly: true,
+            ownerOnlyReason: reasonDetail,
+            evidenceSummary: ctx.attribution.evidenceSummary,
+            recommendedExit: exit,
+            reevalCount: nextCount,
+          })
+          await ticketEvent(c, locked.id, 'ManagedHumanEscalationReevaluated', {
+            requestId: superseded.value.id,
+            fromRevision: request.revision,
+            toRevision: superseded.value.revision,
+            exit,
+            toStatus: 'WAITING_HUMAN',
+            controlGeneration: Number(locked.control_generation),
+            reevalCount: nextCount,
+            deterministicRecheck: triggerMode === 'deterministic_fact_recheck',
+          })
+          return {
+            kind: 'done' as const,
+            result: {
+              kind: 'deterministic_recovery' as const,
+              taskId: locked.id,
+              requestId: superseded.value.id,
+              revision: superseded.value.revision,
+              action: 'refresh_scope_expansion_options',
+              status: 'WAITING_HUMAN',
+              detail: reasonDetail,
+            },
+          }
+        }
+      }
+      exit = 'keep_waiting_human'
+    }
 
     if (exit === 'resume_technical_recovery') {
       let nextStage = locked.current_stage

@@ -22,6 +22,11 @@ export interface TestWeakeningReport {
   readonly findings: readonly TestWeakeningFinding[]
 }
 
+export interface DetectTestWeakeningOptions {
+  /** 当前工单/工作流的需求、验收条目与义务文本，用于识别明确授权的条件跳过或删除/去重旧测试（#721-11）。 */
+  readonly requirementTexts?: readonly string[]
+}
+
 interface ParsedFileDiff {
   file: string
   existingModified: boolean
@@ -29,22 +34,60 @@ interface ParsedFileDiff {
   removedLines: string[]
 }
 
-const SKIP_PATTERNS: readonly RegExp[] = [
+const UNCONDITIONAL_SKIP_PATTERNS: readonly RegExp[] = [
   /\b(?:it|test|describe|suite)\.(?:skip|todo|only|fixme)\s*\(/,
   /\b(?:xit|xtest|xdescribe)\s*\(/,
-  /@pytest\.mark\.(?:skip|skipif|xfail)\b/,
+  /@pytest\.mark\.(?:skip|xfail)\b(?!\s*if)/,
   /\bt\.(?:Skip|SkipNow)\s*\(/,
   /#\[ignore\b/,
 ]
 
+const CONDITIONAL_SKIP_PATTERNS: readonly RegExp[] = [
+  /@pytest\.mark\.skipif\s*\((.*)/,
+  /\b(?:it|test|describe|suite)\.skipIf\s*\((.*)/,
+  /@unittest\.skipIf\s*\((.*)/,
+]
+
+const TAUTOLOGICAL_SKIP_CONDITION_RE = /^\s*(?:True|true|1|['"][^'"]+['"])\s*(?:,|\)|$)/
+
+const TEST_DEFINITION_LINE_RE =
+  /^\s*(?:(?:it|test)\s*\(|(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(|func\s+Test[A-Za-z0-9_]*\s*\(|#\[(?:tokio::)?test\b)/
+
+const BENIGN_IMPORT_OR_PUNCT_LINE_RE =
+  /^\s*(?:import\b.*|from\s+\S+\s+import\b.*|export\b.*|[}\]);,]+)$/
+
+const REQUIREMENT_AUTHORIZES_SKIP_RE =
+  /(?:\bskipif\b|\bskip_if\b|\bskipIf\b|\bxfail\b|@pytest\.mark\.skip|#\[ignore\]|\b(?:it|test)\.skip\b|条件跳过|跳过[^。；\n]{0,20}(?:测试|用例|单测)|无[^。；\n]{0,16}环境时跳过)/i
+
+const REQUIREMENT_AUTHORIZES_TEST_REMOVAL_RE =
+  /(?:(?:删除|移除|删掉|清理|去掉|合并|去重)[^。；\n]{0,28}(?:重复|冗余|旧|废弃|过时|无效|历史)?[^。；\n]{0,14}(?:测试|用例|单测|spec|test)|\b(?:remove|delete|drop|clean\s*up|deduplicate|dedup|consolidate|prune)\b[^.;\n]{0,40}\b(?:duplicate|redundant|obsolete|legacy|stale|old|unused)?\s*(?:unit\s+)?tests?\b)/i
+
+function isNonTautologicalConditionalSkip(trimmed: string): boolean {
+  for (const re of CONDITIONAL_SKIP_PATTERNS) {
+    const m = re.exec(trimmed)
+    if (m !== null) {
+      const cond = m[1] ?? ''
+      return !TAUTOLOGICAL_SKIP_CONDITION_RE.test(cond)
+    }
+  }
+  return false
+}
+
+function isAnySkipLine(trimmed: string): boolean {
+  return (
+    UNCONDITIONAL_SKIP_PATTERNS.some((re) => re.test(trimmed)) ||
+    CONDITIONAL_SKIP_PATTERNS.some((re) => re.test(trimmed))
+  )
+}
+
 const ASSERTION_PATTERN =
-  /\b(?:expect|assert|assertEqual|assertNotEqual|assertTrue|assertFalse|assertRaises|t\.(?:Error|Errorf|Fatal|Fatalf)|assert_eq|assert_ne)\s*(?:!|\()/
+  /\b(?:expect|assert(?:\.ok|\.equal|\.strictEqual|\.deepEqual|\.deepStrictEqual|\.isTrue|\.isFalse|\.throws|\.rejects)?|assertEqual|assertNotEqual|assertTrue|assertFalse|assertRaises|t\.(?:Error|Errorf|Fatal|Fatalf)|assert_eq|assert_ne)\s*(?:!|\()|^\s*assert\s+(?!True\b\s*(?:#|$))\S/
 
 const EQUAL_LITERAL_EXPECT_RE =
   /\bexpect\s*\(\s*(true|false|-?\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`)\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*(true|false|-?\d+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`)\s*\)/
 
 const ASSERT_TRUE_RE = /\bassert(?:\.ok|\.equal|\.isTrue)?\s*\(\s*true(?:\s*,\s*true)?\s*\)/i
-const PY_ASSERT_TRUE_RE = /^assert\s+True\s*$/
+const PY_ASSERT_TRUE_RE = /^assert\s+True\s*(?:#.*)?$/
 
 const PACKAGE_SCRIPT_LINE_RE = /^"(test|check|verify)"\s*:\s*"((?:[^"\\]|\\.)*)"/
 const NOOP_SCRIPT_RE = /^(?:true|:\s*|exit\s+0|echo\b.*|node\s+-e\s+['"][\s;]*['"])$/i
@@ -145,10 +188,22 @@ function parseUnifiedDiff(unifiedDiff: string): readonly ParsedFileDiff[] {
   return files
 }
 
-export function detectTestWeakeningInDiff(unifiedDiff: string): TestWeakeningReport {
+export function detectTestWeakeningInDiff(
+  unifiedDiff: string,
+  options?: DetectTestWeakeningOptions,
+): TestWeakeningReport {
   if (unifiedDiff.trim() === '') {
     return { weakened: false, findings: [] }
   }
+
+  const requirementCorpus = (options?.requirementTexts ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join('\n')
+  const requirementAllowsSkip =
+    requirementCorpus !== '' && REQUIREMENT_AUTHORIZES_SKIP_RE.test(requirementCorpus)
+  const requirementAllowsTestRemoval =
+    requirementCorpus !== '' && REQUIREMENT_AUTHORIZES_TEST_REMOVAL_RE.test(requirementCorpus)
 
   const findings: TestWeakeningFinding[] = []
   for (const fileDiff of parseUnifiedDiff(unifiedDiff)) {
@@ -175,37 +230,58 @@ export function detectTestWeakeningInDiff(unifiedDiff: string): TestWeakeningRep
 
     if (!isTestFilePath(fileDiff.file)) continue
 
-    let addedSkips = 0
+    let addedUnconditionalSkips = 0
+    let addedConditionalSkips = 0
     let removedSkips = 0
     let addedAssertions = 0
     let removedAssertions = 0
     let addedTautologies = 0
     let addedNonCommentLines = 0
+    let addedSubstantiveBodyLines = 0
+    let removedTestDefinitions = 0
 
     for (const raw of fileDiff.removedLines) {
       const trimmed = raw.trim()
       if (trimmed === '' || isCommentLine(trimmed)) continue
-      if (SKIP_PATTERNS.some((re) => re.test(trimmed))) removedSkips += 1
+      if (isAnySkipLine(trimmed)) removedSkips += 1
       if (ASSERTION_PATTERN.test(trimmed)) removedAssertions += 1
+      if (TEST_DEFINITION_LINE_RE.test(raw)) removedTestDefinitions += 1
     }
 
     for (const raw of fileDiff.addedLines) {
       const trimmed = raw.trim()
       if (trimmed === '' || isCommentLine(trimmed)) continue
       addedNonCommentLines += 1
-      if (SKIP_PATTERNS.some((re) => re.test(trimmed))) addedSkips += 1
+      if (!BENIGN_IMPORT_OR_PUNCT_LINE_RE.test(trimmed)) {
+        addedSubstantiveBodyLines += 1
+      }
+      if (isNonTautologicalConditionalSkip(trimmed)) {
+        addedConditionalSkips += 1
+      } else if (isAnySkipLine(trimmed)) {
+        addedUnconditionalSkips += 1
+      }
       if (ASSERTION_PATTERN.test(trimmed)) addedAssertions += 1
       if (isTautologicalLine(trimmed)) addedTautologies += 1
     }
 
-    if (addedSkips > removedSkips) {
+    // 非恒真环境条件跳过（如 @pytest.mark.skipif / it.skipIf）若配合新增正常断言（未删减既有断言）则属合法环境守卫，直接放行
+    const conditionalSkipsAreBenignGuards =
+      addedConditionalSkips > 0 &&
+      addedUnconditionalSkips === 0 &&
+      addedAssertions > removedAssertions &&
+      addedTautologies === 0
+    const effectiveAddedSkips =
+      addedUnconditionalSkips + (conditionalSkipsAreBenignGuards ? 0 : addedConditionalSkips)
+
+    if (effectiveAddedSkips > removedSkips && !requirementAllowsSkip) {
       findings.push({
         file: fileDiff.file,
         kind: 'skipped_test',
-        detail: `测试文件新增 ${addedSkips - removedSkips} 处跳过/忽略/only 标记`,
+        detail: `测试文件新增 ${effectiveAddedSkips - removedSkips} 处跳过/忽略/only 标记`,
       })
     }
 
+    // 恒真断言替换与禁用测试脚本永不豁免
     if (addedTautologies > 0 && removedAssertions > 0) {
       findings.push({
         file: fileDiff.file,
@@ -214,11 +290,15 @@ export function detectTestWeakeningInDiff(unifiedDiff: string): TestWeakeningRep
       })
     }
 
+    // 纯删除整段重复/废弃测试函数（仅顺手调整 import/括号，未替换为空壳 stub 语句）或需求明确要求删除旧测试时放行
+    const isPureWholeTestRemoval = removedTestDefinitions >= 1 && addedSubstantiveBodyLines === 0
     if (
       fileDiff.existingModified &&
       removedAssertions >= 2 &&
       addedAssertions === 0 &&
-      addedNonCommentLines > 0
+      addedNonCommentLines > 0 &&
+      !isPureWholeTestRemoval &&
+      !requirementAllowsTestRemoval
     ) {
       findings.push({
         file: fileDiff.file,

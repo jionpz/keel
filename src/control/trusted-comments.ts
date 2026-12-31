@@ -186,14 +186,48 @@ export function isTrustedSpecAuthor(
   return DEFAULT_TRUSTED_AUTHOR_ASSOCIATIONS.has(comment.authorAssociation.trim().toUpperCase())
 }
 
-/** 剥离 HTML 注释与 Keel 隐藏标记并做长度收口，防止不可信控制标记穿透进模型上下文。 */
-export function sanitizeSupplementBody(body: string, maxChars = 4000): string {
+export const MAX_LOSSLESS_SPEC_BODY_CHARS = 256_000
+export const MAX_SPEC_SUPPLEMENT_ROW_BODY_CHARS = 15_500
+export const LEGACY_ISSUE_BODY_SUPPLEMENT_CHARS = 8000
+export const MAX_ISSUE_BODY_SUPPLEMENT_CHARS = MAX_LOSSLESS_SPEC_BODY_CHARS
+
+/** 剥离 HTML 注释与 Keel 隐藏标记并做长度收口（默认对齐 256k 无损容量上限），防止不可信控制标记穿透进模型上下文。 */
+export function sanitizeSupplementBody(
+  body: string,
+  maxChars = MAX_LOSSLESS_SPEC_BODY_CHARS,
+): string {
   return sanitizeReviewCommentBody(body).slice(0, maxChars).trim()
 }
 
-export const MAX_ISSUE_BODY_SUPPLEMENT_CHARS = 8000
-
-/** 接单基线与在途正文变更共用同一套清洗与截断规则，保证摘要对比一致。 */
+/** 接单基线与在途正文变更共用同一套 256k 无损清洗规则，确保长文尾部的验收标准与代码块不丢失（#721-39）。 */
 export function sanitizeIssueBodyForSpec(body: string): string {
-  return sanitizeSupplementBody(body, MAX_ISSUE_BODY_SUPPLEMENT_CHARS)
+  return sanitizeSupplementBody(body, MAX_LOSSLESS_SPEC_BODY_CHARS)
+}
+
+/** 兼容升级前存量 `revision === 0` 老工作流的 8000 字截断摘要计算，避免升级后无改动老工作流误触发假编辑返工。 */
+export function sanitizeLegacyTruncatedIssueBodyForSpec(body: string): string {
+  return sanitizeSupplementBody(body, LEGACY_ISSUE_BODY_SUPPLEMENT_CHARS)
+}
+
+/**
+ * 将无损清洗后的长正文/长评论压缩为写入 `managed_spec_supplement.body` 表列的预览文本。
+ * 严格遵守数据库 `CHECK (length(body) BETWEEN 1 AND 16000)` 约束（默认上限 15500），
+ * 超长时优先保留首部背景、中间代码块与尾部验收标准；完整原文已无损存入 `ManagedWorkflowSourceChunk`。
+ */
+export function truncateSpecSupplementRowBody(
+  sanitizedBody: string,
+  maxChars = MAX_SPEC_SUPPLEMENT_ROW_BODY_CHARS,
+): string {
+  const trimmed = sanitizedBody.trim()
+  if (trimmed === '') return '(empty)'
+  if (trimmed.length <= maxChars) return trimmed
+
+  const notice = `\n\n[...中间省略部分背景；完整无损原文共 ${trimmed.length} 字符已持久化至 ManagedWorkflowSourceChunk...]\n\n`
+  const available = Math.max(200, maxChars - notice.length)
+  // 尾部往往包含 `## 验收标准` 与补充用例，分配更多预算给尾部
+  const headBudget = Math.floor(available * 0.4)
+  const tailBudget = available - headBudget
+  const head = trimmed.slice(0, headBudget)
+  const tail = trimmed.slice(trimmed.length - tailBudget)
+  return `${head}${notice}${tail}`.slice(0, maxChars)
 }

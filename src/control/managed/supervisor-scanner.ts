@@ -234,11 +234,15 @@ export async function computeSqlEpochTagInTx(
          LIMIT 1
        ) rv ON true
        LEFT JOIN LATERAL (
-         SELECT string_agg(o.id::text || ':' || COALESCE(n.scope_paths::text, ''), ';' ORDER BY o.id) AS parallel_scopes
+         SELECT string_agg(
+           o.id::text || ':' || COALESCE(n.scope_paths::text, ''),
+           ';' ORDER BY o.id
+         ) AS parallel_scopes
          FROM managed_ticket_task o
          LEFT JOIN managed_workflow_node n ON n.ticket_task_id = o.id
          WHERE o.repo_id = t.repo_id
            AND o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+           AND (n.id IS NULL OR n.status NOT IN ('ARCHIVED', 'CANCELLED'))
        ) ps ON true
        LEFT JOIN LATERAL (
          SELECT id, status, head_sha, failure_kind
@@ -419,10 +423,14 @@ export async function selectAnomalyCandidates(
     repo_ps AS (
       SELECT
         o.repo_id,
-        string_agg(o.id::text || ':' || COALESCE(n.scope_paths::text, ''), ';' ORDER BY o.id) AS parallel_scopes
+        string_agg(
+          o.id::text || ':' || COALESCE(n.scope_paths::text, ''),
+          ';' ORDER BY o.id
+        ) AS parallel_scopes
       FROM managed_ticket_task o
       LEFT JOIN managed_workflow_node n ON n.ticket_task_id = o.id
       WHERE o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+        AND (n.id IS NULL OR n.status NOT IN ('ARCHIVED', 'CANCELLED'))
         AND ($2::uuid IS NULL OR o.repo_id = $2)
       GROUP BY o.repo_id
     ),
@@ -432,6 +440,7 @@ export async function selectAnomalyCandidates(
         (t.lease_token IS NOT NULL AND t.lease_until > p.ref_now) AS lease_active,
         d.status AS active_request_status,
         d.action_category AS active_request_category,
+        d.constraints AS active_request_constraints,
         d.expires_at AS active_request_expires_at,
         d.created_at AS active_request_created_at,
         COALESCE(ob.has_uncertain_outbox, false) AS has_uncertain_outbox,
@@ -636,6 +645,8 @@ export async function selectAnomalyCandidates(
                 AND (
                   (latest_active_policy_at IS NOT NULL AND latest_active_policy_at >= active_request_created_at)
                   OR (latest_active_decision_at IS NOT NULL AND latest_active_decision_at >= active_request_created_at)
+                  OR COALESCE(active_request_constraints, '[]'::jsonb) @> '["scope_expansion:parallel_write_conflict"]'::jsonb
+                  OR COALESCE(last_error, '') LIKE 'SCOPE_VIOLATION:%'
                   OR (
                     (repo_autonomy_preset = 'high_autonomy' OR COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int)
                     AND (
@@ -657,6 +668,8 @@ export async function selectAnomalyCandidates(
                   repo_autonomy_preset = 'high_autonomy'
                   OR (latest_active_policy_at IS NOT NULL AND latest_active_policy_at >= active_request_created_at)
                   OR (latest_active_decision_at IS NOT NULL AND latest_active_decision_at >= active_request_created_at)
+                  OR COALESCE(active_request_constraints, '[]'::jsonb) @> '["scope_expansion:parallel_write_conflict"]'::jsonb
+                  OR COALESCE(last_error, '') LIKE 'SCOPE_VIOLATION:%'
                   OR (
                     active_request_category IN ('merge_pr.redline', 'merge_pr.elevated_review')
                     AND (repo_max_auto_merge_files = 0 OR repo_elevated_review = 'on')

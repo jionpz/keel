@@ -65,6 +65,7 @@ import { isManualPauseError, normalizedErrorCode } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
 import { settleExpiredRunningLeaseInTx } from './recovery-primitives.js'
+import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import {
   buildSanitizedDiagnosisContext,
   checkSupervisorRunnableProposalShape,
@@ -118,6 +119,7 @@ import {
 } from './tianwen-failover-policy.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
+import { assessTicketResumeWorktree } from './ticket-resume.js'
 import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
@@ -717,10 +719,12 @@ export async function tickTianwenSupervisor(
       const repoBinding = await getRepoBinding(task.repo_id, c)
       const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)
       const autonomyPreset = autonomyCaps.preset
-      const hasAdoptableCommit = candidate.assessment?.kind === 'adoptable_commit'
+      const effectiveAssessment =
+        candidate.assessment ??
+        (task.current_stage === 'execute' ? await assessTicketResumeWorktree(c, task) : null)
+      const hasAdoptableCommit = effectiveAssessment?.kind === 'adoptable_commit'
       const worktreeNeedsReset =
-        candidate.assessment?.kind === 'drifted' ||
-        candidate.assessment?.kind === 'adoptable_commit'
+        effectiveAssessment?.kind === 'drifted' || effectiveAssessment?.kind === 'adoptable_commit'
 
       const canSplitWorkflow =
         workflowNode !== null &&
@@ -748,7 +752,7 @@ export async function tickTianwenSupervisor(
         allowedProfilesCount: allowedProfiles.length,
         canSplitWorkflow,
         autonomyPreset,
-        ...(candidate.assessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
+        ...(effectiveAssessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
         config: adaptiveCfg,
       })
 
@@ -906,7 +910,7 @@ export async function tickTianwenSupervisor(
         }
 
         const exhaustionMenuFacts = await collectTaskRecoveryMenuFactsInTx(c, task, {
-          worktreeKind: candidate.assessment?.kind ?? null,
+          ...(effectiveAssessment?.kind ? { worktreeKind: effectiveAssessment.kind } : {}),
           allowedDiagnosticProfiles: allowedProfiles,
         })
         const exhaustionOptionSpecs = buildDeterministicRecoveryOptionSpecs(exhaustionMenuFacts)
@@ -1082,6 +1086,85 @@ export async function tickTianwenSupervisor(
       })
       if (!memory.ok) return rejectPreparation(memory.error)
 
+      const latestObligationLedger =
+        workflowNode === null
+          ? null
+          : await readLatestObligationLedgerInTx(c, workflowNode.workflow_id)
+      const obligationScope =
+        latestObligationLedger === null || workflowNode === null
+          ? undefined
+          : (() => {
+              const nodeKey = workflowNode.node_key ?? workflowNode.ticket_id
+              const anyAssigned = latestObligationLedger.obligations.some(
+                (o) =>
+                  o.status === 'ACTIVE' &&
+                  o.assignment_mode !== 'waived' &&
+                  (o.assigned_node_keys.length > 0 || o.assigned_node_ids.length > 0),
+              )
+              const assigned: Array<{ readonly obligation_id: string; readonly text: string }> = []
+              const excluded: Array<{
+                readonly obligation_id: string
+                readonly reason: string
+                readonly assigned_node_keys: readonly string[]
+                readonly text: string
+              }> = []
+              for (const obl of latestObligationLedger.obligations) {
+                const previewText =
+                  obl.text.length <= 240 ? obl.text : `${obl.text.slice(0, 237)}...`
+                if (obl.status !== 'ACTIVE') {
+                  excluded.push({
+                    obligation_id: obl.obligation_id,
+                    reason: 'superseded',
+                    assigned_node_keys: obl.assigned_node_keys,
+                    text: previewText,
+                  })
+                  continue
+                }
+                if (obl.assignment_mode === 'waived') {
+                  excluded.push({
+                    obligation_id: obl.obligation_id,
+                    reason: 'waived',
+                    assigned_node_keys: obl.assigned_node_keys,
+                    text: previewText,
+                  })
+                  continue
+                }
+                if (obl.assignment_mode === 'root_only') {
+                  excluded.push({
+                    obligation_id: obl.obligation_id,
+                    reason: 'root_only',
+                    assigned_node_keys: [],
+                    text: previewText,
+                  })
+                  continue
+                }
+                const explicitlyMine =
+                  obl.assigned_node_keys.includes(nodeKey) ||
+                  obl.assigned_node_ids.includes(workflowNode.id)
+                const implicitlyMine =
+                  obl.assigned_node_keys.length === 0 &&
+                  obl.assigned_node_ids.length === 0 &&
+                  (!anyAssigned ||
+                    obl.source_kind !== 'intake' ||
+                    obl.min_valid_ledger_revision > 1)
+                if (explicitlyMine || implicitlyMine) {
+                  assigned.push({ obligation_id: obl.obligation_id, text: previewText })
+                } else {
+                  excluded.push({
+                    obligation_id: obl.obligation_id,
+                    reason: 'reassigned_to_sibling_node',
+                    assigned_node_keys: obl.assigned_node_keys,
+                    text: previewText,
+                  })
+                }
+              }
+              return {
+                ledger_revision: latestObligationLedger.ledger_revision,
+                assigned_obligations: assigned,
+                excluded_obligations: excluded,
+              }
+            })()
+
       const taskForContext: ManagedTicketTask = {
         ...task,
         last_error: originalError,
@@ -1090,10 +1173,11 @@ export async function tickTianwenSupervisor(
         task: taskForContext,
         ticketPackage: pkgParsed.value.package,
         anomaly: candidate.anomaly,
-        assessment: candidate.assessment,
+        assessment: effectiveAssessment,
         stages,
         workflowScopePaths: workflowNode?.workflow_scope_paths ?? null,
         parentAcceptance: workflowNode?.acceptance ?? null,
+        ...(obligationScope === undefined ? {} : { obligationScope }),
         policies,
         now: prepTime,
         repoBinding,

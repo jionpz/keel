@@ -621,9 +621,55 @@ interface SourceChunkPayload {
   readonly chunk_count: number
   readonly chunk_index: number
   readonly text: string
+  readonly comment_id?: number | null
+  readonly author?: string | null
 }
 
-/** 从分片事件无损重装指定（或最新 `intake`/`trusted_body_edit`）原文，兼容历史无分片工作流。 */
+function reassembleLatestDigestChunks(chunks: readonly SourceChunkPayload[]): {
+  readonly text: string
+  readonly chunkCount: number
+} {
+  if (chunks.length === 0) return { text: '', chunkCount: 0 }
+  const latestDigest = chunks.at(-1)?.source_digest
+  const batch =
+    latestDigest === undefined ? chunks : chunks.filter((ch) => ch.source_digest === latestDigest)
+  const byIndex = new Map<number, SourceChunkPayload>()
+  for (const ch of batch) {
+    byIndex.set(ch.chunk_index, ch)
+  }
+  const ordered = [...byIndex.values()].sort((a, b) => a.chunk_index - b.chunk_index)
+  return {
+    text: ordered.map((ch) => ch.text).join(''),
+    chunkCount: ordered.length,
+  }
+}
+
+/** 计算工作流全局严格单调递增的下一个 `source_revision`，防止评论与正文编辑共享同一修订号（#721-39）。 */
+async function nextMonotonicSourceRevisionInTx(
+  c: PoolClient,
+  workflowId: string,
+  currentLedger: ManagedWorkflowObligationLedgerSnapshot | null,
+  minFloor = 2,
+): Promise<number> {
+  const row = (
+    await c.query<{ max_rev: number | null }>(
+      `SELECT MAX(
+         CASE
+           WHEN (payload->>'source_revision') ~ '^[0-9]+$'
+           THEN (payload->>'source_revision')::int
+           ELSE 0
+         END
+       ) AS max_rev
+       FROM managed_workflow_event
+       WHERE workflow_id = $1 AND type = 'ManagedWorkflowSourceChunk'`,
+      [workflowId],
+    )
+  ).rows[0]
+  const maxChunkRev = row?.max_rev ?? 0
+  return Math.max((currentLedger?.source_revision ?? 1) + 1, maxChunkRev + 1, minFloor)
+}
+
+/** 从分片事件无损重装指定（或最新 `intake`/`trusted_body_edit`）原文，严格隔离 `trusted_comment` 分片避免混拼（#721-39）。 */
 export async function readWorkflowSourceInTx(
   c: PoolClient,
   workflowId: string,
@@ -642,22 +688,22 @@ export async function readWorkflowSourceInTx(
     [workflowId],
   )
   const chunks = res.rows.map((r) => r.payload)
+  const bodyChunks = chunks.filter((ch) => ch.source_kind !== 'trusted_comment')
   const targetRev =
-    options.sourceRevision ??
-    chunks
-      .filter((ch) => ch.source_kind !== 'trusted_comment')
-      .reduce((max, ch) => Math.max(max, ch.source_revision), 0)
+    options.sourceRevision ?? bodyChunks.reduce((max, ch) => Math.max(max, ch.source_revision), 0)
   if (targetRev > 0) {
-    const revChunks = chunks
-      .filter((ch) => ch.source_revision === targetRev)
-      .sort((a, b) => a.chunk_index - b.chunk_index)
-    if (revChunks.length > 0) {
-      const text = revChunks.map((ch) => ch.text).join('')
+    const revBodyChunks = bodyChunks.filter((ch) => ch.source_revision === targetRev)
+    const targetPool =
+      revBodyChunks.length > 0
+        ? revBodyChunks
+        : chunks.filter((ch) => ch.source_revision === targetRev)
+    const assembled = reassembleLatestDigestChunks(targetPool)
+    if (assembled.chunkCount > 0) {
       return {
-        text,
+        text: assembled.text,
         sourceRevision: targetRev,
-        chunkCount: revChunks.length,
-        totalChars: text.length,
+        chunkCount: assembled.chunkCount,
+        totalChars: assembled.text.length,
       }
     }
   }
@@ -673,6 +719,45 @@ export async function readWorkflowSourceInTx(
     chunkCount: 0,
     totalChars: fallback.length,
   }
+}
+
+/** 从 `ManagedWorkflowSourceChunk` 按 `comment_id` 无损重装超长受信任评论全文（#721-39）。 */
+export async function readTrustedCommentSourcesInTx(
+  c: PoolClient,
+  workflowId: string,
+  commentIds: readonly number[],
+): Promise<ReadonlyMap<number, string>> {
+  const out = new Map<number, string>()
+  if (commentIds.length === 0) return out
+  const targetIds = new Set(commentIds)
+  const res = await c.query<{ payload: SourceChunkPayload }>(
+    `SELECT payload
+     FROM managed_workflow_event
+     WHERE workflow_id = $1 AND type = 'ManagedWorkflowSourceChunk'
+     ORDER BY seq ASC`,
+    [workflowId],
+  )
+  const byComment = new Map<number, SourceChunkPayload[]>()
+  for (const row of res.rows) {
+    const p = row.payload
+    if (p.source_kind !== 'trusted_comment' || typeof p.comment_id !== 'number') continue
+    if (!targetIds.has(p.comment_id)) continue
+    let list = byComment.get(p.comment_id)
+    if (list === undefined) {
+      list = []
+      byComment.set(p.comment_id, list)
+    }
+    list.push(p)
+  }
+  for (const [cid, list] of byComment) {
+    const maxRev = list.reduce((max, item) => Math.max(max, item.source_revision), 0)
+    const revList = list.filter((item) => item.source_revision === maxRev)
+    const assembled = reassembleLatestDigestChunks(revList)
+    if (assembled.text !== '') {
+      out.set(cid, assembled.text)
+    }
+  }
+  return out
 }
 
 export async function readLatestObligationLedgerInTx(
@@ -782,6 +867,348 @@ function pathMatchesScope(scope: string, filePath: string): boolean {
   return false
 }
 
+const PR_METADATA_OBLIGATION_RE =
+  /(?:(?:^|[\s，。；、:：（(])(?:PR|Pull\s+Request)\s*(?:正文|描述|说明|标题|模板|摘要|body|description|title|template|summary)|在\s*(?:PR|Pull\s+Request)\s*(?:中|里|内|正文|描述|摘要)?\s*(?:写明|附上|说明|补充|贴出|包含|关联|填写|注明|列出|提供)|提交\s*(?:PR|Pull\s+Request)\s*时[^。；\n]{0,24}(?:附上|写明|关联|填写|遵循|包含)|遵循\s*(?:PR|Pull\s+Request)\s*模板|(?:PR|Pull\s+Request)[^。；\n]{0,24}(?:关联|包含|写明|附上)\s*(?:`?(?:Closes|Fixes|Refs)\s*#\d*`?|Issue|截图|测试截图|原因说明|回滚说明))/i
+
+const CODE_EXECUTION_GATE_IN_OBLIGATION_RE =
+  /(?:(?:单元测试|集成测试|单测|unit\s+tests?|integration\s+tests?|typecheck|lint|build|构建)\s*(?:必须|全部|均|100%)?\s*(?:通过|全绿|pass|succeed)|新增[^。；\n]{0,16}(?:单测|单元测试|测试用例))/i
+
+/**
+ * 识别仅针对 PR 标题/PR 正文/PR 模板/`Closes #N`/截图说明且不含仓库源码交付路径的元数据类验收义务（#721-30）。
+ * 此类条目在 `land` 开 PR 阶段才生成，代码 `verify`/`review` 阶段自动豁免，多节点规划自动归 `root_only`。
+ */
+export function isPullRequestMetadataOnlyObligation(text: string): boolean {
+  const norm = normalizeObligationText(text)
+  if (norm === '') return false
+  const extractedPaths = extractRequiredAndDeletedRepoFilePaths(norm)
+  if (extractedPaths.required.length > 0 || extractedPaths.deleted.length > 0) {
+    return false
+  }
+  if (!PR_METADATA_OBLIGATION_RE.test(norm)) {
+    return false
+  }
+  if (
+    CODE_EXECUTION_GATE_IN_OBLIGATION_RE.test(norm) &&
+    !/(?:PR|Pull\s+Request)\s*(?:正文|描述|说明|模板|body|description)[^。；\n]{0,24}(?:写明|附上|贴出|记录|填写)/i.test(
+      norm,
+    )
+  ) {
+    return false
+  }
+  return true
+}
+
+const ENGLISH_STOP_TOKENS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'that',
+  'this',
+  'must',
+  'should',
+  'shall',
+  'will',
+  'need',
+  'needs',
+  'when',
+  'then',
+  'into',
+  'only',
+  'all',
+  'any',
+  'ensure',
+  'support',
+  'add',
+  'update',
+  'fix',
+  'implement',
+  'create',
+  'remove',
+  'delete',
+  'test',
+  'tests',
+  'file',
+  'files',
+  'code',
+  'src',
+  'docs',
+])
+
+function extractDistinctiveObligationTokens(text: string): {
+  readonly identifiers: readonly string[]
+  readonly cjkGrams: readonly string[]
+} {
+  const clean = normalizeObligationText(text)
+    .replace(/\[obl-[a-z0-9-]+\]/gi, ' ')
+    .toLowerCase()
+  const idSet = new Set<string>()
+  for (const m of clean.matchAll(/[a-z_][a-z0-9_.-]{2,}|\b\d{2,}\b/g)) {
+    const tok = m[0]?.replace(/^[.-]+|[.-]+$/g, '') ?? ''
+    if (tok.length >= 2 && !ENGLISH_STOP_TOKENS.has(tok)) {
+      idSet.add(tok)
+    }
+  }
+  const cjkSet = new Set<string>()
+  for (const m of clean.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const chunk = m[0] ?? ''
+    if (chunk.length <= 4) {
+      cjkSet.add(chunk)
+    } else {
+      for (let i = 0; i <= chunk.length - 2; i += 1) {
+        cjkSet.add(chunk.slice(i, i + 2))
+      }
+    }
+  }
+  return {
+    identifiers: [...idSet],
+    cjkGrams: [...cjkSet],
+  }
+}
+
+interface AssignableNodeCandidate {
+  readonly key: string
+  readonly id?: string
+  readonly title: string
+  readonly description?: string
+  readonly acceptance: readonly string[]
+  readonly scope_paths: readonly string[]
+  readonly depends_on: readonly string[]
+}
+
+/**
+ * 5 级柔性需求义务自动归属引擎（#721-2 / #721-30 / #721-37）：
+ * 1. 显式 `[obl-id]` 或高比例原文子串匹配；
+ * 2. 多票下纯 PR 描述/标题元数据归 `root_only`（带 `auto_pr_metadata_root_only`）；
+ * 3. 显式正/删文件路径匹配子票具体 `scope_paths`（优先最窄非 `*` 范围）；
+ * 4. 去高频模板共有词后的专属代码标识符与中文实词重合度匹配；
+ * 5. 单票保底归唯一节点；多票在 planner 全改写（0 字面匹配）时保底归唯一广域汇聚尾节点或 `root_only`，
+ *    杜绝整本台账 `assigned_node_keys: []` 导致全量义务倾倒给每一张无关子票。
+ */
+function assignObligationsToWorkflowNodes(input: {
+  readonly obligations: readonly RequirementObligationEntry[]
+  readonly nodes: readonly AssignableNodeCandidate[]
+  readonly forceFallbackForUnmatched?: boolean
+}): readonly RequirementObligationEntry[] {
+  const { obligations, nodes } = input
+  if (nodes.length === 0) return obligations
+
+  const activeObls = obligations.filter(
+    (o) => o.status === 'ACTIVE' && o.assignment_mode !== 'waived',
+  )
+  // 第 1 级：字面 [obl-id] 或子串覆盖
+  const level1ById = new Map<string, { keys: string[]; ids: string[] }>()
+  for (const obl of activeObls) {
+    const keys: string[] = []
+    const ids: string[] = []
+    for (const node of nodes) {
+      if (matchAcceptanceItemCoversObligation(node.acceptance, node.description, obl)) {
+        keys.push(node.key)
+        if (node.id !== undefined) ids.push(node.id)
+      }
+    }
+    level1ById.set(obl.obligation_id, { keys, ids })
+  }
+  const anyLevel1Matched = [...level1ById.values()].some((m) => m.keys.length > 0)
+
+  // 统计跨义务高频模板共有词（如 16 条清单每条都带“组合验收第/核心交付条目”），避免共有模板前缀造成误绑
+  const tokenDocFreq = new Map<string, number>()
+  const oblTokensMap = new Map<string, ReturnType<typeof extractDistinctiveObligationTokens>>()
+  for (const obl of activeObls) {
+    const toks = extractDistinctiveObligationTokens(obl.text)
+    oblTokensMap.set(obl.obligation_id, toks)
+    const uniqueInObl = new Set([...toks.identifiers, ...toks.cjkGrams])
+    for (const t of uniqueInObl) {
+      tokenDocFreq.set(t, (tokenDocFreq.get(t) ?? 0) + 1)
+    }
+  }
+  const maxCommonThreshold =
+    activeObls.length >= 4 ? Math.ceil(activeObls.length * 0.6) : Number.POSITIVE_INFINITY
+
+  const nodeCorpus = nodes.map((node) => {
+    const text = [
+      node.key,
+      node.title,
+      node.description ?? '',
+      ...node.acceptance,
+      ...node.scope_paths,
+    ]
+      .join(' ')
+      .toLowerCase()
+    const toks = extractDistinctiveObligationTokens(text)
+    const concreteScopes = node.scope_paths
+      .map((s) =>
+        s
+          .trim()
+          .replace(/^\.\//, '')
+          .replace(/^\/+|\/+$/g, ''),
+      )
+      .filter((s) => s !== '' && s !== '*')
+    return {
+      node,
+      rawLower: text,
+      idSet: new Set(toks.identifiers),
+      cjkSet: new Set(toks.cjkGrams),
+      concreteScopes,
+      hasWildcardScope: node.scope_paths.some((s) => s.trim() === '*'),
+    }
+  })
+
+  // 找出拓扑汇聚尾节点（没有任何其他节点 depends_on 它）
+  const dependedOnKeys = new Set(nodes.flatMap((n) => n.depends_on))
+  const sinkNodes = nodes.filter((n) => !dependedOnKeys.has(n.key))
+  const uniqueBroadSink =
+    sinkNodes.length === 1 && sinkNodes[0]?.scope_paths.some((s) => s.trim() === '*')
+      ? sinkNodes[0]
+      : null
+
+  return obligations.map((obl) => {
+    if (obl.status !== 'ACTIVE') return obl
+    if (obl.assignment_mode === 'waived') {
+      return { ...obl, assignment_mode: 'waived' as const }
+    }
+
+    const l1 = level1ById.get(obl.obligation_id)
+    if (l1 !== undefined && l1.keys.length > 0) {
+      return {
+        ...obl,
+        assigned_node_keys: l1.keys,
+        assigned_node_ids: l1.ids,
+        assignment_mode: 'node' as const,
+      }
+    }
+
+    // 单节点工作流：非 waived 的活跃义务直接归属该唯一节点
+    const onlyNode = nodes.length === 1 ? nodes[0] : undefined
+    if (onlyNode !== undefined) {
+      return {
+        ...obl,
+        assigned_node_keys: [onlyNode.key],
+        assigned_node_ids: onlyNode.id === undefined ? [] : [onlyNode.id],
+        assignment_mode: 'node' as const,
+      }
+    }
+
+    // 第 2 级：多票下的纯 PR 描述/标题/模板元数据 -> root_only
+    if (isPullRequestMetadataOnlyObligation(obl.text)) {
+      return {
+        ...obl,
+        assigned_node_keys: [],
+        assigned_node_ids: [],
+        assignment_mode: 'root_only' as const,
+        reassignment_reason: obl.reassignment_reason ?? 'auto_pr_metadata_root_only',
+      }
+    }
+
+    // 第 3 级：显式文件路径匹配子票具体 scope_paths
+    const extractedPaths = extractRequiredAndDeletedRepoFilePaths(obl.text)
+    const allPaths = [...new Set([...extractedPaths.required, ...extractedPaths.deleted])]
+    if (allPaths.length > 0) {
+      const pathMatches = nodeCorpus
+        .map((entry) => {
+          const hitCount = allPaths.filter((p) =>
+            entry.concreteScopes.some((sc) => pathMatchesScope(sc, p)),
+          ).length
+          const maxDepth = entry.concreteScopes.reduce(
+            (best, sc) =>
+              allPaths.some((p) => pathMatchesScope(sc, p))
+                ? Math.max(best, sc.split('/').length)
+                : best,
+            0,
+          )
+          return { entry, hitCount, maxDepth }
+        })
+        .filter((m) => m.hitCount > 0)
+
+      // 仅当具体 scope_paths 能区分出子集（而不是所有子票都绑了完全相同的宽泛目录）或全部路径被唯一子票覆盖时归属
+      if (pathMatches.length > 0 && pathMatches.length < nodes.length) {
+        const bestHit = Math.max(...pathMatches.map((m) => m.hitCount))
+        const topByHit = pathMatches.filter((m) => m.hitCount === bestHit)
+        const bestDepth = Math.max(...topByHit.map((m) => m.maxDepth))
+        const winners = topByHit.filter((m) => m.maxDepth === bestDepth).map((m) => m.entry.node)
+        return {
+          ...obl,
+          assigned_node_keys: winners.map((w) => w.key),
+          assigned_node_ids: winners.flatMap((w) => (w.id === undefined ? [] : [w.id])),
+          assignment_mode: 'node' as const,
+        }
+      }
+    }
+
+    // 第 4 级：去高频模板共有词后的专属代码标识符与中文实词重合度匹配
+    // 注意：仅在 planner 未采用字面认领（!anyLevel1Matched）或显式请求悬空兜底补绑（forceFallbackForUnmatched）时启用，
+    // 防止 planner 已精确按清单字面认领前 N-1 条、故意遗漏第 N 条时误将遗漏项塞进兄弟票。
+    if (!anyLevel1Matched || input.forceFallbackForUnmatched === true) {
+      const toks =
+        oblTokensMap.get(obl.obligation_id) ?? extractDistinctiveObligationTokens(obl.text)
+      const distinctiveIds = toks.identifiers.filter(
+        (t) => (tokenDocFreq.get(t) ?? 0) < maxCommonThreshold,
+      )
+      const distinctiveCjk = toks.cjkGrams.filter(
+        (t) => (tokenDocFreq.get(t) ?? 0) < maxCommonThreshold,
+      )
+      const totalPossible = distinctiveIds.length * 3 + distinctiveCjk.length
+      if (totalPossible >= 3) {
+        const scored = nodeCorpus
+          .map((entry) => {
+            let idHits = 0
+            for (const idTok of distinctiveIds) {
+              if (entry.idSet.has(idTok) || entry.rawLower.includes(idTok)) idHits += 1
+            }
+            let cjkHits = 0
+            for (const gram of distinctiveCjk) {
+              if (entry.cjkSet.has(gram) || entry.rawLower.includes(gram)) cjkHits += 1
+            }
+            const score = idHits * 3 + cjkHits
+            const ratio = score / totalPossible
+            return { node: entry.node, score, idHits, ratio }
+          })
+          .filter((item) => item.idHits >= 1 || (item.score >= 3 && item.ratio >= 0.34))
+          .sort((a, b) => b.score - a.score)
+
+        const top = scored[0]
+        const second = scored[1]
+        if (top !== undefined && (second === undefined || top.score > second.score)) {
+          return {
+            ...obl,
+            assigned_node_keys: [top.node.key],
+            assigned_node_ids: top.node.id === undefined ? [] : [top.node.id],
+            assignment_mode: 'node' as const,
+          }
+        }
+      }
+    }
+
+    // 第 5 级：多节点兜底
+    if (!anyLevel1Matched || input.forceFallbackForUnmatched === true) {
+      if (uniqueBroadSink !== null) {
+        return {
+          ...obl,
+          assigned_node_keys: [uniqueBroadSink.key],
+          assigned_node_ids: uniqueBroadSink.id === undefined ? [] : [uniqueBroadSink.id],
+          assignment_mode: 'node' as const,
+        }
+      }
+      return {
+        ...obl,
+        assigned_node_keys: [],
+        assigned_node_ids: [],
+        assignment_mode: 'root_only' as const,
+        reassignment_reason: obl.reassignment_reason ?? 'auto_root_fallback_unmatched_plan',
+      }
+    }
+
+    // anyLevel1Matched === true 且本条未被任何叶子票认领：标为普通 root_only（若属真实漏项仍由根门核查）
+    return {
+      ...obl,
+      assigned_node_keys: [],
+      assigned_node_ids: [],
+      assignment_mode: 'root_only' as const,
+    }
+  })
+}
+
 export async function bindWorkflowPlanObligationsInTx(
   c: PoolClient,
   input: {
@@ -816,43 +1243,20 @@ export async function bindWorkflowPlanObligationsInTx(
     }
   }
 
-  const matchedLists = current.obligations.map((obl) => {
-    if (obl.status !== 'ACTIVE')
-      return { matchedKeys: [] as string[], matchedNodeIds: [] as string[] }
-    const matchedKeys: string[] = []
-    const matchedNodeIds: string[] = []
-    for (const ticket of input.tickets) {
-      if (matchAcceptanceItemCoversObligation(ticket.acceptance, ticket.description, obl)) {
-        matchedKeys.push(ticket.key)
-        const nid = input.nodesByKey.get(ticket.key)
-        if (nid !== undefined) matchedNodeIds.push(nid)
+  const nextObligations = assignObligationsToWorkflowNodes({
+    obligations: current.obligations,
+    nodes: input.tickets.map((ticket) => {
+      const mappedId = input.nodesByKey.get(ticket.key)
+      return {
+        key: ticket.key,
+        ...(mappedId === undefined ? {} : { id: mappedId }),
+        title: ticket.title,
+        ...(ticket.description === undefined ? {} : { description: ticket.description }),
+        acceptance: ticket.acceptance,
+        scope_paths: ticket.scope_paths,
+        depends_on: ticket.depends_on,
       }
-    }
-    return { matchedKeys, matchedNodeIds }
-  })
-  const anyMatched = matchedLists.some((m) => m.matchedKeys.length > 0)
-
-  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl, idx) => {
-    if (obl.status !== 'ACTIVE') return obl
-    const matched = matchedLists[idx] ?? { matchedKeys: [], matchedNodeIds: [] }
-    // 多节点工作流中未被任何叶子票认领的父级摘要/文档义务标为 root_only，交由根验收兜底而不污染叶子节点上下文
-    const markRootOnly =
-      obl.assignment_mode !== 'waived' &&
-      input.tickets.length > 1 &&
-      anyMatched &&
-      matched.matchedKeys.length === 0
-    return {
-      ...obl,
-      assigned_node_keys: matched.matchedKeys,
-      assigned_node_ids: matched.matchedNodeIds,
-      ...(markRootOnly
-        ? { assignment_mode: 'root_only' as const }
-        : obl.assignment_mode === 'waived'
-          ? { assignment_mode: 'waived' as const }
-          : matched.matchedKeys.length > 0
-            ? { assignment_mode: 'node' as const }
-            : {}),
-    }
+    }),
   })
 
   const nextSnapshot: ManagedWorkflowObligationLedgerSnapshot = {
@@ -1010,6 +1414,25 @@ export async function reassignWorkflowObligationsInTx(
     return err(makeError('NOT_FOUND', `找不到 ACTIVE 需求义务：${input.obligationId}`))
   }
 
+  const allGraphNodes = (
+    await c.query<{
+      id: string
+      node_key: string
+      ticket_title: string
+      depends_on: readonly string[]
+      scope_paths: readonly string[]
+      acceptance: readonly string[]
+      status: string
+    }>(
+      `SELECT n.id, n.node_key, n.ticket_title, n.depends_on, n.scope_paths, n.acceptance, n.status
+       FROM managed_workflow_node n
+       JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.workflow_id = $1
+       ORDER BY n.created_at ASC, n.node_key ASC`,
+      [input.workflowId],
+    )
+  ).rows
+
   let nextKeys: readonly string[] = []
   let nextIds: readonly string[] = []
   if (input.mode === 'node') {
@@ -1017,16 +1440,7 @@ export async function reassignWorkflowObligationsInTx(
     if (requestedKeys.length === 0) {
       return err(makeError('SCHEMA_VIOLATION', 'mode=node 时必须指定至少一个 --nodes 节点键'))
     }
-    const nodes = (
-      await c.query<{ id: string; node_key: string }>(
-        `SELECT n.id, n.node_key
-         FROM managed_workflow_node n
-         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-         WHERE n.workflow_id = $1 AND n.node_key = ANY($2::text[])`,
-        [input.workflowId, requestedKeys],
-      )
-    ).rows
-    const idByKey = new Map(nodes.map((n) => [n.node_key, n.id]))
+    const idByKey = new Map(allGraphNodes.map((n) => [n.node_key, n.id]))
     const missing = requestedKeys.filter((k) => !idByKey.has(k))
     if (missing.length > 0) {
       return err(makeError('NOT_FOUND', `工作流当前图中找不到节点：${missing.join(', ')}`))
@@ -1037,7 +1451,7 @@ export async function reassignWorkflowObligationsInTx(
 
   const now = input.now ?? new Date().toISOString()
   const nextRevision = current.ledger_revision + 1
-  const nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
+  let nextObligations: RequirementObligationEntry[] = current.obligations.map((obl) => {
     if (obl.obligation_id !== input.obligationId || obl.status !== 'ACTIVE') return obl
     const keepSatisfied =
       input.mode === 'node' &&
@@ -1052,6 +1466,62 @@ export async function reassignWorkflowObligationsInTx(
       satisfied_by: keepSatisfied ? obl.satisfied_by : null,
     }
   })
+
+  // #721-37：人工改派部分义务后，若同账本仍存在悬空 `assigned_node_keys: []` 的未分配义务，
+  // 自动在未归档节点上补绑或归入 `root_only`，防止 `anyAssignedInLedger` 翻转后其余义务从所有子票消失。
+  if (allGraphNodes.length > 0) {
+    const dangling = nextObligations.filter(
+      (obl) =>
+        obl.obligation_id !== input.obligationId &&
+        obl.status === 'ACTIVE' &&
+        obl.assignment_mode !== 'waived' &&
+        obl.assignment_mode !== 'root_only' &&
+        obl.assigned_node_keys.length === 0 &&
+        obl.satisfied_by === null,
+    )
+    if (dangling.length > 0) {
+      const unarchived = allGraphNodes.filter(
+        (n) => n.status !== 'ARCHIVED' && n.status !== 'CANCELLED',
+      )
+      if (unarchived.length > 0) {
+        const reboundDangling = assignObligationsToWorkflowNodes({
+          obligations: dangling,
+          nodes: unarchived.map((n) => ({
+            key: n.node_key,
+            id: n.id,
+            title: n.ticket_title,
+            acceptance: n.acceptance,
+            scope_paths: n.scope_paths,
+            depends_on: n.depends_on,
+          })),
+          forceFallbackForUnmatched: true,
+        })
+        const reboundById = new Map(reboundDangling.map((o) => [o.obligation_id, o]))
+        nextObligations = nextObligations.map((obl) => {
+          const r = reboundById.get(obl.obligation_id)
+          if (r === undefined) return obl
+          return r.assignment_mode === 'root_only'
+            ? {
+                ...r,
+                reassignment_reason:
+                  r.reassignment_reason ?? 'auto_root_after_partial_reassignment',
+              }
+            : r
+        })
+      } else {
+        const danglingIds = new Set(dangling.map((o) => o.obligation_id))
+        nextObligations = nextObligations.map((obl) =>
+          danglingIds.has(obl.obligation_id)
+            ? {
+                ...obl,
+                assignment_mode: 'root_only' as const,
+                reassignment_reason: 'auto_root_after_partial_reassignment',
+              }
+            : obl,
+        )
+      }
+    }
+  }
 
   await c.query(
     `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES($1,$2,$3::jsonb)`,
@@ -1090,6 +1560,43 @@ export async function reassignManagedWorkflowObligations(
   return asRole('keel_control', (c) => reassignWorkflowObligationsInTx(c, input))
 }
 
+function normalizeObligationSemanticKey(text: string): string {
+  return normalizeObligationText(text)
+    .replace(/^\[obl-[a-z0-9-]+\]\s*/i, '')
+    .replace(/^[-*+]\s*(?:\[[ xX]\]\s*)?/, '')
+    .replace(/^\d+[.)、]\s*/, '')
+    .replace(/[\s`"'“”‘’.,，。;；:：!！?？()（）[\]【】—–-]+/g, '')
+    .toLowerCase()
+}
+
+function computeBigramDiceSimilarity(left: string, right: string): number {
+  if (left === right) return 1
+  if (left.length < 2 || right.length < 2) return 0
+  const leftCounts = new Map<string, number>()
+  for (let i = 0; i < left.length - 1; i += 1) {
+    const bg = left.slice(i, i + 2)
+    leftCounts.set(bg, (leftCounts.get(bg) ?? 0) + 1)
+  }
+  let intersection = 0
+  for (let i = 0; i < right.length - 1; i += 1) {
+    const bg = right.slice(i, i + 2)
+    const count = leftCounts.get(bg) ?? 0
+    if (count > 0) {
+      intersection += 1
+      leftCounts.set(bg, count - 1)
+    }
+  }
+  return (2 * intersection) / (left.length - 1 + (right.length - 1))
+}
+
+function obligationPathSignature(text: string): string {
+  const { required, deleted } = extractRequiredAndDeletedRepoFilePaths(text)
+  return JSON.stringify({
+    req: [...required].sort(),
+    del: [...deleted].sort(),
+  })
+}
+
 function preserveOrDiffObligations(
   prior: readonly RequirementObligationEntry[],
   nextBodyObligations: readonly RequirementObligationEntry[],
@@ -1102,32 +1609,84 @@ function preserveOrDiffObligations(
   const commentObligations = prior.filter(
     (o) => o.status === 'ACTIVE' && o.source_kind === 'trusted_comment',
   )
+  const priorBodyActive = prior.filter(
+    (o) => o.status === 'ACTIVE' && o.source_kind !== 'trusted_comment',
+  )
   const priorBodyByDigest = new Map<string, RequirementObligationEntry[]>()
-  for (const obl of prior) {
-    if (obl.status !== 'ACTIVE' || obl.source_kind === 'trusted_comment') continue
+  for (const obl of priorBodyActive) {
     const list = priorBodyByDigest.get(obl.text_digest) ?? []
     list.push(obl)
     priorBodyByDigest.set(obl.text_digest, list)
   }
 
   const matchedPriorIds = new Set<string>()
-  const nextList: RequirementObligationEntry[] = []
-  const invalidatedIds: string[] = []
-  const affectedNodes = new Set<string>()
-
-  for (const candidate of nextBodyObligations) {
+  // 第一轮：精确 text_digest 匹配
+  const stagedMatches: Array<{
+    readonly candidate: RequirementObligationEntry
+    reused: RequirementObligationEntry | undefined
+  }> = nextBodyObligations.map((candidate) => {
     const queue = priorBodyByDigest.get(candidate.text_digest)
     const reused = queue?.shift()
     if (reused !== undefined) {
       matchedPriorIds.add(reused.obligation_id)
-      // 内容未变：保留原有 ID、最小有效修订号及已有节点绑定与证据！
+    }
+    return { candidate, reused }
+  })
+
+  // 第二轮（#721-39）：对未命中精确摘要的条目，按去标点/复选框语义键或高重合度（>=0.88 且显式路径集合一致）匹配，
+  // 完整保留原 obligation_id、人工改派（waived/root_only/node）与有效证据，避免微调格式冲掉整单台账。
+  const remainingPrior = priorBodyActive.filter((o) => !matchedPriorIds.has(o.obligation_id))
+  const remainingMeta = remainingPrior.map((obl) => ({
+    obl,
+    semKey: normalizeObligationSemanticKey(obl.text),
+    pathSig: obligationPathSignature(obl.text),
+  }))
+
+  for (const slot of stagedMatches) {
+    if (slot.reused !== undefined || remainingMeta.length === 0) continue
+    const candSemKey = normalizeObligationSemanticKey(slot.candidate.text)
+    if (candSemKey === '') continue
+    const candPathSig = obligationPathSignature(slot.candidate.text)
+
+    let bestMatched: RequirementObligationEntry | null = null
+    let bestScore = 0
+    for (const item of remainingMeta) {
+      if (matchedPriorIds.has(item.obl.obligation_id)) continue
+      if (item.semKey === candSemKey) {
+        bestMatched = item.obl
+        bestScore = 1
+        break
+      }
+      if (item.pathSig === candPathSig && candSemKey.length >= 8 && item.semKey.length >= 8) {
+        const sim = computeBigramDiceSimilarity(candSemKey, item.semKey)
+        if (sim >= 0.88 && sim > bestScore) {
+          bestScore = sim
+          bestMatched = item.obl
+        }
+      }
+    }
+    if (bestMatched !== null) {
+      matchedPriorIds.add(bestMatched.obligation_id)
+      slot.reused = bestMatched
+    }
+  }
+
+  const nextList: RequirementObligationEntry[] = []
+  const invalidatedIds: string[] = []
+  const affectedNodes = new Set<string>()
+
+  for (const { candidate, reused } of stagedMatches) {
+    if (reused !== undefined) {
+      // 内容未实质变更：保留原有 ID、最小有效修订号、人工改派绑定与既有验证证据！
       nextList.push({
         ...reused,
+        text: candidate.text,
+        text_digest: candidate.text_digest,
         source_revision: candidate.source_revision,
         source_ref: candidate.source_ref,
       })
     } else {
-      // 新增或改写的需求：强制要求 >= nextLedgerRevision 的新验证证据
+      // 新增或实质改写的需求：强制要求 >= nextLedgerRevision 的新验证证据
       nextList.push({
         ...candidate,
         min_valid_ledger_revision: nextLedgerRevision,
@@ -1136,8 +1695,7 @@ function preserveOrDiffObligations(
     }
   }
 
-  for (const obl of prior) {
-    if (obl.status !== 'ACTIVE' || obl.source_kind === 'trusted_comment') continue
+  for (const obl of priorBodyActive) {
     if (!matchedPriorIds.has(obl.obligation_id)) {
       nextList.push({
         ...obl,
@@ -1181,7 +1739,27 @@ const SUBAPP_MANIFEST_FILES = [
   'manage.py',
   'requirements.txt',
   'setup.py',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  'settings.gradle',
+  'settings.gradle.kts',
+  'CMakeLists.txt',
+  'Gemfile',
+  'composer.json',
+  'mix.exs',
+  'pubspec.yaml',
+  'Package.swift',
+  'deno.json',
+  'deno.jsonc',
 ] as const
+
+function isSubappManifestFileName(baseName: string): boolean {
+  return (
+    SUBAPP_MANIFEST_FILES.includes(baseName as (typeof SUBAPP_MANIFEST_FILES)[number]) ||
+    /\.(?:csproj|fsproj|vbproj)$/i.test(baseName)
+  )
+}
 
 const EXPLICIT_REPO_FILE_REGEX =
   /(?:^|[\s`"'(（【：:、，。；])((?:src|web|scripts|migrations|docs|tests?|apps?|packages|services|libs|frontend|backend|server|client|clients|modules|shared|crates|cmd|internal|pkg|tools|configs?|workspaces|projects|microapps|subapps|\.github)\/(?:[A-Za-z0-9._/@-]|\[[A-Za-z0-9._-]+\])+\.[A-Za-z0-9]+)(?=$|[\s`"',.;:!?)\]}）】、，。；])/g
@@ -1218,25 +1796,152 @@ function stripInlineShellCommands(text: string): string {
   return text.replace(SHELL_COMMAND_BACKTICK_RE, ' ').replace(SHELL_COMMAND_INLINE_RE, ' ')
 }
 
+const KNOWN_INTERNAL_TOP_DIRS = new Set([
+  'src',
+  'web',
+  'scripts',
+  'migrations',
+  'docs',
+  'test',
+  'tests',
+  'app',
+  'apps',
+  'packages',
+  'services',
+  'libs',
+  'frontend',
+  'backend',
+  'server',
+  'client',
+  'clients',
+  'modules',
+  'shared',
+  'crates',
+  'cmd',
+  'internal',
+  'pkg',
+  'tools',
+  'config',
+  'configs',
+  'workspaces',
+  'projects',
+  'microapps',
+  'subapps',
+  '.github',
+])
+
+const DELETE_VERB_PREFIX_RE =
+  /(?:删除|移除|删掉|清理掉|彻底清理|去掉|废弃并(?:删除|移除)|彻底(?:删除|移除)|不再保留|\b(?:delete|deleted|deleting|remove|removed|removing|git\s+rm|rm|drop|unlink)\b)[^。；;！!？?\n]*$/i
+const IN_FILE_PREPOSITION_BEFORE_PATH_RE = /(?:在|于|从|\bin\b|\bfrom\b)\s*[`"'(（【\s]*$/i
+const DELETE_PREDICATE_SUFFIX_RE =
+  /^[`"')）】\s]*(?:已(?:被)?(?:删除|移除|删掉|清理掉)|需(?:要)?(?:被)?(?:删除|移除|删掉)|应(?:该)?(?:被)?(?:删除|移除|删掉)|必须(?:被)?(?:删除|移除)|已被废弃并(?:删除|移除)|(?:was|is|be|must\s+be|should\s+be)\s+(?:deleted|removed|dropped))\b/i
+const DO_NOT_MODIFY_PREFIX_RE =
+  /(?:不要(?:修改|改动|触碰)|无需(?:修改|改动)|无须(?:修改|改动)|不得(?:修改|改动)|禁止(?:修改|改动)|切勿(?:修改|改动)|不修改|不改动|不用改|不在本票(?:修改|改动)|\b(?:do\s+not|don't|must\s+not|never)\s+(?:modify|change|touch|edit|alter)\b)[^。；;！!？?\n]*$/i
+const KEEP_UNCHANGED_PREFIX_RE = /(?:保持|维持|\bkeep\b|\bleave\b)\s*[`"'(（【\s]*$/i
+const KEEP_UNCHANGED_SUFFIX_RE =
+  /^[`"')）】\s]*(?:保持不变|维持不变|不变|原样保留|无需修改|不要修改|\bunchanged\b|\bas[- ]is\b|\buntouched\b)/i
+const EXTERNAL_REPO_REF_PREFIX_RE =
+  /(?:(?:外部|上游|其他|第三方|别仓|跨仓|参考仓库|外部仓库|上游仓库|\b(?:external|upstream|other|third[- ]party)\s+repo(?:sitory)?\b)[^。；;！!？?\n]{0,40})$/i
+const OWNER_REPO_POSSESSIVE_PREFIX_RE =
+  /\b([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)`?\s*(?:仓库|仓|\brepo(?:sitory)?\b)?\s*(?:的|中的|里的|中|内|\bin\b|\bof\b|\bat\b)\s*[`"'(（【\s]*$/i
+
 /**
- * 从需求/验收条款文本中抽取显式声明的仓库相对文件路径（如 `src/red.txt`、`apps/web3/src/index.ts`），
- * 供执行阶段验收门禁与根验收 Git 内容核查复用。
+ * 从需求/验收条款文本中区分抽取“必须存在/新增修改的正交付文件路径（`required`）”与“要求删除的文件路径（`deleted`）”，
+ * 同时自动排除含省略号 `...`/`…` 的截断路径、外部 `owner/repo` 参考路径与“不修改/保持不变”否定句路径（#721-2 / #721-9）。
  */
-export function extractExplicitRepoFilePaths(text: string): readonly string[] {
+export function extractRequiredAndDeletedRepoFilePaths(text: string): {
+  readonly required: readonly string[]
+  readonly deleted: readonly string[]
+} {
   const sanitized = stripInlineShellCommands(text)
-  const paths = new Set<string>()
+  const required = new Set<string>()
+  const deleted = new Set<string>()
+
   for (const match of sanitized.matchAll(EXPLICIT_REPO_FILE_REGEX)) {
     const candidate = match[1]?.trim()
     if (
-      candidate !== undefined &&
-      candidate !== '' &&
-      !candidate.includes('..') &&
-      !candidate.endsWith('.')
+      candidate === undefined ||
+      candidate === '' ||
+      candidate.includes('..') ||
+      candidate.includes('…') ||
+      candidate.endsWith('.')
     ) {
-      paths.add(candidate)
+      continue
     }
+    const fullMatch = match[0] ?? ''
+    const matchStart = (match.index ?? 0) + fullMatch.lastIndexOf(candidate)
+    const matchEnd = matchStart + candidate.length
+
+    // 排除紧邻前后带省略号 `...` / `…` 的截断展示路径（如 `.../src/foo.ts` 或 `src/foo.ts...`）
+    const immediateBefore = sanitized.slice(Math.max(0, matchStart - 6), matchStart)
+    const immediateAfter = sanitized.slice(matchEnd, Math.min(sanitized.length, matchEnd + 6))
+    if (
+      /(?:\.{2,}|…)[/`"'\s]*$/.test(immediateBefore) ||
+      /^[/`"'\s]*(?:\.{2,}|…)/.test(immediateAfter)
+    ) {
+      continue
+    }
+
+    // 定位当前子句边界
+    let clauseStart = matchStart
+    while (clauseStart > 0 && !/[。；;！!？?\n]/.test(sanitized[clauseStart - 1] ?? '')) {
+      clauseStart -= 1
+    }
+    let clauseEnd = matchEnd
+    while (clauseEnd < sanitized.length && !/[。；;！!？?\n]/.test(sanitized[clauseEnd] ?? '')) {
+      clauseEnd += 1
+    }
+    const beforeInClause = sanitized.slice(clauseStart, matchStart)
+    const afterInClause = sanitized.slice(matchEnd, clauseEnd)
+
+    // 1. 排除外部仓库引用（如 `参考外部仓库 acme/other 的 src/foo.ts`）
+    if (EXTERNAL_REPO_REF_PREFIX_RE.test(beforeInClause)) {
+      continue
+    }
+    const ownerRepoMatch = OWNER_REPO_POSSESSIVE_PREFIX_RE.exec(beforeInClause)
+    if (ownerRepoMatch !== null) {
+      const ownerPart = ownerRepoMatch[1] ?? ''
+      if (!KNOWN_INTERNAL_TOP_DIRS.has(ownerPart)) {
+        continue
+      }
+    }
+
+    // 2. 排除明确否定“不修改 / 保持不变”的路径
+    if (
+      DO_NOT_MODIFY_PREFIX_RE.test(beforeInClause) ||
+      KEEP_UNCHANGED_SUFFIX_RE.test(afterInClause) ||
+      (KEEP_UNCHANGED_PREFIX_RE.test(beforeInClause) && /(?:不变|unchanged)/i.test(afterInClause))
+    ) {
+      continue
+    }
+
+    // 3. 识别删除文件语义（排除“在 src/keep.ts 中删除某字段”的介词结构）
+    const isDeleteTarget =
+      DELETE_PREDICATE_SUFFIX_RE.test(afterInClause) ||
+      (DELETE_VERB_PREFIX_RE.test(beforeInClause) &&
+        !IN_FILE_PREPOSITION_BEFORE_PATH_RE.test(beforeInClause))
+    if (isDeleteTarget) {
+      deleted.add(candidate)
+      continue
+    }
+
+    required.add(candidate)
   }
-  return [...paths]
+
+  for (const delPath of deleted) {
+    required.delete(delPath)
+  }
+  return {
+    required: [...required],
+    deleted: [...deleted],
+  }
+}
+
+/**
+ * 从需求/验收条款文本中抽取必须存在于提交树中的显式仓库相对文件路径（自动排除要求删除的路径、外部引用与否定路径）。
+ */
+export function extractExplicitRepoFilePaths(text: string): readonly string[] {
+  return extractRequiredAndDeletedRepoFilePaths(text).required
 }
 
 function normalizeDirPrefix(raw: string): string {
@@ -1258,9 +1963,21 @@ function extractMonorepoRootFromPath(rawPath: string): string | null {
   return null
 }
 
+function treeDirHasSubappManifest(dir: string, treeFiles: ReadonlySet<string>): boolean {
+  const prefix = `${dir}/`
+  for (const filePath of treeFiles) {
+    if (!filePath.startsWith(prefix)) continue
+    const rest = filePath.slice(prefix.length)
+    if (!rest.includes('/') && isSubappManifestFileName(rest)) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * 基于工单 `scope_paths`、需求/工单原文中显式提到的子应用路径与本轮变更文件，
- * 推断 monorepo 中合法的子应用根前缀（如 `apps/web3`、`packages/sdk`）。
+ * 推断 monorepo 中合法的子应用根前缀（如 `apps/web3`、`packages/sdk`、`frontend`）。
  * 仅返回在提交文件树 `treeFiles` 中真实存在的子应用目录前缀，防止无依据的跨目录假绿。
  */
 export function inferMonorepoSubappPrefixes(input: {
@@ -1288,7 +2005,7 @@ export function inferMonorepoSubappPrefixes(input: {
   }
 
   // 1. 最权威来源：节点 / 工作流 scope_paths。
-  // 一旦 scope_paths 已明确限定一个或多个有效子应用前缀，严格以之为权威边界，
+  // 一旦 scope_paths 已明确限定一个或多个有效子应用前缀（且不含全仓通配 `*`），严格以之为权威边界，
   // 不再用 contextTexts / changedFiles 扩宽到其他兄弟子应用，彻底杜绝跨子应用假绿。
   for (const scope of input.scopePaths ?? []) {
     const clean = normalizeDirPrefix(scope)
@@ -1302,7 +2019,7 @@ export function inferMonorepoSubappPrefixes(input: {
     for (let i = 1; i <= parts.length; i += 1) {
       const dir = parts.slice(0, i).join('/')
       if (!treeDirs.has(dir)) continue
-      if (SUBAPP_MANIFEST_FILES.some((manifest) => input.treeFiles.has(`${dir}/${manifest}`))) {
+      if (treeDirHasSubappManifest(dir, input.treeFiles)) {
         candidates.add(dir)
       }
     }
@@ -1346,8 +2063,7 @@ export function inferMonorepoSubappPrefixes(input: {
 }
 
 /**
- * 从已提交文件树中发现真实存在清单文件的子应用目录前缀（如 `apps/web`、`frontend`）。
- * 仅在 scope_paths 未锁定具体子应用时作兜底匹配，避免误判合法子应用文件缺失（#686-18）。
+ * 从已提交文件树中发现真实存在清单文件的子应用目录前缀（如 `apps/web`、`frontend`、`backend`）。
  */
 export function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): readonly string[] {
   const dirs = new Set<string>()
@@ -1356,7 +2072,7 @@ export function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): read
     if (slash <= 0) continue
     const dir = filePath.slice(0, slash)
     const base = filePath.slice(slash + 1)
-    if (SUBAPP_MANIFEST_FILES.includes(base as (typeof SUBAPP_MANIFEST_FILES)[number])) {
+    if (isSubappManifestFileName(base)) {
       dirs.add(dir)
     }
   }
@@ -1364,12 +2080,13 @@ export function discoverManifestSubappDirs(treeFiles: ReadonlySet<string>): read
 }
 
 /**
- * 核对条款要求的交付文件是否存在于提交树中：
+ * 核对条款要求的交付文件是否存在于提交树中（#721-3）：
  * - 若文件处于 `ignoredPaths`（被 `.gitignore` 忽略）中，直接跳过，不逼迫 `git add -f`；
  * - 若文件本身已存在于仓库根（`treeFiles.has(file)`）直接通过；
  * - 若文件已带 monorepo 容器前缀（如 `apps/web3/...`），只做精确匹配，不做二次拼接；
- * - 若文件为裸子应用路径（如 `src/...` / `scripts/...`），优先在 `scopePaths` 确定的唯一子应用前缀下检查；
- *   仅当 `scopePaths` 未限定具体子应用且 `inferMonorepoSubappPrefixes` 为空时，才允许匹配真实含清单文件的子应用目录。
+ * - 若 `scopePaths` 锁定了具体的排他子应用（`subappPrefixes` 非空且不含 `*`），严格只在该子应用内解析裸路径，防止跨子应用假绿；
+ * - 若 `subappPrefixes` 为空（如 `scopePaths` 为 `['*']`、或仅含 `['docs', 'scripts']` 等辅助目录）或含通配 `*`（如根验收汇总范围），
+ *   始终启用 `discoverManifestSubappDirs(treeFiles)` 并在无清单时支持唯一的一级/二级子目录后缀匹配，避免误判已存在的子应用文件缺失。
  */
 export function findMissingDeliverableFiles(input: {
   readonly requiredFiles: readonly string[]
@@ -1386,16 +2103,20 @@ export function findMissingDeliverableFiles(input: {
     ...(input.contextTexts === undefined ? {} : { contextTexts: input.contextTexts }),
     ...(input.changedFiles === undefined ? {} : { changedFiles: input.changedFiles }),
   })
-  const hasExplicitConcreteScope = (input.scopePaths ?? []).some((s) => {
-    const clean = normalizeDirPrefix(s)
-    return clean !== '' && clean !== '*'
-  })
-  const effectivePrefixes =
-    subappPrefixes.length > 0
-      ? subappPrefixes
-      : hasExplicitConcreteScope
-        ? []
-        : discoverManifestSubappDirs(input.treeFiles)
+  const hasWildcardScope = (input.scopePaths ?? []).some((s) => s.trim() === '*')
+  const explicitScopeDirs = (input.scopePaths ?? [])
+    .map(normalizeDirPrefix)
+    .filter((s) => s !== '' && s !== '*')
+  const lockedToSpecificSubapps = subappPrefixes.length > 0 && !hasWildcardScope
+  const effectivePrefixes = lockedToSpecificSubapps
+    ? subappPrefixes
+    : [
+        ...new Set([
+          ...subappPrefixes,
+          ...discoverManifestSubappDirs(input.treeFiles),
+          ...explicitScopeDirs,
+        ]),
+      ]
   const missing: string[] = []
   for (const filePath of input.requiredFiles) {
     if (input.ignoredPaths?.has(filePath)) continue
@@ -1405,10 +2126,27 @@ export function findMissingDeliverableFiles(input: {
       missing.push(filePath)
       continue
     }
-    const matchedInSubapp = effectivePrefixes.some((prefix) => {
+    let matchedInSubapp = effectivePrefixes.some((prefix) => {
       const candidate = `${prefix}/${filePath}`
       return input.treeFiles.has(candidate) || input.ignoredPaths?.has(candidate) === true
     })
+    // 无标准清单文件的自定义子应用目录兜底：未锁定排他兄弟子应用时，若提交树的一级/二级子目录下存在唯一后缀匹配文件则放行
+    if (!matchedInSubapp && !lockedToSpecificSubapps) {
+      const suffix = `/${filePath}`
+      const suffixHits: string[] = []
+      for (const treeFile of input.treeFiles) {
+        if (!treeFile.endsWith(suffix)) continue
+        const prefixPart = treeFile.slice(0, treeFile.length - suffix.length)
+        const depth = prefixPart.split('/').filter(Boolean).length
+        if (depth >= 1 && depth <= 2) {
+          suffixHits.push(treeFile)
+          if (suffixHits.length > 1) break
+        }
+      }
+      if (suffixHits.length === 1) {
+        matchedInSubapp = true
+      }
+    }
     if (!matchedInSubapp) {
       missing.push(filePath)
     }
@@ -1860,6 +2598,19 @@ export async function validateStageObligationVerifications(input: {
     }
 
     if (entry.status === 'unsatisfied') {
+      // #721-30：纯 PR 正文/标题/模板类义务在尚未创建 PR 的代码 verify/review 阶段被模型标为 unsatisfied 时，
+      // 只要不存在真实代码 open finding，自动豁免延迟至确定性 land 阶段满足，避免无解返工死循环。
+      if (
+        (input.stage === 'verify' || input.stage === 'review') &&
+        isPullRequestMetadataOnlyObligation(assigned.text) &&
+        (input.openReviewFindingsCount ?? 0) === 0
+      ) {
+        satisfied.push({
+          obligationId: entry.obligation_id,
+          basis: 'pr_metadata_deferred_to_land: PR 标题与正文元数据由后续 land 阶段生成',
+        })
+        continue
+      }
       unsatisfiedIds.push(entry.obligation_id)
       if (input.result.status === 'completed') {
         return err(
@@ -1999,6 +2750,34 @@ export function collectTransitiveDependentNodeIds(
   return [...affected]
 }
 
+function matchUnarchivedNodesByExplicitPaths(
+  nodes: readonly ManagedWorkflowNode[],
+  text: string,
+): readonly ManagedWorkflowNode[] {
+  const unarchived = nodes.filter((n) => n.status !== 'ARCHIVED' && n.status !== 'CANCELLED')
+  if (unarchived.length === 0) return []
+  const { required, deleted } = extractRequiredAndDeletedRepoFilePaths(text)
+  const allPaths = [...new Set([...required, ...deleted])]
+  if (allPaths.length === 0) return []
+  const candidates = unarchived
+    .map((node) => {
+      const concrete = node.scope_paths
+        .map((s) =>
+          s
+            .trim()
+            .replace(/^\.\//, '')
+            .replace(/^\/+|\/+$/g, ''),
+        )
+        .filter((s) => s !== '' && s !== '*')
+      const hits = allPaths.filter((p) => concrete.some((sc) => pathMatchesScope(sc, p))).length
+      return { node, hits }
+    })
+    .filter((item) => item.hits > 0)
+  if (candidates.length === 0 || candidates.length === unarchived.length) return []
+  const best = Math.max(...candidates.map((c) => c.hits))
+  return candidates.filter((c) => c.hits === best).map((c) => c.node)
+}
+
 export async function applySourceRevisionToObligationLedgerInTx(
   c: PoolClient,
   input: {
@@ -2015,7 +2794,13 @@ export async function applySourceRevisionToObligationLedgerInTx(
   readonly snapshot: ManagedWorkflowObligationLedgerSnapshot
   readonly affectedNodeIds: readonly string[]
 }> {
-  const sourceRevision = input.bodyRevision + 1
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  const sourceRevision = await nextMonotonicSourceRevisionInTx(
+    c,
+    input.workflowId,
+    current,
+    input.bodyRevision + 1,
+  )
   await storeWorkflowSourceInTx(c, {
     workflowId: input.workflowId,
     sourceRevision,
@@ -2023,7 +2808,6 @@ export async function applySourceRevisionToObligationLedgerInTx(
     text: input.sanitizedBody,
     author: input.author,
   })
-  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
   const nextLedgerRevision = (current?.ledger_revision ?? 0) + 1
   const extracted = extractRequirementObligations({
     text: input.sanitizedBody,
@@ -2059,6 +2843,13 @@ export async function applySourceRevisionToObligationLedgerInTx(
     const matchedIds: string[] = []
     for (const node of input.nodes) {
       if (matchAcceptanceItemCoversObligation(node.acceptance, undefined, obl)) {
+        matchedKeys.push(node.node_key)
+        matchedIds.push(node.id)
+        affectedSeedIds.add(node.id)
+      }
+    }
+    if (matchedKeys.length === 0) {
+      for (const node of matchUnarchivedNodesByExplicitPaths(input.nodes, obl.text)) {
         matchedKeys.push(node.node_key)
         matchedIds.push(node.id)
         affectedSeedIds.add(node.id)
@@ -2109,7 +2900,7 @@ export async function applyTrustedCommentWithImpactToObligationLedgerInTx(
 }> {
   const current = await readLatestObligationLedgerInTx(c, input.workflowId)
   const nextLedgerRevision = (current?.ledger_revision ?? 0) + 1
-  const sourceRevision = (current?.source_revision ?? 1) + 1
+  const sourceRevision = await nextMonotonicSourceRevisionInTx(c, input.workflowId, current)
   await storeWorkflowSourceInTx(c, {
     workflowId: input.workflowId,
     sourceRevision,
@@ -2179,6 +2970,13 @@ export async function applyTrustedCommentWithImpactToObligationLedgerInTx(
         matchedKeys.push(nkey)
         matchedIds.push(nid)
         affectedSeedIds.add(nid)
+      }
+    }
+    if (matchedKeys.length === 0) {
+      for (const node of matchUnarchivedNodesByExplicitPaths(input.nodes, added.text)) {
+        matchedKeys.push(node.node_key)
+        matchedIds.push(node.id)
+        affectedSeedIds.add(node.id)
       }
     }
     priorObls.push({
@@ -2277,6 +3075,40 @@ export async function recordObligationEvidenceInTx(
     (o) =>
       o.status === 'ACTIVE' && (o.assigned_node_ids.length > 0 || o.assigned_node_keys.length > 0),
   )
+  // #721-37：若历史台账同时存在已分配与悬空未分配条目，允许当前未归档拓扑汇聚尾节点认领并写入满足证据
+  let isUnarchivedSinkNode = false
+  if (
+    !isDeltaNode &&
+    anyAssignedInLedger &&
+    current.obligations.some(
+      (o) =>
+        o.status === 'ACTIVE' &&
+        o.assignment_mode !== 'waived' &&
+        o.assignment_mode !== 'root_only' &&
+        o.assigned_node_ids.length === 0 &&
+        o.assigned_node_keys.length === 0,
+    )
+  ) {
+    const activeGraphNodes = (
+      await c.query<{
+        id: string
+        node_key: string
+        depends_on: readonly string[]
+        status: string
+      }>(
+        `SELECT n.id, n.node_key, n.depends_on, n.status
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.workflow_id = $1 AND n.status NOT IN ('CANCELLED')`,
+        [input.workflowId],
+      )
+    ).rows
+    const unarchived = activeGraphNodes.filter((n) => n.status !== 'ARCHIVED')
+    const dependedByUnarchived = new Set(unarchived.flatMap((n) => n.depends_on))
+    isUnarchivedSinkNode =
+      unarchived.some((n) => n.id === input.nodeId || n.node_key === input.nodeKey) &&
+      !dependedByUnarchived.has(input.nodeKey)
+  }
   const acceptedIds: string[] = []
   const rejectedStaleIds: string[] = []
 
@@ -2297,6 +3129,7 @@ export async function recordObligationEvidenceInTx(
     }
     if (
       !isDeltaNode &&
+      !isUnarchivedSinkNode &&
       !hasExplicitAssignment &&
       obl.source_kind === 'intake' &&
       obl.min_valid_ledger_revision === 1 &&
@@ -2335,6 +3168,72 @@ export async function recordObligationEvidenceInTx(
   return { acceptedIds, rejectedStaleIds }
 }
 
+/**
+ * 判断一条 `root_only` 义务是否属于明确交由根验收门自动核验满足的根级义务（#721-30 / #721-37）：
+ * 包括操作员显式改绑 `root_only`、纯 PR 描述/标题元数据、以及柔性规划兜底归入根级的总括条目。
+ * （区别于 planner 已字面认领前 N-1 项却遗漏的第 N 项无 `reassignment_reason` 条目，后者仍由根门派生 `delta-repair`）。
+ */
+export function isAutoRootSatisfiableObligation(
+  obl: Pick<
+    RequirementObligationEntry,
+    'status' | 'assignment_mode' | 'reassignment_reason' | 'text'
+  >,
+): boolean {
+  if (obl.status !== 'ACTIVE' || obl.assignment_mode !== 'root_only') return false
+  if (typeof obl.reassignment_reason === 'string' && obl.reassignment_reason.trim() !== '') {
+    return true
+  }
+  return isPullRequestMetadataOnlyObligation(obl.text)
+}
+
+/**
+ * 在全部子票已归档且根级集成检查与交付文件核查均通过后，将由根门负责的 `root_only` 义务自动标记为根级满足（#721-37）。
+ */
+export async function satisfyRootOnlyObligationsInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly anchorNodeId: string
+    readonly anchorNodeKey: string
+    readonly stage: ManagedWorkflowEvidence['stage']
+    readonly commitSha: string
+    readonly evidenceDigest: string
+    readonly verifiedAt: string
+  },
+): Promise<readonly string[]> {
+  const current = await readLatestObligationLedgerInTx(c, input.workflowId)
+  if (current === null) return []
+  const satisfiedIds: string[] = []
+  const updatedObligations = current.obligations.map((obl) => {
+    if (obl.satisfied_by !== null || !isAutoRootSatisfiableObligation(obl)) {
+      return obl
+    }
+    satisfiedIds.push(obl.obligation_id)
+    return {
+      ...obl,
+      satisfied_by: {
+        node_id: input.anchorNodeId,
+        node_key: input.anchorNodeKey,
+        stage: input.stage,
+        commit_sha: input.commitSha,
+        evidence_digest: input.evidenceDigest,
+        ledger_revision: current.ledger_revision,
+        verified_at: input.verifiedAt,
+        basis: 'satisfied_by_workflow_root_verification',
+      },
+    }
+  })
+  if (satisfiedIds.length > 0) {
+    await appendLedgerSnapshotInTx(c, input.workflowId, {
+      ...current,
+      obligations: updatedObligations,
+      reason: 'root_only_satisfied_at_root_gate',
+      updated_at: input.verifiedAt,
+    })
+  }
+  return satisfiedIds
+}
+
 export function projectObligationCoverage(
   obligation: RequirementObligationEntry,
   currentLedgerRevision: number,
@@ -2353,7 +3252,10 @@ export function projectObligationCoverage(
     if (obligation.satisfied_by.ledger_revision < obligation.min_valid_ledger_revision) {
       return { ...obligation, coverage_status: 'STALE_REVISION' }
     }
-    if (validEvidenceByNodeId !== undefined) {
+    if (
+      validEvidenceByNodeId !== undefined &&
+      obligation.satisfied_by.basis !== 'satisfied_by_workflow_root_verification'
+    ) {
       const nodeEv = validEvidenceByNodeId.get(obligation.satisfied_by.node_id) ?? []
       const stillValid = nodeEv.some(
         (ev) =>
@@ -2364,6 +3266,9 @@ export function projectObligationCoverage(
       }
     }
     return { ...obligation, coverage_status: 'SATISFIED' }
+  }
+  if (isAutoRootSatisfiableObligation(obligation)) {
+    return { ...obligation, coverage_status: 'ASSIGNED' }
   }
   if (obligation.assigned_node_keys.length === 0) {
     return {
