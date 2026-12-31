@@ -204,6 +204,15 @@ function checkModernJstack(bin: string, root: string): void {
     assert.ok(existsSync(routeSkill), `generic 导出缺少 ${routeSkill}`)
     assert.ok(existsSync(hereMd), `generic 导出缺少 ${hereMd}`)
     assert.ok(readFileSync(hereMd, 'utf8').trim().length > 0, `generic 导出 ${hereMd} 为空`)
+    const genericRouteText = readFileSync(routeSkill, 'utf8')
+    if (genericRouteText.includes('](upstream/')) {
+      assert.equal(
+        genericRouteText.includes('<pstack>/skills/') ||
+          genericRouteText.includes('<matt>/skills/'),
+        false,
+        'generic v7.6+ route/SKILL.md 路径投影后不应残留 <pstack>/<matt> 占位符',
+      )
+    }
 
     const doctorRaw = execFileSync(
       bin,
@@ -305,38 +314,100 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
   const lockedPaths = Object.keys(lock.files as Record<string, unknown>)
   assert.ok(lockedPaths.length > 0, '--project 锁文件 files 为空')
 
-  for (const rel of [
-    '.claude/skills/route/SKILL.md',
-    '.claude/skills/route/here.md',
-    '.claude/rules/jstack.md',
-  ]) {
+  for (const rel of ['.claude/skills/route/SKILL.md', '.claude/rules/jstack.md']) {
     const filePath = join(projectDir, rel)
     assert.ok(
       existsSync(filePath) && lstatSync(filePath).isFile(),
       `--project 缺少普通文件：${filePath}`,
     )
   }
-  const projectHereMd = readFileSync(
-    join(projectDir, '.claude', 'skills', 'route', 'here.md'),
+  const projectHerePath = join(projectDir, '.claude', 'skills', 'route', 'here.md')
+  const projectRouteText = readFileSync(
+    join(projectDir, '.claude', 'skills', 'route', 'SKILL.md'),
     'utf8',
   )
-  assert.ok(projectHereMd.trim().length > 0, '--project .claude/skills/route/here.md 为空')
-  for (const harnessDoc of [
-    'harness/claude-code.md',
-    'harness/omp.md',
-    'harness/pi.md',
-    'harness/opencode.md',
-    'harness/cursor.md',
-  ]) {
-    assert.ok(
-      projectHereMd.includes(harnessDoc),
-      `--project here.md 缺少宿主对照表引用：${harnessDoc}`,
+  const isProjectedProjectRoute = projectRouteText.includes('.claude/skills/poteto-mode/SKILL.md')
+  let projectHereMd = ''
+  if (isProjectedProjectRoute) {
+    assert.equal(
+      existsSync(projectHerePath),
+      false,
+      '--project v7.6+ 已在 route/SKILL.md 直接投影路径，不应生成 .claude/skills/route/here.md',
     )
+    assert.equal(
+      projectRouteText.includes('<pstack>/skills/') || projectRouteText.includes('<matt>/skills/'),
+      false,
+      '--project v7.6+ route/SKILL.md 不应残留 <pstack>/<matt> 路径占位符',
+    )
+    for (const projectedSkill of [
+      '.claude/skills/teach/SKILL.md',
+      '.claude/skills/code-review/SKILL.md',
+      '.claude/skills/triage/SKILL.md',
+    ]) {
+      assert.ok(
+        projectRouteText.includes(projectedSkill),
+        `--project v7.6+ route/SKILL.md 缺少具体技能路径投影：${projectedSkill}`,
+      )
+    }
+    for (const harnessDoc of [
+      'claude-code.md',
+      'codex.md',
+      'agents.md',
+      'omp.md',
+      'pi.md',
+      'opencode.md',
+      'cursor.md',
+    ]) {
+      const adapterFile = join(projectDir, '.claude', 'skills', 'route', 'harness', harnessDoc)
+      assert.ok(
+        existsSync(adapterFile) && lstatSync(adapterFile).isFile(),
+        `--project v7.6+ 缺少宿主对照表文件：${adapterFile}`,
+      )
+    }
+    const claudePotetoAgent = readFileSync(
+      join(projectDir, '.claude', 'agents', 'poteto-agent.md'),
+      'utf8',
+    )
+    const claudeFrontmatter = claudePotetoAgent.split('---')[1] ?? ''
+    assert.equal(
+      /^(model|is_background)\s*:/m.test(claudeFrontmatter),
+      false,
+      '--project v7.6+ .claude/agents/poteto-agent.md 不应保留 Cursor 专属 model/is_background 字段',
+    )
+    const cursorPotetoAgent = readFileSync(
+      join(projectDir, '.cursor', 'agents', 'poteto-agent.md'),
+      'utf8',
+    )
+    const cursorFrontmatter = cursorPotetoAgent.split('---')[1] ?? ''
+    assert.equal(
+      /^model\s*:/m.test(cursorFrontmatter) && /^is_background\s*:/m.test(cursorFrontmatter),
+      true,
+      '--project v7.6+ .cursor/agents/poteto-agent.md 应保留 Cursor model/is_background 字段',
+    )
+  } else {
+    assert.ok(
+      existsSync(projectHerePath) && lstatSync(projectHerePath).isFile(),
+      `--project 缺少普通文件：${projectHerePath}`,
+    )
+    projectHereMd = readFileSync(projectHerePath, 'utf8')
+    assert.ok(projectHereMd.trim().length > 0, '--project .claude/skills/route/here.md 为空')
+    for (const harnessDoc of [
+      'harness/claude-code.md',
+      'harness/omp.md',
+      'harness/pi.md',
+      'harness/opencode.md',
+      'harness/cursor.md',
+    ]) {
+      assert.ok(
+        projectHereMd.includes(harnessDoc),
+        `--project here.md 缺少宿主对照表引用：${harnessDoc}`,
+      )
+    }
   }
 
   const claudeRule = readFileSync(join(projectDir, '.claude', 'rules', 'jstack.md'), 'utf8').trim()
   assert.ok(claudeRule.length > 0, '--project .claude/rules/jstack.md 为空')
-  if (claudeRule.includes('跳过 jstack')) {
+  if (!isProjectedProjectRoute && claudeRule.includes('跳过 jstack')) {
     assert.ok(
       projectHereMd.includes('harness/codex.md'),
       '--project v7.2+ here.md 缺少 harness/codex.md 引用',
@@ -454,14 +525,17 @@ function checkModernProjectInstall(bin: string, tmpDir: string): void {
       )
       assert.equal(existsSync(linkPath), true, `--project v7.4+ 符号链接目标不可达：${linkPath}`)
     }
-    assert.ok(
-      projectHereMd.includes('harness/agents.md'),
-      '--project v7.4+ here.md 缺少 harness/agents.md 引用',
-    )
-    if (existsSync(join(projectDir, '.claude', 'skills', 'teach', 'SKILL.md'))) {
+    if (!isProjectedProjectRoute) {
       assert.ok(
-        lockedPaths.length >= 159,
-        `--project v7.5+ 锁文件 files 数量必须 >= 159，实际为 ${lockedPaths.length}`,
+        projectHereMd.includes('harness/agents.md'),
+        '--project v7.4+ here.md 缺少 harness/agents.md 引用',
+      )
+    }
+    if (existsSync(join(projectDir, '.claude', 'skills', 'teach', 'SKILL.md'))) {
+      const minExpectedFiles = isProjectedProjectRoute ? 158 : 159
+      assert.ok(
+        lockedPaths.length >= minExpectedFiles,
+        `--project v7.5+ 锁文件 files 数量必须 >= ${minExpectedFiles}，实际为 ${lockedPaths.length}`,
       )
       assert.ok(
         symlinkPaths.length >= 63,
@@ -537,13 +611,40 @@ function checkModernCroppedProjectInstall(
   assert.equal(lock.schema, 2, '--harnesses 裁剪安装锁 schema 必须为 2')
   assert.deepEqual(lock.harnesses, ['codex'], '--harnesses codex 锁文件 harnesses 必须仅为 [codex]')
 
-  const hereMd = readFileSync(join(croppedDir, '.claude', 'skills', 'route', 'here.md'), 'utf8')
-  assert.ok(hereMd.includes('harness/codex.md'), '--harnesses codex here.md 缺少 harness/codex.md')
-  assert.equal(
-    hereMd.includes('harness/claude-code.md'),
-    false,
-    '--harnesses codex here.md 不应包含未启用的 harness/claude-code.md',
+  const croppedHerePath = join(croppedDir, '.claude', 'skills', 'route', 'here.md')
+  const croppedRouteText = readFileSync(
+    join(croppedDir, '.claude', 'skills', 'route', 'SKILL.md'),
+    'utf8',
   )
+  const isProjectedCroppedRoute = croppedRouteText.includes('.claude/skills/poteto-mode/SKILL.md')
+  if (isProjectedCroppedRoute) {
+    assert.equal(
+      existsSync(croppedHerePath),
+      false,
+      '--harnesses codex v7.6+ 不应生成 .claude/skills/route/here.md',
+    )
+    assert.ok(
+      existsSync(join(croppedDir, '.claude', 'skills', 'route', 'harness', 'codex.md')),
+      '--harnesses codex v7.6+ 缺少 .claude/skills/route/harness/codex.md',
+    )
+  } else {
+    const hereMd = readFileSync(croppedHerePath, 'utf8')
+    assert.ok(
+      hereMd.includes('harness/codex.md'),
+      '--harnesses codex here.md 缺少 harness/codex.md',
+    )
+    assert.equal(
+      hereMd.includes('harness/claude-code.md'),
+      false,
+      '--harnesses codex here.md 不应包含未启用的 harness/claude-code.md',
+    )
+    if (lock.symlinks !== undefined) {
+      assert.ok(
+        hereMd.includes('harness/agents.md'),
+        '--harnesses codex v7.4+ here.md 缺少 harness/agents.md',
+      )
+    }
+  }
   assert.ok(
     existsSync(join(croppedDir, '.claude', 'docs', 'agents')) &&
       readdirSync(join(croppedDir, '.claude', 'docs', 'agents')).length > 0,
@@ -555,10 +656,6 @@ function checkModernCroppedProjectInstall(
     '--harnesses codex 缺少 AGENTS.md 受管块',
   )
   if (lock.symlinks !== undefined) {
-    assert.ok(
-      hereMd.includes('harness/agents.md'),
-      '--harnesses codex v7.4+ here.md 缺少 harness/agents.md',
-    )
     assert.equal(
       lstatSync(join(croppedDir, '.agents', 'skills', 'route')).isSymbolicLink(),
       true,
@@ -629,6 +726,28 @@ function checkModernCroppedProjectInstall(
       stdio: 'pipe',
     })
   }
+
+  if (isProjectedCroppedRoute) {
+    const ignoredRepoDir = join(tmpDir, 'project-gitignored-agents')
+    mkdirSync(ignoredRepoDir, { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: ignoredRepoDir, stdio: 'pipe' })
+    writeFileSync(join(ignoredRepoDir, '.gitignore'), '.agents/\n', 'utf8')
+    let blockedByGitignore = false
+    try {
+      execFileSync(bin, ['install', '--project', ignoredRepoDir, '--harnesses', 'codex'], {
+        encoding: 'utf8',
+        env: projectEnv,
+        stdio: 'pipe',
+      })
+    } catch {
+      blockedByGitignore = true
+    }
+    assert.equal(
+      blockedByGitignore,
+      true,
+      '--project v7.6+ 必须拦截被 .gitignore 忽略的 .agents 受管路径',
+    )
+  }
 }
 
 function checkModernAgentsPersonalInstall(bin: string, tmpDir: string): void {
@@ -660,6 +779,22 @@ function checkModernAgentsPersonalInstall(bin: string, tmpDir: string): void {
     true,
     '--harness agents route/SKILL.md 不可达',
   )
+  const agentsRouteText = readFileSync(join(routeSymlink, 'SKILL.md'), 'utf8')
+  const expectedPotetoAbs = join(
+    agentsHome,
+    'jstack',
+    'pstack',
+    'skills',
+    'poteto-mode',
+    'SKILL.md',
+  )
+  if (agentsRouteText.includes(expectedPotetoAbs)) {
+    assert.equal(
+      agentsRouteText.includes('<pstack>/skills/') || agentsRouteText.includes('<matt>/skills/'),
+      false,
+      '--harness agents v7.6+ route/SKILL.md 路径投影后不应残留 <pstack>/<matt> 占位符',
+    )
+  }
   assert.equal(
     existsSync(join(agentsHome, 'jstack', 'route', 'here.md')),
     true,
