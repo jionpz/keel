@@ -198,6 +198,94 @@ const SECURITY_HEAD_DRIFT_REASONS = new Set([
   'AUTHORIZATION_CHANGED',
 ])
 
+const PLATFORM_OR_TECHNICAL_GATE_ERROR_CODES = new Set([
+  'STAGE_GATE_FAILED',
+  'STALE_EVIDENCE',
+  'VERIFICATION_FAILED',
+  'VERIFICATION_EVIDENCE_MISSING',
+  'REVIEW_EVIDENCE_MISSING',
+  'REVIEW_FINDINGS_OPEN',
+  'PROTOCOL_ERROR',
+  'SCHEMA_VIOLATION',
+  'WORKTREE_DRIFT',
+  'WORKTREE_DIRTY',
+  'WORKSPACE_ERROR',
+  'COMMIT_POLICY_VIOLATION',
+  'REWORK_LIMIT',
+  'CI_REWORK_LIMIT',
+  'CHECK_RED',
+  'CHECK_TIMEOUT',
+  'CHECK_NOT_TRIGGERED',
+  'PR_CHECKS_FAILED',
+  'PR_READY_STALLED',
+  'RUN_TIMEOUT',
+  'RUN_STALLED',
+  'HARNESS_UNAVAILABLE',
+  'ATTEMPT_LIMIT_REACHED',
+  'OBLIGATION_UNSATISFIED',
+  'UNCOVERED_OBLIGATIONS',
+])
+
+/**
+ * 确定性判定升级场景是否属于平台阶段门禁、需求义务分派/核验或 CI 检查技术阻塞（非真实业务取舍），
+ * 确保跨子票归因与菜单合成一致，不因模型在 `owner_escalation` / `missing_authority` 的措辞差异而漂移。
+ */
+export function isPlatformGateOrTechnicalFaultContext(input: {
+  readonly lastErrorCode?: string | null | undefined
+  readonly lastError?: string | null | undefined
+  readonly actionCategory?: string | null | undefined
+  readonly decisionKey?: string | null | undefined
+  readonly reversibility?: string | null | undefined
+}): boolean {
+  if (input.reversibility === 'irreversible') return false
+  const cat = (input.actionCategory ?? '').trim()
+  if (
+    cat === 'business_tradeoff' ||
+    cat === 'merge_pr.redline' ||
+    cat === 'merge_pr.elevated_review' ||
+    cat === 'merge_pr.review_rework_limit' ||
+    cat === 'merge_pr.commit_policy'
+  ) {
+    return false
+  }
+  const code = (input.lastErrorCode ?? '').trim().toUpperCase()
+  if (
+    code === 'MUST_STOP' ||
+    code === 'UNAUTHORIZED_ACTION' ||
+    code === 'AUTHORIZATION_UNAVAILABLE'
+  ) {
+    return false
+  }
+  if (code !== '' && PLATFORM_OR_TECHNICAL_GATE_ERROR_CODES.has(code)) {
+    return true
+  }
+  if (
+    cat === 'ticket.gate.technical_recovery' ||
+    cat === 'check_reobservation' ||
+    cat.startsWith('ticket.check.') ||
+    cat.startsWith('ticket.ci.') ||
+    cat.startsWith('ticket.verify.') ||
+    cat.startsWith('ticket.worktree.') ||
+    cat.startsWith('ticket.gate.')
+  ) {
+    return true
+  }
+  const errText = (input.lastError ?? '').trim()
+  if (
+    errText !== '' &&
+    (/(?:^|[\s:;])(?:STAGE_GATE_FAILED|STALE_EVIDENCE|VERIFICATION_FAILED|REVIEW_FINDINGS_OPEN|OBLIGATION_UNSATISFIED|UNCOVERED_OBLIGATIONS|CHECK_RED|CHECK_TIMEOUT|CHECK_NOT_TRIGGERED|PR_CHECKS_FAILED)\b/i.test(
+      errText,
+    ) ||
+      ((cat === 'supervisor_recovery' || cat.startsWith('owner_') || cat === '') &&
+        /(?:需求义务|验收义务|未分派.*义务|错派.*义务|交付物缺失|阶段门禁|required\s+checks?)/i.test(
+          errText,
+        )))
+  ) {
+    return true
+  }
+  return false
+}
+
 const SCOPE_EXPANSION_CATEGORY_RE = /(?:^|[._:/-])scope[._:/-]?expan/i
 
 function parseMs(value: string | undefined | null): number | null {
@@ -387,6 +475,9 @@ export function hasFutureTechnicalPauseCooldown(
   if (root === null) return false
   const sup = asObject(root.supervision)
   if (isFutureIsoTimestamp(asObject(sup?.non_business_exit)?.next_retry_at, nowMs)) {
+    return true
+  }
+  if (isFutureIsoTimestamp(asObject(sup?.technical_rejection)?.next_retry_at, nowMs)) {
     return true
   }
   const errText = lastError ?? ''
@@ -1283,11 +1374,20 @@ export function attributeEscalation(
     }
   }
 
-  // 7. 真实业务取舍（结构化类别、irreversible、unresolved_conflicts 或业务 missing_authority）
+  const isTechnicalOrGateBlock = isPlatformGateOrTechnicalFaultContext({
+    lastErrorCode: facts.lastErrorCode,
+    lastError: facts.lastError,
+    actionCategory: request.action_category,
+    decisionKey: request.decision_key,
+    reversibility: request.impact.reversibility,
+  })
+
+  // 7. 真实业务取舍（结构化类别、irreversible、或非平台技术门禁下的 unresolved_conflicts / 业务 missing_authority）
   if (
     request.action_category === 'business_tradeoff' ||
     request.impact.reversibility === 'irreversible' ||
-    (latestProposal !== null &&
+    (!isTechnicalOrGateBlock &&
+      latestProposal !== null &&
       (latestProposal.supervision_plan?.fault_class === 'business_or_redline_stop' ||
         latestProposal.unresolved_conflicts.length > 0 ||
         (latestProposal.missing_authority.length > 0 &&
@@ -1450,6 +1550,20 @@ export function attributeEscalation(
         '当前有效委托策略/项目决定已覆盖本请求风险范围，可由监督流重新评估并自动决策。',
       recheckAfter: null,
       evidenceSummary,
+    }
+  }
+
+  // 10.5 平台阶段门禁、需求义务分派/核验或 CI 检查技术阻塞（未发生策略显式撤销时统一归为可恢复技术故障，防跨子票分类漂移）
+  if (isTechnicalOrGateBlock && !(coverage.hasRevokedPolicy && facts.activePolicies.length === 0)) {
+    return {
+      attribution: 'mechanically_recoverable_fault',
+      ownerOnly: false,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason:
+        '平台阶段门禁、需求义务分派或 CI 检查技术阻塞（非业务取舍），请通过结构化恢复菜单处置或改派义务后重验。',
+      recheckAfter: null,
+      evidenceSummary: [...evidenceSummary, 'technical_or_gate_block=true'],
     }
   }
 

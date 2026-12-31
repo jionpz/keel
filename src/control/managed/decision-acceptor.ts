@@ -226,23 +226,114 @@ type ObservedFactCheck =
   | { readonly ok: true; readonly facts: readonly VerifiedObservedFact[] }
   | { readonly ok: false; readonly resolution: DecisionResolution }
 
+/**
+ * 当天问提案引用的 `observed_fact_ref` 因省略/截断 `@digest`、短 SHA 或引用同类别旧轮次记录而失配时，
+ * 仅在当前项目可信事实集中存在**唯一**同前缀类别且 `fresh: true` 的事实时安全对齐自愈；
+ * 若无 `fresh: true` 事实或存在歧义则返回 `undefined`，绝不跨项目或跨类别伪造放行。
+ */
+function tryAlignUniqueFreshObservedFact(
+  rawRef: string,
+  trusted: readonly VerifiedObservedFact[],
+  projectId: string,
+  allowLatestCommitGitRebind: boolean,
+): VerifiedObservedFact | undefined {
+  const freshInProject = trusted.filter(
+    (entry) =>
+      entry.project_id === projectId &&
+      entry.fresh &&
+      GIT_SHA.test(entry.commit_sha) &&
+      SHA256.test(entry.digest),
+  )
+  if (freshInProject.length === 0) return undefined
+
+  const trimmed = rawRef.trim()
+  const stagePrefixMatch = /^stage:([a-z0-9_-]+)(?::|$)/i.exec(trimmed)
+  if (stagePrefixMatch !== null && stagePrefixMatch[1] !== undefined) {
+    const stagePrefix = `stage:${stagePrefixMatch[1].toLowerCase()}:`
+    const matches = freshInProject.filter((entry) =>
+      entry.ref.toLowerCase().startsWith(stagePrefix),
+    )
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
+  const gitPrefixMatch = /^git:(?:([a-f0-9]{7,40})(?::|$))?/i.exec(trimmed)
+  if (gitPrefixMatch !== null) {
+    const gitCandidates = freshInProject.filter((entry) => entry.ref.startsWith('git:'))
+    const shaPrefix = gitPrefixMatch[1]?.toLowerCase()
+    if (shaPrefix !== undefined) {
+      const sameCommit = gitCandidates.filter((entry) => entry.commit_sha.startsWith(shaPrefix))
+      if (sameCommit.length === 1) return sameCommit[0]
+      if (allowLatestCommitGitRebind && gitCandidates.length === 1) {
+        return gitCandidates[0]
+      }
+      return undefined
+    }
+    return gitCandidates.length === 1 ? gitCandidates[0] : undefined
+  }
+
+  const withoutDigest = trimmed.split('@')[0]?.trim() ?? ''
+  if (withoutDigest.length >= 6) {
+    const prefixMatches = freshInProject.filter(
+      (entry) => entry.ref === withoutDigest || entry.ref.startsWith(`${withoutDigest}@`),
+    )
+    if (prefixMatches.length === 1) return prefixMatches[0]
+  }
+  return undefined
+}
+
+function formatObservedFactFailureDetail(
+  prefix: string,
+  ref: string,
+  trusted: readonly VerifiedObservedFact[],
+  projectId: string,
+): string {
+  const freshRefs = trusted
+    .filter((entry) => entry.project_id === projectId && entry.fresh)
+    .map((entry) => entry.ref)
+    .slice(0, 4)
+  return freshRefs.length > 0
+    ? `${prefix}：${ref}（当前可用 fresh 事实：${freshRefs.join(', ')}）`
+    : `${prefix}：${ref}（当前任务暂无 fresh 观测事实）`
+}
+
 function verifyObservedFacts(input: DecisionAcceptanceInput): ObservedFactCheck {
   if (input.proposal.observed_fact_refs.length === 0) return { ok: true, facts: [] }
   const trusted = input.observed_facts ?? []
+  const allowSupervisoryGitRebind = isSupervisoryRecoveryRequest(input.request)
   const verified: VerifiedObservedFact[] = []
   for (const ref of input.proposal.observed_fact_refs) {
-    const fact = trusted.find((entry) => entry.ref === ref)
-    if (fact === undefined) {
-      return {
-        ok: false,
-        resolution: ownerRequiredResolution(input, `无法核验 observed_fact_ref：${ref}`),
-      }
-    }
-    if (fact.project_id !== input.request.project_id) {
+    const exact = trusted.find((entry) => entry.ref === ref)
+    if (exact !== undefined && exact.project_id !== input.request.project_id) {
       return {
         ok: false,
         resolution: deniedResolution(input, `observed_fact_ref 不属于当前项目：${ref}`),
       }
+    }
+    let alignedFromFuzzy = false
+    let fact = exact
+    if (fact === undefined) {
+      const aligned = tryAlignUniqueFreshObservedFact(
+        ref,
+        trusted,
+        input.request.project_id,
+        allowSupervisoryGitRebind,
+      )
+      if (aligned === undefined) {
+        return {
+          ok: false,
+          resolution: ownerRequiredResolution(
+            input,
+            formatObservedFactFailureDetail(
+              '无法核验 observed_fact_ref',
+              ref,
+              trusted,
+              input.request.project_id,
+            ),
+          ),
+        }
+      }
+      fact = aligned
+      alignedFromFuzzy = true
     }
     if (!GIT_SHA.test(fact.commit_sha) || !SHA256.test(fact.digest)) {
       return {
@@ -254,23 +345,44 @@ function verifyObservedFacts(input: DecisionAcceptanceInput): ObservedFactCheck 
       }
     }
     if (!fact.fresh) {
-      return {
-        ok: false,
-        resolution: ownerRequiredResolution(input, `observed_fact_ref 已过期：${ref}`),
+      const alignedFresh = tryAlignUniqueFreshObservedFact(
+        ref,
+        trusted,
+        input.request.project_id,
+        allowSupervisoryGitRebind,
+      )
+      if (alignedFresh !== undefined) {
+        fact = alignedFresh
+        alignedFromFuzzy = true
+      } else {
+        return {
+          ok: false,
+          resolution: ownerRequiredResolution(
+            input,
+            formatObservedFactFailureDetail(
+              'observed_fact_ref 已过期',
+              ref,
+              trusted,
+              input.request.project_id,
+            ),
+          ),
+        }
       }
     }
-    const digestMatch = /@([a-f0-9]{64})$/.exec(ref)
-    if (digestMatch !== null && digestMatch[1] !== fact.digest) {
-      return {
-        ok: false,
-        resolution: ownerRequiredResolution(input, `observed_fact_ref 摘要不匹配：${ref}`),
+    if (!alignedFromFuzzy) {
+      const digestMatch = /@([a-f0-9]{64})$/.exec(ref)
+      if (digestMatch !== null && digestMatch[1] !== fact.digest) {
+        return {
+          ok: false,
+          resolution: ownerRequiredResolution(input, `observed_fact_ref 摘要不匹配：${ref}`),
+        }
       }
-    }
-    const gitMatch = /^git:([a-f0-9]{40}):/.exec(ref)
-    if (gitMatch !== null && gitMatch[1] !== fact.commit_sha) {
-      return {
-        ok: false,
-        resolution: ownerRequiredResolution(input, `observed_fact_ref commit_sha 不匹配：${ref}`),
+      const gitMatch = /^git:([a-f0-9]{40}):/.exec(ref)
+      if (gitMatch !== null && gitMatch[1] !== fact.commit_sha) {
+        return {
+          ok: false,
+          resolution: ownerRequiredResolution(input, `observed_fact_ref commit_sha 不匹配：${ref}`),
+        }
       }
     }
     verified.push(fact)
@@ -596,8 +708,20 @@ export function acceptDecision(input: DecisionAcceptanceInput): Result<DecisionR
     input.proposal.unresolved_conflicts.length > 0
   ) {
     // 只有实际通过全部授权门禁的监督提案，才能把未核实事实归入技术缺口。
-    // 返回失败，不签发决议或执行动作；禁止用本人批准代替事实。
-    return err(makeError('STALE_EVIDENCE', '监督恢复的技术事实仍待核实，未执行动作'))
+    // 返回失败并附带明确待核实内容，不签发决议或执行动作；禁止用本人批准代替事实。
+    const pendingDetails = input.proposal.unresolved_conflicts
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .slice(0, 4)
+      .join('；')
+    return err(
+      makeError(
+        'STALE_EVIDENCE',
+        pendingDetails === ''
+          ? '监督恢复的技术事实仍待核实，未执行动作'
+          : `监督恢复的技术事实仍待核实，未执行动作（待核实项：${pendingDetails}）`,
+      ),
+    )
   }
   return accepted
 }

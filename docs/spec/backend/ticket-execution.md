@@ -361,9 +361,9 @@ pnpm keel managed workflow-obligation-reassign --workflow <workflow-uuid> --obli
 
 ### 需求义务回执规范化与 `.gitignore` 门禁（#686-12 / #686-18 / #686-23）
 
-- `validateStageObligationVerifications` 在校验前先执行 `sanitizeObligationVerifications`：仅当去掉 `-PLACEHOLDER` 后缀后的 ID 属于当前分派集合时自动规范化；若所有分派义务均已覆盖，则安全剔除额外的未分派 ID；仍有未知/未分派 ID 时按 `PROTOCOL_ERROR` 返回并列出允许的 ID 集合，`verify` 与 `review` 在同一 `(stage, input_commit)` 上允许自动进行 1 次格式重试。
+- `validateStageObligationVerifications` 在校验前先执行 `sanitizeObligationVerifications`：仅当去掉 `-PLACEHOLDER` 后缀后的 ID 属于当前分派集合时自动规范化；若所有分派义务均已覆盖，则安全剔除额外的未分派 ID；仍有未知/未分派 ID 时按 `PROTOCOL_ERROR` 返回并列出允许的 ID 集合，`verify` 与 `review` 在同一 `(stage, input_commit)` 上允许自动进行 1 次格式重试。当 `verify` 或 `review` 结束且工作树干净、真实 Git `HEAD === input_commit`（零漂移）时，若模型回填的 `worktree_head` / `review.reviewed_commit` 为非 40 位残缺抄写（7..39 位前缀或编辑距离 `<= 3` 的漏字），控制面自动修正为已核实的 40 位 `input_commit` 并写入 `evidence.normalized_commit_refs` 放行；若 `review` 误填了不同的合法 40 位旧 SHA，则在同一 `(review, input_commit)` 上自动触发 1 次重审（`#721-42`）。
 - `execute` 门禁（`validateExecuteStageResult`）与根验收（`workflow-root-verification.ts`）均调用 `addedFilesBetween` + `findGitIgnoredPaths`（`git check-ignore --no-index --stdin -z`，兼容 Git 2.34.1），禁止使用 `git add -f` 强行提交被 `.gitignore` 忽略的新增文件。
-- `ticket-resume` 支持显式 `--extend-attempts <1..20>` 在不越过所有者硬上限的前提下放宽单轮 `max_attempts`；已绑定 PR 的任务仅在最新 check target 已为 `FAILED` 且处于 `execute`/`verify` 返工时放行窄范围 `--adopt-commit` / `--reset-worktree`（#686-6 / #686-21）。
+- `ticket-resume` 支持显式 `--extend-attempts <1..20>` 在不越过所有者硬上限的前提下放宽单轮 `max_attempts`；已绑定 PR 的任务除在最新 check target 为 `FAILED` 且处于 `execute`/`verify` 返工时放行窄范围 `--adopt-commit` / `--reset-worktree` 外，对处于 `PAUSED` 或 `WAITING_HUMAN`（无活跃处理租约时自动取消挂起待决请求并升代）、无在途/不确定外部写动作且本地已有完成 `execute` 校验提交的任务，均支持 `ticket-resume --reverify` 失效旧 `verify`/`review`/`land` 证据并原地回到 `READY/verify` 重跑验证与评审（`#686-6` / `#686-21` / `#721-41`）。
 - 并行写入范围冲突扫描（`findParallelActiveScopeConflictsInTx`）仅把真正处于 `READY` / `RUNNING` 的兄弟任务视为活跃写冲突，`PAUSED` / `WAITING_HUMAN` / `CHECKING` / `PR_READY` / `MERGING` 任务不再误阻断扩圈或就地拆分（#686-16）。
 - `high_autonomy` 且未配置显式 `max_cost_usd` 时，预算不可观测下的默认救援上限从 `1` 放宽至 `3`（仍严格尊重 `zeroBudgetCap` 与显式 `maxUnobservableBudgetRescues: 0`）（#686-23）。
 

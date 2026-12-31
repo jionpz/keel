@@ -4,6 +4,7 @@ import { asRole } from '../../fact/db.js'
 import type { DecisionRequest, DecisionResolution } from '../../generated/managed.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
+import { settleRootDispatchBudgetInTx } from './budget-evidence.js'
 import {
   checkAuthorizationAvailable,
   closeOpenCheckTargetsOnTerminalInTx,
@@ -32,12 +33,17 @@ import {
   type ObligationAssignmentMode,
   reassignWorkflowObligationsInTx,
 } from './requirement-obligations.js'
+import {
+  inferSupervisoryActionKindFromText,
+  isInternalSupervisoryOptionText,
+} from './supervisor-handoff.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
 import { applyApprovedScopeExpansionInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
   listManagedTicketStagesInTx,
+  objectRecord,
   ticketEvent,
 } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
@@ -52,6 +58,42 @@ import {
 } from './workflow-store.js'
 
 export * from './decision-core.js'
+
+const DECISION_HANDOFF_BASE_CLEANUP_SQL =
+  "((((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'active_writer' - 'infra_backoff' - 'repeated_failure') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,active_rescue}')"
+
+const DECISION_HANDOFF_RECOVERY_CLEANUP_SQL = `(${DECISION_HANDOFF_BASE_CLEANUP_SQL} - 'execute_checkpoint')`
+
+/**
+ * 人工接管决策并执行 `adopt_commit` 前：若 `handoff.active_writer` 记录的写入进程 PID 已退出
+ * （仅 `PROCESSING` 只读天问进程仍占用 `worktree_path` cwd），剥离陈旧 `active_writer` 避免误报 `ACTIVE_WRITER_UNCERTAIN`；
+ * 若原写入进程本身仍存活，则原样保留以由 `adoptManagedTicketCommitInTx` 拒绝并发竞态。
+ */
+function stripDeadActiveWriterForHumanTakeover(task: ManagedTicketTask): ManagedTicketTask {
+  const handoffObj = objectRecord(task.handoff)
+  const writerObj = objectRecord(handoffObj?.active_writer)
+  if (handoffObj === null || writerObj === null) return task
+  if (writerObj.quarantine_required === true) return task
+  const pid =
+    typeof writerObj.pid === 'number' && Number.isSafeInteger(writerObj.pid) && writerObj.pid > 0
+      ? writerObj.pid
+      : null
+  if (pid === null) return task
+  try {
+    process.kill(pid, 0)
+    // 原写入 PID 仍存活：保持原样以阻断并发写入
+    return task
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'ESRCH') return task
+  }
+  const cleanedHandoff: Record<string, unknown> = { ...handoffObj }
+  delete cleanedHandoff.active_writer
+  return {
+    ...task,
+    handoff: cleanedHandoff,
+  }
+}
 
 export async function answerManagedTicketDecision(
   requestId: string,
@@ -351,7 +393,13 @@ export async function answerManagedTicketDecision(
         })
         if (!eligCheck.ok) return eligCheck
 
-        const optionActionKind = (option as DecisionOptionLike).action_kind
+        const explicitActionKind = (option as DecisionOptionLike).action_kind
+        const optionActionKind =
+          explicitActionKind ??
+          (request.action_category === 'supervisor_recovery' ||
+          isInternalSupervisoryOptionText(option.text)
+            ? inferSupervisoryActionKindFromText(option.text)
+            : undefined)
         const shouldContinue =
           optionActionKind === 'stop_and_wait'
             ? false
@@ -360,7 +408,7 @@ export async function answerManagedTicketDecision(
               : optionContinues(option, mustStop)
         const isReobserveExhaustedCategory =
           request.action_category === 'ticket.check.reobserve-exhausted'
-        const wantsReobserveExhaustedRework =
+        const wantsHumanRework =
           shouldContinue &&
           (optionActionKind === 'rework_execute' ||
             (isReobserveExhaustedCategory &&
@@ -368,7 +416,7 @@ export async function answerManagedTicketDecision(
                 option.control_effect === 'business_choice')))
         const wantsReobserveChecks =
           shouldContinue &&
-          !wantsReobserveExhaustedRework &&
+          !wantsHumanRework &&
           (task.status === 'WAITING_HUMAN' || task.status === 'PAUSED') &&
           (optionActionKind === 'reobserve_checks' ||
             (isReobserveExhaustedCategory && /重新观测|重观测/.test(option.text)))
@@ -379,6 +427,20 @@ export async function answerManagedTicketDecision(
         let resolution: DecisionResolution
         let expandedScopePaths: readonly string[] | null = null
         try {
+          await c.query(
+            `UPDATE managed_ticket_stage
+             SET status='FAILED', error='HUMAN_DECISION_TAKEOVER', ended_at=$2
+             WHERE task_id=$1 AND status='RUNNING'`,
+            [request.managed_ticket_task_id, now],
+          )
+          if (task.lease_token !== null) {
+            await settleRootDispatchBudgetInTx(c, {
+              taskId: request.managed_ticket_task_id,
+              leaseToken: task.lease_token,
+              outcome: 'human_decision_takeover',
+              settledAt: now,
+            })
+          }
           const existing = await resolutionDisposition(c, request.id, request.revision)
           target = existing === null ? request : await supersedeRequest(c, request, now)
           resolution = await insertHumanResolution(c, target, option, option.text, now)
@@ -476,7 +538,8 @@ export async function answerManagedTicketDecision(
           ? 'READY'
           : 'CANCELLED'
         if (shouldContinue && optionActionKind === 'adopt_commit') {
-          const adopted = await adoptManagedTicketCommitInTx(c, task, now, {
+          const taskForAdopt = stripDeadActiveWriterForHumanTakeover(task)
+          const adopted = await adoptManagedTicketCommitInTx(c, taskForAdopt, now, {
             mode: 'operator_explicit',
           })
           if (!adopted.ok) {
@@ -495,7 +558,7 @@ export async function answerManagedTicketDecision(
                  control_generation=control_generation+1,
                  lease_token=NULL, lease_until=NULL, last_error=NULL,
                  max_attempts=COALESCE($4, max_attempts),
-                 handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                 handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                  updated_at=$2
              WHERE id=$1`,
             [
@@ -537,7 +600,7 @@ export async function answerManagedTicketDecision(
                  control_generation=control_generation+1,
                  lease_token=NULL, lease_until=NULL, last_error=NULL,
                  max_attempts=COALESCE($4, max_attempts),
-                 handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                 handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                  updated_at=$2
              WHERE id=$1`,
             [
@@ -563,6 +626,19 @@ export async function answerManagedTicketDecision(
             now,
           )
         } else if (shouldContinue && optionActionKind === 'reverify') {
+          const boundNodeForReverify = await workflowNodeForTicketInTx(
+            c,
+            request.managed_ticket_task_id,
+          )
+          if (boundNodeForReverify !== null) {
+            await invalidateNodeEvidence(
+              c,
+              boundNodeForReverify.workflow_id,
+              boundNodeForReverify.id,
+              'human_decision_reverify',
+              ['verify', 'review', 'land'],
+            )
+          }
           assertManagedTicketStatusTransition(
             task.status,
             'READY',
@@ -575,7 +651,7 @@ export async function answerManagedTicketDecision(
                  control_generation=control_generation+1,
                  lease_token=NULL, lease_until=NULL, last_error=NULL,
                  max_attempts=COALESCE($4, max_attempts),
-                 handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') #- '{supervision,lease_expiry}') || $3::jsonb,
+                 handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                  updated_at=$2
              WHERE id=$1`,
             [
@@ -610,7 +686,7 @@ export async function answerManagedTicketDecision(
                  control_generation=control_generation+1,
                  lease_token=NULL, lease_until=NULL, last_error=NULL,
                  max_attempts=COALESCE($4, max_attempts),
-                 handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') #- '{supervision,lease_expiry}') || $3::jsonb,
+                 handoff=${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} || $3::jsonb,
                  updated_at=$2
              WHERE id=$1`,
             [
@@ -651,7 +727,7 @@ export async function answerManagedTicketDecision(
                    control_generation=control_generation+1,
                    lease_token=NULL, lease_until=NULL, last_error=NULL,
                    max_attempts=COALESCE($4, max_attempts),
-                   handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                    updated_at=$2
                WHERE id=$1`,
               [
@@ -678,7 +754,7 @@ export async function answerManagedTicketDecision(
                    control_generation=control_generation+1,
                    lease_token=NULL, lease_until=NULL, last_error=NULL,
                    max_attempts=COALESCE($4, max_attempts),
-                   handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                    updated_at=$2
                WHERE id=$1`,
               [
@@ -709,7 +785,7 @@ export async function answerManagedTicketDecision(
                    control_generation=control_generation+1,
                    lease_token=NULL, lease_until=NULL, last_error=NULL,
                    max_attempts=COALESCE($4, max_attempts),
-                   handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') #- '{supervision,lease_expiry}') || $3::jsonb,
+                   handoff=${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} || $3::jsonb,
                    updated_at=$2
                WHERE id=$1`,
               [
@@ -727,16 +803,18 @@ export async function answerManagedTicketDecision(
               now,
             )
           }
-        } else if (wantsReobserveExhaustedRework) {
+        } else if (wantsHumanRework) {
           const latestTarget = (
             await c.query<{
               id: string
               pr_number: number
               pr_url: string
               head_sha: string
+              status: string
+              failure_kind: string | null
               last_error: string | null
             }>(
-              `SELECT id, pr_number, pr_url, head_sha, last_error
+              `SELECT id, pr_number, pr_url, head_sha, status, failure_kind, last_error
                FROM managed_check_target
                WHERE task_id=$1
                ORDER BY updated_at DESC LIMIT 1`,
@@ -748,6 +826,20 @@ export async function answerManagedTicketDecision(
             'READY',
             task.status === 'PAUSED' ? 'ResumeTicket' : 'DecisionAccepted',
           )
+          const isExplicitCiCategory =
+            isReobserveExhaustedCategory ||
+            request.action_category === 'ticket.ci.rework-limit' ||
+            request.action_category === 'check_reobservation'
+          const shouldInjectCiRework =
+            latestTarget !== undefined &&
+            (latestTarget.status === 'FAILED' ||
+              (isExplicitCiCategory && latestTarget.status !== 'READY'))
+          const reworkReason = isReobserveExhaustedCategory
+            ? 'reobserve_exhausted_human_rework'
+            : shouldInjectCiRework
+              ? 'ci_failed_human_rework'
+              : 'human_decision_rework'
+
           const rawHandoff =
             task.handoff !== null &&
             typeof task.handoff === 'object' &&
@@ -782,13 +874,13 @@ export async function answerManagedTicketDecision(
               ? prevCiRework.failed_checks
               : []
           const summaryText =
-            `所有者在检查重观测耗尽决策中选择返工修复（${option.text}）：${latestTarget?.last_error ?? task.last_error ?? request.question}`.slice(
+            `所有者在决策中选择返工修复（${option.text}）：${latestTarget?.last_error ?? task.last_error ?? request.question}`.slice(
               0,
               2000,
             )
           const reworkHandoffPatch: Record<string, unknown> = {
             ...lastDecisionPatch,
-            ...(latestTarget === undefined
+            ...(!shouldInjectCiRework || latestTarget === undefined
               ? {}
               : {
                   ci_rework: {
@@ -801,7 +893,7 @@ export async function answerManagedTicketDecision(
                     failed_checks: rawFailedChecks,
                     summary: summaryText,
                     requested_at: now,
-                    source: 'reobserve_exhausted_human_rework',
+                    source: reworkReason,
                   },
                   rework_envelope: {
                     kind: 'ci_checks',
@@ -831,7 +923,7 @@ export async function answerManagedTicketDecision(
                  lease_until=NULL,
                  last_error=NULL,
                  max_attempts=COALESCE($4, max_attempts),
-                 handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                 handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                  updated_at=$2
              WHERE id=$1`,
             [
@@ -843,24 +935,30 @@ export async function answerManagedTicketDecision(
           )
           const boundNode = await workflowNodeForTicketInTx(c, request.managed_ticket_task_id)
           if (boundNode !== null) {
-            await invalidateNodeEvidence(
-              c,
-              boundNode.workflow_id,
-              boundNode.id,
-              'reobserve_exhausted_human_rework',
-              ['verify', 'review', 'land'],
-            )
+            await invalidateNodeEvidence(c, boundNode.workflow_id, boundNode.id, reworkReason, [
+              'verify',
+              'review',
+              'land',
+            ])
           }
           await ticketEvent(c, request.managed_ticket_task_id, 'ManagedTicketReworkRequested', {
-            reason: 'reobserve_exhausted_human_rework',
+            reason: reworkReason,
             requestId,
             revision: target.revision,
             optionId,
-            targetId: latestTarget?.id ?? null,
-            prNumber: latestTarget?.pr_number ?? null,
-            headSha: latestTarget?.head_sha ?? null,
-            round: nextRound,
-            limit: nextLimit,
+            ...(shouldInjectCiRework && latestTarget !== undefined
+              ? {
+                  targetId: latestTarget.id,
+                  prNumber: latestTarget.pr_number,
+                  headSha: latestTarget.head_sha,
+                  round: nextRound,
+                  limit: nextLimit,
+                }
+              : {
+                  targetId: null,
+                  prNumber: null,
+                  headSha: null,
+                }),
           })
           await syncNodeAndCancelWorkflowWritebackInTx(
             c,
@@ -883,13 +981,63 @@ export async function answerManagedTicketDecision(
             checkTargetIdRow === undefined
               ? null
               : await lockCheckTargetForRecovery(c, checkTargetIdRow.id)
-          if (
-            checkTarget !== null &&
+          if (checkTarget === null) {
+            await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+            return err(
+              makeError(
+                'CONFLICT',
+                '当前任务没有绑定的 PR 检查目标，无法执行重新观测（reobserve_checks）',
+              ),
+            )
+          }
+          if (checkTarget.status === 'READY') {
+            assertManagedTicketStatusTransition(
+              task.status,
+              'PR_READY',
+              task.status === 'PAUSED' ? 'ReconcilePrReady' : 'PolicyReevalRequeueMerge',
+            )
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PR_READY',
+                   pending_decision_id=NULL,
+                   pending_decision_revision=NULL,
+                   control_generation=control_generation+1,
+                   lease_token=NULL,
+                   lease_until=NULL,
+                   last_error=NULL,
+                   max_attempts=COALESCE($4, max_attempts),
+                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
+                   updated_at=$2
+               WHERE id=$1`,
+              [
+                request.managed_ticket_task_id,
+                now,
+                JSON.stringify(lastDecisionPatch),
+                extendedMaxAttempts,
+              ],
+            )
+            taskStatus = 'PR_READY'
+            await moveWorkflowNodeAndSyncInTx(
+              c,
+              request.managed_ticket_task_id,
+              'WAITING_GATEWAY',
+              null,
+              now,
+            )
+          } else if (
             checkTarget.status === 'FAILED' &&
-            checkTarget.reobserve_deadline_at === null
+            checkTarget.reobserve_deadline_at !== null
           ) {
-            // 先推进 task 的 control_generation 再按新代次重绑 permit 并复核授权；
-            // 若授权仍不可用，整体回滚到 SAVEPOINT，绝不白白消耗一次性 reobserve_deadline_at。
+            await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+            return err(
+              makeError(
+                'CONFLICT',
+                '当前绑定 PR 检查目标的单次重新观测配额已耗尽，请选择返工修复（rework）推送新提交',
+              ),
+            )
+          } else {
+            // 人工显式确认重观测：先推进 task 的 control_generation 再按新代次重绑 permit 并复核授权；
+            // 若授权仍不可用，整体回滚到 SAVEPOINT，绝不白白消耗窗口或误回 READY/execute。
             assertManagedTicketStatusTransition(task.status, 'CHECKING', 'SupervisorReobserve')
             await c.query(
               `UPDATE managed_ticket_task
@@ -901,7 +1049,7 @@ export async function answerManagedTicketDecision(
                    lease_until=NULL,
                    last_error=NULL,
                    max_attempts=COALESCE($4, max_attempts),
-                   handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'ci_rework' - 'rework_envelope') #- '{supervision,lease_expiry}') || $3::jsonb,
+                   handoff=(${DECISION_HANDOFF_RECOVERY_CLEANUP_SQL} - 'ci_rework' - 'rework_envelope') || $3::jsonb,
                    updated_at=$2
                WHERE id=$1`,
               [
@@ -936,45 +1084,36 @@ export async function answerManagedTicketDecision(
                 ),
               )
             }
-            await c.query(
-              `UPDATE managed_check_target
-               SET status='CHECKING',
-                   failure_kind=NULL,
-                   next_attempt_at=$2,
-                   reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
-                   updated_at=$2
-               WHERE id=$1`,
-              [rebound.target.id, now, rebound.target.deadline_at, rebound.target.created_at],
-            )
+            if (rebound.target.status === 'FAILED') {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='CHECKING',
+                     failure_kind=NULL,
+                     last_error=NULL,
+                     next_attempt_at=$2,
+                     reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
+                     updated_at=$2
+                 WHERE id=$1`,
+                [rebound.target.id, now, rebound.target.deadline_at, rebound.target.created_at],
+              )
+            } else {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='CHECKING',
+                     failure_kind=NULL,
+                     last_error=NULL,
+                     next_attempt_at=$2,
+                     updated_at=$2
+                 WHERE id=$1`,
+                [rebound.target.id, now],
+              )
+            }
             taskStatus = 'CHECKING'
             await moveWorkflowNodeAndSyncInTx(
               c,
               request.managed_ticket_task_id,
               'WAITING_GATEWAY',
               null,
-              now,
-            )
-          } else {
-            assertManagedTicketStatusTransition(task.status, 'READY', 'DecisionAccepted')
-            await c.query(
-              `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
-             control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
-             last_error=$5,max_attempts=COALESCE($6,max_attempts),
-             handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') #- '{supervision,lease_expiry}') || $4::jsonb,updated_at=$3 WHERE id=$1`,
-              [
-                request.managed_ticket_task_id,
-                'READY',
-                now,
-                JSON.stringify(lastDecisionPatch),
-                null,
-                extendedMaxAttempts,
-              ],
-            )
-            await syncNodeAndCancelWorkflowWritebackInTx(
-              c,
-              request.managed_ticket_task_id,
-              'READY',
-              `所有者决策选择了继续（${option.text}）`,
               now,
             )
           }
@@ -992,7 +1131,7 @@ export async function answerManagedTicketDecision(
             `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
            control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
            last_error=$5,max_attempts=COALESCE($6,max_attempts),
-           handoff=((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') #- '{supervision,lease_expiry}') || $4::jsonb,updated_at=$3 WHERE id=$1`,
+           handoff=${DECISION_HANDOFF_BASE_CLEANUP_SQL} || $4::jsonb,updated_at=$3 WHERE id=$1`,
             [
               request.managed_ticket_task_id,
               taskStatus,

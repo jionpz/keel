@@ -50,7 +50,11 @@ import {
   type VerifyRecoveryEvidence,
   verifyFailureSummary,
 } from './ticket-gates.js'
-import { stageGateDigest, validateTicketStageResult } from './ticket-protocol.js'
+import {
+  stageGateDigest,
+  tryNormalizeMalformedCommitRef,
+  validateTicketStageResult,
+} from './ticket-protocol.js'
 import {
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
@@ -397,29 +401,42 @@ export async function reverifyAcceptedExecuteInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   now: string,
+  options?: { readonly explicitReverify?: boolean },
 ): Promise<boolean> {
-  if (
-    task.current_stage !== 'execute' ||
-    task.pending_decision_id !== null ||
-    task.last_error?.startsWith('STAGE_GATE_FAILED: execute 未产生新提交，') !== true
-  )
+  const explicitReverify = options?.explicitReverify === true
+  if (!explicitReverify) {
+    if (
+      task.current_stage !== 'execute' ||
+      task.pending_decision_id !== null ||
+      task.last_error?.startsWith('STAGE_GATE_FAILED: execute 未产生新提交，') !== true
+    )
+      return false
+  } else if (!['execute', 'verify', 'review'].includes(task.current_stage)) {
     return false
+  }
   const previous = await listManagedTicketStagesInTx(c, task.id)
-  const last = previous.at(-1)
-  if (last?.stage !== 'execute' || last.status !== 'FAILED' || last.error !== 'STAGE_GATE_FAILED')
-    return false
   const head = expectedInputCommit(task, previous)
-  if (task.last_error !== `STAGE_GATE_FAILED: execute 未产生新提交，HEAD 仍停留在输入提交 ${head}`)
-    return false
   const handoff = objectRecord(task.handoff)
-  if (
-    readActiveReworkEnvelope(handoff, head) !== null ||
-    integrationConflictForTask(handoff) !== null
-  )
+  if (!explicitReverify) {
+    const last = previous.at(-1)
+    if (last?.stage !== 'execute' || last.status !== 'FAILED' || last.error !== 'STAGE_GATE_FAILED')
+      return false
+    if (
+      task.last_error !== `STAGE_GATE_FAILED: execute 未产生新提交，HEAD 仍停留在输入提交 ${head}`
+    )
+      return false
+    if (
+      readActiveReworkEnvelope(handoff, head) !== null ||
+      integrationConflictForTask(handoff) !== null
+    )
+      return false
+  } else if (integrationConflictForTask(handoff) !== null) {
     return false
+  }
 
   const source = previous.findLast(
-    (record) => record.stage === 'execute' && record.status === 'SUCCEEDED',
+    (record) =>
+      record.stage === 'execute' && (record.status === 'SUCCEEDED' || record.status === 'REUSED'),
   )
   if (
     source === undefined ||
@@ -428,24 +445,27 @@ export async function reverifyAcceptedExecuteInTx(
     source.package_digest !== task.package_digest ||
     source.baseline_commit !== task.baseline_commit ||
     source.ended_at === null ||
-    previous.some(
-      (record) =>
-        record.attempt > source.attempt &&
-        (record.status === 'REWORK' || record.status === 'MUST_STOP'),
-    )
+    (!explicitReverify &&
+      previous.some(
+        (record) =>
+          record.attempt > source.attempt &&
+          (record.status === 'REWORK' || record.status === 'MUST_STOP'),
+      ))
   )
     return false
-  const sourceTime = new Date(source.ended_at).getTime()
-  if (
-    [
-      objectRecord(handoff?.spec_supplement_latest)?.received_at,
-      objectRecord(handoff?.supervisor_guidance)?.recorded_at,
-    ].some(
-      (value) =>
-        value !== undefined && (typeof value !== 'string' || !(Date.parse(value) < sourceTime)),
+  if (!explicitReverify) {
+    const sourceTime = new Date(source.ended_at).getTime()
+    if (
+      [
+        objectRecord(handoff?.spec_supplement_latest)?.received_at,
+        objectRecord(handoff?.supervisor_guidance)?.recorded_at,
+      ].some(
+        (value) =>
+          value !== undefined && (typeof value !== 'string' || !(Date.parse(value) < sourceTime)),
+      )
     )
-  )
-    return false
+      return false
+  }
 
   const result = validateTicketStageResult(source.result)
   const git = objectRecord(objectRecord(source.evidence)?.git)
@@ -907,10 +927,15 @@ export async function validateVerifyStageResult(input: {
     )
   }
 
+  const normalizedWorktreeHead =
+    after.clean && after.head === inputCommit && result.worktree_head !== undefined
+      ? (tryNormalizeMalformedCommitRef(result.worktree_head, inputCommit)?.normalized ??
+        result.worktree_head)
+      : result.worktree_head
   const verifiedHead =
-    result.worktree_head === undefined
+    normalizedWorktreeHead === undefined
       ? null
-      : await resolveCommit(claim.task.worktree_path, result.worktree_head)
+      : await resolveCommit(claim.task.worktree_path, normalizedWorktreeHead)
   const bound = verificationFailed
     ? result.worktree_head === undefined || verifiedHead === after.head
     : verifiedHead === after.head

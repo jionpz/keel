@@ -1337,22 +1337,31 @@ export async function readTaskObservedFacts(
     await c.query<{
       id: string
       stage: string
+      status: string
       output_commit: string | null
       evidence_digest: string | null
       evidence: unknown
     }>(
-      `SELECT id, stage, output_commit, evidence_digest, evidence
+      `SELECT id, stage, status, output_commit, evidence_digest, evidence
        FROM managed_ticket_stage
-       WHERE task_id=$1 AND status IN ('SUCCEEDED','REUSED')
+       WHERE task_id=$1 AND status IN ('SUCCEEDED','REUSED','REWORK','MUST_STOP','FAILED')
        ORDER BY attempt DESC, started_at DESC
        LIMIT 32`,
       [taskId],
     )
   ).rows
   const latestCommit =
+    rows.find(
+      (row) =>
+        (row.status === 'SUCCEEDED' || row.status === 'REUSED') &&
+        row.output_commit !== null &&
+        GIT_SHA.test(row.output_commit),
+    )?.output_commit ??
     rows.find((row) => row.output_commit !== null && GIT_SHA.test(row.output_commit))
-      ?.output_commit ?? null
-  const facts: VerifiedObservedFact[] = []
+      ?.output_commit ??
+    null
+  const freshFacts: VerifiedObservedFact[] = []
+  const staleFacts: VerifiedObservedFact[] = []
   const seen = new Set<string>()
   for (const row of rows) {
     if (
@@ -1363,10 +1372,11 @@ export async function readTaskObservedFacts(
     )
       continue
     const fresh = latestCommit !== null && row.output_commit === latestCommit
+    const targetList = fresh ? freshFacts : staleFacts
     const stageRef = `stage:${row.stage}:${row.id}@${row.evidence_digest}`
     if (!seen.has(stageRef)) {
       seen.add(stageRef)
-      facts.push({
+      targetList.push({
         ref: stageRef,
         commit_sha: row.output_commit,
         path: `stage/${row.stage}`,
@@ -1381,7 +1391,7 @@ export async function readTaskObservedFacts(
       const diffRef = `git:${row.output_commit}:diff@${diffDigest}`
       if (!seen.has(diffRef)) {
         seen.add(diffRef)
-        facts.push({
+        targetList.push({
           ref: diffRef,
           commit_sha: row.output_commit,
           path: 'git/diff',
@@ -1392,7 +1402,7 @@ export async function readTaskObservedFacts(
       }
     }
   }
-  return facts
+  return [...freshFacts, ...staleFacts]
 }
 
 export interface TaskGitHubObservationSummary {

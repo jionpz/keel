@@ -55,6 +55,7 @@ import {
   defaultTechnicalDecisionExpiresAt,
   escalateDecisionRequest,
   getDecisionRequest,
+  normalizeDecisionActionCategory,
   openDecisionRequestForTicket,
   tryFulfillDecisionDeterministically,
 } from './decision-core.js'
@@ -1412,19 +1413,36 @@ export async function pauseForDecision(
                 reversibility: 'reversible' as const,
                 affected_resources: [claim.task.worktree_path],
               })
-      const decisionKey =
+      const rawDecisionKey =
         verifyRecovery === undefined
           ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
           : VERIFY_REWORK_DECISION.decision_key
-      const actionCategory =
+      const sanitizedDecisionKey =
+        rawDecisionKey
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, '-')
+          .replace(/^[^a-z0-9]+/, '')
+          .slice(0, 128) || `ticket.${result.stage}.decision`
+      const rawActionCategory =
         verifyRecovery === undefined
           ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
           : VERIFY_REWORK_ACTION
+      const normalizedCategory = normalizeDecisionActionCategory(rawActionCategory, {
+        fallback: 'ticket_stage',
+        mustStop,
+      })
+      const actionCategory = normalizedCategory.actionCategory
+      const questionWithOverflow =
+        requestedAction !== null &&
+        requestedAction.length > 128 &&
+        !effectiveQuestion.includes(requestedAction.slice(0, 48))
+          ? `${effectiveQuestion.slice(0, Math.max(1, 15450))}\n（完整请求动作：${requestedAction.slice(0, 500)}）`
+          : effectiveQuestion
       const decisionNow = new Date().toISOString()
       const expiresAt = defaultTechnicalDecisionExpiresAt({
         kind: resolvedKind,
         actionCategory,
-        decisionKey,
+        decisionKey: sanitizedDecisionKey,
         mustStop,
         requestedAction,
         nowIso: decisionNow,
@@ -1435,9 +1453,9 @@ export async function pauseForDecision(
           repo_id: claim.task.repo_id,
           stage: claim.task.current_stage,
           attempt: claim.attempt,
-          decision_key: decisionKey,
+          decision_key: sanitizedDecisionKey,
           kind: resolvedKind,
-          question: effectiveQuestion,
+          question: questionWithOverflow,
           options: effectiveOptions,
           option_specs: effectiveOptionSpecs,
           action_category: actionCategory,
@@ -1470,7 +1488,8 @@ export async function pauseForDecision(
       assertManagedTicketStatusTransition(claim.task.status, 'WAITING_HUMAN', 'NeedDecision')
       await c.query(
         `UPDATE managed_ticket_task SET status='WAITING_HUMAN',pending_decision_id=$2,
-           pending_decision_revision=$3,last_error=$4,lease_token=NULL,lease_until=NULL,updated_at=now()
+           pending_decision_revision=$3,last_error=$4,lease_token=NULL,lease_until=NULL,
+           handoff=COALESCE(handoff,'{}'::jsonb) - 'active_writer',updated_at=now()
          WHERE id=$1`,
         [claim.task.id, request.value.id, request.value.revision, code],
       )
@@ -1481,14 +1500,39 @@ export async function pauseForDecision(
         requestRevision: request.value.revision,
         code,
         requestedAction,
-        question: effectiveQuestion,
+        question: questionWithOverflow,
         options: effectiveOptions,
         ...(verifyRecovery === undefined ? {} : { recovery: verifyRecovery.selection }),
       })
     })
-    if (!paused.ok) return paused
+    if (!paused.ok) {
+      const safeFallback = await failStage(
+        claim,
+        stageId,
+        paused.error.kind,
+        usage,
+        true,
+        `DECISION_REQUEST_CREATE_FAILED: ${paused.error.detail}`,
+        undefined,
+        undefined,
+        { clearHandoffKeys: ['active_writer'] },
+      )
+      return safeFallback.ok ? safeFallback : paused
+    }
   } catch (error) {
-    return err(errorFrom(error, 'CONFLICT', '无法创建 ticket DecisionRequest'))
+    const mapped = errorFrom(error, 'CONFLICT', '无法创建 ticket DecisionRequest')
+    const safeFallback = await failStage(
+      claim,
+      stageId,
+      mapped.kind,
+      usage,
+      true,
+      `DECISION_REQUEST_CREATE_FAILED: ${mapped.detail}`,
+      undefined,
+      undefined,
+      { clearHandoffKeys: ['active_writer'] },
+    )
+    return safeFallback.ok ? safeFallback : err(mapped)
   }
   return ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage: claim.task.current_stage })
 }
