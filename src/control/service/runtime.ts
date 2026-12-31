@@ -115,17 +115,40 @@ function clipped(value: string, limit = 2_000): string {
   return value.length <= limit ? value : `${value.slice(0, limit - 20)}…[truncated]`
 }
 
-function errorDetail(error: unknown): string {
-  const raw =
+export function serviceErrorDetail(error: unknown): string {
+  let raw: string
+  if (
     typeof error === 'object' &&
     error !== null &&
     'detail' in error &&
-    typeof (error as { detail?: unknown }).detail === 'string'
-      ? String((error as { detail: string }).detail)
-      : error instanceof Error
-        ? error.message
-        : String(error)
+    typeof (error as { detail?: unknown }).detail === 'string' &&
+    (error as { detail: string }).detail.trim() !== ''
+  ) {
+    raw = (error as { detail: string }).detail
+  } else if (error instanceof Error) {
+    raw = error.message
+  } else if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof (error as { message?: unknown }).message === 'string' &&
+    (error as { message: string }).message.trim() !== ''
+  ) {
+    raw = (error as { message: string }).message
+  } else if (typeof error === 'object' && error !== null) {
+    try {
+      raw = JSON.stringify(error)
+    } catch {
+      raw = String(error)
+    }
+  } else {
+    raw = String(error)
+  }
   return clipped(redactSecretsInText(raw))
+}
+
+function errorDetail(error: unknown): string {
+  return serviceErrorDetail(error)
 }
 
 export function serviceReasonCode(error: unknown): string {

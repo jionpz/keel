@@ -1922,7 +1922,9 @@ export class GitHubProvider
         500,
       )
       const isConflict =
-        /merge queue|already|cannot be queued|expectedhead|not open|protection|ruleset/i.test(msg)
+        /merge queue|already|cannot be (?:en)?queued|expectedhead|not open|protection|ruleset|required status check|status checks?|not mergeable|unmergeable|branch is behind|out-of-date/i.test(
+          msg,
+        )
       return err(
         withOperationalFact(
           makeError(

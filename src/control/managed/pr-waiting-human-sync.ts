@@ -31,6 +31,10 @@ import { MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS } from './escalation-policy.
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
+import {
+  resolveExternalMergeNodeOutputCommitInTx,
+  settleTaskOutboxesOnExternalMergeInTx,
+} from './pr-reality-reconciler.js'
 import { isManagedWorkflowTerminal, resolveWorkflowTransition } from './state-machine.js'
 import {
   isolationViolations,
@@ -841,27 +845,16 @@ async function settleExternalMergeInTx(input: {
       ? `EXTERNAL_PR_MERGED_SETTLED: PR #${currentBound.prNumber} 已在外部合入默认分支 ${lockedRepo.default_branch}（merge_sha=${mergeSha}）`
       : `EXTERNAL_PR_MERGED_SETTLED: PR #${currentBound.prNumber} 已在远端合并` +
         `（merge_sha=${mergeSha ?? 'unknown'}），因缺少匹配的本地受控合并或验收证据，已结束本地跟踪并释放占用`
-    const pendingOutboxIds = outboxes
-      .filter((row) => row.status === 'PENDING' || row.status === 'LEASED')
-      .map((row) => row.id)
-    if (pendingOutboxIds.length > 0) {
-      await c.query(
-        `UPDATE managed_action_outbox
-         SET status='BLOCKED', lease_token=NULL, lease_until=NULL, last_error=$2, updated_at=$3
-         WHERE id = ANY($1::uuid[]) AND status IN ('PENDING','LEASED')`,
-        [pendingOutboxIds, reasonText, now],
-      )
-    }
-    await c.query(
-      `UPDATE managed_execution_permit p
-       SET status='REVOKED'
-       FROM managed_action_intent i
-       WHERE p.action_intent_id=i.id
-         AND i.task_id=$1
-         AND p.status='VALID'`,
-      [lockedTask.id],
-    )
-    await releaseMergeQueueSlotInTx(c, { holderTaskId: lockedTask.id })
+    await settleTaskOutboxesOnExternalMergeInTx(c, {
+      taskId: lockedTask.id,
+      prNumber: currentBound.prNumber,
+      prUrl: currentBound.prUrl,
+      headSha: observedHead ?? currentBound.boundHeadSha ?? null,
+      mergeSha,
+      settledAsDone: canSettleAsDone,
+      reasonText,
+      now,
+    })
     const closedCheckTargetIds = await closeOpenCheckTargetsOnTerminalInTx(
       c,
       lockedTask.id,
@@ -955,6 +948,14 @@ async function settleExternalMergeInTx(input: {
         )
       ).rows[0]
       if (boundNode !== undefined && !['ARCHIVED', 'CANCELLED'].includes(boundNode.status)) {
+        const resolvedOutputCommit = canSettleAsDone
+          ? await resolveExternalMergeNodeOutputCommitInTx(c, {
+              taskId: lockedTask.id,
+              taskHandoff: nextHandoff,
+              observedHeadSha: observedHead ?? currentBound.boundHeadSha ?? null,
+              verifiedMergeSha: mergeSha,
+            })
+          : null
         if (boundNode.status === 'FAILED') {
           await c.query(
             `UPDATE managed_workflow_node SET status='READY', last_error=NULL, updated_at=$2
@@ -964,13 +965,17 @@ async function settleExternalMergeInTx(input: {
         }
         await c.query(
           `UPDATE managed_workflow_node
-           SET status=$2, last_error=$3, updated_at=$4
+           SET status=$2,
+               output_commit=CASE WHEN $5::text IS NOT NULL THEN COALESCE(output_commit, $5) ELSE output_commit END,
+               last_error=$3,
+               updated_at=$4
            WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
           [
             boundNode.id,
             canSettleAsDone ? 'ARCHIVED' : 'CANCELLED',
             canSettleAsDone ? null : reasonText,
             now,
+            resolvedOutputCommit,
           ],
         )
         await releaseSingleNodeIssueClaimsInTx(c, boundNode.id, now)

@@ -144,4 +144,4 @@
    - `loadVerifiedRecoveryExperienceInTx` 仅聚合同仓库经 Control 真实门禁验证通过/失败的 `ManagedSupervisorOutcomeTracked` 事实统计，不信任或复制模型自由文本指令，并随排序依据、已试方案、预算消耗与停机条件审计写入 `ManagedSupervisorStrategySelected`。
 4. **受控重规划 / 拆分与并行写隔离**：
    - `spawnControlledReplanWorkflowInTx`（Control Plane）在执行前核验：父节点全部 `acceptance` 100% 保留、依赖 DAG 无环且满足线性收敛、`scope_paths` 落在父工作流且未命中保护/敏感路径、图内可并行子票之间与跨工作流活跃任务之间均无 `scope_paths` 写入重叠，并保持按 `(task_id, strategy_fingerprint)` 幂等及继承已消耗成本/token/救援次数（写死于 `ManagedWorkflowBound` 与子票 `handoff.replan_budget_inheritance`，重启前后一致）。
-   - `reconcileReplanAndAdaptiveWaits` 有界对账冷却唤醒、依赖完成及重规划子工作流交付收敛（全部交付后安全取代父任务 `REPLAN_SUPERSEDED_DELIVERED`，不阻断同工作流独立兄弟节点，亦不误算业务审批）。
+   - `reconcileReplanAndAdaptiveWaits` 有界对账冷却唤醒、依赖完成及重规划子工作流交付收敛（全部交付后安全取代父任务 `REPLAN_SUPERSEDED_DELIVERED`，不阻断同工作流独立兄弟节点，亦不误算业务审批）；其中 `cooldown_reschedule` 到期唤醒时若当前提交已完成 `push_and_pr` 且无未决远端写动作，按匹配检查目标状态重绑许可并经 `MT-067` / `MT-083` 直接恢复 `PR_READY` 或 `CHECKING`，避免退回 `READY/land` 重排已推送提交触发 `STALE_EVIDENCE`（#721-27）。

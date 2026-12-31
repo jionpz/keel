@@ -28,6 +28,7 @@ import {
   type ServiceComponent,
   type ServiceComponentContext,
   type ServiceTickResult,
+  serviceErrorDetail,
   serviceReasonCode,
 } from './runtime.js'
 import { createTicketSlotGovernor, type SlotGovernorConfig } from './slot-governor.js'
@@ -400,7 +401,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
           context,
           phase,
           serviceReasonCode(error),
-          error instanceof Error ? error.message : String(error),
+          serviceErrorDetail(error),
           { phase, workers: ticketWorkers },
         )
       }
@@ -475,7 +476,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
           context,
           key,
           serviceReasonCode(error),
-          error instanceof Error ? error.message : String(error),
+          serviceErrorDetail(error),
           { phase: 'ticket', slot, ...slotGovernorFields() },
         )
       }

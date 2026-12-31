@@ -1523,10 +1523,97 @@ async function executeMergeClaim(
         )
       }
       const fact = enq.error.operationalFact
+      const explicitNonDispatchedRejection = fact?.remoteEffectUnknown === false
+      if (explicitNonDispatchedRejection) {
+        const errDetail = enq.error.detail
+        if (
+          /\b(?:merge conflict|conflicts?|not mergeable|unmergeable|branch is behind|out-of-date)\b/i.test(
+            errDetail,
+          )
+        ) {
+          return handleMergeBranchBehind(executingClaim, permit, worktreePath, now, errDetail)
+        }
+        if (
+          /(?:required status check|status checks?|checks?\b.*(?:fail|failing|failed|pending|expected|missing|required|not successful))/i.test(
+            errDetail,
+          )
+        ) {
+          let failedChecks: Array<{
+            readonly name: string
+            readonly source: 'check_run' | 'commit_status' | 'none'
+            readonly conclusion: string
+            readonly detailsUrl: string | null
+            readonly summary?: string
+          }> = []
+          if (deps.checks !== undefined) {
+            const checkSnap = await deps.checks
+              .observeRequiredChecks({
+                repoId: claim.intent.repo_id,
+                remoteUrl: claim.intent.remote_url,
+                prNumber,
+                expectedHeadSha: claim.intent.head_sha,
+                requiredChecks: [...(claim.intent.project_required_checks ?? [])],
+                observedAt: now,
+              })
+              .catch(() => null)
+            if (checkSnap?.ok) {
+              failedChecks = checkSnap.value.checks
+                .filter(
+                  (item) =>
+                    item.conclusion === null ||
+                    !['success', 'neutral', 'skipped'].includes(item.conclusion.toLowerCase()),
+                )
+                .map((item) => ({
+                  name: item.name,
+                  source:
+                    item.source === 'commit_status'
+                      ? ('commit_status' as const)
+                      : ('check_run' as const),
+                  conclusion: item.conclusion ?? 'PENDING',
+                  detailsUrl: item.detailsUrl ?? prUrl ?? null,
+                }))
+            }
+          }
+          if (failedChecks.length === 0) {
+            failedChecks = [
+              {
+                name: 'merge_queue_required_checks',
+                source: 'check_run',
+                conclusion: 'FAILURE',
+                detailsUrl: prUrl ?? null,
+                summary: errDetail,
+              },
+            ]
+          }
+          const rejected = await handleNativeMergeQueueEviction(
+            executingClaim,
+            {
+              kind: 'checks_failed',
+              triggerMissing: false,
+              failedChecks,
+              reason: `PR #${prNumber} 入队被 GitHub 因必需状态检查未满足明确拒绝：${errDetail}`,
+            },
+            now,
+            {
+              permit,
+              ...(fact === undefined ? {} : { operationalFact: fact }),
+            },
+          )
+          if (!rejected.ok) return rejected
+          return ok(
+            result(
+              executingClaim,
+              rejected.value.status,
+              rejected.value.last_error === null ? {} : { error: rejected.value.last_error },
+            ),
+          )
+        }
+      }
       const deniedBeforeSend =
         fact?.category === 'dispatch_denied_before_send' && fact.remoteEffectUnknown === false
       const definite =
-        fact?.remoteEffectUnknown !== true && (deniedBeforeSend || definiteFailure(enq.error.kind))
+        fact?.remoteEffectUnknown !== true &&
+        (explicitNonDispatchedRejection || deniedBeforeSend || definiteFailure(enq.error.kind))
       const status = definite ? 'FAILED' : 'UNCERTAIN'
       const settled = await settleActionFailure(
         executingClaim,

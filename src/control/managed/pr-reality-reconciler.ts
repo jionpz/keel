@@ -274,6 +274,210 @@ export async function findLiveOpenOrMergedPrsForExternalIssue(input: {
 }
 
 /**
+ * 解析外部合并收口归档节点时应写入 `managed_workflow_node.output_commit` 的 40-hex 提交号（#721-31）。
+ *
+ * 下游依赖节点物化基线时从上游本地私有工作树（`dependency.worktree_path`）克隆并核验祖先关系，
+ * 因此优先选用上游工作树中已产出的阶段 `output_commit` / `handoff.head_sha` / 绑定 PR `headSha`；
+ * 仅当本地分支头均缺失时才回退 `verifiedMergeSha`。
+ */
+export async function resolveExternalMergeNodeOutputCommitInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId: string
+    readonly taskHandoff: unknown
+    readonly observedHeadSha: string | null
+    readonly verifiedMergeSha: string | null
+  },
+): Promise<string | null> {
+  const handoffObj = objectRecord(input.taskHandoff)
+  const handoffHead =
+    typeof handoffObj?.head_sha === 'string' && VALID_SHA.test(handoffObj.head_sha)
+      ? handoffObj.head_sha
+      : null
+  const stageRow = (
+    await c.query<{ output_commit: string | null }>(
+      `SELECT output_commit
+       FROM managed_ticket_stage
+       WHERE task_id = $1
+         AND status IN ('SUCCEEDED', 'REUSED')
+         AND output_commit ~ '^[a-f0-9]{40}$'
+       ORDER BY started_at DESC, attempt DESC
+       LIMIT 1`,
+      [input.taskId],
+    )
+  ).rows[0]
+  const stageCommit =
+    typeof stageRow?.output_commit === 'string' && VALID_SHA.test(stageRow.output_commit)
+      ? stageRow.output_commit
+      : null
+  const observedHead =
+    typeof input.observedHeadSha === 'string' && VALID_SHA.test(input.observedHeadSha)
+      ? input.observedHeadSha
+      : null
+  const mergeCommit =
+    typeof input.verifiedMergeSha === 'string' && VALID_SHA.test(input.verifiedMergeSha)
+      ? input.verifiedMergeSha
+      : null
+  if (observedHead !== null && (observedHead === handoffHead || observedHead === stageCommit)) {
+    return observedHead
+  }
+  return handoffHead ?? stageCommit ?? observedHead ?? mergeCommit
+}
+
+/**
+ * 外部合并确认收口时，在同一事务内统一结清该任务的全部在途 Outbox、Permit 与合并队列槽位（#721-32）：
+ * - `PENDING` / `LEASED` -> `BLOCKED`；
+ * - `EXECUTING` / `UNCERTAIN`：若已按默认分支确认合入且动作绑定同一 PR / headSha，幂等记为 `SUCCEEDED` 并消费关联许可；
+ *   否则记为 `FAILED` 并撤销有效许可（严守 `managed_action_outbox_guard` 触发器合法跃迁）；
+ * - 无条件释放该任务持有的 `managed_merge_queue_slot`。
+ */
+export async function settleTaskOutboxesOnExternalMergeInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId: string
+    readonly prNumber: number
+    readonly prUrl: string
+    readonly headSha: string | null
+    readonly mergeSha: string | null
+    readonly settledAsDone: boolean
+    readonly reasonText: string
+    readonly now: string
+  },
+): Promise<void> {
+  await c.query(
+    `UPDATE managed_action_outbox o
+     SET status='BLOCKED',
+         last_error=$2,
+         lease_token=NULL,
+         lease_until=NULL,
+         updated_at=$3
+     FROM managed_action_intent i
+     WHERE i.id = o.action_intent_id
+       AND i.task_id = $1
+       AND o.status IN ('PENDING','LEASED')`,
+    [input.taskId, input.reasonText, input.now],
+  )
+
+  const inFlight = (
+    await c.query<{
+      outbox_id: string
+      action: string
+      intent_head_sha: string
+      intent_pr_number: number | null
+      merge_method: string | null
+      permit_id: string | null
+    }>(
+      `SELECT o.id AS outbox_id,
+              i.action,
+              i.head_sha AS intent_head_sha,
+              i.pr_number AS intent_pr_number,
+              i.merge_method,
+              o.permit_id
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id = o.action_intent_id
+       WHERE i.task_id = $1
+         AND o.status IN ('EXECUTING', 'UNCERTAIN')
+       FOR UPDATE OF o`,
+      [input.taskId],
+    )
+  ).rows
+
+  for (const row of inFlight) {
+    const headMatches = input.headSha === null || row.intent_head_sha === input.headSha
+    const prMatches = row.intent_pr_number === null || row.intent_pr_number === input.prNumber
+    const canMarkSucceeded =
+      input.settledAsDone &&
+      input.mergeSha !== null &&
+      headMatches &&
+      ((row.action === 'merge_pr' && prMatches) || row.action === 'push_and_pr')
+
+    if (canMarkSucceeded) {
+      const resultPatch =
+        row.action === 'merge_pr'
+          ? {
+              merge: {
+                pr_number: input.prNumber,
+                url: input.prUrl,
+                head_sha: row.intent_head_sha,
+                merge_sha: input.mergeSha,
+                merge_method: row.merge_method ?? 'squash',
+                branch_deleted: false,
+              },
+              reconciled: true,
+              settled_by: 'external_merge_reconciler',
+            }
+          : {
+              pull_request: {
+                number: input.prNumber,
+                url: input.prUrl,
+                created: false,
+              },
+              reconciled: true,
+              settled_by: 'external_merge_reconciler',
+            }
+      await c.query(
+        `UPDATE managed_action_outbox
+         SET status='SUCCEEDED',
+             remote_kind='pull_request',
+             remote_id=$2,
+             remote_url=$3,
+             result=COALESCE(result, '{}'::jsonb) || $4::jsonb,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=NULL,
+             updated_at=$5
+         WHERE id=$1 AND status IN ('EXECUTING', 'UNCERTAIN')`,
+        [
+          row.outbox_id,
+          String(input.prNumber),
+          input.prUrl,
+          JSON.stringify(resultPatch),
+          input.now,
+        ],
+      )
+      if (row.permit_id !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit
+           SET status='CONSUMED'
+           WHERE id=$1 AND status IN ('VALID', 'EXPIRED')`,
+          [row.permit_id],
+        )
+      }
+    } else {
+      await c.query(
+        `UPDATE managed_action_outbox
+         SET status='FAILED',
+             last_error=$2,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$3
+         WHERE id=$1 AND status IN ('EXECUTING', 'UNCERTAIN')`,
+        [row.outbox_id, input.reasonText, input.now],
+      )
+      if (row.permit_id !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit
+           SET status='REVOKED'
+           WHERE id=$1 AND status='VALID'`,
+          [row.permit_id],
+        )
+      }
+    }
+  }
+
+  await c.query(
+    `UPDATE managed_execution_permit p
+     SET status='REVOKED'
+     FROM managed_action_intent i
+     WHERE p.action_intent_id = i.id
+       AND i.task_id = $1
+       AND p.status = 'VALID'`,
+    [input.taskId],
+  )
+  await releaseMergeQueueSlotInTx(c, { holderTaskId: input.taskId })
+}
+
+/**
  * 外部 PR 现实对账（#686-1 / #686-6 / #686-19）：
  *   - 绕过预算/尝试耗尽检查，适用于任意非终态；
  *   - 严格校验仓库默认分支、PR 编号、源分支与真实 40-hex mergeSha 后才落 DONE 与 ManagedExternalMergeSettled。
@@ -296,6 +500,7 @@ export async function reconcileManagedTicketPrReality(input: {
         remote_url: string
         default_branch: string
         node_status: string | null
+        has_unsettled_outbox_or_slot: boolean
       }>(
         `SELECT t.id, t.repo_id, t.status, t.handoff, r.remote_url, r.default_branch,
                 (
@@ -305,7 +510,21 @@ export async function reconcileManagedTicketPrReality(input: {
                     ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
                   WHERE n.ticket_task_id = t.id
                   LIMIT 1
-                ) AS node_status
+                ) AS node_status,
+                (
+                  EXISTS (
+                    SELECT 1
+                    FROM managed_action_intent i
+                    JOIN managed_action_outbox o ON o.action_intent_id = i.id
+                    WHERE i.task_id = t.id
+                      AND o.status IN ('PENDING', 'LEASED', 'EXECUTING', 'UNCERTAIN')
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM managed_merge_queue_slot s
+                    WHERE s.holder_task_id = t.id
+                  )
+                ) AS has_unsettled_outbox_or_slot
          FROM managed_ticket_task t
          JOIN repo r ON r.id = t.repo_id
          WHERE t.id = $1`,
@@ -324,7 +543,12 @@ export async function reconcileManagedTicketPrReality(input: {
     snapshot.node_status !== null &&
     snapshot.node_status !== 'ARCHIVED' &&
     snapshot.node_status !== 'CANCELLED'
-  if (isManagedTicketTerminal(snapshot.status) && !hasStuckNodeAfterDone) {
+  const hasDoneCleanupPending = snapshot.status === 'DONE' && snapshot.has_unsettled_outbox_or_slot
+  if (
+    isManagedTicketTerminal(snapshot.status) &&
+    !hasStuckNodeAfterDone &&
+    !hasDoneCleanupPending
+  ) {
     return ok({
       outcome: 'already_terminal',
       taskId: snapshot.id,
@@ -423,8 +647,12 @@ export async function reconcileManagedTicketPrReality(input: {
         ])
       }
       const lockedTask = (
-        await c.query<{ status: ManagedTicketStatus; control_generation: string | number }>(
-          `SELECT status, control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE`,
+        await c.query<{
+          status: ManagedTicketStatus
+          control_generation: string | number
+          handoff: unknown
+        }>(
+          `SELECT status, control_generation, handoff FROM managed_ticket_task WHERE id=$1 FOR UPDATE`,
           [snapshot.id],
         )
       ).rows[0]
@@ -436,7 +664,25 @@ export async function reconcileManagedTicketPrReality(input: {
         lockedTask.status === 'DONE' &&
         nodeRef !== undefined &&
         !['ARCHIVED', 'CANCELLED'].includes(nodeRef.status)
-      if (!lockedTaskNeedsDone && !lockedNodeStuck) {
+      const lockedHasUnsettledOutboxOrSlot =
+        lockedTask.status === 'DONE' &&
+        (
+          await c.query(
+            `SELECT 1
+             WHERE EXISTS (
+               SELECT 1
+               FROM managed_action_intent i
+               JOIN managed_action_outbox o ON o.action_intent_id = i.id
+               WHERE i.task_id = $1
+                 AND o.status IN ('PENDING', 'LEASED', 'EXECUTING', 'UNCERTAIN')
+             )
+             OR EXISTS (
+               SELECT 1 FROM managed_merge_queue_slot s WHERE s.holder_task_id = $1
+             )`,
+            [snapshot.id],
+          )
+        ).rowCount === 1
+      if (!lockedTaskNeedsDone && !lockedNodeStuck && !lockedHasUnsettledOutboxOrSlot) {
         return ok({
           outcome: 'already_terminal' as const,
           taskId: snapshot.id,
@@ -444,6 +690,7 @@ export async function reconcileManagedTicketPrReality(input: {
         })
       }
       let closedCheckTargetIds: readonly string[] = []
+      const externalMergeReason = `外部合并已确认收口（PR #${pr.number} @ ${verifiedMergeSha.slice(0, 7)}）`
       if (lockedTaskNeedsDone) {
         assertTicketTransition(
           lockedTask.status,
@@ -483,34 +730,17 @@ export async function reconcileManagedTicketPrReality(input: {
            AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
           [snapshot.id, input.now],
         )
-        await c.query(
-          `UPDATE managed_action_outbox o
-         SET status='BLOCKED',
-             last_error=$2,
-             lease_token=NULL,
-             lease_until=NULL,
-             updated_at=$3
-         FROM managed_action_intent i
-         WHERE i.id = o.action_intent_id
-           AND i.task_id = $1
-           AND o.status IN ('PENDING','LEASED')`,
-          [
-            snapshot.id,
-            `外部合并已确认收口（PR #${pr.number} @ ${verifiedMergeSha.slice(0, 7)}）`,
-            input.now,
-          ],
-        )
-        await c.query(
-          `UPDATE managed_execution_permit p
-           SET status='REVOKED'
-           FROM managed_action_intent i
-           WHERE p.action_intent_id=i.id
-             AND i.task_id=$1
-             AND p.status='VALID'`,
-          [snapshot.id],
-        )
-        await releaseMergeQueueSlotInTx(c, { holderTaskId: snapshot.id })
       }
+      await settleTaskOutboxesOnExternalMergeInTx(c, {
+        taskId: snapshot.id,
+        prNumber: pr.number,
+        prUrl: pr.url,
+        headSha: pr.headSha ?? snapshot.boundPr?.headSha ?? null,
+        mergeSha: verifiedMergeSha,
+        settledAsDone: true,
+        reasonText: externalMergeReason,
+        now: input.now,
+      })
       closedCheckTargetIds = await closeOpenCheckTargetsOnTerminalInTx(
         c,
         snapshot.id,
@@ -534,6 +764,12 @@ export async function reconcileManagedTicketPrReality(input: {
       let writebackEnqueued = false
       if (nodeRef !== undefined) {
         workflowId = nodeRef.workflow_id
+        const resolvedOutputCommit = await resolveExternalMergeNodeOutputCommitInTx(c, {
+          taskId: snapshot.id,
+          taskHandoff: lockedTask.handoff,
+          observedHeadSha: pr.headSha ?? snapshot.boundPr?.headSha ?? null,
+          verifiedMergeSha,
+        })
         if (nodeRef.status === 'FAILED') {
           await c.query(
             `UPDATE managed_workflow_node
@@ -544,9 +780,12 @@ export async function reconcileManagedTicketPrReality(input: {
         }
         await c.query(
           `UPDATE managed_workflow_node
-         SET status='ARCHIVED', last_error=NULL, updated_at=$2
+         SET status='ARCHIVED',
+             output_commit=COALESCE(output_commit, $2),
+             last_error=NULL,
+             updated_at=$3
          WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-          [nodeRef.id, input.now],
+          [nodeRef.id, resolvedOutputCommit, input.now],
         )
         const wfRow = (
           await c.query<{ status: ManagedWorkflowStatus; current_graph_version: number }>(
@@ -694,6 +933,7 @@ export async function scanPausedTasksForExternalMerge(input: {
          FROM managed_ticket_task t
          WHERE (
            t.status = 'PAUSED'
+           OR (t.status = 'MERGED' AND t.updated_at <= $1::timestamptz)
            OR EXISTS (
              SELECT 1
              FROM managed_workflow_node n
