@@ -21,10 +21,13 @@ import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import {
   isKeelMachineComment,
   isTrustedSpecAuthor,
+  LEGACY_ISSUE_BODY_SUPPLEMENT_CHARS,
   loadKnownBotCommentIdsBatch,
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
+  sanitizeLegacyTruncatedIssueBodyForSpec,
   sanitizeSupplementBody,
+  truncateSpecSupplementRowBody,
 } from '../trusted-comments.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
@@ -34,6 +37,7 @@ import {
   applyTrustedCommentToObligationLedgerInTx,
   applyTrustedCommentWithImpactToObligationLedgerInTx,
   readLatestObligationLedgerInTx,
+  readWorkflowSourceInTx,
 } from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
@@ -492,6 +496,8 @@ export async function recordIntakeSpecSupplements(input: {
     let inserted = 0
     for (const item of input.supplements) {
       if (item.sanitizedBody === '') continue
+      const rowPreviewBody = truncateSpecSupplementRowBody(item.sanitizedBody)
+      const fullDigest = sha256Text(item.sanitizedBody)
       const res = await client.query(
         `INSERT INTO managed_spec_supplement (
            id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
@@ -508,8 +514,8 @@ export async function recordIntakeSpecSupplements(input: {
           item.commentId,
           item.author,
           item.authorAssociation ?? null,
-          item.sanitizedBody,
-          sha256Text(item.sanitizedBody),
+          rowPreviewBody,
+          fullDigest,
           item.createdAt,
           input.now,
         ],
@@ -1622,6 +1628,16 @@ async function isDuplicateOrStaleInTx(
   if (prevDigest === null || prevDigest === candidate.bodyDigest) {
     return { skip: true }
   }
+  if (
+    latest === null &&
+    candidate.sanitizedBody.length > LEGACY_ISSUE_BODY_SUPPLEMENT_CHARS &&
+    sha256Text(sanitizeLegacyTruncatedIssueBodyForSpec(candidate.sanitizedBody)) === prevDigest
+  ) {
+    const intakeSource = await readWorkflowSourceInTx(client, workflowId)
+    if (sanitizeIssueBodyForSpec(intakeSource.text).includes(candidate.sanitizedBody)) {
+      return { skip: true }
+    }
+  }
   return { skip: false, revision: (latest?.revision ?? 0) + 1 }
 }
 
@@ -1814,6 +1830,7 @@ async function applySingleSpecSupplement(input: {
         const headSha =
           postPrCandidate.latest_head_sha ?? handoffPr?.headSha ?? lockedTask.baseline_commit
 
+        const rowPreviewBody = truncateSpecSupplementRowBody(input.candidate.sanitizedBody)
         await client.query(
           `INSERT INTO managed_spec_supplement (
            id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
@@ -1831,7 +1848,7 @@ async function applySingleSpecSupplement(input: {
             actualRevision,
             input.candidate.author,
             input.candidate.authorAssociation ?? null,
-            input.candidate.sanitizedBody,
+            rowPreviewBody,
             input.candidate.bodyDigest,
             input.candidate.createdAt,
             input.now,
@@ -2048,7 +2065,7 @@ async function applySingleSpecSupplement(input: {
             : { body_revision: actualRevision }),
           ledger_revision: updatedLedger.ledger_revision,
           reviewer: input.candidate.author,
-          feedback: input.candidate.sanitizedBody,
+          feedback: rowPreviewBody,
           requested_at: input.now,
         }
         await client.query(
@@ -2198,6 +2215,7 @@ async function applySingleSpecSupplement(input: {
         affectedNodeIds = updated.affectedNodeIds
       }
 
+      const prePrRowPreviewBody = truncateSpecSupplementRowBody(input.candidate.sanitizedBody)
       await client.query(
         `INSERT INTO managed_spec_supplement (
          id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
@@ -2215,7 +2233,7 @@ async function applySingleSpecSupplement(input: {
           actualRevision,
           input.candidate.author,
           input.candidate.authorAssociation ?? null,
-          input.candidate.sanitizedBody,
+          prePrRowPreviewBody,
           input.candidate.bodyDigest,
           input.candidate.createdAt,
           input.now,

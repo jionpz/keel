@@ -559,7 +559,18 @@ export async function runManagedIssue(
     (part): part is string => part !== undefined && part !== '',
   )
   const bodyBlock = bodyParts.join('\n\n')
-  const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${bodyBlock}\n\n来源：${input.issueUrl}`
+  const headerLine = `GitHub issue ${m.externalRef}：${issue.value.title}`
+  const footerLine = `来源：${input.issueUrl}`
+  let rawRequest = `${headerLine}\n\n${bodyBlock}\n\n${footerLine}`
+  // 若正文 + 多条超长评论总和超过 256k 工作流原文容量上限，优先完整保留原单正文（评论全文另由 recordIntakeSpecSupplements 分片入库）
+  if (rawRequest.trim().length > 256_000) {
+    const coreOnly = [redriveNote, issue.value.body]
+      .filter((part): part is string => part !== undefined && part !== '')
+      .join('\n\n')
+    const baseReq = `${headerLine}\n\n${coreOnly}`
+    const maxBodyBudget = Math.max(1_000, 255_800 - footerLine.length)
+    rawRequest = `${baseReq.slice(0, maxBodyBudget)}\n\n${footerLine}`
+  }
   const request = rawRequest
 
   const intakeIssueBodyDigest = sha256Text(sanitizeIssueBodyForSpec(issue.value.body))

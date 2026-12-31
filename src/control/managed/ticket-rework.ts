@@ -1059,16 +1059,22 @@ export function pendingVerifyFailure(
 }
 
 /**
- * 仍待 execute 回应的内部 review 返工记录：最近一次成功的 execute 之后那条 REWORK 的 review。
- * execute 成功产出新提交后即清零，由新一轮 verify + review 在新提交上重新判定。
+ * 仍待 execute 回应的内部 review 返工记录：最近一次成功（或复用）的 execute / review 之后那条 REWORK 的 review。
+ * 一旦后续 execute 产出新提交或后续 review 已通过（如改派义务后重验通过），旧 REWORK 立即清零（#721-24）。
  */
 export function pendingReviewRework(
   stages: readonly ManagedTicketStageRecord[],
 ): ManagedTicketStageRecord | null {
   let pending: ManagedTicketStageRecord | null = null
   for (const record of stages) {
-    if (record.stage === 'execute' && record.status === 'SUCCEEDED') pending = null
-    else if (record.stage === 'review' && record.status === 'REWORK') pending = record
+    if (
+      (record.stage === 'execute' || record.stage === 'review') &&
+      (record.status === 'SUCCEEDED' || record.status === 'REUSED')
+    ) {
+      pending = null
+    } else if (record.stage === 'review' && record.status === 'REWORK') {
+      pending = record
+    }
   }
   return pending
 }

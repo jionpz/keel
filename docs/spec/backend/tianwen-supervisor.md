@@ -126,6 +126,11 @@
 4. **受控跨工作流技术扩圈（`spawnControlledScopeFollowupWorkflowInTx`）**：
    - 当技术必需扩圈路径超出当前 `workflow.scope_paths`，同时满足：**全部落入所有者预授权 `repo.default_scope_paths`、不命中 `protected_paths` 与敏感代码路径、未改变目标/生产风险、存在未撤销严格 `scope:` 委托策略、且通过 `findParallelActiveScopeConflictsInTx` 无活跃并行写冲突**时，在不变更已执行父工作流图（`docs/managed-state-machine.md`）的前提下插入关联 `ROUTING` 子工作流，并将当前任务置为 `PAUSED`（`SCOPE_FOLLOWUP_WORKFLOW:<childWorkflowId>`）；任一条件不满足或存在并行冲突立即 fail-closed 退回 `WAITING_HUMAN`。
 
+- **并行冲突消除后生成文件自动扩圈解锁、刷新 `expand_scope`、`adopt_commit` 菜单补齐与监督义务边界隔离（#721 批次四：`#11, #13, #24`）**：
+  - `computeFactEpochTag` 与扫描器 `repo_ps` 纳入并行写冲突状态签名：当冲突兄弟票脱离活跃写状态或归档释放冲突后立即唤醒 `tryReevaluateWaitingHuman`；若目标路径全部属于天花板内且非红线/敏感路径的确定性同步生成产物或锁文件（`isDeterministicGeneratedOrLockPath`，如 `**/generated/**`、`*.gen.*`、各类 lockfile/OpenAPI/GraphQL 生成物），控制面经 `auto_expand_generated_scope` 零 LLM 自动批准扩圈并恢复 `READY`；对仍需人工确认的一般业务路径经 `refresh_scope_expansion_options` 自动刷新 `DecisionRequest` 补回带 `action_kind: 'expand_scope'` 的可执行选项（`#13`）。
+  - `collectTaskRecoveryMenuFactsInTx` 在扫描器未预填 `assessment`（`null`）时实时调用 `assessTicketResumeWorktree`，确保任务在 `execute` 门禁失败暂停且工作树留有干净合规新提交时，升级人工决策菜单稳定提供 `action_kind: 'adopt_commit'`（`#11`）。
+  - 天问监督诊断上下文（`buildSanitizedDiagnosisContext`）显式注入最新账本的 `obligation_scope`（`assigned_obligations` 与 `excluded_obligations`），禁止因历史 `stage_history` 旧报错要求当前节点补做或扩圈实现已改派给兄弟节点、归入 `root_only` 或已 `waived` 的义务（`#24`）。
+
 ---
 
 ## 7. 自适应救援预算、真实进展核验与受控重规划（#377）

@@ -40,6 +40,7 @@ import { observedStageWorker } from './model-call-liveness.js'
 import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
 import { buildTicketContext, humanDecisions, toolPlan } from './ticket-context.js'
 import {
+  collectActiveReworkNotes,
   failStage,
   isMustStopAction,
   isPushAndPullRequestAction,
@@ -909,9 +910,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   const sharedAbort = new AbortController()
   const reviewAbort = new AbortController()
   const decisions = await asRole('keel_control', (c) => humanDecisions(c, claim.task.id))
-  const reworkNotes = previous
-    .filter((record) => record.status === 'REWORK')
-    .flatMap((record) => openFindings(record.result))
+  const reworkNotes = collectActiveReworkNotes(previous)
 
   // 开启持续返工能力时，旧返工计数不能拒绝新发现；已处理过的相同意见与 diff 回滚仍走防循环阻断。
   const autonomyCaps = resolveAutonomyRuntimeCapabilities(repoBinding?.autonomy_preset)

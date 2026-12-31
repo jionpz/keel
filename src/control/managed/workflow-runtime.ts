@@ -669,6 +669,19 @@ async function buildPlanContext(
       ].join('\n'),
       'fixed:managed/route-plan-scope-guidance-v1',
     ),
+    ...(activeObligations.length === 0
+      ? []
+      : [
+          section(
+            'plan_obligation_binding',
+            [
+              '需求义务显式归属规则（`facts.requirement_obligations`）：',
+              '1. 拆分为多个 ticket 时，必须将每条负责代码/测试/文档交付的需求义务 ID（格式 `[obl-xxx]`）显式标注到对应子票的 `acceptance` 条目中（例如 `"[obl-abc123] 实现登录令牌刷新并补充单测"`），确保每张子票只承担自身 `scope_paths` 范围内的义务；',
+              '2. 跨全工作流的总体验收或纯 PR 描述/标题说明类条目可标注到最后的拓扑汇聚尾节点，或留给工作流根验收，禁止把兄弟子票的专属义务塞入无关子票。',
+            ].join('\n'),
+            'fixed:managed/route-plan-obligation-binding-v1',
+          ),
+        ]),
     ...(routePackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop')]),

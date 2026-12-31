@@ -135,6 +135,7 @@ function supervisorInstruction(): string {
     '- 若为代码/环境问题可逆修复请选 `rework` 并给出明确 `guidance` 与 `rollback_method`；\n' +
     '- 若为模型/Harness 故障且 `allowed_diagnostic_profiles` 非空可切换为授权名单内 `diagnostic_profile`（`switch_diagnostic_profile`）；\n' +
     '- 若扩展 scope 且在 `workflow_scope_paths` 内非红线（绝不可命中 `repo_guardrails.protected_paths` 或敏感代码路径），选 `expand_scope` 并写 `expand_scope_paths`；\n' +
+    '- 严守需求义务边界（`obligation_scope`）：若 `stage_history` 或历史错误曾提及某条 `obl-xxx` 未满足，但该 ID 现位于 `obligation_scope.excluded_obligations`（已改派给其他兄弟节点、归入 `root_only` 或已 `waived`），严禁要求当前节点在 `rework` 中补做或为此申请 `expand_scope` 越界实现兄弟节点的工作；\n' +
     '- 结合 `external_state` 避免盲目重试：仅在 `external_state.latest_check_target.reobserve_available === true` 时提议 `reobserve_checks`；若存在 `uncertain_outbox_count > 0` 或 `policy_summary.revoked_without_active === true`，不得绕过对账或引用失效策略；\n' +
     '- 若属于真实业务取舍、权限越界或缺乏授权，必须将缺口写入 `missing_authority` 并推荐 `escalate_human`（由人工决定），绝不可越权代答；\n' +
     '- `operator_summary` 必须用 1–3 句简明中文直接告诉人工操作者故障原因与建议动作。\n' +
@@ -150,6 +151,19 @@ export function buildSanitizedDiagnosisContext(input: {
   readonly stages: Awaited<ReturnType<typeof listManagedTicketStagesInTx>>
   readonly workflowScopePaths: readonly string[] | null
   readonly parentAcceptance?: readonly string[] | null
+  readonly obligationScope?: {
+    readonly ledger_revision: number
+    readonly assigned_obligations: readonly {
+      readonly obligation_id: string
+      readonly text: string
+    }[]
+    readonly excluded_obligations: readonly {
+      readonly obligation_id: string
+      readonly reason: string
+      readonly assigned_node_keys: readonly string[]
+      readonly text: string
+    }[]
+  }
   readonly policies: readonly DelegationPolicyVersion[]
   readonly now?: string
   readonly repoBinding?: RepoActionBinding | null
@@ -210,6 +224,7 @@ export function buildSanitizedDiagnosisContext(input: {
       : null,
     workflow_scope_paths: input.workflowScopePaths,
     ...(input.parentAcceptance === undefined ? {} : { parent_acceptance: input.parentAcceptance }),
+    ...(input.obligationScope === undefined ? {} : { obligation_scope: input.obligationScope }),
     ...(input.repoBinding === undefined
       ? {}
       : { repo_guardrails: buildRepoGuardrailsSnapshot(input.repoBinding) }),

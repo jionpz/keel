@@ -8,6 +8,27 @@ export function isRelativeScopePath(value: string): boolean {
   return value.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
+const CLEAN_PATH_SEGMENT_RE = /^(?:[A-Za-z0-9._@+-]|\[[A-Za-z0-9._-]+\])+$/
+
+/**
+ * 严格校验候选仓库路径是否为纯净路径（#721-34）：
+ * 兼容 `*`、Next.js 动态路由 `[id]`/`[...slug]` 与 `@scope`，
+ * 严禁包含空白、冒号 `:line`、引号、反引号、括号、控制字符或任何中日韩散文字符。
+ */
+export function isCleanRepoPathCandidate(value: string): boolean {
+  if (value === '*') return true
+  if (!isRelativeScopePath(value)) return false
+  const parts = value.split('/')
+  return parts.every((seg) => CLEAN_PATH_SEGMENT_RE.test(seg))
+}
+
+/** 剥除路径尾部附带的行号/列号后缀（如 `src/a.ts:42`、`src/a.ts:10-25`、`src/a.ts#L12-L30`）。 */
+export function stripRepoPathLineRef(value: string): string {
+  return value
+    .trim()
+    .replace(/(?::L?\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?|\(L?\d+(?:-\d+)?\))$/i, '')
+}
+
 export function stripScopePathTrailingSlashes(value: string): string {
   return value.replace(/\/+$/, '')
 }

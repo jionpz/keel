@@ -55,6 +55,8 @@ export type EscalationRecommendedExit =
   | 'reobserve_merge_checks'
   | 'requeue_elevated_review'
   | 'resume_technical_recovery'
+  | 'auto_expand_generated_scope'
+  | 'refresh_scope_expansion_options'
   | 'propose_repo_scope_followup'
   | 'cooldown_pause'
   | 'terminate_failed'
@@ -137,8 +139,29 @@ export interface ScopeExpansionReevalFacts {
   readonly isScopeExpansion: boolean
   readonly requestedPaths: readonly string[]
   readonly workflowScopePaths: readonly string[]
+  readonly ownerCeilingPaths?: readonly string[]
   readonly repoDefaultScopePaths: readonly string[] | null
   readonly parallelConflicts: readonly ParallelScopeConflict[]
+  readonly hasSiblingNodeScopeConflict?: boolean
+}
+
+const DETERMINISTIC_GENERATED_DIR_OR_FILE_RE =
+  /(?:^|\/)(?:generated|__generated__|gen)\/|\.(?:gen|generated)\.[A-Za-z0-9]+$|(?:^|\/)openapi(?:\.[A-Za-z0-9_-]+)?\.(?:json|ya?ml)$|(?:^|\/)schema(?:\.[A-Za-z0-9_-]+)?\.(?:graphql|gql|json)$|(?:^|\/)(?:routeTree\.gen\.ts|database\.types\.ts)$/i
+
+const DETERMINISTIC_LOCKFILE_RE =
+  /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|uv\.lock|poetry\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|pubspec\.lock|mix\.lock)$/
+
+/**
+ * 识别确定性同步生成产物或包管理锁文件（#721-13）：
+ * 当并行兄弟票写冲突已清零、路径位于工作流天花板内且未触碰红线/敏感路径时，允许自动解锁扩圈。
+ */
+export function isDeterministicGeneratedOrLockPath(filePath: string): boolean {
+  const clean = filePath
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/^\/+|\/+$/g, '')
+  if (clean === '' || clean === '*') return false
+  return DETERMINISTIC_GENERATED_DIR_OR_FILE_RE.test(clean) || DETERMINISTIC_LOCKFILE_RE.test(clean)
 }
 
 export interface EscalationAttributionFacts {
@@ -598,6 +621,8 @@ export function computeFactEpochTag(facts: {
   readonly checkpointProvenanceStatus?: string | null
   readonly prBaseSha?: string | null
   readonly checkConclusionDigest?: string | null
+  /** 并行写冲突摘要（#721-13）：冲突兄弟票完工后签名变化，立即触发 WAITING_HUMAN 扩圈重评。 */
+  readonly parallelConflictsSignature?: string | null
 }): string {
   return sha256CanonicalJson({
     controlGeneration: facts.controlGeneration,
@@ -612,6 +637,9 @@ export function computeFactEpochTag(facts: {
     checkpointProvenanceStatus: facts.checkpointProvenanceStatus ?? null,
     prBaseSha: facts.prBaseSha ?? null,
     checkConclusionDigest: facts.checkConclusionDigest ?? null,
+    ...(facts.parallelConflictsSignature === undefined || facts.parallelConflictsSignature === null
+      ? {}
+      : { parallelConflictsSignature: facts.parallelConflictsSignature }),
   })
 }
 
@@ -1262,10 +1290,33 @@ export function attributeEscalation(
         evidenceSummary,
       }
     }
+    const ceilingPaths =
+      se.ownerCeilingPaths !== undefined && se.ownerCeilingPaths.length > 0
+        ? se.ownerCeilingPaths
+        : se.workflowScopePaths
     const allWithinWorkflow =
-      se.workflowScopePaths.length > 0 &&
-      se.requestedPaths.every((p) => se.workflowScopePaths.some((wf) => pureScopeAllows(wf, p)))
+      ceilingPaths.length > 0 &&
+      se.requestedPaths.every((p) => ceilingPaths.some((wf) => pureScopeAllows(wf, p)))
     if (allWithinWorkflow) {
+      const hitsSensitiveForAuto = se.requestedPaths.some((p) =>
+        HIGH_AUTONOMY_SENSITIVE_CODE_PATHS.some((pat) => matchesProtectedPath(p, pat)),
+      )
+      const allDeterministicGenerated =
+        !hitsSensitiveForAuto &&
+        se.hasSiblingNodeScopeConflict !== true &&
+        se.requestedPaths.every((p) => isDeterministicGeneratedOrLockPath(p))
+      if (allDeterministicGenerated) {
+        return {
+          attribution: 'mechanically_recoverable_fault',
+          ownerOnly: false,
+          reevaluatable: true,
+          recommendedExit: 'auto_expand_generated_scope',
+          ownerOnlyReason:
+            '并行写冲突已清零，目标路径均为工作流授权范围内且非红线的确定性同步生成产物/锁文件，可自动批准扩圈并恢复执行。',
+          recheckAfter: null,
+          evidenceSummary: [...evidenceSummary, 'auto_expand_generated_scope=true'],
+        }
+      }
       if (coverage.hasDelegatedCoverage && !coverage.hasOwnerRequired) {
         return {
           attribution: 'delegatable_within_policy',
@@ -1276,6 +1327,26 @@ export function attributeEscalation(
             '目标路径位于父工作流总 scope_paths 内且有有效 scope: 委托规则覆盖，可自动重评估扩圈。',
           recheckAfter: null,
           evidenceSummary,
+        }
+      }
+      const hadParallelConflictLock =
+        request.constraints.includes('scope_expansion:parallel_write_conflict') ||
+        (!request.constraints.includes('scope_expansion:expandable') &&
+          !request.options.some(
+            (opt) =>
+              opt.action_kind === 'expand_scope' ||
+              /(?:扩展|扩大|放宽|追加|扩圈)[^\n]{0,32}scope/i.test(opt.text),
+          ))
+      if (hadParallelConflictLock && se.hasSiblingNodeScopeConflict !== true) {
+        return {
+          attribution: 'missing_or_denied_authority',
+          ownerOnly: true,
+          reevaluatable: true,
+          recommendedExit: 'refresh_scope_expansion_options',
+          ownerOnlyReason:
+            '并行写冲突已随兄弟任务完成解除，自动刷新人工决策选项并补回可执行 expand_scope 按钮。',
+          recheckAfter: null,
+          evidenceSummary: [...evidenceSummary, 'refresh_scope_expansion_options=true'],
         }
       }
       return {
