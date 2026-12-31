@@ -1304,7 +1304,7 @@ export async function tryReevaluateWaitingHuman(
         if (locked.current_stage === 'execute') {
           const adopted = await adoptManagedTicketCommitInTx(c, locked, now, { mode: 'autonomous' })
           if (adopted.ok) {
-            nextStage = 'verify'
+            nextStage = adopted.value.nextStage ?? 'verify'
             nextAttempts = Math.max(nextAttempts, adopted.value.attempt)
           }
         }
@@ -1496,7 +1496,7 @@ export async function tryReevaluateWaitingHuman(
         if (!adopted.ok) {
           return { kind: 'noop' as const }
         }
-        nextStage = 'verify'
+        nextStage = adopted.value.nextStage ?? 'verify'
         nextAttempts = Math.max(nextAttempts, adopted.value.attempt)
       }
       const cancelled = await cancelStaleDecisionRequestForReevalInTx(

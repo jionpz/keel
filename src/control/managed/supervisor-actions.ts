@@ -114,7 +114,7 @@ import {
   type listManagedTicketStagesInTx,
   ticketEvent,
 } from './ticket-store.js'
-import { snapshotAndResetWorktree } from './ticket-workspace.js'
+import { resolveExpectedTicketBranchInTx, snapshotAndResetWorktree } from './ticket-workspace.js'
 import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
@@ -1087,10 +1087,11 @@ export async function executeApprovedSupervisorActionInTx(
         if (!adopted.ok) {
           return rejectActionWithAudit(`adopt_commit 前置校验失败：${adopted.error.detail}`)
         }
+        const nextAdoptStage = adopted.value.nextStage ?? 'verify'
         assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
         await c.query(
           `UPDATE managed_ticket_task
-           SET status='READY', current_stage='verify', attempts=GREATEST(attempts,$2),
+           SET status='READY', current_stage=$6, attempts=GREATEST(attempts,$2),
                pending_decision_id=NULL, pending_decision_revision=NULL,
                control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=NULL,
                handoff=$4::jsonb,
@@ -1106,12 +1107,14 @@ export async function executeApprovedSupervisorActionInTx(
               activeRescue: activeRescueRecord,
             }),
             settleTime,
+            nextAdoptStage,
           ],
         )
         await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: 'adopt_commit',
           adoptedCommit: adopted.value.commit,
+          nextStage: nextAdoptStage,
           requestId: currentReq.id,
           controlGeneration: nextGen,
         })
@@ -1119,7 +1122,7 @@ export async function executeApprovedSupervisorActionInTx(
           kind: 'rescued',
           status: 'READY',
           action: 'adopt_commit',
-          detail: `已校验并采纳成品提交 ${adopted.value.commit}，进入 verify`,
+          detail: `已校验并采纳成品提交 ${adopted.value.commit}，进入 ${nextAdoptStage}`,
           plan,
         }
       }
@@ -1131,11 +1134,13 @@ export async function executeApprovedSupervisorActionInTx(
         }
         let backupRef: string | undefined
         if (assessment.kind !== 'clean') {
+          const expectedBranch = await resolveExpectedTicketBranchInTx(c, locked)
           const cleaned = await snapshotAndResetWorktree(
             locked.worktree_path,
             assessment.expectedInput,
             locked.id,
             settleTime,
+            expectedBranch,
           )
           if (!cleaned.ok) {
             return rejectActionWithAudit(`reset_worktree 备份重置失败：${cleaned.error.detail}`)

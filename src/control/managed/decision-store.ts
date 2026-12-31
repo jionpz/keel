@@ -42,7 +42,7 @@ import {
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
-import { snapshotAndResetWorktree } from './ticket-workspace.js'
+import { resolveExpectedTicketBranchInTx, snapshotAndResetWorktree } from './ticket-workspace.js'
 import {
   assertManagedWorkflowStatusTransition,
   finishManagedWorkflowCancellationInTx,
@@ -544,6 +544,7 @@ export async function answerManagedTicketDecision(
             await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
             return adopted
           }
+          const nextAdoptStage = adopted.value.nextStage ?? 'verify'
           assertManagedTicketStatusTransition(
             task.status,
             'READY',
@@ -551,7 +552,7 @@ export async function answerManagedTicketDecision(
           )
           await c.query(
             `UPDATE managed_ticket_task
-             SET status='READY', current_stage='verify',
+             SET status='READY', current_stage=$5,
                  pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=control_generation+1,
                  lease_token=NULL, lease_until=NULL, last_error=NULL,
@@ -564,6 +565,7 @@ export async function answerManagedTicketDecision(
               now,
               JSON.stringify(lastDecisionPatch),
               extendedMaxAttempts,
+              nextAdoptStage,
             ],
           )
           await syncNodeAndCancelWorkflowWritebackInTx(
@@ -576,11 +578,13 @@ export async function answerManagedTicketDecision(
         } else if (shouldContinue && optionActionKind === 'reset_worktree') {
           const stages = await listManagedTicketStagesInTx(c, task.id)
           const resetTarget = expectedInputCommit(task, stages)
+          const expectedBranch = await resolveExpectedTicketBranchInTx(c, task, { stages })
           const reset = await snapshotAndResetWorktree(
             task.worktree_path,
             resetTarget,
             task.id,
             now,
+            expectedBranch,
           )
           if (!reset.ok) {
             await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')

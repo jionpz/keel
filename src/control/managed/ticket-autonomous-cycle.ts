@@ -100,7 +100,9 @@ import {
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
+  reattachWorktreeToBoundBranch,
   resolveCommit,
+  resolveExpectedTicketBranchInTx,
   resolveSemanticCommitMessage,
   worktreeStateFingerprint,
 } from './ticket-workspace.js'
@@ -362,7 +364,7 @@ export async function runDeterministicLandStage(input: {
   if (verifyDefinition === undefined || reviewDefinition === undefined) {
     return pauseTicketWithError(claim, 'PROTOCOL_ERROR', '固定包缺少 verify 或 review 阶段定义')
   }
-  const after = await inspectTicketWorktree(claim.task.worktree_path)
+  let after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', after.error.detail)
   if (!after.value.clean) {
     return pauseTicketWithError(
@@ -377,6 +379,29 @@ export async function runDeterministicLandStage(input: {
       'WORKTREE_DRIFT',
       `worktree HEAD ${after.value.head} 与绑定输入 ${inputCommit} 不一致`,
     )
+  }
+  if (after.value.branch === 'HEAD' || !after.value.branch.startsWith('ai/')) {
+    const expectedBranch = await asRole('keel_control', (c) =>
+      resolveExpectedTicketBranchInTx(c, claim.task, { workflowNode }),
+    )
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: claim.task.worktree_path,
+      expectedBranch,
+      targetHeadSha: after.value.head,
+      baselineCommit: claim.task.baseline_commit,
+      expectedInputCommit: inputCommit,
+    })
+    if (reattached.ok && reattached.value.reattached) {
+      after = {
+        ...after,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
   }
   const changedDiff = await diffDigest(
     claim.task.worktree_path,
@@ -778,7 +803,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     )
   }
 
-  const worktree = await inspectTicketWorktree(claim.task.worktree_path)
+  let worktree = await inspectTicketWorktree(claim.task.worktree_path)
   if (!worktree.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', worktree.error.detail)
   if (!worktree.value.clean || worktree.value.head !== inputCommit) {
     return pauseTicketWithError(
@@ -788,6 +813,29 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         ? '并发 verify/review 启动前工作区必须干净'
         : `worktree HEAD ${worktree.value.head} 与绑定输入 ${inputCommit} 不一致`,
     )
+  }
+  if (worktree.value.branch === 'HEAD' || !worktree.value.branch.startsWith('ai/')) {
+    const expectedBranch = await asRole('keel_control', (c) =>
+      resolveExpectedTicketBranchInTx(c, claim.task, { workflowNode }),
+    )
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: claim.task.worktree_path,
+      expectedBranch,
+      targetHeadSha: worktree.value.head,
+      baselineCommit: claim.task.baseline_commit,
+      expectedInputCommit: inputCommit,
+    })
+    if (reattached.ok && reattached.value.reattached) {
+      worktree = {
+        ...worktree,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
   }
   const changedDiff = await diffDigest(
     claim.task.worktree_path,

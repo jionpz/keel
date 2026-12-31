@@ -362,6 +362,7 @@ export interface ListedIssue {
   readonly number: number
   readonly title: string
   readonly state: 'open' | 'closed'
+  readonly stateReason?: IssueStateReason
   readonly isPullRequest: boolean
   readonly labels: readonly string[]
   /** GitHub 原生未关闭前置依赖数；字段缺失或测试简写未提供时按无前置处理 */
@@ -4771,6 +4772,7 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
     number?: unknown
     title?: unknown
     state?: unknown
+    state_reason?: unknown
     labels?: unknown
     pull_request?: unknown
     issue_dependencies_summary?: unknown
@@ -4783,6 +4785,7 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
   }
   const openBlockers = parseOpenBlockers(item.issue_dependencies_summary)
   if (!openBlockers.ok) return openBlockers
+  const stateReason = parseIssueStateReason(item.state_reason)
   const createdAt =
     typeof item.created_at === 'string' && item.created_at.trim() !== ''
       ? item.created_at
@@ -4799,6 +4802,7 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
     number: item.number,
     title: item.title,
     state: item.state === 'closed' ? 'closed' : 'open',
+    ...(stateReason === undefined ? {} : { stateReason }),
     isPullRequest: item.pull_request !== undefined,
     labels: labelNames(item.labels),
     openBlockers: openBlockers.value,

@@ -2550,9 +2550,10 @@ describe('managed ingress remote mirror baseline', () => {
     )
     expect(timeoutRes.ok).toBe(true)
     if (timeoutRes.ok) {
-      expect(timeoutRes.value.kind).toBe('delta_spawned')
-      if (timeoutRes.value.kind === 'delta_spawned') {
-        expect(timeoutRes.value.failureCode).toBe('INTEGRATION_VERIFICATION_FAILED')
+      // #721-10：本地检查 RUN_TIMEOUT 归入 transient_infra 走退避重验，严禁派生 delta-repair 节点
+      expect(timeoutRes.value.kind).toBe('deferred_backoff')
+      if (timeoutRes.value.kind === 'deferred_backoff') {
+        expect(timeoutRes.value.code).toBe('ROOT_VERIFY_TRANSIENT')
       }
     }
     expect((await git(timeoutNode.worktree_path!, 'status', '--porcelain')).trim()).toBe('')

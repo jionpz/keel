@@ -40,7 +40,7 @@ import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
-import { normalizeIssueReferenceKey } from '../pr-description.js'
+import { normalizeIssueReferenceKey, stripManagedIssueTitleEnvelope } from '../pr-description.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   handleNativeMergeQueueEviction,
@@ -570,7 +570,7 @@ async function resolveMergeCommitForIntent(
   const latestCommitSubject = fullCommitMsg?.split('\n')[0]
   const rendered = renderMergeCommitMessage(repo.commit_policy, {
     issueNumber: dbFacts.issueNumber,
-    issueTitle: task.ticket_title,
+    issueTitle: stripManagedIssueTitleEnvelope(task.ticket_title),
     prNumber: claim.intent.pr_number ?? 0,
     prTitle: dbFacts.prTitle,
     ...(latestCommitSubject === undefined ? {} : { latestCommitSubject }),

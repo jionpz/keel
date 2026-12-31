@@ -853,6 +853,9 @@ function computeRootDefectProgressFingerprint(input: {
   })
 }
 
+export const DEFAULT_ROOT_VERIFICATION_TIMEOUT_MS = 300_000
+const MAX_SCALED_ROOT_VERIFICATION_TIMEOUT_MS = 900_000
+
 function classifyRootExecutionError(
   error: {
     readonly kind: ErrorKind
@@ -875,7 +878,11 @@ function classifyRootExecutionError(
   }
   const isTransient =
     source === 'local_check'
-      ? error.kind === 'HARNESS_UNAVAILABLE' || error.kind === 'WORKSPACE_ERROR'
+      ? error.kind === 'HARNESS_UNAVAILABLE' ||
+        error.kind === 'WORKSPACE_ERROR' ||
+        error.kind === 'RUN_TIMEOUT' ||
+        error.kind === 'RUN_STALLED' ||
+        error.kind === 'RUN_CANCELLED'
       : error.retryable === true || RETRYABLE[error.kind] === true
   if (isTransient) {
     return {
@@ -2383,11 +2390,40 @@ export async function reconcileWorkflowRootDelivery(
       }
     }
 
+    const repoTimeoutRow = (
+      await c.query<{ check_timeout_ms: number | null }>(
+        'SELECT check_timeout_ms FROM repo WHERE id = $1 LIMIT 1',
+        [wfRow.repo_id],
+      )
+    ).rows[0]
+    const repoCheckTimeoutMs =
+      typeof repoTimeoutRow?.check_timeout_ms === 'number' &&
+      Number.isSafeInteger(repoTimeoutRow.check_timeout_ms) &&
+      repoTimeoutRow.check_timeout_ms > 0
+        ? repoTimeoutRow.check_timeout_ms
+        : null
+    const priorTimeoutDeferredRow = (
+      await c.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count
+         FROM managed_workflow_event
+         WHERE workflow_id = $1
+           AND type = 'ManagedWorkflowRootVerificationDeferred'
+           AND (payload->>'graphVersion')::int = $2
+           AND payload->>'error_kind' IN ('RUN_TIMEOUT', 'RUN_STALLED')`,
+        [workflow.id, wfRow.current_graph_version],
+      )
+    ).rows[0]
+    const priorTimeoutDeferredCount = Number(priorTimeoutDeferredRow?.count ?? '0')
+
     return {
       skip: false as const,
       nodes,
       ledger: ledgerQuery.value,
       validEvidence,
+      repoCheckTimeoutMs,
+      priorTimeoutDeferredCount: Number.isFinite(priorTimeoutDeferredCount)
+        ? priorTimeoutDeferredCount
+        : 0,
       precheckSnapshot: {
         graphVersion: wfRow.current_graph_version,
         ledgerRevision: ledgerQuery.value.ledger_revision,
@@ -2414,7 +2450,14 @@ export async function reconcileWorkflowRootDelivery(
     })
   }
 
-  const { nodes, ledger, validEvidence, precheckSnapshot } = precheck
+  const {
+    nodes,
+    ledger,
+    validEvidence,
+    repoCheckTimeoutMs,
+    priorTimeoutDeferredCount,
+    precheckSnapshot,
+  } = precheck
   const unlockDeltaToReady = options.unlockDeltaToReady === true
 
   const nodeEvidenceMap = new Map<string, VerifiedNodeEvidenceRecord>()
@@ -2583,13 +2626,23 @@ export async function reconcileWorkflowRootDelivery(
     )
   }
 
+  const baseVerificationTimeoutMs =
+    options.verificationTimeoutMs ?? repoCheckTimeoutMs ?? DEFAULT_ROOT_VERIFICATION_TIMEOUT_MS
+  const effectiveVerificationTimeoutMs =
+    priorTimeoutDeferredCount > 0
+      ? Math.max(
+          baseVerificationTimeoutMs,
+          Math.min(baseVerificationTimeoutMs * 2, MAX_SCALED_ROOT_VERIFICATION_TIMEOUT_MS),
+        )
+      : baseVerificationTimeoutMs
+
   const combined = await runCombinedCandidateVerification(
     claim,
     nodes,
     nodeEvidenceMap,
     childLeafNodesMap,
     options.verifyRootIntegration,
-    options.verificationTimeoutMs ?? 60_000,
+    effectiveVerificationTimeoutMs,
   )
   if (!combined.ok) return combined
   const combinedVal = combined.value

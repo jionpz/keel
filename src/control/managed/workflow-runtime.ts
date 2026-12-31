@@ -34,6 +34,7 @@ import {
 } from '../../shared/redline-policy.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
+import { stripManagedIssueTitleEnvelope } from '../pr-description.js'
 import { readRepoVerification } from '../project-verification.js'
 import {
   deriveRepoOwnerBudgetCaps,
@@ -93,6 +94,7 @@ import {
   committedRepoConfigDigest,
   inspectRepositorySource,
   resolveCommit,
+  resolveExpectedTicketBranchInTx,
   snapshotAndResetWorktree,
 } from './ticket-workspace.js'
 import {
@@ -475,13 +477,17 @@ function deriveDirectAutonomousTicketId(workflow: ManagedWorkflow): string {
 
 function extractDirectAutonomousTitle(request: string): string {
   for (const rawLine of request.split(/\r?\n/)) {
-    const cleaned = rawLine
-      .trim()
-      .replace(/^#{1,6}\s+/, '')
-      .trim()
-    if (cleaned.length > 0) return cleaned.slice(0, 240)
+    const cleaned = stripManagedIssueTitleEnvelope(
+      rawLine
+        .trim()
+        .replace(/^#{1,6}\s+/, '')
+        .trim(),
+    ).trim()
+    if (cleaned.length > 0 && !/^GitHub\s+issue\s+\S+?[：:]\s*$/i.test(cleaned)) {
+      return cleaned.slice(0, 240)
+    }
   }
-  return request.trim().slice(0, 240) || 'Autonomous task'
+  return stripManagedIssueTitleEnvelope(request.trim()).slice(0, 240) || 'Autonomous task'
 }
 
 function extractDirectAutonomousAcceptance(
@@ -1576,15 +1582,23 @@ export async function tickManagedWorkflow(
       if (pendingRootReq === true) {
         return finish('WAITING_HUMAN', action, claim.workflow.last_error, extra)
       }
+      const explicitVerifyTimeoutMs = (worker.selectStage?.('verify') ?? worker).verifyTimeoutMs
+      const effectiveRootLeaseRunMs =
+        explicitVerifyTimeoutMs === undefined && worker.maxRunMs === undefined
+          ? undefined
+          : Math.max(worker.maxRunMs ?? 0, explicitVerifyTimeoutMs ?? 0)
       const guardedRoot = await withManagedWorkflowHeartbeat(
         claim,
-        managedExecutionLeaseSeconds(worker.maxRunMs),
+        managedExecutionLeaseSeconds(effectiveRootLeaseRunMs),
         () =>
           reconcileWorkflowRootDelivery(claim, routePackage, {
             ...(worker.pullRequests === undefined ? {} : { pullRequests: worker.pullRequests }),
             ...(worker.verifyRootIntegration === undefined
               ? {}
               : { verifyRootIntegration: worker.verifyRootIntegration }),
+            ...(explicitVerifyTimeoutMs === undefined
+              ? {}
+              : { verificationTimeoutMs: explicitVerifyTimeoutMs }),
             deferPassedSettlement: true,
             unlockDeltaToReady: true,
             now: tickNow,
@@ -2189,11 +2203,15 @@ export async function retryManagedWorkflow(
         if (!archiveOnly && ticket.status === 'PAUSED') {
           const assessment = await assessTicketResumeWorktree(c, ticket)
           if (assessment.kind === 'adoptable_commit' || assessment.kind === 'drifted') {
+            const expectedBranch = await resolveExpectedTicketBranchInTx(c, ticket, {
+              workflowNode: { workflow_id: workflow.id, node_key: node.node_key },
+            })
             const cleaned = await snapshotAndResetWorktree(
               ticket.worktree_path,
               assessment.expectedInput,
               ticket.id,
               retryNowIso,
+              expectedBranch,
             )
             if (!cleaned.ok) return cleaned
             await ticketEvent(c, ticket.id, 'ManagedTicketWorktreeCleaned', {

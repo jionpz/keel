@@ -838,13 +838,14 @@ export async function applyManagedRecovery(
           if (!adopted.ok) {
             throw makeError(adopted.error.kind, adopted.error.detail)
           }
+          const nextAdoptStage = adopted.value.nextStage ?? 'verify'
           const trigger = locked.status === 'WAITING_HUMAN' ? 'DecisionAccepted' : 'ResumeTicket'
           assertManagedTicketStatusTransition(locked.status, 'READY', trigger)
           const nextGen = Number(locked.control_generation) + 1
           await c.query(
             `UPDATE managed_ticket_task
            SET status='READY',
-               current_stage='verify',
+               current_stage=$5,
                attempts=GREATEST(attempts, $2),
                pending_decision_id=NULL,
                pending_decision_revision=NULL,
@@ -857,7 +858,7 @@ export async function applyManagedRecovery(
                  #- '{supervision,human_reeval}'),
                updated_at=$4
            WHERE id=$1`,
-            [locked.id, adopted.value.attempt, nextGen, now],
+            [locked.id, adopted.value.attempt, nextGen, now, nextAdoptStage],
           )
           await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
           await ticketEvent(c, locked.id, 'ManagedBatchRecoveryApplied', {

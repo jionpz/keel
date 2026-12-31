@@ -76,6 +76,7 @@ export interface OpenPrForExternalIssue {
   readonly ticketId: string
   readonly taskStatus: string
   readonly workflowId: string
+  readonly workflowStatus: ManagedWorkflowStatus
   readonly prNumber: number
   readonly prUrl: string | null
   readonly headBranch: string | null
@@ -160,7 +161,8 @@ export async function findBoundPrsForExternalIssueInTx(
 ): Promise<readonly OpenPrForExternalIssue[]> {
   const statusFilter = options.includeTerminal
     ? ''
-    : `AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')`
+    : `AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+         AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')`
   const excludeFilter = options.excludeTaskId === undefined ? '' : `AND t.id <> $3`
   const params =
     options.excludeTaskId === undefined
@@ -172,6 +174,7 @@ export async function findBoundPrsForExternalIssueInTx(
       ticket_id: string
       task_status: string
       workflow_id: string
+      workflow_status: ManagedWorkflowStatus
       pr_number: number | null
       pr_url: string | null
       head_branch: string | null
@@ -180,6 +183,7 @@ export async function findBoundPrsForExternalIssueInTx(
               t.ticket_id,
               t.status AS task_status,
               w.id AS workflow_id,
+              w.status AS workflow_status,
               COALESCE(ct.pr_number, (t.handoff->'pull_request'->>'number')::int) AS pr_number,
               COALESCE(ct.pr_url, t.handoff->'pull_request'->>'url') AS pr_url,
               COALESCE(ct.head_branch, t.handoff->'pull_request'->>'head_branch') AS head_branch
@@ -204,7 +208,7 @@ export async function findBoundPrsForExternalIssueInTx(
          ${statusFilter}
          ${excludeFilter}
          AND COALESCE(ct.pr_number, (t.handoff->'pull_request'->>'number')::int) IS NOT NULL
-       ORDER BY t.created_at ASC`,
+       ORDER BY (w.status = 'DONE') ASC, t.created_at DESC`,
       params,
     )
   ).rows
@@ -215,6 +219,7 @@ export async function findBoundPrsForExternalIssueInTx(
       ticketId: r.ticket_id,
       taskStatus: r.task_status,
       workflowId: r.workflow_id,
+      workflowStatus: r.workflow_status,
       prNumber: r.pr_number,
       prUrl: r.pr_url,
       headBranch: r.head_branch,

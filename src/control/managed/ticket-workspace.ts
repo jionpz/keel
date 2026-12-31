@@ -6,7 +6,10 @@ import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
+import {
+  isDefaultConventionalCommitSubject,
+  type ManagedBranchCommitRecord,
+} from '../../shared/commit-policy.js'
 import { objectRecord } from '../../shared/json-record.js'
 import { resolveGitRemoteTimeoutMs } from '../../shared/managed-limits.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
@@ -583,6 +586,232 @@ export async function committedRepoConfigDigest(path: string, commit: string): P
   }
 }
 
+export function formatWorkflowNodeBranch(workflowId: string, nodeKey: string): string {
+  const suffix = nodeKey.replace(/[^A-Za-z0-9._-]/g, '-')
+  return `ai/wf-${workflowId.slice(0, 8)}-${suffix}`
+}
+
+export async function listLocalAiBranches(worktreePath: string): Promise<readonly string[]> {
+  try {
+    const out = await git(worktreePath, [
+      'for-each-ref',
+      '--format=%(refname:short)',
+      'refs/heads/ai/',
+    ])
+    return out
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('ai/'))
+  } catch {
+    return []
+  }
+}
+
+async function localBranchExists(worktreePath: string, branch: string): Promise<boolean> {
+  if (!branch.startsWith('ai/')) return false
+  try {
+    await git(worktreePath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 确定性解析 ticket 绑定的 `ai/*` 分支（#721-35）：
+ * 1. 已登记在 `handoff.pull_request.head_branch` / `handoff.head_branch` 的 `ai/*` 分支；
+ * 2. 历史阶段记录 `evidence.git.branch` 中最近一次合法的 `ai/*` 分支；
+ * 3. 绑定的 workflow 节点分支 `ai/wf-<wf8>-<nodeKey>`（若该本地分支不存在且工作树恰有唯一一条 `refs/heads/ai/*`，优先复用既有唯一分支以兼容独立绑定夹具）；
+ * 4. 无 workflow 节点时回查本地唯一 `refs/heads/ai/*` 分支，仍无则回退 `ai/ticket-<task8>`。
+ */
+export async function resolveExpectedTicketBranchInTx(
+  c: {
+    query<R = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<{ readonly rows: readonly R[] }>
+  },
+  task: {
+    readonly id: string
+    readonly worktree_path: string
+    readonly handoff?: unknown
+  },
+  options: {
+    readonly workflowNode?: {
+      readonly workflow_id: string
+      readonly node_key?: string
+    } | null
+    readonly stages?: readonly { readonly evidence: unknown }[]
+  } = {},
+): Promise<string> {
+  const handoffObj = objectRecord(task.handoff)
+  const prBranch = objectRecord(handoffObj?.pull_request)?.head_branch
+  if (typeof prBranch === 'string' && prBranch.startsWith('ai/')) {
+    return prBranch
+  }
+  const handoffBranch = handoffObj?.head_branch
+  if (typeof handoffBranch === 'string' && handoffBranch.startsWith('ai/')) {
+    return handoffBranch
+  }
+
+  if (options.stages !== undefined) {
+    for (let idx = options.stages.length - 1; idx >= 0; idx -= 1) {
+      const stageBranch = objectRecord(objectRecord(options.stages[idx]?.evidence)?.git)?.branch
+      if (typeof stageBranch === 'string' && stageBranch.startsWith('ai/')) {
+        return stageBranch
+      }
+    }
+  } else {
+    const stageRow = (
+      await c.query<{ branch: string | null }>(
+        `SELECT evidence->'git'->>'branch' AS branch
+         FROM managed_ticket_stage
+         WHERE task_id = $1
+           AND (evidence->'git'->>'branch') LIKE 'ai/%'
+         ORDER BY attempt DESC, started_at DESC
+         LIMIT 1`,
+        [task.id],
+      )
+    ).rows[0]
+    if (typeof stageRow?.branch === 'string' && stageRow.branch.startsWith('ai/')) {
+      return stageRow.branch
+    }
+  }
+
+  let resolvedWfNode: { readonly workflow_id: string; readonly node_key: string } | null = null
+  if (
+    options.workflowNode !== undefined &&
+    options.workflowNode !== null &&
+    typeof options.workflowNode.node_key === 'string' &&
+    options.workflowNode.node_key !== ''
+  ) {
+    resolvedWfNode = {
+      workflow_id: options.workflowNode.workflow_id,
+      node_key: options.workflowNode.node_key,
+    }
+  } else if (options.workflowNode !== null) {
+    const row = (
+      await c.query<{ workflow_id: string; node_key: string }>(
+        `SELECT n.workflow_id, n.node_key
+         FROM managed_workflow_node n
+         LEFT JOIN managed_workflow w
+           ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.ticket_task_id = $1
+         ORDER BY (w.id IS NOT NULL) DESC, n.graph_version DESC
+         LIMIT 1`,
+        [task.id],
+      )
+    ).rows[0]
+    resolvedWfNode = row ?? null
+  }
+
+  const localAiBranches = await listLocalAiBranches(task.worktree_path)
+  if (resolvedWfNode !== null) {
+    const wfBranch = formatWorkflowNodeBranch(resolvedWfNode.workflow_id, resolvedWfNode.node_key)
+    if (await localBranchExists(task.worktree_path, wfBranch)) {
+      return wfBranch
+    }
+    if (localAiBranches.length === 1 && localAiBranches[0] !== undefined) {
+      return localAiBranches[0]
+    }
+    return wfBranch
+  }
+
+  if (localAiBranches.length === 1 && localAiBranches[0] !== undefined) {
+    return localAiBranches[0]
+  }
+  return `ai/ticket-${task.id.slice(0, 8)}`
+}
+
+/**
+ * 当工作树处于 detached `HEAD`（`branch === 'HEAD'`）或偏离绑定 `ai/*` 分支时，
+ * 在核验工作树干净度与祖先合法性后无损执行 `git checkout -B <expectedBranch> <targetHeadSha>` 原地归位（#721-35）。
+ */
+export async function reattachWorktreeToBoundBranch(input: {
+  readonly worktreePath: string
+  readonly expectedBranch: string
+  readonly targetHeadSha: string
+  readonly baselineCommit?: string
+  readonly expectedInputCommit?: string
+  readonly requireClean?: boolean
+}): Promise<
+  Result<
+    TicketWorktreeState & {
+      readonly reattached: boolean
+      readonly previousBranch: string
+    }
+  >
+> {
+  const { worktreePath, expectedBranch, targetHeadSha } = input
+  if (!expectedBranch.startsWith('ai/')) {
+    return err(makeError('WORKSPACE_ERROR', `绑定分支名 ${expectedBranch} 非法（必须以 ai/ 开头）`))
+  }
+  if (!VALID_COMMIT_HEX_PREFIX.test(targetHeadSha)) {
+    return err(makeError('WORKSPACE_ERROR', `归位目标提交 ${targetHeadSha} 非法`))
+  }
+  try {
+    await git(worktreePath, ['check-ref-format', '--branch', expectedBranch])
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', `绑定分支名 ${expectedBranch} 不符合 Git 分支格式`))
+  }
+
+  const current = await inspectTicketWorktree(worktreePath)
+  if (!current.ok) return current
+  if (current.value.branch === expectedBranch && current.value.head === targetHeadSha) {
+    return ok({
+      ...current.value,
+      reattached: false,
+      previousBranch: current.value.branch,
+    })
+  }
+  if (input.requireClean !== false && !current.value.clean) {
+    return ok({
+      ...current.value,
+      reattached: false,
+      previousBranch: current.value.branch,
+    })
+  }
+  if (current.value.head !== targetHeadSha) {
+    return ok({
+      ...current.value,
+      reattached: false,
+      previousBranch: current.value.branch,
+    })
+  }
+  if (input.expectedInputCommit !== undefined || input.baselineCommit !== undefined) {
+    const matchesExpected =
+      input.expectedInputCommit !== undefined && targetHeadSha === input.expectedInputCommit
+    const validDescendant =
+      input.baselineCommit !== undefined &&
+      (await isAncestor(worktreePath, input.baselineCommit, targetHeadSha))
+    if (!matchesExpected && !validDescendant) {
+      return ok({
+        ...current.value,
+        reattached: false,
+        previousBranch: current.value.branch,
+      })
+    }
+  }
+
+  try {
+    await git(worktreePath, ['checkout', '-B', expectedBranch, targetHeadSha])
+  } catch (error) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `工作树归位分支 ${expectedBranch} 失败：${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+  const after = await inspectTicketWorktree(worktreePath)
+  if (!after.ok) return after
+  return ok({
+    ...after.value,
+    reattached: after.value.branch === expectedBranch,
+    previousBranch: current.value.branch,
+  })
+}
+
 export async function createTicketRepository(
   repoPath: string,
   path: string,
@@ -591,6 +820,7 @@ export async function createTicketRepository(
   sourceBranch?: string,
   timeoutMs?: number,
 ): Promise<void> {
+  const existedBefore = (await lstat(path).catch(() => null)) !== null
   const effectiveCloneTimeoutMs =
     typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
       ? timeoutMs
@@ -620,8 +850,17 @@ export async function createTicketRepository(
         ]
   // --no-local 走 Git 对象传输，不复制源仓库的硬链接、alternates、配置或 hooks；
   // 指定 sourceBranch 时仅拉取基线引用，避免把同镜像下其他工作流的基线带入副本。
-  await withTrustedGitDirectory((gitDir) => git(gitDir, cloneArgs, false, effectiveCloneTimeoutMs))
-  await git(path, ['checkout', '-b', branch, base], false, effectiveCloneTimeoutMs)
+  try {
+    await withTrustedGitDirectory((gitDir) =>
+      git(gitDir, cloneArgs, false, effectiveCloneTimeoutMs),
+    )
+    await git(path, ['checkout', '-b', branch, base], false, effectiveCloneTimeoutMs)
+  } catch (error) {
+    if (!existedBefore) {
+      await rm(path, { recursive: true, force: true }).catch(() => undefined)
+    }
+    throw error
+  }
 }
 
 export async function diffDigest(
@@ -1029,12 +1268,22 @@ export async function snapshotAndResetWorktree(
   expectedInput: string,
   taskId: string,
   nowIso: string,
+  expectedBranch?: string | null,
 ): Promise<Result<SnapshotAndResetResult>> {
   if (!(await commitExists(path, expectedInput))) {
     return err(makeError('WORKSPACE_ERROR', `目标基线 commit ${expectedInput} 不存在，拒绝 reset`))
   }
   const before = await inspectTicketWorktree(path)
   if (!before.ok) return before
+
+  let targetBranch =
+    typeof expectedBranch === 'string' && expectedBranch.startsWith('ai/') ? expectedBranch : null
+  if (targetBranch === null && before.value.branch === 'HEAD') {
+    const localAi = await listLocalAiBranches(path)
+    if (localAi.length === 1 && localAi[0] !== undefined) {
+      targetBranch = localAi[0]
+    }
+  }
 
   const fromHead = before.value.head
   const hadDirtyWip = !before.value.clean
@@ -1094,7 +1343,14 @@ export async function snapshotAndResetWorktree(
 
   try {
     await git(path, ['update-ref', backupRef, backupCommit])
-    await git(path, ['reset', '--hard', expectedInput])
+    if (
+      targetBranch !== null &&
+      (before.value.branch === 'HEAD' || before.value.branch !== targetBranch)
+    ) {
+      await git(path, ['checkout', '--force', '-B', targetBranch, expectedInput])
+    } else {
+      await git(path, ['reset', '--hard', expectedInput])
+    }
     await git(path, ['clean', '-fd'])
   } catch (error) {
     return err(
@@ -1107,11 +1363,15 @@ export async function snapshotAndResetWorktree(
 
   const after = await inspectTicketWorktree(path)
   if (!after.ok) return after
-  if (!after.value.clean || after.value.head !== expectedInput) {
+  if (
+    !after.value.clean ||
+    after.value.head !== expectedInput ||
+    (targetBranch !== null && after.value.branch !== targetBranch)
+  ) {
     return err(
       makeError(
         'WORKSPACE_ERROR',
-        `工作区重置后核验未通过：clean=${String(after.value.clean)}, head=${after.value.head}, expected=${expectedInput}`,
+        `工作区重置后核验未通过：clean=${String(after.value.clean)}, head=${after.value.head}, expected=${expectedInput}, branch=${after.value.branch}`,
       ),
     )
   }
@@ -1189,9 +1449,62 @@ export async function resolveEffectiveDiffBase(
   return resolveTaskEffectiveBaseSha(worktreePath, task, headSha)
 }
 
+async function readChronologicalBranchCommitMessages(
+  worktreePath: string,
+  effectiveBase: string,
+  headSha: string,
+): Promise<readonly { readonly sha: string; readonly message: string }[]> {
+  const parseLogOutput = (
+    raw: string,
+  ): readonly { readonly sha: string; readonly message: string }[] => {
+    const items: Array<{ readonly sha: string; readonly message: string }> = []
+    for (const chunk of raw.split('\x1e')) {
+      const trimmed = chunk.replace(/^\n+/, '')
+      if (trimmed === '') continue
+      const sepIdx = trimmed.indexOf('\x00')
+      if (sepIdx <= 0) continue
+      const sha = trimmed.slice(0, sepIdx).trim()
+      const message = trimmed.slice(sepIdx + 1).trim()
+      if (VALID_HEX_SHA.test(sha) && message !== '') {
+        items.push({ sha, message })
+      }
+    }
+    return items
+  }
+  const firstParentRaw = await git(
+    worktreePath,
+    [
+      'log',
+      '--first-parent',
+      '--no-merges',
+      '--reverse',
+      '--format=%H%x00%B%x1e',
+      `${effectiveBase}^{commit}..${headSha}^{commit}`,
+    ],
+    true,
+  ).catch(() => '')
+  const firstParentItems = parseLogOutput(firstParentRaw)
+  if (firstParentItems.length > 0) return firstParentItems
+
+  const fallbackRaw = await git(
+    worktreePath,
+    [
+      'log',
+      '--no-merges',
+      '--reverse',
+      '--format=%H%x00%B%x1e',
+      `${effectiveBase}^{commit}..${headSha}^{commit}`,
+    ],
+    true,
+  ).catch(() => '')
+  return parseLogOutput(fallbackRaw)
+}
+
 /**
- * 提取业务提交消息：若 `headSha` 为 `merge_sync` 产生的合并提交（>=2 个父提交），
- * 优先回溯 `handoff.merge_sync.execute_commit_sha` 或 `effectiveBase..headSha` 区间内最新非合并业务提交。
+ * 提取分支主业务提交消息（#721-26）：
+ * - 当 `effectiveBase..headSha` 区间包含多条非 merge 提交（例如 `execute` 主提交后经历多轮 `verify`/`review` 返工补丁）时，
+ *   按时间正序（`--reverse`）优先选取该分支最早符合 Conventional Commits 的主提交，若均非 Conventional Commits 则回退首条非 merge 提交；
+ * - 若 `headSha` 为 `merge_sync` 合并提交且区间为空，再回溯 `handoff.merge_sync.execute_commit_sha` 或 `headSha`。
  */
 export async function resolveSemanticCommitMessage(
   worktreePath: string,
@@ -1200,6 +1513,21 @@ export async function resolveSemanticCommitMessage(
 ): Promise<string | null> {
   if (!VALID_HEX_SHA.test(headSha)) return commitMessage(worktreePath, headSha)
   try {
+    const effectiveBase = await resolveEffectiveDiffBase(worktreePath, task, headSha)
+    if (VALID_HEX_SHA.test(effectiveBase) && effectiveBase !== headSha) {
+      const branchCommits = await readChronologicalBranchCommitMessages(
+        worktreePath,
+        effectiveBase,
+        headSha,
+      )
+      if (branchCommits.length > 0) {
+        const earliestConventional = branchCommits.find((entry) => {
+          const subject = (entry.message.split('\n', 1)[0] ?? '').trim()
+          return isDefaultConventionalCommitSubject(subject)
+        })
+        return (earliestConventional ?? branchCommits[0])?.message ?? null
+      }
+    }
     const revListLine = await git(worktreePath, ['rev-list', '--parents', '-n', '1', headSha])
     const parts = revListLine.trim().split(/\s+/).filter(Boolean)
     const parentCount = Math.max(0, parts.length - 1)
@@ -1218,18 +1546,6 @@ export async function resolveSemanticCommitMessage(
       if (execParents.trim().split(/\s+/).filter(Boolean).length <= 2) {
         return commitMessage(worktreePath, execSha)
       }
-    }
-    const effectiveBase = await resolveEffectiveDiffBase(worktreePath, task, headSha)
-    const semanticSha = await git(worktreePath, [
-      'log',
-      '--no-merges',
-      '-n',
-      '1',
-      '--format=%H',
-      `${effectiveBase}..${headSha}`,
-    ])
-    if (VALID_HEX_SHA.test(semanticSha)) {
-      return commitMessage(worktreePath, semanticSha)
     }
   } catch {
     // 回退到读取 headSha 提交消息

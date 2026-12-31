@@ -87,7 +87,9 @@ import { runVerificationReports, type VerifyExecRun } from './ticket-verificatio
 import {
   inspectTicketWorktree,
   isAncestor,
+  reattachWorktreeToBoundBranch,
   resolveCommit,
+  resolveExpectedTicketBranchInTx,
   resolveSemanticCommitMessage,
   type TicketWorktreeState,
   worktreeStateFingerprint,
@@ -318,11 +320,22 @@ export async function assessTicketResumeWorktree(
   if (!worktree.ok) {
     return { kind: 'missing_worktree', expectedInput, detail: worktree.error.detail }
   }
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  const expectedBranch = await resolveExpectedTicketBranchInTx(c, task, {
+    workflowNode,
+    stages: previous,
+  })
   if (worktree.value.clean && worktree.value.head === expectedInput) {
+    if (worktree.value.branch === 'HEAD') {
+      return {
+        kind: 'drifted',
+        expectedInput,
+        head: worktree.value.head,
+        clean: true,
+      }
+    }
     return { kind: 'clean', expectedInput }
   }
-
-  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
   if (
     task.current_stage === 'execute' &&
     commitPolicyReworkForTask(
@@ -368,10 +381,14 @@ export async function assessTicketResumeWorktree(
   }
 
   if (
-    task.current_stage === 'execute' &&
+    ['execute', 'verify', 'review', 'land'].includes(task.current_stage) &&
     worktree.value.clean &&
     worktree.value.head !== expectedInput
   ) {
+    const candidateWorktree =
+      worktree.value.branch === 'HEAD' || !worktree.value.branch.startsWith('ai/')
+        ? { ...worktree.value, branch: expectedBranch }
+        : worktree.value
     const repoBinding = await getRepoBinding(task.repo_id)
     const provenance = await verifyWorktreeCommitProvenance({
       task,
@@ -379,7 +396,7 @@ export async function assessTicketResumeWorktree(
       workflowNode,
       repoBinding,
       expectedInput,
-      worktree: worktree.value,
+      worktree: candidateWorktree,
       mode: options.mode ?? 'operator_explicit',
       dbClient: c,
     })
@@ -482,15 +499,45 @@ export async function reverifyAcceptedExecuteInTx(
   )
     return false
 
-  const worktree = await inspectTicketWorktree(task.worktree_path)
+  let worktree = await inspectTicketWorktree(task.worktree_path)
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (
+    worktree.ok &&
+    worktree.value.clean &&
+    worktree.value.head === head &&
+    (worktree.value.branch === 'HEAD' || !worktree.value.branch.startsWith('ai/'))
+  ) {
+    const expectedBranch = await resolveExpectedTicketBranchInTx(c, task, {
+      workflowNode,
+      stages: previous,
+    })
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: task.worktree_path,
+      expectedBranch,
+      targetHeadSha: head,
+      baselineCommit: task.baseline_commit,
+      expectedInputCommit: head,
+    })
+    if (reattached.ok && reattached.value.reattached) {
+      worktree = {
+        ...worktree,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
+  }
   if (
     !worktree.ok ||
     !worktree.value.clean ||
     worktree.value.head !== head ||
-    worktree.value.branch !== git.branch
+    (worktree.value.branch !== git.branch &&
+      !(git.branch === 'HEAD' && worktree.value.branch.startsWith('ai/')))
   )
     return false
-  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
   let reusedFromEvidenceId: string | null = source.reused_from_evidence_id
   if (workflowNode !== null) {
     let priorProof = await c.query<{ id: string }>(
@@ -616,20 +663,27 @@ export async function reverifyAcceptedExecuteInTx(
 }
 
 /**
- * 校验工作区里领先于 `expectedInput` 的已提交成品并写入合法的 `execute` 阶段与
- * workflow 证据，把 PAUSED 在 `execute` 的 ticket 直接推进到 `READY / verify`。
+ * 校验工作区里的已提交成品（支持 `execute | verify | review | land` 阶段，并自动归位游离的 `ai/*` 分支）：
+ * 写入合法的 `execute` 阶段与 workflow 证据；若停在 `land` 且当前 `head` 已具备同提交的有效 `verify` + `review` 证据，
+ * 保持 `nextStage = 'land'` 直接恢复确定性交付，否则推进到 `READY / verify`（#721-35）。
  */
 export async function adoptManagedTicketCommitInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   now: string,
   options: { readonly mode?: 'autonomous' | 'operator_explicit' } = {},
-): Promise<Result<{ readonly commit: string; readonly attempt: number }>> {
-  if (task.current_stage !== 'execute' && task.current_stage !== 'verify') {
+): Promise<
+  Result<{
+    readonly commit: string
+    readonly attempt: number
+    readonly nextStage: 'verify' | 'land'
+  }>
+> {
+  if (!['execute', 'verify', 'review', 'land'].includes(task.current_stage)) {
     return err(
       makeError(
         'CONFLICT',
-        `只有停在 execute 或 verify 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
+        `只有停在 execute、verify、review 或 land 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
       ),
     )
   }
@@ -642,16 +696,66 @@ export async function adoptManagedTicketCommitInTx(
 
   const previous = await listManagedTicketStagesInTx(c, task.id)
   const expectedInput = expectedInputCommit(task, previous)
-  const worktree = await inspectTicketWorktree(task.worktree_path)
+  let worktree = await inspectTicketWorktree(task.worktree_path)
   if (!worktree.ok) return err(makeError('WORKSPACE_ERROR', worktree.error.detail))
   const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  const expectedBranch = await resolveExpectedTicketBranchInTx(c, task, {
+    workflowNode,
+    stages: previous,
+  })
+  if (
+    worktree.value.clean &&
+    (worktree.value.branch === 'HEAD' || !worktree.value.branch.startsWith('ai/'))
+  ) {
+    const reattached = await reattachWorktreeToBoundBranch({
+      worktreePath: task.worktree_path,
+      expectedBranch,
+      targetHeadSha: worktree.value.head,
+      baselineCommit: task.baseline_commit,
+      expectedInputCommit: expectedInput,
+    })
+    if (!reattached.ok) return reattached
+    if (reattached.value.reattached) {
+      worktree = {
+        ...worktree,
+        value: {
+          path: reattached.value.path,
+          head: reattached.value.head,
+          branch: reattached.value.branch,
+          clean: reattached.value.clean,
+        },
+      }
+    }
+  }
+
+  const isSameHeadStageAdoption =
+    task.current_stage !== 'execute' &&
+    worktree.value.clean &&
+    worktree.value.head === expectedInput &&
+    expectedInput !== task.baseline_commit
+  const priorSameHeadExec = isSameHeadStageAdoption
+    ? [...previous]
+        .reverse()
+        .find(
+          (record) =>
+            record.stage === 'execute' &&
+            (record.status === 'SUCCEEDED' || record.status === 'REUSED') &&
+            record.output_commit === expectedInput,
+        )
+    : undefined
+  const provenanceBaseInput = isSameHeadStageAdoption
+    ? priorSameHeadExec !== undefined && priorSameHeadExec.input_commit !== expectedInput
+      ? priorSameHeadExec.input_commit
+      : task.baseline_commit
+    : expectedInput
+
   const repoBinding = await getRepoBinding(task.repo_id)
   const provenance = await verifyWorktreeCommitProvenance({
     task,
     previous,
     workflowNode,
     repoBinding,
-    expectedInput,
+    expectedInput: provenanceBaseInput,
     worktree: worktree.value,
     mode: options.mode ?? 'operator_explicit',
     dbClient: c,
@@ -701,23 +805,71 @@ export async function adoptManagedTicketCommitInTx(
       scope_paths: expanded.value.nextScopePaths,
     }
   }
+
+  let canKeepLandStage = false
+  if (
+    isSameHeadStageAdoption &&
+    task.current_stage === 'land' &&
+    (provenance.value.autoExpandPaths?.length ?? 0) === 0
+  ) {
+    const hasStageProof = (stageName: 'verify' | 'review'): boolean => {
+      const latest = previous.filter((rec) => rec.stage === stageName).at(-1)
+      if (
+        latest === undefined ||
+        (latest.status !== 'SUCCEEDED' && latest.status !== 'REUSED') ||
+        latest.input_commit !== head ||
+        latest.output_commit !== head ||
+        latest.package_digest !== task.package_digest
+      ) {
+        return false
+      }
+      const gitObj = objectRecord(objectRecord(latest.evidence)?.git)
+      return gitObj?.diff_digest === changedDiff.value
+    }
+    let hasWorkflowProof = true
+    if (effectiveWorkflowNode !== null) {
+      const validRows = await c.query<{ stage: string }>(
+        `SELECT DISTINCT stage
+         FROM managed_workflow_evidence
+         WHERE workflow_id = $1
+           AND graph_version = $2
+           AND node_id = $3
+           AND status = 'VALID'
+           AND stage IN ('verify', 'review')
+           AND input_commit = $4
+           AND diff_digest = $5`,
+        [
+          effectiveWorkflowNode.workflow_id,
+          effectiveWorkflowNode.graph_version,
+          effectiveWorkflowNode.id,
+          head,
+          changedDiff.value,
+        ],
+      )
+      const stagesSet = new Set(validRows.rows.map((r) => r.stage))
+      hasWorkflowProof = stagesSet.has('verify') && stagesSet.has('review')
+    }
+    canKeepLandStage = hasStageProof('verify') && hasStageProof('review') && hasWorkflowProof
+  }
+  const nextStage: 'verify' | 'land' = canKeepLandStage ? 'land' : 'verify'
+
   const inputDigest = sha256CanonicalJson({
     adopted_commit: head,
-    expected_input: expectedInput,
+    expected_input: provenanceBaseInput,
     package_digest: task.package_digest,
   })
   const result: ManagedTicketStageResult = {
     schema_version: '1.0',
     stage: 'execute',
     status: 'completed',
-    summary: `控制面校验并采纳已提交成品 ${head}，进入 verify`,
+    summary: `控制面校验并采纳已提交成品 ${head}，进入 ${nextStage}`,
     commit: head,
     worktree_head: head,
   }
   const evidence = {
     git: {
       baseline_commit: task.baseline_commit,
-      input_commit: expectedInput,
+      input_commit: provenanceBaseInput,
       output_commit: head,
       branch: worktree.value.branch,
       clean: true,
@@ -729,7 +881,7 @@ export async function adoptManagedTicketCommitInTx(
     adopted_commit: {
       source: 'ticket_resume',
       adopted_at: now,
-      previous_input_commit: expectedInput,
+      previous_input_commit: provenanceBaseInput,
     },
   }
   const outputDigest = sha256CanonicalJson(result)
@@ -746,7 +898,7 @@ export async function adoptManagedTicketCommitInTx(
       attempt,
       task.package_digest,
       task.baseline_commit,
-      expectedInput,
+      provenanceBaseInput,
       head,
       inputDigest,
       outputDigest,
@@ -764,7 +916,7 @@ export async function adoptManagedTicketCommitInTx(
       effectiveWorkflowNode.workflow_id,
       effectiveWorkflowNode.id,
       'execute commit adopted by ticket-resume',
-      ['execute', 'verify', 'review', 'land'],
+      nextStage === 'land' ? ['execute', 'land'] : ['execute', 'verify', 'review', 'land'],
     )
   }
   await recordWorkflowStageEvidence(
@@ -782,11 +934,12 @@ export async function adoptManagedTicketCommitInTx(
   await ticketEvent(c, task.id, 'ManagedTicketCommitAdopted', {
     stageId,
     attempt,
-    expectedInputCommit: expectedInput,
+    expectedInputCommit: provenanceBaseInput,
     adoptedCommit: head,
     diffDigest: changedDiff.value,
+    nextStage,
   })
-  return ok({ commit: head, attempt })
+  return ok({ commit: head, attempt, nextStage })
 }
 
 /** 只销毁推进资格，不清历史。复用审查与外部授权仍走现有门禁。 */
