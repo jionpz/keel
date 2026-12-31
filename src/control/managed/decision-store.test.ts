@@ -759,13 +759,22 @@ describe('决策台账 store', () => {
     expect(unavailableReset.question).not.toContain('请选 reset_worktree')
     expect(unavailableReset.question).toContain('不会执行重置')
     expect(unavailableReset.options).toEqual(['核对检查', '停止并等待人工处理'])
+    // #721 (#8/#12)：alternatives 列表属于天问排除其他方案的说明文本，严禁映射为人工按钮，缺省回退至正向确认 + 停止菜单
     const inferredMenu = buildCleanOwnerEscalationSpec({
       currentActionCategory: 'supervisor_recovery',
       currentQuestion: '检查回执不完整。建议重置工作区。',
-      alternatives: ['rework (option-3)', 'reobserve_checks（option-1）：无效', '核对现场'],
+      alternatives: [
+        'rework (option-3)',
+        'reobserve_checks（option-1）：无效',
+        '重跑 CI 不会变绿，先不采用',
+        '核对现场',
+      ],
     })
     expect(inferredMenu.question).toContain('不会执行重置')
-    expect(inferredMenu.options).toEqual(['核对现场', '取消并停止当前任务（拒绝本次变更）'])
+    expect(inferredMenu.options).toEqual([
+      '确认已按业务目标完成处置，允许继续执行',
+      '取消并停止当前任务（拒绝本次变更）',
+    ])
     expect(ownerAuthSpec.optionSpecs).toEqual([
       { text: '取消旧配置并切换到 OAuth', control_effect: 'approve_once' },
       { text: '停止并等待人工处理', control_effect: 'stop_and_wait', action_kind: 'stop_and_wait' },

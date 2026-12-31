@@ -71,11 +71,13 @@
 - `expand_scope`：先核验扩展路径未命中有效 `protected_paths` / 敏感代码路径且全部落在父工作流总 `scope_paths` 内，通过 `expandManagedTicketScopeInTx` 后恢复 `READY`。
 - `switch_diagnostic_profile`：校验目标 `diagnostic_profile` 必须属于启动期加载的 `allowedProfiles` 白名单，写入 `handoff.diagnostic_profile_override` 后恢复 `READY`。
 - `isolate_cancel` / `terminate_failed`：阻断在途 outbox 动作并经 `MT-010` / `MT-062` 安全终结，若工作流内尚有独立兄弟节点可推进，同步解锁父工作流回到 `READY` 继续执行。
-- 业务取舍（`missing_authority` 非空、`business_or_redline_stop`）、越权/超限、策略撤销、陈旧 `control_generation` 或伪造 `input_digest` 一律拒绝并升级 `WAITING_HUMAN`，完整保留提案与决议审计记录。
+- 业务取舍（`missing_authority` 非空、`business_or_redline_stop`）、越权/超限、策略撤销、陈旧 `control_generation` 或伪造 `input_digest` 一律拒绝并升级 `WAITING_HUMAN`，完整保留提案与决议审计记录；其中平台阶段门禁（`STAGE_GATE_FAILED`）、需求义务分派/核验或 CI 检查故障升级人工时统一归因为 `mechanically_recoverable_fault`（`ticket.gate.technical_recovery`），绝不将模型 `alternatives` 否定排除说明映射为按钮，而是按当前阶段/工作树/已接纳提交/绑定检查实态确定性合成带 `action_kind` 的正向恢复菜单（`#721-8` / `#721-12`）。
 
 ---
 
 ## 4. 防死循环与有界救援
+
+- **监督技术拒绝退避与自动熔断（`#721-7`）**：在有效 `supervisor_recovery` 委托下，若提案因 `STALE_EVIDENCE`（显式附带 `unresolved_conflicts` 待核实项）或 `observed_fact_ref` 未通过核验被拒退回 `PAUSED`，控制面在 `handoff.supervision.technical_rejection` 与 `ManagedSupervisorProposalRejected` 中记录具体拒绝详情、未核实引用、故障指纹、连续拒绝次数与指数退避 `next_retry_at`（2m → 4m，扫描器 SQL 与锁内复核在冷却期内零 LLM 消耗）；同一故障指纹连续技术拒绝达 `3` 次时自动熔断转 `WAITING_HUMAN` 并附确定性正向恢复菜单，杜绝死循环空烧 token。
 
 - **全归档根验收诊断暂障**：当诊断调用或格式失败后，在当前暂停版本的工作流事件中记录失败类别及机器可读的下次重试时刻。调度在有界候选窗口之前排除尚在冷却的根；到期按重试时刻重新排队，让同一时间之前已在等待的独立候选先走，再核验当前图、租约、委托与所有者预算。同一时间戳的再次暂停仍由持久状态事件区分，旧的诊断结果和冷却不适用于新暂停。诊断成功后重新获锁，并以当时的时钟校验所有者截止期再接受结果；子票以 `branch_ready` 交付时保留已配置的所有者截止期供根门读取。冷却不改根的暂停原因，也不计为已恢复、业务决议或用户通知。
 

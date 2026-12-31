@@ -516,6 +516,134 @@ export function tryRepairCosmeticStageReceipt(
   return { repaired: candidate, repairs }
 }
 
+const FULL_GIT_SHA_RE = /^[a-f0-9]{40}$/
+const HEX_REF_RE = /^[a-f0-9]{7,64}$/
+
+function boundedHexEditDistance(left: string, right: string, maxDist: number): number {
+  const n = left.length
+  const m = right.length
+  if (Math.abs(n - m) > maxDist) return maxDist + 1
+  let prev = new Array<number>(m + 1)
+  let curr = new Array<number>(m + 1)
+  for (let j = 0; j <= m; j++) prev[j] = j
+  for (let i = 1; i <= n; i++) {
+    curr[0] = i
+    let rowMin = curr[0]
+    const ch = left.charCodeAt(i - 1)
+    for (let j = 1; j <= m; j++) {
+      const cost = ch === right.charCodeAt(j - 1) ? 0 : 1
+      const del = (prev[j] ?? maxDist + 1) + 1
+      const ins = (curr[j - 1] ?? maxDist + 1) + 1
+      const sub = (prev[j - 1] ?? maxDist + 1) + cost
+      const val = Math.min(del, ins, sub)
+      curr[j] = val
+      if (val < rowMin) rowMin = val
+    }
+    if (rowMin > maxDist) return maxDist + 1
+    ;[prev, curr] = [curr, prev]
+  }
+  return prev[m] ?? maxDist + 1
+}
+
+export interface CommitRefNormalizationRecord {
+  readonly field: 'worktree_head' | 'review.reviewed_commit'
+  readonly raw_reported: string
+  readonly normalized_to: string
+  readonly reason: string
+}
+
+/**
+ * 当阶段结束时工作树已验证干净且 `HEAD === verifiedHeadSha`（实际零漂移）时，
+ * 对模型因抄写残缺产生的非 40 位 hex（如 7..39 位前缀，或 38 位中间漏抄 1-3 位字符）自动对齐为真实 40 位 SHA；
+ * 对合法 40 位且不同的旧 SHA 返回 `null`（交由上层门禁按陈旧证据拒绝或协议重试，绝不掩盖真实提交漂移）。
+ */
+export function tryNormalizeMalformedCommitRef(
+  reported: string | undefined,
+  verifiedHeadSha: string,
+): {
+  readonly normalized: string
+  readonly rawReported: string
+  readonly reason: string
+} | null {
+  if (!FULL_GIT_SHA_RE.test(verifiedHeadSha) || typeof reported !== 'string') return null
+  const raw = reported.trim().toLowerCase()
+  if (raw === '' || raw === verifiedHeadSha) return null
+  if (!HEX_REF_RE.test(raw) || raw.length === 40) return null
+
+  if (raw.length >= 7 && raw.length < 40 && verifiedHeadSha.startsWith(raw)) {
+    return {
+      normalized: verifiedHeadSha,
+      rawReported: reported,
+      reason: `prefix_match(len=${raw.length})`,
+    }
+  }
+  if (raw.length >= 35 && raw.length <= 43) {
+    const dist = boundedHexEditDistance(raw, verifiedHeadSha, 3)
+    if (dist <= 3) {
+      return {
+        normalized: verifiedHeadSha,
+        rawReported: reported,
+        reason: `typo_edit_distance(d=${dist},len=${raw.length})`,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * 在已核实工作树干净且 `afterHead === inputCommit` 的前提下，批量归一化 `verify` / `review` 输出中的残缺提交引用并记录审计明细。
+ */
+export function normalizeStageResultCommitRefsForCleanHead(
+  result: ManagedTicketStageResult,
+  verifiedHeadSha: string,
+): {
+  readonly result: ManagedTicketStageResult
+  readonly normalizations: readonly CommitRefNormalizationRecord[]
+} {
+  if (!FULL_GIT_SHA_RE.test(verifiedHeadSha)) {
+    return { result, normalizations: [] }
+  }
+  let nextResult = result
+  const normalizations: CommitRefNormalizationRecord[] = []
+
+  if (nextResult.worktree_head !== undefined) {
+    const repairedHead = tryNormalizeMalformedCommitRef(nextResult.worktree_head, verifiedHeadSha)
+    if (repairedHead !== null) {
+      nextResult = { ...nextResult, worktree_head: repairedHead.normalized }
+      normalizations.push({
+        field: 'worktree_head',
+        raw_reported: repairedHead.rawReported,
+        normalized_to: repairedHead.normalized,
+        reason: repairedHead.reason,
+      })
+    }
+  }
+
+  if (nextResult.review !== undefined) {
+    const repairedReview = tryNormalizeMalformedCommitRef(
+      nextResult.review.reviewed_commit,
+      verifiedHeadSha,
+    )
+    if (repairedReview !== null) {
+      nextResult = {
+        ...nextResult,
+        review: {
+          ...nextResult.review,
+          reviewed_commit: repairedReview.normalized,
+        },
+      }
+      normalizations.push({
+        field: 'review.reviewed_commit',
+        raw_reported: repairedReview.rawReported,
+        normalized_to: repairedReview.normalized,
+        reason: repairedReview.reason,
+      })
+    }
+  }
+
+  return { result: nextResult, normalizations }
+}
+
 export function ticketStageIndex(stage: string): number {
   return TICKET_STAGE_ORDER.indexOf(stage as (typeof TICKET_STAGE_ORDER)[number])
 }

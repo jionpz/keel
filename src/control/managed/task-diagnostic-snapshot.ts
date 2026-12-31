@@ -250,6 +250,27 @@ export async function readTaskExternalDiagnosticStateInTx(
 export const DEFAULT_DIAGNOSTIC_SNAPSHOT_MAX_CHARS = 160_000
 
 /**
+ * 按最新优先压缩 `observed_facts`：
+ * `readTaskObservedFacts` 按最新提交/阶段倒序返回（头部为 `fresh: true`），
+ * 压缩时必须优先完整保留全部 `fresh: true` 事实并从头部补充最新历史，禁止 `.slice(-keep)` 误裁最新事实。
+ */
+function compactObservedFacts(items: readonly unknown[], keep: number): unknown[] {
+  const freshItems: unknown[] = []
+  const staleItems: unknown[] = []
+  for (const item of items) {
+    if (objectRecord(item)?.fresh === true) {
+      freshItems.push(item)
+    } else {
+      staleItems.push(item)
+    }
+  }
+  if (freshItems.length >= keep) {
+    return freshItems
+  }
+  return [...freshItems, ...staleItems.slice(0, keep - freshItems.length)]
+}
+
+/**
  * 确定性渐进压缩诊断 JSON，避免历史噪音触发 `CONTEXT_BUDGET_EXCEEDED`。
  *
  * 绝不裁剪关键安全与决策字段（`ticket`、`request`、`delegation_policies`、`repo_guardrails`、
@@ -264,16 +285,18 @@ export function compactDiagnosticSnapshotJson(
 
   const working: Record<string, unknown> = { ...payload }
 
-  // 1) 先压缩较长数组字段（保留最新条目）
+  // 1) 先压缩较长数组字段（stage/rescue 按时间正序取尾部最新，observed_facts 按最新倒序优先保留全部 fresh 事实）
   for (const [key, keep] of [
     ['stage_history', 4],
     ['rescue_history', 4],
-    ['observed_facts', 12],
   ] as const) {
     const val = working[key]
     if (Array.isArray(val) && val.length > keep) {
       working[key] = val.slice(-keep)
     }
+  }
+  if (Array.isArray(working.observed_facts) && working.observed_facts.length > 12) {
+    working.observed_facts = compactObservedFacts(working.observed_facts, 12)
   }
   const pass1 = JSON.stringify(working)
   if (pass1.length <= maxChars) return pass1
@@ -292,16 +315,18 @@ export function compactDiagnosticSnapshotJson(
   const pass2 = JSON.stringify(working)
   if (pass2.length <= maxChars) return pass2
 
-  // 3) 最终保底：保留最新 2 条阶段与救援记录，裁剪大块 observed_facts/github_observations 文本
+  // 3) 最终保底：保留最新 2 条阶段与救援记录，observed_facts 仍完整保留全部 fresh: true 事实与头部最新记录
   for (const [key, keep] of [
     ['stage_history', 2],
     ['rescue_history', 2],
-    ['observed_facts', 6],
   ] as const) {
     const val = working[key]
     if (Array.isArray(val) && val.length > keep) {
       working[key] = val.slice(-keep)
     }
+  }
+  if (Array.isArray(working.observed_facts) && working.observed_facts.length > 6) {
+    working.observed_facts = compactObservedFacts(working.observed_facts, 6)
   }
   working.snapshot_compacted = true
   return JSON.stringify(working)

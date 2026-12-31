@@ -45,7 +45,10 @@ import {
   type ManagedTicketTickResult,
   openFindingEntries,
 } from './ticket-gates.js'
-import { validateTicketStageResult } from './ticket-protocol.js'
+import {
+  normalizeStageResultCommitRefsForCleanHead,
+  validateTicketStageResult,
+} from './ticket-protocol.js'
 import {
   buildReworkHandoffPatch,
   type CiReworkHandoff,
@@ -968,18 +971,25 @@ export async function validateReviewStageResult(input: {
       : failed
   }
 
-  const reviewedCommit = await resolveCommit(
-    claim.task.worktree_path,
-    finalResult.review.reviewed_commit,
-  )
-  if (reviewedCommit !== after.head) {
+  let commitRefNormalizations: ReturnType<
+    typeof normalizeStageResultCommitRefsForCleanHead
+  >['normalizations'] = []
+  if (after.clean && after.head === inputCommit) {
+    const normalizedRefs = normalizeStageResultCommitRefsForCleanHead(finalResult, inputCommit)
+    if (normalizedRefs.normalizations.length > 0) {
+      finalResult = normalizedRefs.result
+      commitRefNormalizations = normalizedRefs.normalizations
+    }
+  }
+  const activeReview = finalResult.review
+  if (activeReview === undefined) {
     const failed = await failStage(
       claim,
       stageId,
-      'STALE_EVIDENCE',
+      'REVIEW_EVIDENCE_MISSING',
       stageUsage,
       true,
-      `review 审阅提交（${finalResult.review.reviewed_commit}）与工作区 HEAD（${after.head}）不一致`,
+      'review 输出缺少 review 结构化字段',
     )
     return failed.ok
       ? ok({
@@ -992,7 +1002,46 @@ export async function validateReviewStageResult(input: {
         })
       : failed
   }
-  if (finalResult.review.diff_digest !== changedDiffDigest) {
+
+  const reviewedCommit = await resolveCommit(claim.task.worktree_path, activeReview.reviewed_commit)
+  if (reviewedCommit !== after.head) {
+    // 若工作树实际干净且仍停留在 inputCommit（零漂移），模型误填了其他合法 40 位旧 SHA：
+    // 同一 (stage='review', input_commit) 允许自动触发 1 次协议重审，第二次仍错才暂停。
+    const canRetryWrongReviewCommitOnce =
+      after.clean &&
+      after.head === inputCommit &&
+      claim.attempt < claim.task.max_attempts &&
+      !(await asRole('keel_control', async (c) => {
+        const prior = await c.query<{ exists: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM managed_ticket_stage
+             WHERE task_id=$1 AND stage='review' AND input_commit=$2
+               AND status='FAILED' AND error='STALE_EVIDENCE' AND id <> $3
+           ) AS exists`,
+          [claim.task.id, inputCommit, stageId],
+        )
+        return prior.rows[0]?.exists === true
+      }))
+    const failed = await failStage(
+      claim,
+      stageId,
+      'STALE_EVIDENCE',
+      stageUsage,
+      !canRetryWrongReviewCommitOnce,
+      `review 审阅提交（${activeReview.reviewed_commit}）与工作区 HEAD（${after.head}）不一致`,
+    )
+    return failed.ok
+      ? ok({
+          tickResult: failed.value,
+          finalResult,
+          stageUsage,
+          finalEvidence: evidence,
+          elevatedUnavailable,
+          reviewScopeDelta: [],
+        })
+      : failed
+  }
+  if (activeReview.diff_digest !== changedDiffDigest) {
     const failed = await failStage(
       claim,
       stageId,
@@ -1013,7 +1062,7 @@ export async function validateReviewStageResult(input: {
       : failed
   }
 
-  const open = finalResult.review.findings.filter((finding) => finding.disposition === 'open')
+  const open = activeReview.findings.filter((finding) => finding.disposition === 'open')
   if (finalResult.status === 'rework') {
     if (open.length === 0) {
       const failed = await failStage(
@@ -1304,13 +1353,18 @@ export async function validateReviewStageResult(input: {
           }
           break
         }
+        const normalizedElevated =
+          after.clean && after.head === inputCommit
+            ? normalizeStageResultCommitRefsForCleanHead(elevatedParsed.value, inputCommit).result
+            : elevatedParsed.value
+        const elevatedReviewBody = normalizedElevated.review ?? elevatedParsed.value.review
         const elevatedReviewedCommit = await resolveCommit(
           claim.task.worktree_path,
-          elevatedParsed.value.review.reviewed_commit,
+          elevatedReviewBody.reviewed_commit,
         )
         if (
           elevatedReviewedCommit !== after.head ||
-          elevatedParsed.value.review.diff_digest !== changedDiffDigest
+          elevatedReviewBody.diff_digest !== changedDiffDigest
         ) {
           elevatedUnavailable = {
             head_sha: after.head,
@@ -1320,10 +1374,10 @@ export async function validateReviewStageResult(input: {
           }
           break
         }
-        const elevatedOpen = elevatedParsed.value.review.findings.filter(
+        const elevatedOpen = elevatedReviewBody.findings.filter(
           (finding) => finding.disposition === 'open',
         )
-        if (elevatedParsed.value.status === 'rework') {
+        if (normalizedElevated.status === 'rework') {
           if (elevatedOpen.length === 0) {
             elevatedUnavailable = {
               head_sha: after.head,
@@ -1334,12 +1388,12 @@ export async function validateReviewStageResult(input: {
             break
           }
           finalResult = {
-            ...elevatedParsed.value,
-            summary: `加审（${governance.profile} 第 ${pass}/${governance.passes} 遍）发现 ${elevatedOpen.length} 条问题：${elevatedParsed.value.summary}`,
+            ...normalizedElevated,
+            summary: `加审（${governance.profile} 第 ${pass}/${governance.passes} 遍）发现 ${elevatedOpen.length} 条问题：${normalizedElevated.summary}`,
           }
           break
         }
-        if (elevatedParsed.value.status !== 'completed' || elevatedOpen.length > 0) {
+        if (normalizedElevated.status !== 'completed' || elevatedOpen.length > 0) {
           elevatedUnavailable = {
             head_sha: after.head,
             profile: governance.profile,
@@ -1347,7 +1401,7 @@ export async function validateReviewStageResult(input: {
             reason:
               elevatedOpen.length > 0
                 ? '加审返回 completed 但仍有 open finding'
-                : `加审返回非预期状态 ${elevatedParsed.value.status}`,
+                : `加审返回非预期状态 ${normalizedElevated.status}`,
           }
           break
         }
@@ -1515,12 +1569,17 @@ export async function validateReviewStageResult(input: {
               total_findings: reviewOutput.findings.length,
             },
             ...(elevatedGate === null ? {} : { elevated_review_gate: elevatedGate }),
+            ...(commitRefNormalizations.length === 0
+              ? {}
+              : { normalized_commit_refs: commitRefNormalizations }),
             ...(validatedObligationEv === undefined
               ? {}
               : { obligation_verifications: validatedObligationEv }),
           }
         })()
-      : evidence
+      : commitRefNormalizations.length === 0
+        ? evidence
+        : { ...evidence, normalized_commit_refs: commitRefNormalizations }
   const reviewScopeDelta =
     rework && workflowNode !== null
       ? filterAutoExpandablePaths(

@@ -77,6 +77,7 @@ import {
   tryReuseStage,
 } from './ticket-gates.js'
 import {
+  normalizeStageResultCommitRefsForCleanHead,
   stageGateDigest,
   TICKET_STAGE_ORDER,
   ticketStageAt,
@@ -1262,7 +1263,7 @@ async function runClaimedManagedTicket(
           false,
           outcomeProvenance,
         )
-  const result: typeof parsed.value = {
+  const rawResult: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
       ? {}
@@ -1273,7 +1274,7 @@ async function runClaimedManagedTicket(
           })),
         }),
   }
-  if (result.stage !== stage)
+  if (rawResult.stage !== stage)
     return stage === 'verify'
       ? failVerifyRunner(
           claim,
@@ -1287,7 +1288,7 @@ async function runClaimedManagedTicket(
           'PROTOCOL_ERROR',
           stageUsage,
           true,
-          `阶段输出声明 stage=${result.stage}，与当前阶段 ${stage} 不一致`,
+          `阶段输出声明 stage=${rawResult.stage}，与当前阶段 ${stage} 不一致`,
           false,
           outcomeProvenance,
         )
@@ -1295,6 +1296,13 @@ async function runClaimedManagedTicket(
   let after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok)
     return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
+  const cleanStageRefNorm =
+    (stage === 'verify' || stage === 'review') &&
+    after.value.clean &&
+    after.value.head === inputCommit
+      ? normalizeStageResultCommitRefsForCleanHead(rawResult, inputCommit)
+      : { result: rawResult, normalizations: [] }
+  const result = cleanStageRefNorm.result
   let changedDiff = await diffDigest(
     claim.task.worktree_path,
     claim.task.baseline_commit,
@@ -1383,6 +1391,9 @@ async function runClaimedManagedTicket(
     ...(nonLandPrematureHandoff ? { ignored_premature_handoff_action: requestedAction } : {}),
     ...(autoProvenFlakeReverify ? { auto_flake_reverify: true } : {}),
     ...(receiptRepairs === null ? {} : { receipt_repair: receiptRepairs }),
+    ...(cleanStageRefNorm.normalizations.length === 0
+      ? {}
+      : { normalized_commit_refs: cleanStageRefNorm.normalizations }),
     ...(projectResults === null
       ? stage === 'verify'
         ? { project_verification: { status: 'unconfigured' } }

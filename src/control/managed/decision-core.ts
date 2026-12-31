@@ -26,6 +26,7 @@ import {
   readRootWorkflowBudgetUsageInTx,
   readTaskAvailableEvidence,
   readTaskObservedFacts,
+  settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
 import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
@@ -988,6 +989,62 @@ export async function supersedeRequest(
   return next
 }
 
+export const MAX_DECISION_ACTION_CATEGORY_LENGTH = 128
+
+/**
+ * 确定性收敛并规范化 `DecisionRequest.action_category` 至 `1..128` 字符：
+ * - 折叠换行与连续空白；
+ * - 若长度 `<= 128` 原样保留（兼容既有精确动作匹配策略）；
+ * - 若超出 128 字符（如阶段输出 500 字符 `requested_action.action` 长命令或中文说明），
+ *   优先提取结构化前缀或确定性类别，并将完整原文作为 `overflowText` 拼入 `question`，杜绝 schema >128 抛错。
+ */
+export function normalizeDecisionActionCategory(
+  rawCategory: string | null | undefined,
+  options?: {
+    readonly fallback?: string
+    readonly mustStop?: boolean
+  },
+): {
+  readonly actionCategory: string
+  readonly overflowText: string | null
+} {
+  const fallback = (options?.fallback ?? 'ticket_stage').trim() || 'ticket_stage'
+  const singleLine = (rawCategory ?? '').replace(/\s+/g, ' ').trim()
+  if (singleLine === '') {
+    return {
+      actionCategory: fallback.slice(0, MAX_DECISION_ACTION_CATEGORY_LENGTH),
+      overflowText: null,
+    }
+  }
+  if (singleLine.length <= MAX_DECISION_ACTION_CATEGORY_LENGTH) {
+    return { actionCategory: singleLine, overflowText: null }
+  }
+  let normalized: string
+  if (options?.mustStop === true) {
+    normalized = 'ticket.must_stop'
+  } else if (/reobserve|重观测|重新观测|rerun.*ci|ci.*rerun|github\s*actions/i.test(singleLine)) {
+    normalized = 'ticket.ci.reobserve_request'
+  } else {
+    const prefixMatch = /^[a-z0-9][a-z0-9._:/-]{0,95}(?=[\s:：—-])/i.exec(singleLine)
+    normalized =
+      prefixMatch !== null && prefixMatch[0].length > 0 ? prefixMatch[0] : 'ticket.requested_action'
+  }
+  return {
+    actionCategory: normalized.slice(0, MAX_DECISION_ACTION_CATEGORY_LENGTH),
+    overflowText: singleLine.slice(0, 500),
+  }
+}
+
+function appendActionOverflowToQuestion(question: string, overflowText: string | null): string {
+  const trimmedQ = question.trim() || '请求执行受管动作确认'
+  if (overflowText === null || trimmedQ.includes(overflowText.slice(0, 48))) {
+    return trimmedQ.slice(0, 16000)
+  }
+  const suffix = `\n（请求动作详情：${overflowText}）`
+  const maxBaseLen = Math.max(1, 16000 - suffix.length)
+  return `${trimmedQ.slice(0, maxBaseLen)}${suffix}`
+}
+
 /**
  * 将包含天问内部恢复菜单的请求版本标记为 `SUPERSEDED`，生成面向所有者的干净 AskFirst 新版本。
  */
@@ -1007,7 +1064,12 @@ export async function supersedeForOwnerEscalationInTx(
   const revision = input.current.revision + 1
   const cleanOptions = optionList(input.options, input.optionSpecs)
   const nextKind = input.kind ?? input.current.kind
-  const nextCategory = input.actionCategory ?? input.current.action_category
+  const normalizedCat = normalizeDecisionActionCategory(
+    input.actionCategory ?? input.current.action_category,
+    { fallback: 'owner_decision' },
+  )
+  const nextCategory = normalizedCat.actionCategory
+  const nextQuestion = appendActionOverflowToQuestion(input.question, normalizedCat.overflowText)
   const nextMissing = input.whyOwnerNeeded
     ? [input.whyOwnerNeeded]
     : [...input.current.missing_information]
@@ -1016,7 +1078,7 @@ export async function supersedeForOwnerEscalationInTx(
     revision,
     idempotency_key: `managed-decision:${input.current.id}:r${revision}`,
     kind: nextKind,
-    question: input.question,
+    question: nextQuestion,
     options: cleanOptions,
     missing_information: nextMissing,
     action_category: nextCategory,
@@ -1181,6 +1243,10 @@ export async function openDecisionRequestForTicket(
       return ok(request)
     }
     const options = optionList(input.options, input.option_specs)
+    const normalizedCat = normalizeDecisionActionCategory(input.action_category, {
+      fallback: 'ticket_stage',
+    })
+    const safeQuestion = appendActionOverflowToQuestion(input.question, normalizedCat.overflowText)
     const request: DecisionRequest = {
       schema_version: '1.0',
       id: randomUUID(),
@@ -1193,12 +1259,12 @@ export async function openDecisionRequestForTicket(
       attempt_id: String(input.attempt),
       decision_key: input.decision_key,
       kind: input.kind,
-      question: input.question,
+      question: safeQuestion,
       options,
       constraints: [...(input.constraints ?? [])],
       missing_information: [...(input.missing_information ?? [])],
       impact: input.impact as unknown as DecisionRequest['impact'],
-      action_category: input.action_category,
+      action_category: normalizedCat.actionCategory,
       workflow_digest: input.workflow_digest,
       input_digest: '',
       status: input.initial_status ?? 'WAITING_HUMAN',
@@ -1325,6 +1391,10 @@ export async function openDecisionRequestForWorkflowRootInTx(
   const seq = Number(existingNonce?.cnt ?? 0) + 1
   const idempotencyKey = `managed-root:${input.workflowId}:v${input.graphVersion}:${seq}:${input.decisionKey}`
   const options = optionList(input.options, input.option_specs)
+  const normalizedCat = normalizeDecisionActionCategory(input.actionCategory, {
+    fallback: 'workflow.root.verification',
+  })
+  const safeQuestion = appendActionOverflowToQuestion(input.question, normalizedCat.overflowText)
   const request: DecisionRequest = {
     schema_version: '1.0',
     id: randomUUID(),
@@ -1336,12 +1406,12 @@ export async function openDecisionRequestForWorkflowRootInTx(
     attempt_id: `root-v${input.graphVersion}`,
     decision_key: input.decisionKey,
     kind: input.kind,
-    question: input.question,
+    question: safeQuestion,
     options,
     constraints: [...(input.constraints ?? [])],
     missing_information: [],
     impact: input.impact as unknown as DecisionRequest['impact'],
-    action_category: input.actionCategory,
+    action_category: normalizedCat.actionCategory,
     workflow_digest: input.workflowDigest,
     input_digest: '',
     status: 'WAITING_HUMAN',
@@ -1968,6 +2038,14 @@ export async function overrideManagedTicketDecision(
          WHERE task_id=$1 AND status='RUNNING'`,
           [request.managed_ticket_task_id, now],
         )
+        if (task.lease_token !== null) {
+          await settleRootDispatchBudgetInTx(c, {
+            taskId: request.managed_ticket_task_id,
+            leaseToken: task.lease_token,
+            outcome: 'human_decision_override',
+            settledAt: now,
+          })
+        }
         target = await supersedeRequest(c, request, now)
         resolution = await insertHumanResolution(
           c,
@@ -2009,7 +2087,7 @@ export async function overrideManagedTicketDecision(
            pending_decision_id=NULL,pending_decision_revision=NULL,
            lease_token=NULL,lease_until=NULL,last_error=$5,
            max_attempts=COALESCE($6,max_attempts),updated_at=$3,
-           handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $4::jsonb
+           handoff=((((COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover' - 'active_writer' - 'infra_backoff' - 'repeated_failure') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,active_rescue}') || $4::jsonb
        WHERE id=$1`,
         [
           request.managed_ticket_task_id,

@@ -22,7 +22,11 @@ import {
   writeRunningStageEvent,
 } from './stage-progress-event.js'
 import type { ManagedTicketStageWorker } from './ticket-gates.js'
-import { stageHasShellCapability, validateTicketStageResult } from './ticket-protocol.js'
+import {
+  normalizeStageResultCommitRefsForCleanHead,
+  stageHasShellCapability,
+  validateTicketStageResult,
+} from './ticket-protocol.js'
 import type { ManagedTicketClaim } from './ticket-store.js'
 import { createTicketRepository, inspectTicketWorktree } from './ticket-workspace.js'
 
@@ -284,7 +288,12 @@ export async function runVerificationReports(input: VerifyRequest): Promise<Veri
   for (const { run, context_id, execution_id } of runs) {
     const { outcome } = run
     if (!outcome.ok) return { ...run, outcome: { ...outcome, usage } }
-    const output = outcome.value.output
+    const rawOutput = outcome.value.output
+    const normalizedReport = normalizeStageResultCommitRefsForCleanHead(
+      rawOutput,
+      parent.input_commit,
+    )
+    const output = normalizedReport.result
     if (count > 1) {
       const parsed = validateTicketStageResult(output)
       if (!parsed.ok || output.stage !== 'verify') {
