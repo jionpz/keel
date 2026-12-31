@@ -225,11 +225,12 @@ async function acceptanceEvidenceForRequest(
 }> {
   if (request.managed_ticket_task_id === undefined) return { observed_facts: [] }
   const taskId = request.managed_ticket_task_id
-  const [observed_facts, rootUsage, available_evidence] = await Promise.all([
-    readTaskObservedFacts(c, taskId, request.project_id),
-    readRootWorkflowBudgetUsageInTx(c, { taskId, ...(now === undefined ? {} : { now }) }),
-    readTaskAvailableEvidence(c, { taskId }),
-  ])
+  const observed_facts = await readTaskObservedFacts(c, taskId, request.project_id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+    taskId,
+    ...(now === undefined ? {} : { now }),
+  })
+  const available_evidence = await readTaskAvailableEvidence(c, { taskId })
   return {
     observed_facts,
     budget_usage: {

@@ -2467,6 +2467,7 @@ export async function reconcileReplanAndAdaptiveWaits(
   // 4. 所有者放宽或移除总预算上限后，自动恢复在 ROUTING / 聚合阶段因 OWNER_BUDGET_EXHAUSTED 暂停的工作流
   const wokeWf = await asRole('keel_control', (c) =>
     wakeOwnerBudgetExhaustedWorkflowsInTx(c, now, {
+      ...(options.taskId === undefined ? {} : { workflowId: options.taskId }),
       ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
     }),
   )
