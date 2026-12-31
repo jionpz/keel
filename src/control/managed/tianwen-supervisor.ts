@@ -75,13 +75,16 @@ import {
   tryDeterministicRecovery,
 } from './supervisor-deterministic.js'
 import {
+  buildDeterministicRecoveryOptionSpecs,
   inferInitialFaultClass,
   mergeSupervisionHandoffJson,
   type RescueHistoryEntry,
   readSupervisionState,
+  SUPERVISORY_OPTION_SPECS,
   SUPERVISORY_OPTIONS,
 } from './supervisor-handoff.js'
 import {
+  collectTaskRecoveryMenuFactsInTx,
   escalateTaskForHumanInTx,
   prepareCleanOwnerEscalationRequestInTx,
   stampSupervisorEscalationAttributionInTx,
@@ -902,6 +905,11 @@ export async function tickTianwenSupervisor(
           }
         }
 
+        const exhaustionMenuFacts = await collectTaskRecoveryMenuFactsInTx(c, task, {
+          worktreeKind: candidate.assessment?.kind ?? null,
+          allowedDiagnosticProfiles: allowedProfiles,
+        })
+        const exhaustionOptionSpecs = buildDeterministicRecoveryOptionSpecs(exhaustionMenuFacts)
         const exhaustionReq = await openDecisionRequestForTicket(
           {
             task_id: task.id,
@@ -910,13 +918,10 @@ export async function tickTianwenSupervisor(
             attempt: Math.max(1, task.attempts),
             decision_key: `${SUPERVISOR_DECISION_KEY}.exhausted.${stableFaultFingerprint.slice(0, 12)}`,
             kind: 'recovery',
-            question: `${budgetDecision.reason}（原异常：${sanitizeSupervisionText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
-            options: ['确认已手工处理现场并继续执行', '停止并取消当前任务'],
-            option_specs: [
-              { text: '确认已手工处理现场并继续执行', control_effect: 'approve_once' },
-              { text: '停止并取消当前任务', control_effect: 'stop_and_wait' },
-            ],
-            action_category: SUPERVISOR_ACTION_CATEGORY,
+            question: `${budgetDecision.reason}（原异常：${sanitizeSupervisionText(task.last_error ?? candidate.anomaly, 200)}），请选择下一步恢复动作。`,
+            options: exhaustionOptionSpecs.map((s) => s.text),
+            option_specs: exhaustionOptionSpecs,
+            action_category: 'ticket.gate.technical_recovery',
             impact: {
               environment: 'local',
               reversibility: 'partially_reversible',
@@ -933,6 +938,7 @@ export async function tickTianwenSupervisor(
           request: exhaustionReq.value,
           reason: budgetDecision.exit_condition,
           operatorSummary: budgetDecision.reason,
+          clearTechnicalRejection: true,
           now: prepTime,
           eventType: 'ManagedSupervisorBudgetExhausted',
           eventPayload: {
@@ -1010,6 +1016,7 @@ export async function tickTianwenSupervisor(
             12000,
           ),
           options: SUPERVISORY_OPTIONS.map((o) => o.text),
+          option_specs: SUPERVISORY_OPTION_SPECS,
           action_category: SUPERVISOR_ACTION_CATEGORY,
           impact: {
             environment: 'local',
@@ -1284,8 +1291,12 @@ export async function tickTianwenSupervisor(
             settledConflict = true
             const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
               request: prepared.request,
+              task: locked,
+              lastErrorOverride: prepared.originalError ?? locked.last_error,
               reason: `天问监督语义/授权冲突：${failureError.detail}`,
               operatorSummary: failureError.detail,
+              worktreeKind: candidate.assessment?.kind ?? null,
+              allowedDiagnosticProfiles: allowedProfiles,
               now: settleTime,
             })
             await c.query(
@@ -1304,6 +1315,7 @@ export async function tickTianwenSupervisor(
             await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
               request: cleanEscalation.request,
               sqlEpochTag: candidate.task.reeval_epoch_tag,
+              lastError: prepared.originalError ?? locked.last_error,
               attribution: 'missing_or_denied_authority',
               reasonCode: 'semantic_or_authority_violation',
               operatorSummary: failureError.detail,

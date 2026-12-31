@@ -19,16 +19,18 @@ import {
   reverifyAcceptedExecuteInTx,
 } from './ticket-resume.js'
 import { ciReworkForInput } from './ticket-rework.js'
-import { expandManagedTicketScopeInTx } from './ticket-scope.js'
+import { expandManagedTicketScopeInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
   listManagedTicketStagesInTx,
+  objectRecord,
   ticketEvent,
   validateManagedTicketStatusTransition,
 } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
 import {
+  invalidateNodeEvidence,
   lockWorkflowForTaskResumeInTx,
   syncCancelledNodeAndConvergeWorkflowInTx,
   syncWorkflowOnTaskResumeInTx,
@@ -55,7 +57,10 @@ export interface ResumeManagedTicketOptions {
 }
 
 const RESUME_HANDOFF_CLEANUP_SQL =
-  "handoff=(((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}'"
+  "handoff=((((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation' - 'active_writer') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}'"
+
+const REVERIFY_RESUME_HANDOFF_CLEANUP_SQL =
+  "handoff=((((((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure' - 'live_pr_observation' - 'active_writer' - 'execute_checkpoint' - 'ci_rework' - 'rework_envelope' - 'supervisor_guidance') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}') #- '{supervision,lease_expiry}') #- '{supervision,technical_rejection}') #- '{supervision,non_business_exit}') #- '{supervision,human_reeval}'"
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -257,9 +262,38 @@ export async function resumeManagedTicket(
     )
     const row = task.rows[0]
     if (row === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (row.status !== 'PAUSED')
-      return err(makeError('CONFLICT', `ticket task 当前是 ${row.status}，不是 PAUSED`))
-    assertManagedTicketStatusTransition(row.status, 'READY', 'ResumeTicket')
+    const allowWaitingHumanReverify =
+      mode === 'reverify' && (row.status === 'WAITING_HUMAN' || row.status === 'PR_CHECKS_FAILED')
+    if (row.status !== 'PAUSED' && !allowWaitingHumanReverify)
+      return err(
+        makeError(
+          'CONFLICT',
+          mode === 'reverify'
+            ? `ticket task 当前是 ${row.status}，只有 PAUSED、WAITING_HUMAN 或 PR_CHECKS_FAILED 支持 --reverify`
+            : `ticket task 当前是 ${row.status}，不是 PAUSED`,
+        ),
+      )
+    if (allowWaitingHumanReverify) {
+      const leaseUntilMs = row.lease_until === null ? Number.NaN : Date.parse(row.lease_until)
+      const nowMs = Date.parse(now)
+      if (row.lease_token !== null && Number.isFinite(leaseUntilMs) && leaseUntilMs > nowMs) {
+        return err(
+          makeError(
+            'CONFLICT',
+            '当前待决请求或阶段租约仍在活跃处理中（PROCESSING），请等待完成后再执行 --reverify 或使用 --takeover-processing 接管',
+          ),
+        )
+      }
+    }
+    assertManagedTicketStatusTransition(
+      row.status,
+      'READY',
+      row.status === 'WAITING_HUMAN'
+        ? 'DecisionAccepted'
+        : row.status === 'PR_CHECKS_FAILED'
+          ? 'AutoRework'
+          : 'ResumeTicket',
+    )
     if (await ticketHasBoundCheckTarget(taskId, c)) {
       const latestTarget = (
         await c.query<{ status: string; head_sha: string }>(
@@ -292,10 +326,29 @@ export async function resumeManagedTicket(
         row.pending_decision_id === null &&
         row.lease_token === null
       const resettable = await canResetBoundCiRework(c, row)
+      let allowBoundPrReverify = false
+      if (mode === 'reverify' && options.expandScope === undefined) {
+        const livePrObs = objectRecord(objectRecord(row.handoff)?.live_pr_observation)
+        const externallyMerged = livePrObs?.observed_state === 'MERGED'
+        const blockingEffects = await c.query(
+          `SELECT 1
+             FROM managed_action_outbox o
+             JOIN managed_action_intent i ON i.id = o.action_intent_id
+            WHERE i.task_id = $1
+              AND (
+                o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN')
+                OR (i.action = 'merge_pr' AND o.status = 'SUCCEEDED')
+              )
+            LIMIT 1`,
+          [taskId],
+        )
+        allowBoundPrReverify = !externallyMerged && blockingEffects.rowCount === 0
+      }
       const allowNarrowResume =
         options.expandScope === undefined &&
-        ((mode === 'reset-worktree' &&
-          (resettable || (latestFailedOrRework && ciReworkHead === null))) ||
+        (allowBoundPrReverify ||
+          (mode === 'reset-worktree' &&
+            (resettable || (latestFailedOrRework && ciReworkHead === null))) ||
           (mode === 'adopt-commit' && latestFailedOrRework))
       if (!allowNarrowResume) {
         return err(
@@ -385,14 +438,30 @@ export async function resumeManagedTicket(
     }
 
     const keepAcceptedExecute =
-      (mode === 'default' || mode === 'reverify') &&
-      options.expandScope === undefined &&
-      row.current_stage === 'execute' &&
-      (await reverifyAcceptedExecuteInTx(c, row, now))
+      mode === 'reverify'
+        ? options.expandScope === undefined &&
+          ['execute', 'verify', 'review', 'land'].includes(row.current_stage) &&
+          (await reverifyAcceptedExecuteInTx(c, row, now, { explicitReverify: true }))
+        : mode === 'default' &&
+          options.expandScope === undefined &&
+          row.current_stage === 'execute' &&
+          (await reverifyAcceptedExecuteInTx(c, row, now))
     if (mode === 'reverify' && row.current_stage !== 'verify' && !keepAcceptedExecute) {
       return failWithRollback(
         err(makeError('CONFLICT', '没有可直接重验的已接纳提交；新的或尚未确认的改动仍需完成开发')),
       )
+    }
+    if (mode === 'reverify' && !keepAcceptedExecute) {
+      const boundNode = await workflowNodeForTicketInTx(c, taskId)
+      if (boundNode !== null) {
+        await invalidateNodeEvidence(
+          c,
+          boundNode.workflow_id,
+          boundNode.id,
+          'ticket_resume_reverify',
+          ['verify', 'review', 'land'],
+        )
+      }
     }
 
     if (mode === 'adopt-commit') {
@@ -429,7 +498,8 @@ export async function resumeManagedTicket(
     }
 
     const assessment = keepAcceptedExecute ? null : await assessTicketResumeWorktree(c, row)
-    const resumeStage = keepAcceptedExecute ? 'verify' : row.current_stage
+    const forceVerifyStage = mode === 'reverify' || keepAcceptedExecute
+    const resumeStage = forceVerifyStage ? 'verify' : row.current_stage
     if (mode === 'reset-worktree' && assessment !== null) {
       if (assessment.kind === 'missing_worktree') {
         return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
@@ -506,32 +576,52 @@ export async function resumeManagedTicket(
       return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
     }
 
+    if (allowWaitingHumanReverify || (mode === 'reverify' && row.pending_decision_id !== null)) {
+      await c.query(
+        `UPDATE managed_decision_request
+         SET status='CANCELLED', updated_at=$2
+         WHERE managed_ticket_task_id=$1
+           AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+        [taskId, now],
+      )
+    }
+    await c.query(
+      `UPDATE managed_ticket_stage
+       SET status='FAILED', error='HUMAN_OVERRODE_ACTIVE_STAGE', ended_at=$2
+       WHERE task_id=$1 AND status='RUNNING'`,
+      [taskId, now],
+    )
     const grantReworkHeadroom =
       (mode === 'reverify' && !keepAcceptedExecute) ||
       (row.last_error ?? '').startsWith('REWORK_LIMIT')
+    const handoffCleanupSql =
+      mode === 'reverify' ? REVERIFY_RESUME_HANDOFF_CLEANUP_SQL : RESUME_HANDOFF_CLEANUP_SQL
     await c.query(
       grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
                current_stage=CASE WHEN $5::boolean THEN 'verify' ELSE current_stage END,
+               pending_decision_id=NULL,pending_decision_revision=NULL,
                max_attempts=COALESCE($4, max_attempts),
-               ${RESUME_HANDOFF_CLEANUP_SQL},
+               ${handoffCleanupSql},
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`
         : `UPDATE managed_ticket_task
-           SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
+           SET status='READY',${handoffCleanupSql},
                current_stage=CASE WHEN $5::boolean THEN 'verify' ELSE current_stage END,
+               pending_decision_id=NULL,pending_decision_revision=NULL,
                max_attempts=COALESCE($4, max_attempts),
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,
-      [now, generation, taskId, extendedSliceMaxAttempts, keepAcceptedExecute],
+      [now, generation, taskId, extendedSliceMaxAttempts, forceVerifyStage],
     )
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {
       controlGeneration: generation,
       mode,
-      ...(keepAcceptedExecute ? { nextStage: resumeStage } : {}),
+      ...(forceVerifyStage ? { nextStage: resumeStage } : {}),
+      ...(allowWaitingHumanReverify ? { cancelledWaitingHumanDecision: true } : {}),
       ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
     })
     await syncWorkflowOnTaskResumeInTx(c, taskId, now)

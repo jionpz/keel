@@ -1743,6 +1743,274 @@ describe('observeRequiredChecks', () => {
     expect(result.value.prMergeableState).toBe('dirty')
     expect(result.value.checks).toEqual([])
   })
+
+  it('#721-18 同一 workflow_id 在同一 SHA 产生新 workflow_run/check_suite 时折叠至最新轮次且不卡 actionsPending', async () => {
+    const oldRun = {
+      ...actionsRun(1, 'failure'),
+      id: 42,
+      workflow_id: 9001,
+      path: '.github/workflows/ci.yml',
+      name: 'CI',
+      check_suite_id: 11,
+    }
+    const oldCheck = {
+      ...actionsCheck(100, 'failure'),
+      name: 'test',
+      check_suite: { id: 11 },
+    }
+    let newRunConclusion: string | null = null
+    let newCheckPublished = false
+    const newRun = () => ({
+      ...actionsRun(1, newRunConclusion),
+      id: 43,
+      workflow_id: 9001,
+      path: '.github/workflows/ci.yml',
+      name: 'CI',
+      check_suite_id: 12,
+      status: newRunConclusion === null ? 'queued' : 'completed',
+    })
+    const newCheck = () => ({
+      ...actionsCheck(101, newRunConclusion),
+      name: 'test',
+      check_suite: { id: 12 },
+    })
+
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({ status: 200, json: pullRequest(CI_SHA) }))
+    routes.set(routeKey('GET', STATUS_PATH), () => ({ status: 200, json: combinedStatus([]) }))
+    routes.set(routeKey('GET', CHECKS_PATH), () => ({
+      status: 200,
+      json: checkRuns(newCheckPublished ? [oldCheck, newCheck()] : [oldCheck]),
+    }))
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 2, workflow_runs: [oldRun, newRun()] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/43/jobs?filter=latest`), () => ({
+      status: 200,
+      json: {
+        total_count: 1,
+        jobs: [{ ...actionsJob(newCheck(), 1), run_id: 43 }],
+      },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/43`), () => ({
+      status: 200,
+      json: newRun(),
+    }))
+
+    const gh = provider()
+
+    // 新轮次尚在排队且未创建 check-run 时，旧轮次的静态红灯不得被当作终态失败回放
+    const whileQueued = await gh.observeRequiredChecks(input)
+    expect(whileQueued).toMatchObject({
+      ok: true,
+      value: {
+        checks: [],
+        activePullRequestWorkflow: true,
+      },
+    })
+    expect(await gh.observeCi({ ...CI_INPUT, prNumber: 7 })).toEqual({
+      ok: true,
+      value: { state: 'pending' },
+    })
+
+    // 新轮次完成后，同 workflow_id 的最新轮次取代旧轮次，且旧 check_suite 不再导致 actionsPending 永久挂起
+    newCheckPublished = true
+    newRunConclusion = 'success'
+    const afterGreen = await gh.observeRequiredChecks(input)
+    expect(afterGreen).toMatchObject({
+      ok: true,
+      value: {
+        checks: [
+          {
+            name: 'test',
+            source: 'check_run',
+            conclusion: 'success',
+            externalId: '101',
+          },
+        ],
+      },
+    })
+    expect(await gh.observeCi({ ...CI_INPUT, prNumber: 7 })).toEqual({
+      ok: true,
+      value: { state: 'passed' },
+    })
+    const evidence = await gh.getRequiredCheckEvidence({
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      headSha: CI_SHA,
+      requiredChecks: ['test'],
+    })
+    expect(evidence.ok && evidence.value.evidence.get('test')).toEqual([
+      { source: 'check_run', id: '101', conclusion: 'success' },
+    ])
+  })
+
+  it('#721-18 不同 workflow_id 下的同名 GitHub Actions 检查并存并按 fail-closed 优先级聚合', async () => {
+    const wfUnit = {
+      ...actionsRun(1, 'success'),
+      id: 42,
+      workflow_id: 9001,
+      path: '.github/workflows/unit.yml',
+      name: 'Unit',
+      check_suite_id: 11,
+    }
+    let e2eConclusion: string | null = 'failure'
+    const wfE2e = () => ({
+      ...actionsRun(1, e2eConclusion),
+      id: 43,
+      workflow_id: 9002,
+      path: '.github/workflows/e2e.yml',
+      name: 'E2E',
+      check_suite_id: 12,
+    })
+    const checkUnit = {
+      ...actionsCheck(100, 'success'),
+      name: 'test',
+      check_suite: { id: 11 },
+    }
+    const checkE2e = () => ({
+      ...actionsCheck(101, e2eConclusion),
+      name: 'test',
+      check_suite: { id: 12 },
+    })
+
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({ status: 200, json: pullRequest(CI_SHA) }))
+    routes.set(routeKey('GET', STATUS_PATH), () => ({ status: 200, json: combinedStatus([]) }))
+    routes.set(routeKey('GET', CHECKS_PATH), () => ({
+      status: 200,
+      json: checkRuns([checkUnit, checkE2e()]),
+    }))
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 2, workflow_runs: [wfUnit, wfE2e()] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/42/jobs?filter=latest`), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [{ ...actionsJob(checkUnit, 1), run_id: 42 }] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/42`), () => ({ status: 200, json: wfUnit }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/43/jobs?filter=latest`), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [{ ...actionsJob(checkE2e(), 1), run_id: 43 }] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/43/attempts/1/jobs?`), () => ({
+      status: 200,
+      json: { total_count: 0, jobs: [] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_PATH}/43`), () => ({ status: 200, json: wfE2e() }))
+    routes.set(routeKey('GET', '/repos/acme/widget/check-runs/101/annotations?'), () => ({
+      status: 200,
+      json: [],
+    }))
+
+    const gh = provider()
+
+    // 1. success + failure -> failure（绝不被另一个工作流的 success 掩盖）
+    const failedRes = await gh.observeRequiredChecks(input)
+    expect(failedRes).toMatchObject({
+      ok: true,
+      value: {
+        checks: [
+          {
+            name: 'test',
+            conclusion: 'failure',
+            externalId: '101',
+            workflowRunId: 43,
+            workflowRunAttempt: 1,
+          },
+        ],
+      },
+    })
+
+    // 2. success + pending -> pending
+    e2eConclusion = null
+    const pendingRes = await gh.observeRequiredChecks(input)
+    expect(pendingRes).toMatchObject({
+      ok: true,
+      value: {
+        checks: [{ name: 'test', conclusion: 'pending', externalId: '101' }],
+      },
+    })
+
+    // 3. success + success -> success
+    e2eConclusion = 'success'
+    const greenRes = await gh.observeRequiredChecks(input)
+    expect(greenRes).toMatchObject({
+      ok: true,
+      value: {
+        checks: [{ name: 'test', conclusion: 'success', externalId: '101' }],
+      },
+    })
+  })
+
+  it('#721-19 observeRequiredChecks 透传首轮偶发基础设施失败的 workflowRunId/Attempt 且支持 rerunFailedCheckRun', async () => {
+    const infraRun = {
+      ...actionsRun(1, 'startup_failure'),
+      id: 42,
+      workflow_id: 9001,
+      check_suite_id: 11,
+    }
+    const infraCheck = {
+      ...actionsCheck(100, 'startup_failure'),
+      name: 'test',
+      check_suite: { id: 11 },
+    }
+    let rerunPosts = 0
+
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({ status: 200, json: pullRequest(CI_SHA) }))
+    routes.set(routeKey('GET', STATUS_PATH), () => ({ status: 200, json: combinedStatus([]) }))
+    routes.set(routeKey('GET', CHECKS_PATH), () => ({
+      status: 200,
+      json: checkRuns([infraCheck]),
+    }))
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, workflow_runs: [infraRun] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_JOBS_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [actionsJob(infraCheck, 1)] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_RUN_PATH}/attempts/1/jobs?`), () => ({
+      status: 200,
+      json: { total_count: 0, jobs: [] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_RUN_PATH), () => ({ status: 200, json: infraRun }))
+    routes.set(routeKey('GET', '/repos/acme/widget/check-runs/100/annotations?'), () => ({
+      status: 200,
+      json: [],
+    }))
+    routes.set(routeKey('POST', `${ACTIONS_RUN_PATH}/rerun-failed-jobs`), () => {
+      rerunPosts += 1
+      return { status: 201, json: {} }
+    })
+
+    const gh = provider()
+    const observed = await gh.observeRequiredChecks(input)
+    expect(observed).toMatchObject({
+      ok: true,
+      value: {
+        checks: [
+          {
+            name: 'test',
+            conclusion: 'startup_failure',
+            workflowRunId: 42,
+            workflowRunAttempt: 1,
+          },
+        ],
+      },
+    })
+    const rerun = await gh.rerunFailedCheckRun({
+      repoId: CI_INPUT.repoId,
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      headSha: CI_SHA,
+      workflowRunId: 42,
+      workflowRunAttempt: 1,
+    })
+    expect(rerun).toEqual({ ok: true, value: true })
+    expect(rerunPosts).toBe(1)
+  })
 })
 
 describe('inspectPullRequest', () => {

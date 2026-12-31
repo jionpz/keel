@@ -30,6 +30,7 @@ import {
 } from './budget-evidence.js'
 import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
 import {
+  type DecisionOptionLike,
   escalateDecisionRequestInTx,
   getDecisionRequest,
   listDelegationPoliciesInTx,
@@ -43,6 +44,7 @@ import {
   type ProjectDecisionRetrieval,
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
+import { fulfillDecisionReobserveChecksInTx } from './same-head-check-settlement.js'
 import {
   buildRepoGuardrailsSnapshot,
   compactDiagnosticSnapshotJson,
@@ -91,7 +93,7 @@ export interface TicketTianwenResult {
   readonly taskId: string
   readonly requestId: string
   readonly revision: number
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CANCELLED' | 'PAUSED'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CANCELLED' | 'PAUSED' | 'CHECKING' | 'PR_READY'
   readonly disposition: DecisionResolution['disposition'] | null
   readonly rationale: string | null
   readonly failover?: TicketTianwenFailoverSummary
@@ -967,41 +969,64 @@ export async function runTicketTianwen(
         }
         expandedScopePaths = expanded.value
       }
-      const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
-      assertManagedTicketStatusTransition(
-        task.status,
-        taskStatus,
-        shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
-      )
-      await c.query(
-        `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
-           pending_decision_revision=NULL,control_generation=control_generation+1,
-           lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
-           handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $5::jsonb WHERE id=$1`,
-        [
-          task.id,
+      const chosenActionKind = (answerOption as DecisionOptionLike | undefined)?.action_kind
+      const delegatedLastDecisionPatch = {
+        last_decision: {
+          request_id: resolution.request_id,
+          request_revision: resolution.request_revision,
+          resolution_id: resolution.id,
+          digest: resolution.context_digest,
+          control_generation: nextGeneration,
+          ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
+        },
+      }
+      let taskStatus: TicketTianwenResult['status'] = shouldContinue ? 'READY' : 'CANCELLED'
+      if (shouldContinue && chosenActionKind === 'reobserve_checks') {
+        const fulfilledReobserve = await fulfillDecisionReobserveChecksInTx(c, {
+          task,
+          nextGeneration,
+          extraHandoffPatch: delegatedLastDecisionPatch,
+          decisionBinding: {
+            request_id: resolution.request_id,
+            request_revision: resolution.request_revision,
+            resolution_id: resolution.id,
+            digest: resolution.context_digest,
+          },
+          now: settleNow,
+          actorId: 'tianwen-service',
+          reason: '天问委托授权执行同提交检查重观测（reobserve_checks）',
+        })
+        if (!fulfilledReobserve.ok) {
+          return fulfilledReobserve
+        }
+        taskStatus = fulfilledReobserve.value.taskStatus
+      } else {
+        assertManagedTicketStatusTransition(
+          task.status,
           taskStatus,
-          settleNow,
-          shouldContinue ? null : 'STOPPED_BY_DECISION',
-          JSON.stringify({
-            last_decision: {
-              request_id: resolution.request_id,
-              request_revision: resolution.request_revision,
-              resolution_id: resolution.id,
-              digest: resolution.context_digest,
-              control_generation: nextGeneration,
-              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
-            },
-          }),
-        ],
-      )
-      if (taskStatus === 'CANCELLED') {
-        await closeOpenCheckTargetsOnTerminalInTx(
-          c,
-          task.id,
-          'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
-          settleNow,
+          shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
         )
+        await c.query(
+          `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
+             pending_decision_revision=NULL,control_generation=control_generation+1,
+             lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $5::jsonb WHERE id=$1`,
+          [
+            task.id,
+            taskStatus,
+            settleNow,
+            shouldContinue ? null : 'STOPPED_BY_DECISION',
+            JSON.stringify(delegatedLastDecisionPatch),
+          ],
+        )
+        if (taskStatus === 'CANCELLED') {
+          await closeOpenCheckTargetsOnTerminalInTx(
+            c,
+            task.id,
+            'TASK_TERMINAL_PRUNED: STOPPED_BY_DECISION',
+            settleNow,
+          )
+        }
       }
       await ticketEvent(
         c,

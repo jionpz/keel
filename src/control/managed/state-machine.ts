@@ -774,7 +774,7 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     from: 'PR_CHECKS_FAILED',
     trigger: 'AutoReobserve',
     to: 'CHECKING',
-    guardText: '检查未触发或观测超时在授权与现场有效时自动重观测一次',
+    guardText: '检查未触发、观测超时或首轮偶发基础设施失败在授权与现场有效时自动重观测一次',
   },
   {
     id: 'MT-060',
@@ -950,6 +950,44 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     trigger: 'SupervisorReobserve',
     to: 'CHECKING',
     guardText: '人工接管或自治监督授权对暂停任务绑定的开放 PR 重新观测 required checks',
+  },
+  {
+    id: 'MT-084',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'ChecksPassed',
+    to: 'PR_READY',
+    guardText: '只读复核确认同一提交 required checks 已全部显式 success 且绑定与证据有效',
+  },
+  {
+    id: 'MT-085',
+    from: 'RUNNING',
+    trigger: 'ChecksPassed',
+    to: 'PR_READY',
+    guardText:
+      'CI 返工阶段确认同一提交远端 required checks 已全部显式 success，恢复交付证据直达 PR_READY',
+  },
+  {
+    id: 'MT-086',
+    from: 'RUNNING',
+    trigger: 'AutoReobserve',
+    to: 'CHECKING',
+    guardText: 'CI 返工阶段探测到同一提交远端 required checks 仍在运行，恢复交付证据转回 CHECKING',
+  },
+  {
+    id: 'MT-087',
+    from: 'READY',
+    trigger: 'ManualReobserve',
+    to: 'CHECKING',
+    guardText:
+      '干净同提交 CI 返工态显式重观测或恢复探测确认远端检查运行中，恢复交付证据转回 CHECKING',
+  },
+  {
+    id: 'MT-088',
+    from: 'READY',
+    trigger: 'ReconcilePrReady',
+    to: 'PR_READY',
+    guardText:
+      '干净同提交 CI 返工态只读探测确认远端 required checks 已全部通过，恢复交付证据直达 PR_READY',
   },
 ] as const
 

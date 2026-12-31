@@ -50,7 +50,11 @@ import {
   type VerifyRecoveryEvidence,
   verifyFailureSummary,
 } from './ticket-gates.js'
-import { stageGateDigest, validateTicketStageResult } from './ticket-protocol.js'
+import {
+  stageGateDigest,
+  tryNormalizeMalformedCommitRef,
+  validateTicketStageResult,
+} from './ticket-protocol.js'
 import {
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
@@ -397,29 +401,42 @@ export async function reverifyAcceptedExecuteInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   now: string,
+  options?: { readonly explicitReverify?: boolean },
 ): Promise<boolean> {
-  if (
-    task.current_stage !== 'execute' ||
-    task.pending_decision_id !== null ||
-    task.last_error?.startsWith('STAGE_GATE_FAILED: execute 未产生新提交，') !== true
-  )
+  const explicitReverify = options?.explicitReverify === true
+  if (!explicitReverify) {
+    if (
+      task.current_stage !== 'execute' ||
+      task.pending_decision_id !== null ||
+      task.last_error?.startsWith('STAGE_GATE_FAILED: execute 未产生新提交，') !== true
+    )
+      return false
+  } else if (!['execute', 'verify', 'review', 'land'].includes(task.current_stage)) {
     return false
+  }
   const previous = await listManagedTicketStagesInTx(c, task.id)
-  const last = previous.at(-1)
-  if (last?.stage !== 'execute' || last.status !== 'FAILED' || last.error !== 'STAGE_GATE_FAILED')
-    return false
   const head = expectedInputCommit(task, previous)
-  if (task.last_error !== `STAGE_GATE_FAILED: execute 未产生新提交，HEAD 仍停留在输入提交 ${head}`)
-    return false
   const handoff = objectRecord(task.handoff)
-  if (
-    readActiveReworkEnvelope(handoff, head) !== null ||
-    integrationConflictForTask(handoff) !== null
-  )
+  if (!explicitReverify) {
+    const last = previous.at(-1)
+    if (last?.stage !== 'execute' || last.status !== 'FAILED' || last.error !== 'STAGE_GATE_FAILED')
+      return false
+    if (
+      task.last_error !== `STAGE_GATE_FAILED: execute 未产生新提交，HEAD 仍停留在输入提交 ${head}`
+    )
+      return false
+    if (
+      readActiveReworkEnvelope(handoff, head) !== null ||
+      integrationConflictForTask(handoff) !== null
+    )
+      return false
+  } else if (integrationConflictForTask(handoff) !== null) {
     return false
+  }
 
   const source = previous.findLast(
-    (record) => record.stage === 'execute' && record.status === 'SUCCEEDED',
+    (record) =>
+      record.stage === 'execute' && (record.status === 'SUCCEEDED' || record.status === 'REUSED'),
   )
   if (
     source === undefined ||
@@ -428,24 +445,27 @@ export async function reverifyAcceptedExecuteInTx(
     source.package_digest !== task.package_digest ||
     source.baseline_commit !== task.baseline_commit ||
     source.ended_at === null ||
-    previous.some(
-      (record) =>
-        record.attempt > source.attempt &&
-        (record.status === 'REWORK' || record.status === 'MUST_STOP'),
-    )
+    (!explicitReverify &&
+      previous.some(
+        (record) =>
+          record.attempt > source.attempt &&
+          (record.status === 'REWORK' || record.status === 'MUST_STOP'),
+      ))
   )
     return false
-  const sourceTime = new Date(source.ended_at).getTime()
-  if (
-    [
-      objectRecord(handoff?.spec_supplement_latest)?.received_at,
-      objectRecord(handoff?.supervisor_guidance)?.recorded_at,
-    ].some(
-      (value) =>
-        value !== undefined && (typeof value !== 'string' || !(Date.parse(value) < sourceTime)),
+  if (!explicitReverify) {
+    const sourceTime = new Date(source.ended_at).getTime()
+    if (
+      [
+        objectRecord(handoff?.spec_supplement_latest)?.received_at,
+        objectRecord(handoff?.supervisor_guidance)?.recorded_at,
+      ].some(
+        (value) =>
+          value !== undefined && (typeof value !== 'string' || !(Date.parse(value) < sourceTime)),
+      )
     )
-  )
-    return false
+      return false
+  }
 
   const result = validateTicketStageResult(source.result)
   const git = objectRecord(objectRecord(source.evidence)?.git)
@@ -471,8 +491,9 @@ export async function reverifyAcceptedExecuteInTx(
   )
     return false
   const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  let reusedFromEvidenceId: string | null = source.reused_from_evidence_id
   if (workflowNode !== null) {
-    const priorProof = await c.query(
+    let priorProof = await c.query<{ id: string }>(
       `SELECT id FROM managed_workflow_evidence
        WHERE workflow_id=$1 AND node_id=$2 AND stage='execute' AND status='VALID'
          AND input_commit=$3 AND result_digest=$4 AND evidence_digest=$5
@@ -485,7 +506,48 @@ export async function reverifyAcceptedExecuteInTx(
         source.evidence_digest,
       ],
     )
+    if (priorProof.rowCount !== 1 && explicitReverify) {
+      const invalidatedProof = (
+        await c.query<{ id: string; target_digest: string }>(
+          `SELECT id, target_digest
+           FROM managed_workflow_evidence
+           WHERE workflow_id=$1 AND node_id=$2 AND stage='execute' AND status='INVALIDATED'
+             AND input_commit=$3 AND result_digest=$4 AND evidence_digest=$5
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [
+            workflowNode.workflow_id,
+            workflowNode.id,
+            head,
+            source.output_digest,
+            source.evidence_digest,
+          ],
+        )
+      ).rows[0]
+      if (invalidatedProof !== undefined) {
+        const conflict = await c.query(
+          `SELECT 1 FROM managed_workflow_evidence
+           WHERE workflow_id=$1 AND stage='execute' AND target_digest=$2 AND status='VALID' AND id<>$3
+           LIMIT 1`,
+          [workflowNode.workflow_id, invalidatedProof.target_digest, invalidatedProof.id],
+        )
+        if (conflict.rowCount === 0) {
+          await c.query(
+            `UPDATE managed_workflow_evidence
+             SET status='VALID', invalidated_at=NULL, invalidated_reason=NULL
+             WHERE id=$1 AND status='INVALIDATED'`,
+            [invalidatedProof.id],
+          )
+          priorProof = await c.query<{ id: string }>(
+            `SELECT id FROM managed_workflow_evidence
+             WHERE id=$1 AND status='VALID'`,
+            [invalidatedProof.id],
+          )
+        }
+      }
+    }
     if (priorProof.rowCount !== 1) return false
+    reusedFromEvidenceId = priorProof.rows[0]?.id ?? reusedFromEvidenceId
   }
   const provenance = await verifyWorktreeCommitProvenance({
     task,
@@ -504,6 +566,39 @@ export async function reverifyAcceptedExecuteInTx(
     (provenance.value.autoExpandPaths?.length ?? 0) > 0
   )
     return false
+  const latestExecute = previous.filter((record) => record.stage === 'execute').at(-1)
+  if (explicitReverify && latestExecute !== undefined && latestExecute.id !== source.id) {
+    const nextAttempt = latestExecute.attempt + 1
+    await c.query(
+      `INSERT INTO managed_ticket_stage(
+         id, task_id, stage, attempt, status, package_digest, baseline_commit,
+         input_commit, output_commit, input_digest, output_digest, gate_digest,
+         evidence_digest, result, evidence, usage, reused_from_evidence_id,
+         started_at, ended_at
+       ) VALUES(
+         gen_random_uuid(), $1, 'execute', $2, 'REUSED', $3, $4,
+         $5, $6, $7, $8, $9,
+         $10, $11::jsonb, $12::jsonb, '{}'::jsonb, $13,
+         $14, $14
+       )`,
+      [
+        task.id,
+        nextAttempt,
+        source.package_digest,
+        source.baseline_commit,
+        source.input_commit,
+        source.output_commit,
+        source.input_digest,
+        source.output_digest,
+        source.gate_digest ?? null,
+        source.evidence_digest,
+        source.result === null ? null : JSON.stringify(source.result),
+        source.evidence === null ? null : JSON.stringify(source.evidence),
+        reusedFromEvidenceId,
+        now,
+      ],
+    )
+  }
   if (workflowNode !== null)
     await invalidateNodeEvidence(
       c,
@@ -907,10 +1002,15 @@ export async function validateVerifyStageResult(input: {
     )
   }
 
+  const normalizedWorktreeHead =
+    after.clean && after.head === inputCommit && result.worktree_head !== undefined
+      ? (tryNormalizeMalformedCommitRef(result.worktree_head, inputCommit)?.normalized ??
+        result.worktree_head)
+      : result.worktree_head
   const verifiedHead =
-    result.worktree_head === undefined
+    normalizedWorktreeHead === undefined
       ? null
-      : await resolveCommit(claim.task.worktree_path, result.worktree_head)
+      : await resolveCommit(claim.task.worktree_path, normalizedWorktreeHead)
   const bound = verificationFailed
     ? result.worktree_head === undefined || verifiedHead === after.head
     : verifiedHead === after.head

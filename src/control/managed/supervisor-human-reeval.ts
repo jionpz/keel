@@ -55,6 +55,7 @@ import {
   evaluateHumanReevalTrigger,
   filterActiveDelegationPolicies,
   hasActiveDelegatedMergeAuthority,
+  isPlatformGateOrTechnicalFaultContext,
   MAX_HUMAN_REEVALS_PER_REQUEST,
   type MergeGovernanceReevalFacts,
   MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS,
@@ -72,6 +73,8 @@ import {
   buildCleanOwnerEscalationSpec,
   isInternalSupervisoryMenuOptions,
   mergeSupervisionHandoffJson,
+  type SupervisoryOptionAction,
+  type TaskRecoveryMenuFacts,
 } from './supervisor-handoff.js'
 import {
   computeSqlEpochTagInTx,
@@ -79,7 +82,7 @@ import {
   type TianwenSupervisorDeps,
   type TianwenSupervisorTickResult,
 } from './supervisor-scanner.js'
-import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
+import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
 import { extractExecuteCheckpoint, verifyWorktreeCommitProvenance } from './ticket-rework.js'
 import {
   extractCandidateScopePaths,
@@ -172,11 +175,84 @@ export async function terminateTaskNonBusinessInTx(
   })
 }
 
+/** 在控制面事务内收集任务当前阶段、工作树、已接纳提交与绑定 PR 检查实态，用于合成确定性恢复菜单。 */
+export async function collectTaskRecoveryMenuFactsInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  extras?: {
+    readonly worktreeKind?: TaskRecoveryMenuFacts['worktreeKind']
+    readonly recommendedAction?: SupervisoryOptionAction | null
+    readonly recommendedDiagnosticProfile?: string | null
+    readonly allowedDiagnosticProfiles?: readonly string[]
+  },
+): Promise<TaskRecoveryMenuFacts> {
+  const resolvedWorktreeKind =
+    extras?.worktreeKind !== undefined
+      ? extras.worktreeKind
+      : task.worktree_path.trim() === ''
+        ? 'missing_worktree'
+        : (await assessTicketResumeWorktree(c, task, { mode: 'operator_explicit' })).kind
+  const checkRow = (
+    await c.query<{ status: string; reobserve_deadline_at: string | null }>(
+      `SELECT status, reobserve_deadline_at::text
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY updated_at DESC, created_at DESC
+       LIMIT 1`,
+      [task.id],
+    )
+  ).rows[0]
+  const execStageRow = (
+    await c.query<{ output_commit: string | null }>(
+      `SELECT output_commit FROM managed_ticket_stage
+       WHERE task_id=$1
+         AND stage='execute'
+         AND status IN ('SUCCEEDED','REUSED')
+         AND output_commit IS NOT NULL
+         AND output_commit <> $2
+       ORDER BY attempt DESC, started_at DESC
+       LIMIT 1`,
+      [task.id, task.baseline_commit],
+    )
+  ).rows[0]
+  const hasBoundPr = checkRow !== undefined
+  const canReobserveChecks =
+    checkRow !== undefined &&
+    (checkRow.status === 'PENDING' ||
+      checkRow.status === 'CHECKING' ||
+      (checkRow.status === 'FAILED' && checkRow.reobserve_deadline_at === null))
+  const hasAcceptedLocalCommit =
+    task.current_stage === 'verify' ||
+    task.current_stage === 'review' ||
+    (execStageRow?.output_commit !== undefined &&
+      execStageRow.output_commit !== null &&
+      resolvedWorktreeKind !== 'missing_worktree' &&
+      resolvedWorktreeKind !== 'drifted')
+  return {
+    currentStage: task.current_stage,
+    worktreeKind: resolvedWorktreeKind,
+    hasAcceptedLocalCommit,
+    canReobserveChecks,
+    hasBoundPr,
+    ...(extras?.recommendedAction === undefined
+      ? {}
+      : { recommendedAction: extras.recommendedAction }),
+    ...(extras?.recommendedDiagnosticProfile === undefined
+      ? {}
+      : { recommendedDiagnosticProfile: extras.recommendedDiagnosticProfile }),
+    ...(extras?.allowedDiagnosticProfiles === undefined
+      ? {}
+      : { allowedDiagnosticProfiles: extras.allowedDiagnosticProfiles }),
+  }
+}
+
 /** 若当前请求携带天问内部恢复菜单，先替代为干净 AskFirst 版本再写入 WAITING_HUMAN，避免 14 项菜单泄漏给所有者。 */
 export async function prepareCleanOwnerEscalationRequestInTx(
   c: PoolClient,
   input: {
     readonly request: DecisionRequest
+    readonly task?: ManagedTicketTask
+    readonly lastErrorOverride?: string | null
     readonly reason: string
     readonly operatorSummary?: string | null
     readonly missingAuthority?: readonly string[]
@@ -187,11 +263,52 @@ export async function prepareCleanOwnerEscalationRequestInTx(
       readonly options: readonly string[]
       readonly why_owner_needed: string
     } | null
+    readonly worktreeKind?: TaskRecoveryMenuFacts['worktreeKind']
+    readonly recommendedAction?: SupervisoryOptionAction | null
+    readonly recommendedDiagnosticProfile?: string | null
+    readonly allowedDiagnosticProfiles?: readonly string[]
     readonly now: string
   },
 ): Promise<{ readonly request: DecisionRequest; readonly escalated: boolean }> {
   let targetReq = input.request
   if (isInternalSupervisoryMenuOptions(targetReq.options)) {
+    const taskRow =
+      input.task ??
+      (targetReq.managed_ticket_task_id !== undefined
+        ? (
+            await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+              targetReq.managed_ticket_task_id,
+            ])
+          ).rows[0]
+        : undefined)
+    const effectiveLastError =
+      input.lastErrorOverride !== undefined
+        ? input.lastErrorOverride
+        : (taskRow?.last_error ?? null)
+    const recoveryFacts =
+      taskRow === undefined
+        ? null
+        : await collectTaskRecoveryMenuFactsInTx(c, taskRow, {
+            ...(input.worktreeKind === undefined ? {} : { worktreeKind: input.worktreeKind }),
+            ...(input.recommendedAction === undefined
+              ? {}
+              : { recommendedAction: input.recommendedAction }),
+            ...(input.recommendedDiagnosticProfile === undefined
+              ? {}
+              : { recommendedDiagnosticProfile: input.recommendedDiagnosticProfile }),
+            ...(input.allowedDiagnosticProfiles === undefined
+              ? {}
+              : { allowedDiagnosticProfiles: input.allowedDiagnosticProfiles }),
+          })
+    const isTechnicalOrGateFault =
+      taskRow !== undefined &&
+      isPlatformGateOrTechnicalFaultContext({
+        lastErrorCode: normalizedErrorCode(effectiveLastError),
+        lastError: effectiveLastError,
+        actionCategory: targetReq.action_category,
+        decisionKey: targetReq.decision_key,
+        reversibility: targetReq.impact.reversibility,
+      })
     const spec = buildCleanOwnerEscalationSpec({
       currentActionCategory: targetReq.action_category,
       currentQuestion: targetReq.question,
@@ -200,6 +317,8 @@ export async function prepareCleanOwnerEscalationRequestInTx(
       ...(input.missingAuthority === undefined ? {} : { missingAuthority: input.missingAuthority }),
       ...(input.alternatives === undefined ? {} : { alternatives: input.alternatives }),
       ...(input.ownerEscalation === undefined ? {} : { ownerEscalation: input.ownerEscalation }),
+      recoveryFacts,
+      isTechnicalOrGateFault,
     })
     targetReq = await supersedeForOwnerEscalationInTx(c, {
       current: targetReq,
@@ -232,6 +351,7 @@ export async function escalateTaskForHumanInTx(
   task: ManagedTicketTask,
   input: {
     readonly request: DecisionRequest
+    readonly lastErrorOverride?: string | null
     readonly reason: string
     readonly operatorSummary: string
     readonly now: string
@@ -247,15 +367,34 @@ export async function escalateTaskForHumanInTx(
       readonly options: readonly string[]
       readonly why_owner_needed: string
     } | null
+    readonly worktreeKind?: TaskRecoveryMenuFacts['worktreeKind']
+    readonly recommendedAction?: SupervisoryOptionAction | null
+    readonly recommendedDiagnosticProfile?: string | null
+    readonly allowedDiagnosticProfiles?: readonly string[]
+    readonly clearTechnicalRejection?: boolean
   },
 ): Promise<void> {
+  const effectiveLastError =
+    input.lastErrorOverride !== undefined ? input.lastErrorOverride : task.last_error
   const cleaned = await prepareCleanOwnerEscalationRequestInTx(c, {
     request: input.request,
+    task,
+    lastErrorOverride: effectiveLastError,
     reason: input.reason,
     operatorSummary: input.operatorSummary,
     ...(input.missingAuthority === undefined ? {} : { missingAuthority: input.missingAuthority }),
     ...(input.alternatives === undefined ? {} : { alternatives: input.alternatives }),
     ...(input.ownerEscalation === undefined ? {} : { ownerEscalation: input.ownerEscalation }),
+    ...(input.worktreeKind === undefined ? {} : { worktreeKind: input.worktreeKind }),
+    ...(input.recommendedAction === undefined
+      ? {}
+      : { recommendedAction: input.recommendedAction }),
+    ...(input.recommendedDiagnosticProfile === undefined
+      ? {}
+      : { recommendedDiagnosticProfile: input.recommendedDiagnosticProfile }),
+    ...(input.allowedDiagnosticProfiles === undefined
+      ? {}
+      : { allowedDiagnosticProfiles: input.allowedDiagnosticProfiles }),
     now: input.now,
   })
   const cleanRequest = cleaned.request
@@ -276,22 +415,39 @@ export async function escalateTaskForHumanInTx(
     })
   }
   const nextGen = Number(task.control_generation) + 1
+  const isTechnicalOrGateFault = isPlatformGateOrTechnicalFaultContext({
+    lastErrorCode: normalizedErrorCode(effectiveLastError),
+    lastError: effectiveLastError,
+    actionCategory: cleanRequest.action_category,
+    decisionKey: cleanRequest.decision_key,
+    reversibility: cleanRequest.impact.reversibility,
+  })
   const attributionClass: EscalationAttributionClass =
-    input.attribution ?? 'missing_or_denied_authority'
+    isTechnicalOrGateFault && input.attribution !== 'no_feasible_path'
+      ? 'mechanically_recoverable_fault'
+      : (input.attribution ?? 'missing_or_denied_authority')
+  const ownerOnly =
+    attributionClass !== 'mechanically_recoverable_fault' && attributionClass !== 'no_feasible_path'
   const existingReeval = readHumanReevalState(task.handoff)
   const nextHandoff =
-    input.sqlEpochTag === undefined
+    input.sqlEpochTag === undefined && input.clearTechnicalRejection !== true
       ? null
       : mergeSupervisionHandoffJson(task.handoff, {
-          humanReeval: buildHumanReevalStamp({
-            existing: existingReeval,
-            requestId: cleanRequest.id,
-            revision: cleanRequest.revision,
-            now: input.now,
-            attribution: attributionClass,
-            lastReason: errSummary,
-            sqlEpochTag: input.sqlEpochTag,
-          }),
+          ...(input.clearTechnicalRejection === true ? { clearTechnicalRejection: true } : {}),
+          ...(input.sqlEpochTag === undefined
+            ? {}
+            : {
+                humanReeval: buildHumanReevalStamp({
+                  existing: existingReeval,
+                  requestId: cleanRequest.id,
+                  revision: cleanRequest.revision,
+                  now: input.now,
+                  attribution: attributionClass,
+                  ownerOnly,
+                  lastReason: errSummary,
+                  sqlEpochTag: input.sqlEpochTag,
+                }),
+              }),
         })
   await c.query(
     `UPDATE managed_ticket_task
@@ -325,7 +481,7 @@ export async function escalateTaskForHumanInTx(
     requestId: cleanRequest.id,
     revision: cleanRequest.revision,
     attribution: attributionClass,
-    ownerOnly: true,
+    ownerOnly,
     ownerOnlyReason: input.operatorSummary,
     reasonCode: input.reason,
     controlGeneration: nextGen,
@@ -340,11 +496,25 @@ export async function stampSupervisorEscalationAttributionInTx(
     readonly request: DecisionRequest
     readonly sqlEpochTag: string
     readonly attribution: EscalationAttributionClass
+    readonly lastError?: string | null
     readonly reasonCode: string
     readonly operatorSummary: string
     readonly now: string
   },
 ): Promise<void> {
+  const isTechnicalOrGateFault = isPlatformGateOrTechnicalFaultContext({
+    lastErrorCode: normalizedErrorCode(input.lastError ?? null),
+    lastError: input.lastError ?? null,
+    actionCategory: input.request.action_category,
+    decisionKey: input.request.decision_key,
+    reversibility: input.request.impact.reversibility,
+  })
+  const attributionClass: EscalationAttributionClass =
+    isTechnicalOrGateFault && input.attribution !== 'no_feasible_path'
+      ? 'mechanically_recoverable_fault'
+      : input.attribution
+  const ownerOnly =
+    attributionClass !== 'mechanically_recoverable_fault' && attributionClass !== 'no_feasible_path'
   const existingReeval = readHumanReevalState(handoff)
   const nextHandoff = mergeSupervisionHandoffJson(handoff, {
     humanReeval: buildHumanReevalStamp({
@@ -352,7 +522,8 @@ export async function stampSupervisorEscalationAttributionInTx(
       requestId: input.request.id,
       revision: input.request.revision,
       now: input.now,
-      attribution: input.attribution,
+      attribution: attributionClass,
+      ownerOnly,
       lastReason: input.operatorSummary,
       sqlEpochTag: input.sqlEpochTag,
     }),
@@ -365,8 +536,8 @@ export async function stampSupervisorEscalationAttributionInTx(
   await ticketEvent(c, taskId, 'ManagedHumanEscalationAttributed', {
     requestId: input.request.id,
     revision: input.request.revision,
-    attribution: input.attribution,
-    ownerOnly: true,
+    attribution: attributionClass,
+    ownerOnly,
     ownerOnlyReason: input.operatorSummary,
     reasonCode: input.reasonCode,
   })
@@ -865,6 +1036,15 @@ export async function tryReevaluateWaitingHuman(
             taskId: candidate.task.id,
             action: 'settle_external_pr_merge',
             status: synced.value.status,
+            detail: synced.value.detail,
+          }
+        }
+        if (synced.value.kind === 'settled_same_head_checks_ready') {
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: 'settle_same_head_checks_ready',
+            status: 'PR_READY',
             detail: synced.value.detail,
           }
         }
@@ -1715,7 +1895,15 @@ export async function tryReevaluateWaitingHuman(
           now,
         )
       } else {
-        await moveWorkflowNodeAndSyncInTx(c, locked.id, fulfilled.value.taskStatus, null, now)
+        await moveWorkflowNodeAndSyncInTx(
+          c,
+          locked.id,
+          fulfilled.value.taskStatus === 'CHECKING'
+            ? 'WAITING_GATEWAY'
+            : fulfilled.value.taskStatus,
+          null,
+          now,
+        )
       }
       await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
         requestId: request.id,

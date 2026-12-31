@@ -473,7 +473,8 @@ function validateNoScopeWidening(
       if (!sel.endsWith('*') || sel.slice(0, -1).includes('*')) return false
       const prefix = sel.slice(0, -1)
       return (
-        prefix.includes('/') &&
+        (prefix.includes('/') ||
+          (request.action_category === 'ci_check_reobservation' && prefix === 'check-target:')) &&
         prefix.length >= 2 &&
         request.impact.affected_resources.some((res) => res.startsWith(prefix))
       )
@@ -656,10 +657,21 @@ export async function promoteHumanResolutionInTx(
     }
   }
 
+  const defaultResourceSelectors =
+    request.action_category === 'ci_check_reobservation'
+      ? [
+          ...new Set(
+            request.impact.affected_resources.map((res) =>
+              res.startsWith('check-target:') ? 'check-target:*' : res,
+            ),
+          ),
+        ]
+      : [...request.impact.affected_resources]
+
   const defaultScope: ProjectDecision['scope'] = {
     decision_kinds: [request.kind],
     actions: [request.action_category],
-    resource_selectors: [...request.impact.affected_resources],
+    resource_selectors: defaultResourceSelectors,
     environments: [request.impact.environment],
     reversibilities: [request.impact.reversibility],
     ...(polarity === 'exclude' ? { polarity: 'exclude' as const } : {}),

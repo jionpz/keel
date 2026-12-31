@@ -63,7 +63,7 @@
 
 天问通过 `supervision_plan`（`docs/schemas/managed/tianwen-decision.schema.json`）提交结构化诊断，Control 核验后分派至既有原语：
 
-- `reobserve_checks`：校验存在绑定 `managed_check_target`，刷新 `reobserve_deadline_at` 并经 `MT-063` 回到 `CHECKING`。
+- `reobserve_checks`：校验存在绑定 `managed_check_target`，恢复同一提交的阶段与工作流证据并将 `current_stage` 归位 `'land'`；若目标已 `READY` 则直达 `PR_READY`，否则（含已耗尽单次窗口后经授权刷新观测目标）回到 `CHECKING`。
 - `reverify`：失效 `verify`/`review`/`land` 证据，经 `MT-008` 回到 `READY/verify`。
 - `rework`：将脱敏诊断指导写入 `handoff.supervisor_guidance`（由 `ticket-context.ts` 注入下一轮上下文），在策略 `max_attempts` 上限内至多提供 1 次返工额度，回到 `READY/execute`。
 - `adopt_commit`：调用 `adoptManagedTicketCommitInTx` 完整校验 Clean、祖先关系、`scope_paths` 与 `commit_policy` 后进入 `READY/verify`。
@@ -71,11 +71,13 @@
 - `expand_scope`：先核验扩展路径未命中有效 `protected_paths` / 敏感代码路径且全部落在父工作流总 `scope_paths` 内，通过 `expandManagedTicketScopeInTx` 后恢复 `READY`。
 - `switch_diagnostic_profile`：校验目标 `diagnostic_profile` 必须属于启动期加载的 `allowedProfiles` 白名单，写入 `handoff.diagnostic_profile_override` 后恢复 `READY`。
 - `isolate_cancel` / `terminate_failed`：阻断在途 outbox 动作并经 `MT-010` / `MT-062` 安全终结，若工作流内尚有独立兄弟节点可推进，同步解锁父工作流回到 `READY` 继续执行。
-- 业务取舍（`missing_authority` 非空、`business_or_redline_stop`）、越权/超限、策略撤销、陈旧 `control_generation` 或伪造 `input_digest` 一律拒绝并升级 `WAITING_HUMAN`，完整保留提案与决议审计记录。
+- 业务取舍（`missing_authority` 非空、`business_or_redline_stop`）、越权/超限、策略撤销、陈旧 `control_generation` 或伪造 `input_digest` 一律拒绝并升级 `WAITING_HUMAN`，完整保留提案与决议审计记录；其中平台阶段门禁（`STAGE_GATE_FAILED`）、需求义务分派/核验或 CI 检查故障升级人工时统一归因为 `mechanically_recoverable_fault`（`ticket.gate.technical_recovery`），绝不将模型 `alternatives` 否定排除说明映射为按钮，而是按当前阶段/工作树/已接纳提交/绑定检查实态确定性合成带 `action_kind` 的正向恢复菜单（`#721-8` / `#721-12`）。
 
 ---
 
 ## 4. 防死循环与有界救援
+
+- **监督技术拒绝退避与自动熔断（`#721-7`）**：在有效 `supervisor_recovery` 委托下，若提案因 `STALE_EVIDENCE`（显式附带 `unresolved_conflicts` 待核实项）或 `observed_fact_ref` 未通过核验被拒退回 `PAUSED`，控制面在 `handoff.supervision.technical_rejection` 与 `ManagedSupervisorProposalRejected` 中记录具体拒绝详情、未核实引用、故障指纹、连续拒绝次数与指数退避 `next_retry_at`（2m → 4m，扫描器 SQL 与锁内复核在冷却期内零 LLM 消耗）；同一故障指纹连续技术拒绝达 `3` 次时自动熔断转 `WAITING_HUMAN` 并附确定性正向恢复菜单，杜绝死循环空烧 token。
 
 - **全归档根验收诊断暂障**：当诊断调用或格式失败后，在当前暂停版本的工作流事件中记录失败类别及机器可读的下次重试时刻。调度在有界候选窗口之前排除尚在冷却的根；到期按重试时刻重新排队，让同一时间之前已在等待的独立候选先走，再核验当前图、租约、委托与所有者预算。同一时间戳的再次暂停仍由持久状态事件区分，旧的诊断结果和冷却不适用于新暂停。诊断成功后重新获锁，并以当时的时钟校验所有者截止期再接受结果；子票以 `branch_ready` 交付时保留已配置的所有者截止期供根门读取。冷却不改根的暂停原因，也不计为已恢复、业务决议或用户通知。
 
@@ -118,7 +120,7 @@
    - **严格不变量**：绝不抢占活跃 `PROCESSING` 租约，绝不覆写已有 `human_confirmed` 裁决，绝不绕过 `explicit_operator_pause`、`must_stop`、显式 `protected_paths`、`revoked` 策略、过期请求或伪造 `input_digest`；
    - 根据 `recommendedExit` 分发：`fulfill_project_decision` 当存在唯一有效且作用域精确匹配的 `owner_confirmed` 项目决定且无 `deny`/`owner_required`/审批阻断时直接换版并以 `actor.type = 'policy'` 写入 `delegated / E3` 决议推进任务（无需天问模型参与；策略/项目决定/配置变更在超过常规 `MAX_HUMAN_REEVALS_PER_REQUEST` 与保守复查封顶时仍触发完整重评）；`requeue_merge_gate` 取消陈旧红线待决并经 `MT-064` 回到 `PR_READY`；`reobserve_merge_checks` 在有效合并委托且无红线、仅缺当前提交 READY 检查证据且绑定检查目标可观测时，取消旧待决并经 `MT-063` 回到 `CHECKING` 由系统继续观测（不归给所有者）；`requeue_elevated_review` 清降级标记后经 `MT-008` 回到 `READY/review` 补跑绑定精确 SHA 的加强评审；`cooldown_pause` / `terminate_failed` 按 `MT-035` / `MT-062` 干净退出；可委托技术决策经 `supersedeDecisionRequestForReevalInTx`（`SUPERSEDED → revision + 1`）交由 `runTicketTianwen` 在既有验收链重判。
    - 合并等待重评时，显式拒绝/撤权、操作者暂停、真实硬红线以及等待期间提交改变均保持 `ownerOnly = true`；工作树/差异或绑定检查事实暂未读全且授权仍有效时，归因为 `transient_resource_unavailable`（`ownerOnly = false`）并按退避节奏补查（`MAX_MERGE_MISSING_FACT_RECHECKS = 2`），持续缺失后转入静默技术阻塞 `PAUSED (MERGE_FACTS_UNAVAILABLE)`（记录 `missing_facts` 与 `blocked_sql_epoch_tag`，仅在 SQL epoch 变化后复查恢复至 `PR_READY` / `PR_OPENED`，绝不推断权限不存在或空转）。
-   - `deterministic_fact_recheck` 仅阻断调用天问 LLM，不阻断上述确定性零 LLM 出口（如检查变为 `READY` 后仍可直接恢复合并门禁）。
+   - `deterministic_fact_recheck` 仅阻断调用天问 LLM，不阻断上述确定性零 LLM 出口（如检查变为 `READY` 后仍可直接恢复合并门禁）。同时后台 `WAITING_HUMAN` PR 同步（`syncWaitingHumanPrState`）与 `PAUSED` 确定性巡检（`supervisor-paused-recovery`）会对绑定 `FAILED` `check_target` 且工作树干净同提交的非人工暂停任务执行节流只读探测：一旦远端同提交必需检查已在外部全部转绿且无冲突，自动结算 `target='READY'`、恢复同提交证据并推进至 `PR_READY`；`merge_controller` 在并发扫描遭遇 PostgreSQL `55P03`（`could not obtain lock on row`）行锁竞争时按 `SKIPPED (TASK_ROW_LOCKED)` 幂等跳过，绝不误抛 `CONFLICT` 触发 `PR_READY_STALLED` 暂停循环。
 3. **非业务故障与预算耗尽干净退出**：
    - 高自治下 `CHECK_REOBSERVE_EXHAUSTED`（授权有效时）、`HEAD_DRIFT_LIMIT` 先进入受控冷却 `PAUSED`（写入 `handoff.supervision.non_business_exit`）；`CI_REWORK_LIMIT`、`ATTEMPT_LIMIT`、冷却上限耗尽以及天问监督救援预算耗尽不再制造无意义 `WAITING_HUMAN` 或伪成功 `CANCELLED`，而是通过 `MT-061` / `MT-062` / `MT-007` / `MT-033` 安全终结为 `FAILED`（保留在 `evaluateAutonomy` 自治分母）并调用 `isolateWorkflowNodeOnNonBusinessExitInTx` 释放同工作流独立兄弟节点继续推进。
 4. **受控跨工作流技术扩圈（`spawnControlledScopeFollowupWorkflowInTx`）**：

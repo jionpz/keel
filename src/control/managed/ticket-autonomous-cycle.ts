@@ -56,6 +56,7 @@ import {
   workflowEvidenceTarget,
 } from './ticket-gates.js'
 import {
+  normalizeStageResultCommitRefsForCleanHead,
   stageGateDigest,
   tryRepairCosmeticStageReceipt,
   validateTicketStageResult,
@@ -1245,7 +1246,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       }
     }
     if (!parsed.ok || parsed.value.stage !== 'review') return null
-    const normalized: ManagedTicketStageResult = {
+    const rawNormalized: ManagedTicketStageResult = {
       ...parsed.value,
       ...(parsed.value.checks === undefined
         ? {}
@@ -1260,6 +1261,8 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         workflowNode?.workflow_baseline_commit,
       ),
     }
+    const reviewCommitNorm = normalizeStageResultCommitRefsForCleanHead(rawNormalized, inputCommit)
+    const normalized = reviewCommitNorm.result
     const evidence: Record<string, unknown> = {
       execution_identity: buildCanonicalExecutionIdentity({
         binding: reviewBranch.executionBinding,
@@ -1283,6 +1286,9 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       review: normalized.review ?? null,
       land: null,
       ...(repairs === null ? {} : { receipt_repair: repairs }),
+      ...(reviewCommitNorm.normalizations.length === 0
+        ? {}
+        : { normalized_commit_refs: reviewCommitNorm.normalizations }),
       ...buildConflictResolutionProvenance(
         claim.task.handoff,
         workflowNode?.workflow_baseline_commit,
@@ -1426,7 +1432,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         [],
       )
     }
-    const verifyResult: ManagedTicketStageResult = {
+    const rawVerifyResult: ManagedTicketStageResult = {
       ...parsedVerify.value,
       ...(parsedVerify.value.checks === undefined
         ? {}
@@ -1441,6 +1447,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         workflowNode?.workflow_baseline_commit,
       ),
     }
+    const verifyCommitNorm = normalizeStageResultCommitRefsForCleanHead(
+      rawVerifyResult,
+      inputCommit,
+    )
+    const verifyResult = verifyCommitNorm.result
     const verifyUsage: Usage = verifyRun.outcome.value.usage
     const verifyEvidence: Record<string, unknown> = {
       reports: verifyRun.reports,
@@ -1466,6 +1477,9 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       review: null,
       land: null,
       ...(verifyRepairs === null ? {} : { receipt_repair: verifyRepairs }),
+      ...(verifyCommitNorm.normalizations.length === 0
+        ? {}
+        : { normalized_commit_refs: verifyCommitNorm.normalizations }),
       ...(verifyRun.projectResults === null
         ? { project_verification: { status: 'unconfigured' } }
         : {

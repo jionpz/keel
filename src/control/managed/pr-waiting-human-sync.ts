@@ -25,16 +25,21 @@ import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { getManagedActionTask, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
-import { closeOpenCheckTargetsOnTerminalInTx } from './check-store.js'
+import { closeOpenCheckTargetsOnTerminalInTx, lockCheckTargetForRecovery } from './check-store.js'
 import { computeTaskEffectiveBranchDelta } from './effective-branch-diff.js'
 import { MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { isManualPauseError } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import {
   resolveExternalMergeNodeOutputCommitInTx,
   settleTaskOutboxesOnExternalMergeInTx,
 } from './pr-reality-reconciler.js'
+import {
+  observeLiveSameHeadChecks,
+  settleSameHeadCheckTargetReadyInTx,
+} from './same-head-check-settlement.js'
 import { isManagedWorkflowTerminal, resolveWorkflowTransition } from './state-machine.js'
 import {
   isolationViolations,
@@ -123,6 +128,13 @@ export type SyncWaitingHumanPrStateResult =
       readonly status: 'PR_READY' | 'MERGED' | 'DONE' | 'CANCELLED'
       readonly prNumber: number
       readonly mergeSha: string | null
+      readonly detail: string
+    }
+  | {
+      readonly kind: 'settled_same_head_checks_ready'
+      readonly status: 'PR_READY'
+      readonly prNumber: number
+      readonly headSha: string
       readonly detail: string
     }
   | {
@@ -1087,6 +1099,241 @@ async function settleExternalMergeInTx(input: {
   })
 }
 
+const MANUAL_GATE_DOWNGRADE_KEYS = [
+  'redline_downgrade',
+  'elevated_review_downgrade',
+  'commit_policy_downgrade',
+  'pr_review_limit_downgrade',
+] as const
+
+async function isWaitingHumanSameHeadCiEligibleInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  boundTargetId: string,
+  boundHeadSha: string,
+): Promise<boolean> {
+  if (
+    task.status !== 'WAITING_HUMAN' ||
+    isManualPauseError(task.last_error) ||
+    (task.last_error ?? '').startsWith('MUST_STOP:') ||
+    (task.last_error ?? '').startsWith('UNAUTHORIZED_ACTION:')
+  ) {
+    return false
+  }
+  if (await hasManualPauseEventInTx(c, task.id)) {
+    return false
+  }
+  const handoffObj = objectRecord(task.handoff)
+  if (
+    handoffObj !== null &&
+    MANUAL_GATE_DOWNGRADE_KEYS.some((key) => objectRecord(handoffObj[key]) !== null)
+  ) {
+    return false
+  }
+  const targetRow = (
+    await c.query<{ status: string; head_sha: string }>(
+      'SELECT status, head_sha FROM managed_check_target WHERE id=$1 AND task_id=$2',
+      [boundTargetId, task.id],
+    )
+  ).rows[0]
+  if (
+    targetRow === undefined ||
+    targetRow.status !== 'FAILED' ||
+    targetRow.head_sha !== boundHeadSha
+  ) {
+    return false
+  }
+  if (task.pending_decision_id !== null) {
+    const reqRow = (
+      await c.query<{
+        id: string
+        revision: number
+        kind: string
+        action_category: string
+        decision_key: string
+      }>(
+        `SELECT id, revision, kind, action_category, decision_key
+         FROM managed_decision_request
+         WHERE id=$1
+         ORDER BY revision DESC
+         LIMIT 1`,
+        [task.pending_decision_id],
+      )
+    ).rows[0]
+    if (reqRow !== undefined) {
+      if (
+        reqRow.kind === 'business_tradeoff' ||
+        reqRow.kind === 'approval' ||
+        reqRow.action_category === 'merge_pr' ||
+        reqRow.action_category === 'merge_pr.redline' ||
+        reqRow.action_category === 'business_tradeoff' ||
+        reqRow.decision_key.startsWith('ticket.must_stop') ||
+        reqRow.decision_key.startsWith('merge_pr.')
+      ) {
+        return false
+      }
+      const humanConfirmed = await c.query(
+        `SELECT 1 FROM managed_decision_resolution
+         WHERE request_id=$1 AND disposition='human_confirmed'
+         LIMIT 1`,
+        [reqRow.id],
+      )
+      if (humanConfirmed.rowCount !== 0) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+async function settleWaitingHumanSameHeadGreenChecksInTx(input: {
+  readonly taskId: string
+  readonly bound: BoundPrInfo
+  readonly targetId: string
+  readonly snapshot: Parameters<typeof settleSameHeadCheckTargetReadyInTx>[1]['snapshot']
+  readonly resolvedIntegrationTreeSha: string | null
+  readonly now: string
+}): Promise<Extract<
+  SyncWaitingHumanPrStateResult,
+  { readonly kind: 'settled_same_head_checks_ready' }
+> | null> {
+  const { taskId, bound, targetId, snapshot, resolvedIntegrationTreeSha, now } = input
+  return asRole('keel_control', async (c) => {
+    const wfLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+    if (!wfLock.ok) return null
+    const outboxes = (
+      await c.query<{ status: string }>(
+        `SELECT o.status
+         FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id = o.action_intent_id
+         WHERE i.task_id=$1
+         ORDER BY o.id ASC
+         FOR UPDATE OF o`,
+        [taskId],
+      )
+    ).rows
+    if (outboxes.some((row) => row.status === 'EXECUTING' || row.status === 'UNCERTAIN')) {
+      return null
+    }
+    const lockedTarget = await lockCheckTargetForRecovery(c, targetId)
+    if (lockedTarget === null || lockedTarget.head_sha !== bound.boundHeadSha) {
+      return null
+    }
+    const lockedTask = (
+      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+        taskId,
+      ])
+    ).rows[0]
+    if (
+      lockedTask === undefined ||
+      lockedTask.status !== 'WAITING_HUMAN' ||
+      isActiveTaskLease(lockedTask, now)
+    ) {
+      return null
+    }
+    const runningStage = await c.query(
+      `SELECT 1 FROM managed_ticket_stage WHERE task_id=$1 AND status='RUNNING' LIMIT 1`,
+      [taskId],
+    )
+    if (runningStage.rowCount === 1) return null
+    const lockedRepo = await getRepoBinding(lockedTask.repo_id, c)
+    if (lockedRepo === null) return null
+    const currentBound = await resolveLatestBoundPrInTx(c, lockedTask, lockedRepo)
+    if (currentBound === null || !sameBoundPr(bound, currentBound)) {
+      return null
+    }
+    if (
+      !(await isWaitingHumanSameHeadCiEligibleInTx(c, lockedTask, targetId, bound.boundHeadSha))
+    ) {
+      return null
+    }
+
+    await cancelActiveDecisionsForTaskInTx(c, lockedTask.id, now)
+    const nextGen = Number(lockedTask.control_generation) + 1
+    assertManagedTicketStatusTransition(lockedTask.status, 'PR_READY', 'PolicyReevalRequeueMerge')
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='PR_READY',
+           current_stage='land',
+           pending_decision_id=NULL,
+           pending_decision_revision=NULL,
+           control_generation=$2,
+           lease_token=NULL,
+           lease_until=NULL,
+           last_error=NULL,
+           updated_at=$3
+       WHERE id=$1`,
+      [lockedTask.id, nextGen, now],
+    )
+    const settled = await settleSameHeadCheckTargetReadyInTx(c, {
+      task: {
+        ...lockedTask,
+        status: 'PR_READY',
+        control_generation: nextGen,
+        last_error: null,
+      },
+      target: lockedTarget,
+      snapshot,
+      resolvedIntegrationTreeSha,
+      now,
+      actorId: 'tianwen-supervisor',
+      reason: 'WAITING_HUMAN 巡检发现同一提交远端必需检查已全部通过',
+    })
+    if (!settled.ok) {
+      throw new Error('WAITING_HUMAN_SAME_HEAD_SETTLE_FAILED')
+    }
+
+    const cleanedHandoff = { ...settled.value.cleanedHandoff }
+    delete cleanedHandoff.live_pr_observation
+    delete cleanedHandoff.tianwen_failover
+    delete cleanedHandoff.active_writer
+    delete cleanedHandoff.infra_backoff
+    delete cleanedHandoff.repeated_failure
+    delete cleanedHandoff.execute_checkpoint
+    const sup = objectRecord(cleanedHandoff.supervision)
+    if (sup !== null) {
+      const nextSup = { ...sup }
+      delete nextSup.human_reeval
+      delete nextSup.non_business_exit
+      delete nextSup.lease_expiry
+      delete nextSup.technical_rejection
+      delete nextSup.active_rescue
+      if (Object.keys(nextSup).length === 0) {
+        delete cleanedHandoff.supervision
+      } else {
+        cleanedHandoff.supervision = nextSup
+      }
+    }
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=$2::jsonb
+       WHERE id=$1`,
+      [lockedTask.id, JSON.stringify(cleanedHandoff)],
+    )
+    await syncWorkflowOnTaskResumeInTx(c, lockedTask.id, now)
+    await moveWorkflowNodeAndSyncInTx(c, lockedTask.id, 'PR_READY', null, now)
+    await ticketEvent(c, lockedTask.id, 'ManagedSupervisorDeterministicRecovery', {
+      anomaly: 'waiting_human_same_head_checks_green',
+      action: 'settle_same_head_checks_ready',
+      targetId: settled.value.target.id,
+      prNumber: bound.prNumber,
+      headSha: bound.boundHeadSha,
+      controlGeneration: nextGen,
+    })
+    return {
+      kind: 'settled_same_head_checks_ready' as const,
+      status: 'PR_READY' as const,
+      prNumber: bound.prNumber,
+      headSha: bound.boundHeadSha,
+      detail: `远端 PR #${bound.prNumber} 同一提交（${bound.boundHeadSha.slice(0, 8)}）必需检查已在外部全部通过，已恢复证据并收敛至 PR_READY。`,
+    }
+  }).catch((error: unknown) =>
+    error instanceof Error && error.message === 'WAITING_HUMAN_SAME_HEAD_SETTLE_FAILED'
+      ? null
+      : Promise.reject(error),
+  )
+}
+
 /**
  * 在 WAITING_HUMAN 期间持续对齐远端 PR 最新状态：
  * - 远端 PR 已合并：本地证据完整时交归档收口，否则干净结束本地跟踪（CANCELLED）并释放占用；
@@ -1195,6 +1442,57 @@ export async function syncWaitingHumanPrState(
 
   const observedHeadSha = pr.headSha !== null && VALID_SHA.test(pr.headSha) ? pr.headSha : null
   if (observedHeadSha === null || observedHeadSha === bound.boundHeadSha) {
+    let sameHeadChecksStatus: LivePrChecksStatus = 'unknown'
+    if (
+      observedHeadSha !== null &&
+      observedHeadSha === bound.boundHeadSha &&
+      input.requiredChecks !== undefined &&
+      bound.targetId !== null
+    ) {
+      const targetId = bound.targetId
+      const candidateTarget = await asRole('keel_control', async (c) => {
+        const freshTask = (
+          await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [
+            task.id,
+          ])
+        ).rows[0]
+        if (freshTask === undefined || freshTask.status !== 'WAITING_HUMAN') return null
+        if (
+          !(await isWaitingHumanSameHeadCiEligibleInTx(c, freshTask, targetId, bound.boundHeadSha))
+        ) {
+          return null
+        }
+        return lockCheckTargetForRecovery(c, targetId)
+      })
+
+      if (candidateTarget !== null) {
+        const live = await observeLiveSameHeadChecks({
+          task,
+          target: candidateTarget,
+          requiredChecks: input.requiredChecks,
+          now: input.now,
+        })
+        if (live.kind === 'pending') {
+          sameHeadChecksStatus = 'pending'
+        } else if (live.kind === 'failed') {
+          sameHeadChecksStatus = 'failed'
+        } else if (live.kind === 'ready') {
+          sameHeadChecksStatus = 'green'
+          const settledSameHead = await settleWaitingHumanSameHeadGreenChecksInTx({
+            taskId: task.id,
+            bound,
+            targetId,
+            snapshot: live.snapshot,
+            resolvedIntegrationTreeSha: live.resolvedIntegrationTreeSha,
+            now: input.now,
+          })
+          if (settledSameHead !== null) {
+            return ok(settledSameHead)
+          }
+        }
+      }
+    }
+
     await persistLivePrObservationInTx(
       task.id,
       {
@@ -1206,7 +1504,7 @@ export async function syncWaitingHumanPrState(
         state: 'open',
         merged: false,
         merge_sha: null,
-        checks_status: 'unknown',
+        checks_status: sameHeadChecksStatus,
         checks_summary: null,
         auto_adopt_blocked_reason: null,
         observed_at: input.now,

@@ -1294,7 +1294,7 @@ async function authorizeCurrentGenerationActionInTx(
     task.status === 'DONE' ||
     task.status === 'FAILED' ||
     isManualPauseError(task.last_error) ||
-    (await hasManualPauseEventInTx(c, task.id))
+    (task.status === 'PAUSED' && (await hasManualPauseEventInTx(c, task.id)))
   ) {
     return null
   }

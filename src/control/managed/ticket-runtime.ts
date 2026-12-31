@@ -22,9 +22,10 @@ import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
-import { getRepoBinding } from './action-store.js'
+import { getRepoBinding, rebindCheckTargetPermitIfNeededInTx } from './action-store.js'
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { recoverFailedPrChecks } from './check-rework.js'
+import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
   recheckAndReopenInvalidatedStageDecisionsInTx,
   recheckTicketDecisionAuthority,
@@ -40,6 +41,12 @@ import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { observedStageWorker } from './model-call-liveness.js'
 import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
+import {
+  observeLiveSameHeadChecks,
+  rearmSameHeadCheckTargetCheckingInTx,
+  settleSameHeadCheckTargetReadyInTx,
+} from './same-head-check-settlement.js'
+import { restoreSameHeadStageAndWorkflowEvidenceInTx } from './same-head-evidence.js'
 import {
   runAutonomousVerifyReviewLandCycle,
   runDeterministicLandStage,
@@ -77,6 +84,7 @@ import {
   tryReuseStage,
 } from './ticket-gates.js'
 import {
+  normalizeStageResultCommitRefsForCleanHead,
   stageGateDigest,
   TICKET_STAGE_ORDER,
   ticketStageAt,
@@ -142,7 +150,7 @@ import {
   readWorkTurnHandoffFromHandoff,
   selectSessionRefForResume,
 } from './work-turn-handoff.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { invalidateNodeEvidence, moveWorkflowNodeAndSyncInTx } from './workflow-store.js'
 
 export {
   adoptManagedTicketCommitInTx,
@@ -506,6 +514,269 @@ async function runClaimedManagedTicket(
     stage === 'execute' ? prReworkForInput(claim.task.handoff, inputCommit) : null
   const pendingMergeSyncConflict =
     stage === 'execute' ? mergeSyncConflictForInput(claim.task.handoff, inputCommit) : null
+
+  const tryConvergeCleanSameHeadCiRework = async (options?: {
+    readonly activeStageId?: string
+  }): Promise<Result<ManagedTicketTickResult> | null> => {
+    if (
+      stage !== 'execute' ||
+      pendingCiRework === null ||
+      pendingPrRework !== null ||
+      pendingMergeSyncConflict !== null ||
+      pendingVerifyRework !== null
+    ) {
+      return null
+    }
+    const candidateTarget = await asRole('keel_control', async (c) => {
+      const row = (
+        await c.query<{ id: string }>(
+          `SELECT id FROM managed_check_target
+           WHERE id=$1 OR (task_id=$2 AND head_sha=$3)
+           ORDER BY (id=$1) DESC, created_at DESC LIMIT 1`,
+          [pendingCiRework.target_id, claim.task.id, inputCommit],
+        )
+      ).rows[0]
+      if (row === undefined) return null
+      return lockCheckTargetForRecovery(c, row.id)
+    }).catch(() => null)
+    if (candidateTarget === null || candidateTarget.head_sha !== inputCommit) {
+      return null
+    }
+
+    const settleActiveRunningExecuteAsReusedInTx = async (
+      c: import('pg').PoolClient,
+      nowIso: string,
+    ): Promise<void> => {
+      if (options?.activeStageId === undefined) return
+      const priorExec = [...previous]
+        .reverse()
+        .find(
+          (rec) =>
+            rec.stage === 'execute' &&
+            (rec.status === 'SUCCEEDED' || rec.status === 'REUSED') &&
+            rec.output_commit === inputCommit &&
+            rec.package_digest === claim.task.package_digest &&
+            rec.baseline_commit === claim.task.baseline_commit &&
+            rec.evidence_digest !== null,
+        )
+      if (priorExec !== undefined) {
+        await c.query(
+          `UPDATE managed_ticket_stage
+           SET status='REUSED',
+               output_commit=$2,
+               output_digest=$3,
+               evidence_digest=$4,
+               result=$5::jsonb,
+               evidence=$6::jsonb,
+               usage='{}'::jsonb,
+               ended_at=$7
+           WHERE id=$1 AND status='RUNNING'`,
+          [
+            options.activeStageId,
+            priorExec.output_commit,
+            priorExec.output_digest,
+            priorExec.evidence_digest,
+            priorExec.result === null ? null : JSON.stringify(priorExec.result),
+            priorExec.evidence === null ? null : JSON.stringify(priorExec.evidence),
+            nowIso,
+          ],
+        )
+      } else {
+        await c.query(
+          `UPDATE managed_ticket_stage
+           SET status='FAILED',
+               error='CI_ALREADY_CONVERGED_SAME_HEAD',
+               usage='{}'::jsonb,
+               ended_at=$2
+           WHERE id=$1 AND status='RUNNING'`,
+          [options.activeStageId, nowIso],
+        )
+      }
+    }
+
+    const nowIso = tickNowIso ?? new Date().toISOString()
+    if (candidateTarget.status === 'READY' && candidateTarget.evidence_digest !== null) {
+      const convergedDbReady = await withManagedTicketClaim(claim, async (c) => {
+        const lockedTarget = await lockCheckTargetForRecovery(c, candidateTarget.id)
+        if (lockedTarget === null || lockedTarget.status !== 'READY') return null
+        await settleActiveRunningExecuteAsReusedInTx(c, nowIso)
+        const restored = await restoreSameHeadStageAndWorkflowEvidenceInTx(c, {
+          taskId: claim.task.id,
+          headSha: lockedTarget.head_sha,
+          diffDigest: lockedTarget.diff_digest,
+          now: nowIso,
+        })
+        const rebound = await rebindCheckTargetPermitIfNeededInTx(
+          c,
+          claim.task,
+          lockedTarget,
+          nowIso,
+        )
+        if (
+          !(await checkAuthorizationAvailable(
+            c,
+            rebound.target,
+            Number(claim.task.control_generation),
+            nowIso,
+          ))
+        ) {
+          return null
+        }
+        assertManagedTicketStatusTransition(claim.task.status, 'PR_READY', 'ChecksPassed')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PR_READY',
+               current_stage='land',
+               handoff=$2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               updated_at=$3
+           WHERE id=$1`,
+          [claim.task.id, JSON.stringify(restored.cleanedHandoff), nowIso],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.task.id, 'PR_READY', null, nowIso)
+        await ticketEvent(c, claim.task.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'ci_rework_same_head_already_ready',
+          targetId: rebound.target.id,
+          headSha: inputCommit,
+          status: 'PR_READY',
+        })
+        return 'PR_READY' as const
+      })
+      if (!convergedDbReady.ok) return convergedDbReady
+      if (convergedDbReady.value === 'PR_READY') {
+        return ok({ taskId: claim.task.id, status: 'PR_READY', stage: 'land' })
+      }
+    }
+
+    if (candidateTarget.status === 'CHECKING' || candidateTarget.status === 'PENDING') {
+      const convergedDbChecking = await withManagedTicketClaim(claim, async (c) => {
+        const lockedTarget = await lockCheckTargetForRecovery(c, candidateTarget.id)
+        if (
+          lockedTarget === null ||
+          (lockedTarget.status !== 'CHECKING' && lockedTarget.status !== 'PENDING')
+        ) {
+          return null
+        }
+        await settleActiveRunningExecuteAsReusedInTx(c, nowIso)
+        const rearmed = await rearmSameHeadCheckTargetCheckingInTx(c, {
+          task: claim.task,
+          target: lockedTarget,
+          now: nowIso,
+          allowRefreshExhaustedWindow: false,
+        })
+        if (!rearmed.ok) return null
+        assertManagedTicketStatusTransition(claim.task.status, 'CHECKING', 'AutoReobserve')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='CHECKING',
+               current_stage='land',
+               handoff=$2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               updated_at=$3
+           WHERE id=$1`,
+          [claim.task.id, JSON.stringify(rearmed.value.evidenceRestored.cleanedHandoff), nowIso],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.task.id, 'WAITING_GATEWAY', null, nowIso)
+        return 'CHECKING' as const
+      })
+      if (!convergedDbChecking.ok) return convergedDbChecking
+      if (convergedDbChecking.value === 'CHECKING') {
+        return ok({ taskId: claim.task.id, status: 'CHECKING', stage: 'land' })
+      }
+    }
+
+    if (worker.requiredChecks === undefined) {
+      return null
+    }
+    const liveProbe = await observeLiveSameHeadChecks({
+      task: claim.task,
+      target: candidateTarget,
+      requiredChecks: worker.requiredChecks,
+      now: nowIso,
+    })
+    if (liveProbe.kind === 'ready') {
+      const settledReady = await withManagedTicketClaim(claim, async (c) => {
+        const lockedTarget = await lockCheckTargetForRecovery(c, candidateTarget.id)
+        if (lockedTarget === null) return null
+        await settleActiveRunningExecuteAsReusedInTx(c, nowIso)
+        const settled = await settleSameHeadCheckTargetReadyInTx(c, {
+          task: claim.task,
+          target: lockedTarget,
+          snapshot: liveProbe.snapshot,
+          resolvedIntegrationTreeSha: liveProbe.resolvedIntegrationTreeSha,
+          now: nowIso,
+          actorId: 'ticket-runtime-ci-preflight',
+          reason: 'execute 阶段探测到同一提交远端 required checks 已全部转绿',
+        })
+        if (!settled.ok) return null
+        assertManagedTicketStatusTransition(claim.task.status, 'PR_READY', 'ChecksPassed')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PR_READY',
+               current_stage='land',
+               handoff=$2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               updated_at=$3
+           WHERE id=$1`,
+          [claim.task.id, JSON.stringify(settled.value.cleanedHandoff), nowIso],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.task.id, 'PR_READY', null, nowIso)
+        return 'PR_READY' as const
+      })
+      if (!settledReady.ok) return settledReady
+      if (settledReady.value === 'PR_READY') {
+        return ok({ taskId: claim.task.id, status: 'PR_READY', stage: 'land' })
+      }
+    } else if (liveProbe.kind === 'pending') {
+      const settledPending = await withManagedTicketClaim(claim, async (c) => {
+        const lockedTarget = await lockCheckTargetForRecovery(c, candidateTarget.id)
+        if (lockedTarget === null) return null
+        await settleActiveRunningExecuteAsReusedInTx(c, nowIso)
+        const rearmed = await rearmSameHeadCheckTargetCheckingInTx(c, {
+          task: claim.task,
+          target: lockedTarget,
+          now: nowIso,
+          allowRefreshExhaustedWindow: true,
+          actorId: 'ticket-runtime-ci-preflight',
+          reason: 'execute 阶段探测到同一提交远端 required checks 正在重跑中',
+        })
+        if (!rearmed.ok) return null
+        assertManagedTicketStatusTransition(claim.task.status, 'CHECKING', 'AutoReobserve')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='CHECKING',
+               current_stage='land',
+               handoff=$2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               updated_at=$3
+           WHERE id=$1`,
+          [claim.task.id, JSON.stringify(rearmed.value.evidenceRestored.cleanedHandoff), nowIso],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.task.id, 'WAITING_GATEWAY', null, nowIso)
+        return 'CHECKING' as const
+      })
+      if (!settledPending.ok) return settledPending
+      if (settledPending.value === 'CHECKING') {
+        return ok({ taskId: claim.task.id, status: 'CHECKING', stage: 'land' })
+      }
+    }
+    return null
+  }
+
+  if (worktree.value.clean && worktree.value.head === inputCommit) {
+    const preflightCiConverged = await tryConvergeCleanSameHeadCiRework()
+    if (preflightCiConverged !== null) {
+      return preflightCiConverged
+    }
+  }
   const latestVerify =
     stage === 'verify'
       ? previous.findLast(
@@ -1262,7 +1533,7 @@ async function runClaimedManagedTicket(
           false,
           outcomeProvenance,
         )
-  const result: typeof parsed.value = {
+  const rawResult: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
       ? {}
@@ -1273,7 +1544,7 @@ async function runClaimedManagedTicket(
           })),
         }),
   }
-  if (result.stage !== stage)
+  if (rawResult.stage !== stage)
     return stage === 'verify'
       ? failVerifyRunner(
           claim,
@@ -1287,7 +1558,7 @@ async function runClaimedManagedTicket(
           'PROTOCOL_ERROR',
           stageUsage,
           true,
-          `阶段输出声明 stage=${result.stage}，与当前阶段 ${stage} 不一致`,
+          `阶段输出声明 stage=${rawResult.stage}，与当前阶段 ${stage} 不一致`,
           false,
           outcomeProvenance,
         )
@@ -1295,6 +1566,13 @@ async function runClaimedManagedTicket(
   let after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok)
     return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
+  const cleanStageRefNorm =
+    (stage === 'verify' || stage === 'review') &&
+    after.value.clean &&
+    after.value.head === inputCommit
+      ? normalizeStageResultCommitRefsForCleanHead(rawResult, inputCommit)
+      : { result: rawResult, normalizations: [] }
+  const result = cleanStageRefNorm.result
   let changedDiff = await diffDigest(
     claim.task.worktree_path,
     claim.task.baseline_commit,
@@ -1383,6 +1661,9 @@ async function runClaimedManagedTicket(
     ...(nonLandPrematureHandoff ? { ignored_premature_handoff_action: requestedAction } : {}),
     ...(autoProvenFlakeReverify ? { auto_flake_reverify: true } : {}),
     ...(receiptRepairs === null ? {} : { receipt_repair: receiptRepairs }),
+    ...(cleanStageRefNorm.normalizations.length === 0
+      ? {}
+      : { normalized_commit_refs: cleanStageRefNorm.normalizations }),
     ...(projectResults === null
       ? stage === 'verify'
         ? { project_verification: { status: 'unconfigured' } }
@@ -1402,6 +1683,21 @@ async function runClaimedManagedTicket(
       claim.task.handoff,
       workflowNode?.workflow_baseline_commit,
     ),
+  }
+  if (
+    stage === 'execute' &&
+    pendingCiRework !== null &&
+    !requestedIsMustStop &&
+    after.value.clean &&
+    after.value.head === inputCommit &&
+    (result.status === 'blocked' || result.status === 'completed')
+  ) {
+    const postflightCiConverged = await tryConvergeCleanSameHeadCiRework({
+      activeStageId: stageId,
+    })
+    if (postflightCiConverged !== null) {
+      return postflightCiConverged
+    }
   }
   if (
     !autoProvenFlakeReverify &&
@@ -1715,8 +2011,16 @@ async function runClaimedManagedTicket(
           scope_paths: expanded.value.nextScopePaths,
         }
       }
-      // 同一目标只保留一条有效证据，archive 按最后一条阶段记录的证据摘要核对：
-      // 这次确认要换掉同一提交上旧的 execute 证据，否则新证据写不进去，节点无法归档。
+      // execute 产出真实新提交时统一作废旧提交上的下游阶段证据；
+      // 同提交确认要换掉同一提交上旧的 execute 证据，否则新证据写不进去，节点无法归档。
+      if (stage === 'execute' && after.value.head !== inputCommit && effectiveWorkflowNode !== null)
+        await invalidateNodeEvidence(
+          c,
+          effectiveWorkflowNode.workflow_id,
+          effectiveWorkflowNode.id,
+          'execute produced a new commit superseding prior downstream evidence',
+          ['verify', 'review', 'land'],
+        )
       if (reconfirmedCommit && effectiveWorkflowNode !== null)
         await invalidateNodeEvidence(
           c,

@@ -147,7 +147,11 @@ push 或 PR 结果不确定时：
 1. 重新检查 task 仍在 check 阶段、repo/base 未变化、授权策略仍有效；
 2. 重新检查 worktree 干净、HEAD/branch/diff 与 intent/permit 完全一致；
 3. 通过 GitHub API 读取**该 PR 编号**的当前 head，再按该完整 SHA 读取 check-runs
-   与 commit statuses；两次读取之间 PR head 变化则整次证据作废；
+   与 commit statuses；两次读取之间 PR head 变化则整次证据作废。对已通过授权套件校验的
+   `github-actions` 检查：同一 `workflow_id` 多轮运行（重跑或同一 SHA 多次触发）按
+   `(workflow.id, workflow.run_attempt, check.id)` 自动折叠取最新轮次，已被新轮次取代的旧套件不会阻塞在途判定；
+   不同 `workflow_id` 下的同名 job 共存并按 fail-closed 优先级聚合（任一失败或未完成均不会被另一工作流的 `success` 掩盖）；
+   非 `github-actions` 第三方 App 跨套件同名检查继续按冲突拒绝；
 4. 每个 required check 只接受 `success`。`missing`、`pending`、`neutral`、
    `skipped`、`cancelled`、`timed_out`、`failure` 均不能完成；
 5. 缺失或仍在运行的 check 保持 `CHECKING` 并持久化观察。快照冲突或服务暂不可用时
@@ -240,10 +244,11 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
 `PR_MERGED_EVIDENCE_MISSING`。
 
 检查红灯或观测超时后，运行 `action-check-reobserve <target-uuid>` 获取恢复请求。
-使用返回的请求 ID、版本和选项答复。`option-1` 在原 PR 仍开放且绑定复核通过时，
-排队同一 SHA 的新观测。每个 target 有一次独立窗口，时长等于原观测窗口。
-`option-2` 关闭请求并保留失败。该命令只读远端，不启动 CI，不重跑 ticket 阶段。
-同一个请求只能结算一次。使用 `action-checks` 查看原失败和新观测。
+使用返回的请求 ID、版本和选项答复。除 `PR_CHECKS_FAILED`（单目标保留一次独立重观测窗口）外，
+当任务已进入同一干净提交上的 CI 返工或停滞状态（`PAUSED` / `WAITING_HUMAN` / `READY` 且工作树干净、`HEAD === target.head_sha`）时，
+操作员或控制台 `/reobserve-checks` 同样可发起人工重观测：确认 `option-1` 后自动取消旧 CI 待决请求、刷新观测目标与当前代次许可、
+恢复同一提交的阶段与工作流证据并将任务归位至 `CHECKING (current_stage='land')`。
+`option-2` 关闭请求并保留当前状态。同一个请求只能结算一次。使用 `action-checks` 查看原失败和新观测。
 
 ## 9. 未完成
 

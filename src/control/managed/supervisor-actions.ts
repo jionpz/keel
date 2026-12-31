@@ -65,13 +65,17 @@ import {
 } from './decision-store.js'
 import { filterActiveDelegationPolicies, SCOPE_FOLLOWUP_ERROR_PREFIX } from './escalation-policy.js'
 import type { LivenessAnomalyKind } from './liveness-policy.js'
+import { fulfillDecisionReobserveChecksInTx } from './same-head-check-settlement.js'
 import {
   type ActiveRescueSnapshot,
+  MAX_TECHNICAL_PROPOSAL_REJECTIONS,
   mergeSupervisionHandoffJson,
   optionForAction,
   type RescueHistoryEntry,
   readSupervisionState,
   type SupervisoryOptionAction,
+  TECHNICAL_REJECTION_BASE_BACKOFF_MS,
+  TECHNICAL_REJECTION_MAX_BACKOFF_MS,
 } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
@@ -337,9 +341,12 @@ export function checkSupervisorRunnableProposalShape(
   if (
     decision.recommendation === 'reject' ||
     (decision.recommendation === 'defer' &&
-      decision.supervision_plan === undefined &&
+      (decision.supervision_plan === undefined ||
+        decision.supervision_plan.recommended_action === 'escalate_human') &&
       decision.answer_option_id === undefined &&
-      (decision.missing_authority.length > 0 || decision.unresolved_conflicts.length > 0))
+      (decision.missing_authority.length > 0 ||
+        decision.unresolved_conflicts.length > 0 ||
+        decision.supervision_plan?.recommended_action === 'escalate_human'))
   ) {
     return ok(undefined)
   }
@@ -563,18 +570,88 @@ export async function executeApprovedSupervisorActionInTx(
       await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     }
     const reason = !resolved.ok ? resolved.error.detail : resolved.value.rationale
+    const effectiveTaskError = prepared.originalError ?? locked.last_error
+    const isTechnicalFactRejection =
+      (!resolved.ok && resolved.error.kind === 'STALE_EVIDENCE') ||
+      (resolved.ok &&
+        resolved.value.disposition === 'owner_required' &&
+        (resolved.value.rationale.includes('observed_fact_ref') ||
+          resolved.value.rationale.includes('提供可验证假设或验证计划以及回退方式')))
     const hasOwnerBoundary =
       offeredPlan?.fault_class === 'business_or_redline_stop' ||
       offeredPlan?.recommended_action === 'escalate_human' ||
-      (decision.unresolved_conflicts.length > 0 &&
-        (resolved.ok || resolved.error.kind !== 'STALE_EVIDENCE')) ||
+      (decision.unresolved_conflicts.length > 0 && !isTechnicalFactRejection) ||
       decision.missing_authority.some((item) => item.trim().length > 0) ||
       (resolved.ok && resolved.value.disposition === 'denied') ||
       (!resolved.ok &&
         ['PERMISSION_DENIED', 'AUTH_FAILED', 'BUDGET_EXCEEDED'].includes(resolved.error.kind))
     const hasActiveSupervisorDelegation = delegatedSupervisorRules.length > 0
     if (!hasOwnerBoundary && hasActiveSupervisorDelegation) {
-      // 有效监督授权下遇到结构格式、选项错配或陈旧依据等技术拒绝：直接撤销临时请求并退回 PAUSED，绝不制造本人卡
+      const prevRejection = settleSupervision.technical_rejection
+      const consecutiveRejections =
+        (prevRejection?.fault_fingerprint === prepared.stableFaultFingerprint
+          ? prevRejection.count
+          : 0) + 1
+      const unverifiedRefs = [...proposal.observed_fact_refs]
+      const unresolvedConflicts = [...decision.unresolved_conflicts]
+
+      // 同一故障指纹连续技术拒绝达上限时自动熔断：不再无限调用天问烧 token，直接合成确定性恢复菜单交人工拍板
+      if (consecutiveRejections >= MAX_TECHNICAL_PROPOSAL_REJECTIONS) {
+        const circuitSummary =
+          `天问监督恢复提案连续 ${consecutiveRejections} 次因技术事实核验未通过被拒（${reason}），已自动熔断并提供确定性恢复动作。`.slice(
+            0,
+            1500,
+          )
+        await escalateTaskForHumanInTx(c, locked, {
+          request: currentReq,
+          lastErrorOverride: effectiveTaskError,
+          reason: 'technical_proposal_rejected_circuit_breaker',
+          operatorSummary: circuitSummary,
+          missingAuthority: decision.missing_authority,
+          alternatives: decision.alternatives,
+          ...(offeredPlan?.owner_escalation === undefined
+            ? {}
+            : { ownerEscalation: offeredPlan.owner_escalation }),
+          worktreeKind: candidate.assessment?.kind ?? null,
+          recommendedAction: offeredPlan?.recommended_action ?? null,
+          recommendedDiagnosticProfile: offeredPlan?.diagnostic_profile ?? null,
+          allowedDiagnosticProfiles: input.allowedProfiles,
+          clearTechnicalRejection: true,
+          now: settleTime,
+          eventType: 'ManagedSupervisorProposalRejected',
+          eventPayload: {
+            detail: reason,
+            consecutiveRejections,
+            faultFingerprint: prepared.stableFaultFingerprint,
+            unverifiedRefs,
+            unresolvedConflicts,
+            circuitBreakerTripped: true,
+            escalated: true,
+          },
+          sqlEpochTag: candidate.task.reeval_epoch_tag,
+          attribution: 'mechanically_recoverable_fault',
+        })
+        await recordRoundUsageIfNeeded()
+        return { kind: 'escalated', status: 'WAITING_HUMAN', detail: circuitSummary }
+      }
+
+      // 有效监督授权下遇到结构格式、选项错配或陈旧依据等技术拒绝：撤销临时请求并带指数退避冷却退回 PAUSED
+      const backoffMs = Math.min(
+        TECHNICAL_REJECTION_MAX_BACKOFF_MS,
+        TECHNICAL_REJECTION_BASE_BACKOFF_MS * 2 ** (consecutiveRejections - 1),
+      )
+      const nextRetryAt = new Date((Date.parse(settleTime) || Date.now()) + backoffMs).toISOString()
+      const rejectedHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        technicalRejection: {
+          fault_fingerprint: prepared.stableFaultFingerprint,
+          count: consecutiveRejections,
+          reason: sanitizeSupervisionText(reason, 800),
+          unverified_refs: unverifiedRefs,
+          unresolved_conflicts: unresolvedConflicts,
+          last_rejected_at: settleTime,
+          next_retry_at: nextRetryAt,
+        },
+      })
       await c.query(
         `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
          WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
@@ -582,14 +659,14 @@ export async function executeApprovedSupervisorActionInTx(
       )
       assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
       const nextGenRejected = Number(locked.control_generation) + 1
-      const restoredError = prepared.originalError ?? locked.last_error
+      const restoredError = effectiveTaskError
       await c.query(
         `UPDATE managed_ticket_task
          SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
              control_generation=$2, lease_token=NULL, lease_until=NULL,
-             last_error=$3, updated_at=$4
+             last_error=$3, handoff=$5::jsonb, updated_at=$4
          WHERE id=$1`,
-        [locked.id, nextGenRejected, restoredError, settleTime],
+        [locked.id, nextGenRejected, restoredError, settleTime, rejectedHandoff],
       )
       await isolateWorkflowNodeOnNonBusinessExitInTx(
         c,
@@ -602,6 +679,12 @@ export async function executeApprovedSupervisorActionInTx(
         revision: currentReq.revision,
         reason: 'technical_proposal_rejected_no_owner_escalation',
         detail: reason,
+        consecutiveRejections,
+        nextRetryAt,
+        backoffMs,
+        faultFingerprint: prepared.stableFaultFingerprint,
+        unverifiedRefs,
+        unresolvedConflicts,
         escalated: false,
       })
       await recordRoundUsageIfNeeded()
@@ -609,6 +692,8 @@ export async function executeApprovedSupervisorActionInTx(
     }
     const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
       request: currentReq,
+      task: locked,
+      lastErrorOverride: effectiveTaskError,
       reason,
       operatorSummary: decision.operator_summary ?? reason,
       missingAuthority: decision.missing_authority,
@@ -616,6 +701,10 @@ export async function executeApprovedSupervisorActionInTx(
       ...(offeredPlan?.owner_escalation === undefined
         ? {}
         : { ownerEscalation: offeredPlan.owner_escalation }),
+      worktreeKind: candidate.assessment?.kind ?? null,
+      recommendedAction: offeredPlan?.recommended_action ?? null,
+      recommendedDiagnosticProfile: offeredPlan?.diagnostic_profile ?? null,
+      allowedDiagnosticProfiles: input.allowedProfiles,
       now: settleTime,
     })
     await c.query(
@@ -628,6 +717,7 @@ export async function executeApprovedSupervisorActionInTx(
     await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
       request: cleanEscalation.request,
       sqlEpochTag: candidate.task.reeval_epoch_tag,
+      lastError: effectiveTaskError,
       attribution:
         proposal.supervision_plan?.fault_class === 'business_or_redline_stop'
           ? 'real_business_tradeoff'
@@ -698,11 +788,18 @@ export async function executeApprovedSupervisorActionInTx(
       decision.operator_summary ?? sanitizeSupervisionText(plan.diagnosis, 380)
     await escalateTaskForHumanInTx(c, locked, {
       request: currentReq,
+      lastErrorOverride: prepared.originalError ?? locked.last_error,
       reason: 'supervisor_escalated_human',
       operatorSummary,
       missingAuthority: decision.missing_authority,
       alternatives: decision.alternatives,
       ...(plan.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
+      worktreeKind: candidate.assessment?.kind ?? null,
+      recommendedAction:
+        plan.recommended_action === 'escalate_human' ? null : plan.recommended_action,
+      recommendedDiagnosticProfile: plan.diagnostic_profile ?? null,
+      allowedDiagnosticProfiles: input.allowedProfiles,
+      clearTechnicalRejection: true,
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: { faultClass: plan.fault_class, escalatedByProposal: true },
@@ -789,11 +886,16 @@ export async function executeApprovedSupervisorActionInTx(
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     await escalateTaskForHumanInTx(c, locked, {
       request: currentReq,
+      lastErrorOverride: prepared.originalError ?? locked.last_error,
       reason: 'control_precondition_rejected',
       operatorSummary: reason,
       missingAuthority: decision.missing_authority,
       alternatives: decision.alternatives,
       ...(plan.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
+      worktreeKind: candidate.assessment?.kind ?? null,
+      recommendedAction: null,
+      allowedDiagnosticProfiles: input.allowedProfiles,
+      clearTechnicalRejection: true,
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: {
@@ -819,86 +921,56 @@ export async function executeApprovedSupervisorActionInTx(
   const switchOutcome = await (async (): Promise<ApprovedSupervisorSettlementResult> => {
     switch (plan.recommended_action) {
       case 'reobserve_checks': {
-        const target = (
-          await c.query<{
-            id: string
-            status: string
-            reobserve_deadline_at: string | null
-            deadline_at: string
-            created_at: string
-          }>(
-            `SELECT id, status, reobserve_deadline_at::text, deadline_at::text, created_at::text
-             FROM managed_check_target
-             WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
+        const fulfilled = await fulfillDecisionReobserveChecksInTx(c, {
+          task: locked,
+          nextGeneration: nextGen,
+          extraHandoffPatch: {},
+          decisionBinding: {
+            request_id: currentReq.id,
+            request_revision: currentReq.revision,
+            resolution_id: resolution.id,
+            digest: resolution.context_digest,
+          },
+          now: settleTime,
+          actorId: 'tianwen-supervisor',
+          reason: '天问监督器授权重新观测同提交 PR required checks',
+        })
+        if (!fulfilled.ok) {
+          return rejectActionWithAudit(fulfilled.error.detail)
+        }
+        const currentHandoffRow = (
+          await c.query<{ handoff: unknown }>(
+            'SELECT handoff FROM managed_ticket_task WHERE id=$1',
             [locked.id],
           )
         ).rows[0]
-        if (target === undefined) {
-          return rejectActionWithAudit('当前任务没有绑定的 managed_check_target，无法重观测')
-        }
-        if (
-          (target.status === 'FAILED' && target.reobserve_deadline_at !== null) ||
-          target.status === 'READY'
-        ) {
-          return rejectActionWithAudit(
-            '该 check target 的一次性重观测配额已耗尽或已就绪，无法再次重观测',
-          )
-        }
-        if (target.status === 'FAILED' && target.reobserve_deadline_at === null) {
-          await c.query(
-            `UPDATE managed_check_target
-             SET status='CHECKING',
-                 failure_kind=NULL,
-                 next_attempt_at=$2,
-                 reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
-                 updated_at=$2
-             WHERE id=$1`,
-            [target.id, settleTime, target.deadline_at, target.created_at],
-          )
-        } else {
-          await c.query(
-            `UPDATE managed_check_target
-             SET next_attempt_at=$2,
-                 updated_at=$2
-             WHERE id=$1`,
-            [target.id, settleTime],
-          )
-        }
-        assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
         await c.query(
           `UPDATE managed_ticket_task
-           SET status='CHECKING', pending_decision_id=NULL, pending_decision_revision=NULL,
-               control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
-               handoff=$3::jsonb,
-               updated_at=$4
+           SET handoff=$2::jsonb
            WHERE id=$1`,
           [
             locked.id,
-            nextGen,
-            mergeSupervisionHandoffJson(locked.handoff, {
+            mergeSupervisionHandoffJson(currentHandoffRow?.handoff ?? locked.handoff, {
               clearFailover: true,
               activeRescue: activeRescueRecord,
             }),
-            settleTime,
           ],
-        )
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET handoff = COALESCE(handoff, '{}'::jsonb) - 'ci_rework' - 'rework_envelope'
-           WHERE id = $1`,
-          [locked.id],
         )
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: 'reobserve_checks',
-          targetId: target.id,
+          targetId: fulfilled.value.target.id,
+          taskStatus: fulfilled.value.taskStatus,
           requestId: currentReq.id,
           controlGeneration: nextGen,
         })
         return {
           kind: 'rescued',
-          status: 'CHECKING',
+          status: fulfilled.value.taskStatus,
           action: 'reobserve_checks',
-          detail: '已授权重新观测 PR required checks',
+          detail:
+            fulfilled.value.taskStatus === 'PR_READY'
+              ? '已确认同一提交 PR required checks 就绪并恢复至 PR_READY'
+              : '已授权重新观测 PR required checks',
           plan,
         }
       }
