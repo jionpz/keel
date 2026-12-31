@@ -111,6 +111,35 @@ describe('managed 调度', () => {
       await running
     }
   })
+
+  it('协调相或执行槽抛出非 Error 的 KeelError 对象时上报可读 detail 而非 [object Object]（#721-17）', async () => {
+    const stop = createStopToken()
+    ticks.supervise.mockRejectedValueOnce(makeError('CONFLICT', '无法取得工作流行锁，稍后重试'))
+    const health = vi.fn()
+    const component = createManagedPoolComponent({
+      worker,
+      ticketWorkers: 1,
+      intervalMs: 10,
+    })
+    const running = component.run?.({ ...context, stop, reportHealth: health })
+    try {
+      await vi.waitFor(() => {
+        expect(health).toHaveBeenCalledWith(
+          expect.objectContaining({
+            status: 'DEGRADED',
+            reasonCode: 'CONFLICT',
+            detail: 'supervise: 无法取得工作流行锁，稍后重试',
+          }),
+        )
+      })
+      for (const call of health.mock.calls) {
+        expect(String(call[0]?.detail ?? '')).not.toContain('[object Object]')
+      }
+    } finally {
+      stop.request()
+      await running
+    }
+  })
 })
 
 describe('outbox 回写投递', () => {

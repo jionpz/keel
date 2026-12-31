@@ -1774,6 +1774,153 @@ export async function reconcileReplanAndAdaptiveWaits(
             detail: stopGuard.detail,
           }
         }
+        const handoffObj = objectRecord(locked.handoff) ?? {}
+        const boundHeadSha =
+          typeof handoffObj.head_sha === 'string' && /^[a-f0-9]{40}$/.test(handoffObj.head_sha)
+            ? handoffObj.head_sha
+            : null
+        // 若当前提交已完成 push_and_pr（且无在途未知写操作），优先按检查目标状态直接唤醒至 PR_READY 或 CHECKING，
+        // 避免回落 READY/land 重排同一提交推送触发 STALE_EVIDENCE（#721-27）。
+        if (boundHeadSha !== null) {
+          const hasPushedSameHead =
+            (
+              await c.query(
+                `SELECT 1
+                 FROM managed_action_intent i
+                 JOIN managed_action_outbox o ON o.action_intent_id = i.id
+                 WHERE i.task_id = $1
+                   AND i.action = 'push_and_pr'
+                   AND i.head_sha = $2
+                   AND o.status = 'SUCCEEDED'
+                 LIMIT 1`,
+                [locked.id, boundHeadSha],
+              )
+            ).rowCount === 1
+          const hasUncertainOutbox =
+            (
+              await c.query(
+                `SELECT 1
+                 FROM managed_action_intent i
+                 JOIN managed_action_outbox o ON o.action_intent_id = i.id
+                 WHERE i.task_id = $1
+                   AND o.status IN ('EXECUTING', 'UNCERTAIN')
+                 LIMIT 1`,
+                [locked.id],
+              )
+            ).rowCount === 1
+          if (hasPushedSameHead && !hasUncertainOutbox) {
+            const latestTargetRow = (
+              await c.query<{ id: string; status: string; head_sha: string }>(
+                `SELECT id, status, head_sha
+                 FROM managed_check_target
+                 WHERE task_id = $1 AND head_sha = $2
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT 1`,
+                [locked.id, boundHeadSha],
+              )
+            ).rows[0]
+            if (latestTargetRow !== undefined && latestTargetRow.status === 'READY') {
+              const ct = await lockCheckTargetForRecovery(c, latestTargetRow.id)
+              if (ct !== null && ct.status === 'READY' && ct.head_sha === boundHeadSha) {
+                const nextHandoff = { ...handoffObj }
+                const nextSup = { ...lockedSup }
+                delete nextSup.adaptive_cooldown
+                nextHandoff.supervision = nextSup
+                const prevEviction = objectRecord(nextHandoff.merge_queue_eviction)
+                if (prevEviction !== undefined) {
+                  const cleanedEviction = { ...prevEviction }
+                  delete cleanedEviction.next_requeue_at
+                  nextHandoff.merge_queue_eviction = cleanedEviction
+                }
+                assertManagedTicketStatusTransition('PAUSED', 'PR_READY', 'ReconcilePrReady')
+                const taskForRebind = { ...locked, control_generation: nextGen }
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status='PR_READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                       last_error=NULL, handoff=$3::jsonb, updated_at=$4
+                   WHERE id=$1`,
+                  [locked.id, nextGen, JSON.stringify(nextHandoff), now],
+                )
+                const rebound = await rebindCheckTargetPermitIfNeededInTx(c, taskForRebind, ct, now)
+                const authValid =
+                  rebound.rebound ||
+                  (await checkAuthorizationAvailable(c, rebound.target, nextGen, now))
+                if (authValid) {
+                  await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+                  await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+                    anomaly: 'adaptive_cooldown_elapsed',
+                    action: 'cooldown_reschedule_wakeup',
+                    resumedStatus: 'PR_READY',
+                    targetId: ct.id,
+                    controlGeneration: nextGen,
+                  })
+                  return {
+                    action: 'cooldown_reschedule_wakeup' as const,
+                    status: 'PR_READY' as const,
+                    detail:
+                      '自适应冷却窗口到期，已推送提交检查仍为 READY，任务恢复 PR_READY 重新评估交付',
+                  }
+                }
+                const blockErr =
+                  'MERGE_PERMIT_REBIND_BLOCKED: 无法为当前提交重绑有效检查许可（请核对委托策略有效性）'
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                       last_error=$3, handoff=$4::jsonb, updated_at=$5
+                   WHERE id=$1`,
+                  [locked.id, nextGen, blockErr, JSON.stringify(nextHandoff), now],
+                )
+                return {
+                  action: 'cooldown_reschedule_wakeup' as const,
+                  status: 'PAUSED' as const,
+                  detail: blockErr,
+                }
+              }
+            } else if (
+              latestTargetRow !== undefined &&
+              (latestTargetRow.status === 'PENDING' || latestTargetRow.status === 'CHECKING')
+            ) {
+              const ct = await lockCheckTargetForRecovery(c, latestTargetRow.id)
+              if (
+                ct !== null &&
+                (ct.status === 'PENDING' || ct.status === 'CHECKING') &&
+                ct.head_sha === boundHeadSha
+              ) {
+                const nextHandoff = { ...handoffObj }
+                const nextSup = { ...lockedSup }
+                delete nextSup.adaptive_cooldown
+                nextHandoff.supervision = nextSup
+                assertManagedTicketStatusTransition('PAUSED', 'CHECKING', 'SupervisorReobserve')
+                const taskForRebind = { ...locked, control_generation: nextGen }
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status='CHECKING', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                       last_error=NULL, handoff=$3::jsonb, updated_at=$4
+                   WHERE id=$1`,
+                  [locked.id, nextGen, JSON.stringify(nextHandoff), now],
+                )
+                await rebindCheckTargetPermitIfNeededInTx(c, taskForRebind, ct, now)
+                await c.query(
+                  `UPDATE managed_check_target SET next_attempt_at=$2, updated_at=$2 WHERE id=$1`,
+                  [ct.id, now],
+                )
+                await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+                await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+                  anomaly: 'adaptive_cooldown_elapsed',
+                  action: 'cooldown_reschedule_wakeup',
+                  resumedStatus: 'CHECKING',
+                  targetId: ct.id,
+                  controlGeneration: nextGen,
+                })
+                return {
+                  action: 'cooldown_reschedule_wakeup' as const,
+                  status: 'CHECKING' as const,
+                  detail: '自适应冷却窗口到期，已推送提交恢复 CHECKING 继续观测检查',
+                }
+              }
+            }
+          }
+        }
         assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
         await c.query(
           `UPDATE managed_ticket_task

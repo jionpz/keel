@@ -61,6 +61,7 @@ import {
 } from './merge-attempt-mode.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
+import { isManagedTicketTerminal } from './state-machine.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   lockWorkflowForTaskResumeInTx,
@@ -2515,14 +2516,6 @@ export async function markReconciledSuccess(
       throw makeError('CONFLICT', 'UNCERTAIN action 缺少 ExecutionPermit')
     const permit = await getExecutionPermit(claim.outbox.permit_id, c)
     if (permit === null) throw makeError('NOT_FOUND', '找不到 ExecutionPermit')
-    await insertCheckTarget(c, permit, claim.intent, pullRequest, deadlineAt, now)
-    if (claim.outbox.permit_id !== null) {
-      await c.query(
-        `UPDATE managed_execution_permit SET status='CONSUMED'
-         WHERE id=$1 AND status IN ('VALID','EXPIRED')`,
-        [claim.outbox.permit_id],
-      )
-    }
     const task = (
       await c.query<{
         status: ManagedTicketStatus
@@ -2533,60 +2526,83 @@ export async function markReconciledSuccess(
         [claim.intent.task_id],
       )
     ).rows[0]
+    const taskAlreadyTerminal = task !== undefined && isManagedTicketTerminal(task.status)
+    if (!taskAlreadyTerminal) {
+      await insertCheckTarget(c, permit, claim.intent, pullRequest, deadlineAt, now)
+    }
+    if (claim.outbox.permit_id !== null) {
+      await c.query(
+        `UPDATE managed_execution_permit SET status='CONSUMED'
+         WHERE id=$1 AND status IN ('VALID','EXPIRED')`,
+        [claim.outbox.permit_id],
+      )
+    }
     const completionTarget = task?.completion_target ?? 'pr_ready'
     if (task !== undefined) {
-      const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
-        c,
-        claim.intent.task_id,
-        task.status,
-        task.last_error,
-        claim.outbox.permit_id,
-      )
-      if (boundary.controlled) {
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=$1
-           WHERE id=$3`,
-          [
-            now,
-            JSON.stringify({
-              pull_request: result.pull_request,
-              completion_target: completionTarget,
-              external_action_completed: true,
-              external_action_completed_at: now,
-              reconciled: true,
-            }),
-            claim.intent.task_id,
-          ],
-        )
+      if (taskAlreadyTerminal) {
+        // 任务已处于终态（DONE / FAILED / CANCELLED），不再写入新 check_target 或 UPDATE 终态行（#721-32）。
         await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceededWhileControlled', {
           outboxId: claim.outbox.id,
           permitId: claim.outbox.permit_id,
           pullRequest: result.pull_request,
           taskStatus: task.status,
-          boundary: 'remote action completed while controlled or policy revoked; task preserved',
+          boundary:
+            'remote push_and_pr reconciled after task reached terminal status; task row preserved',
         })
-      } else if (task.status === 'WAITING_GATEWAY' || task.status === 'PAUSED') {
-        assertManagedTicketStatusTransition(
+      } else {
+        const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+          c,
+          claim.intent.task_id,
           task.status,
-          'PR_OPENED',
-          task.status === 'PAUSED' ? 'ReconcilePrOpened' : 'PushAndPrSucceeded',
+          task.last_error,
+          claim.outbox.permit_id,
         )
-        await c.query(
-          `UPDATE managed_ticket_task SET status='PR_OPENED',
-             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,last_error=NULL,updated_at=$1
-           WHERE id=$3`,
-          [
-            now,
-            JSON.stringify({
-              pull_request: result.pull_request,
-              completion_target: completionTarget,
-              reconciled: true,
-            }),
-            claim.intent.task_id,
-          ],
-        )
-        await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'WAITING_GATEWAY', null, now)
+        if (boundary.controlled) {
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=$1
+             WHERE id=$3`,
+            [
+              now,
+              JSON.stringify({
+                pull_request: result.pull_request,
+                completion_target: completionTarget,
+                external_action_completed: true,
+                external_action_completed_at: now,
+                reconciled: true,
+              }),
+              claim.intent.task_id,
+            ],
+          )
+          await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceededWhileControlled', {
+            outboxId: claim.outbox.id,
+            permitId: claim.outbox.permit_id,
+            pullRequest: result.pull_request,
+            taskStatus: task.status,
+            boundary: 'remote action completed while controlled or policy revoked; task preserved',
+          })
+        } else if (task.status === 'WAITING_GATEWAY' || task.status === 'PAUSED') {
+          assertManagedTicketStatusTransition(
+            task.status,
+            'PR_OPENED',
+            task.status === 'PAUSED' ? 'ReconcilePrOpened' : 'PushAndPrSucceeded',
+          )
+          await c.query(
+            `UPDATE managed_ticket_task SET status='PR_OPENED',
+               handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,last_error=NULL,updated_at=$1
+             WHERE id=$3`,
+            [
+              now,
+              JSON.stringify({
+                pull_request: result.pull_request,
+                completion_target: completionTarget,
+                reconciled: true,
+              }),
+              claim.intent.task_id,
+            ],
+          )
+          await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'WAITING_GATEWAY', null, now)
+        }
       }
     }
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledSuccess', {

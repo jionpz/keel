@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import {
+  type ExternalOperationalFact,
+  err,
+  makeError,
+  ok,
+  type Result,
+} from '../../contracts/errors.js'
 import type { PullRequestMergeQueueEnqueueResult } from '../../contracts/git-provider.js'
 import type {
   ManagedActionOutboxClaim,
@@ -26,6 +32,7 @@ import {
 import { resolveAutonomyRuntimeCapabilities } from './autonomy-runtime.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
+import { isManagedTicketTerminal } from './state-machine.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, moveWorkflowNodeAndSyncInTx } from './workflow-store.js'
@@ -85,7 +92,18 @@ async function settleMergeTaskInTx(
       ? !boundary.controlled
       : await hasLiveAuthorityForReconcileInTx(c, claim, now)
   const humanControlled = boundary.controlled || !liveAuthority
-  if (
+  if (isManagedTicketTerminal(task.status)) {
+    // 任务已由外部现实对账或显式取消进入终态（DONE / FAILED / CANCELLED）：严守 managed_ticket_task_guard
+    // 终态行不可变约束，不再 UPDATE managed_ticket_task，仅落审计事件并释放合并队列槽位（#721-32）。
+    await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceededWhileControlled', {
+      outboxId: claim.outbox.id,
+      permitId,
+      mergeGate,
+      taskStatus: task.status,
+      boundary:
+        'remote merge reconciled after task already reached terminal status; task row preserved',
+    })
+  } else if (
     !humanControlled &&
     (task.status === 'MERGING' ||
       task.status === 'WAITING_GATEWAY' ||
@@ -798,8 +816,16 @@ export async function handleNativeMergeQueueEviction(
   claim: ManagedActionOutboxClaim,
   action: NativeMergeQueueEvictionAction,
   now: string,
+  executing?: {
+    readonly permit: ManagedExecutionPermit
+    readonly operationalFact?: ExternalOperationalFact
+  },
 ): Promise<Result<ManagedActionOutboxRecord>> {
-  const attempt = matchUncertainAttempt(claim, 3)
+  const attempt = executing === undefined ? matchUncertainAttempt(claim, 3) : null
+  const factPatch =
+    executing?.operationalFact === undefined
+      ? null
+      : JSON.stringify({ operational_fact: executing.operationalFact })
   return asRole('keel_control', async (c) => {
     await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const taskRow = (
@@ -821,25 +847,50 @@ export async function handleNativeMergeQueueEviction(
       claim.intent.task_id,
       taskRow.status,
       taskRow.last_error,
-      claim.outbox.permit_id,
+      executing?.permit.id ?? claim.outbox.permit_id,
     )
     const liveAuthority = !boundary.controlled
       ? await hasLiveAuthorityForReconcileInTx(c, claim, now)
       : false
 
-    const updatedOutbox = await c.query<Record<string, unknown>>(
-      `UPDATE managed_action_outbox
-       SET status='FAILED',
-           last_error=$2,
-           lease_token=NULL,
-           lease_until=NULL,
-           updated_at=$1
-       WHERE ${attempt.predicate}
-       RETURNING *`,
-      [now, action.reason, ...attempt.values],
-    )
+    const updatedOutbox =
+      executing !== undefined
+        ? await c.query<Record<string, unknown>>(
+            `UPDATE managed_action_outbox
+             SET status='FAILED',
+                 last_error=$2,
+                 lease_token=NULL,
+                 lease_until=NULL,
+                 result=CASE WHEN $6::jsonb IS NULL THEN result ELSE COALESCE(result, '{}'::jsonb) || $6::jsonb END,
+                 updated_at=$1
+             WHERE id=$3 AND status='EXECUTING' AND permit_id=$4 AND fence=$5
+             RETURNING *`,
+            [
+              now,
+              action.reason,
+              claim.outbox.id,
+              executing.permit.id,
+              executing.permit.fencing_token,
+              factPatch,
+            ],
+          )
+        : await c.query<Record<string, unknown>>(
+            `UPDATE managed_action_outbox
+             SET status='FAILED',
+                 last_error=$2,
+                 lease_token=NULL,
+                 lease_until=NULL,
+                 updated_at=$1
+             WHERE ${attempt!.predicate}
+             RETURNING *`,
+            [now, action.reason, ...attempt!.values],
+          )
     if (updatedOutbox.rows[0] === undefined) {
-      return err(staleUncertainSettlementError('出队对账选择的尝试已变化，需重新观察当前尝试'))
+      return err(
+        executing !== undefined
+          ? makeError('CONFLICT', 'action outbox fence 不匹配，拒绝写入入队拒绝分流结果')
+          : staleUncertainSettlementError('出队对账选择的尝试已变化，需重新观察当前尝试'),
+      )
     }
     const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
     await releaseMergeQueueSlotInTx(c, {
@@ -850,6 +901,22 @@ export async function handleNativeMergeQueueEviction(
         ? { leaseToken: slotBinding.leaseToken }
         : { holderIntentId: claim.intent.id }),
     })
+
+    const effectivePermitId = executing?.permit.id ?? claim.outbox.permit_id
+    if (isManagedTicketTerminal(taskRow.status)) {
+      if (effectivePermitId !== null) {
+        await c.query(
+          `UPDATE managed_execution_permit SET status='REVOKED' WHERE id=$1 AND status='VALID'`,
+          [effectivePermitId],
+        )
+      }
+      await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledFailure', {
+        outboxId: claim.outbox.id,
+        error: action.reason,
+        terminalTaskPreserved: true,
+      })
+      return ok(outboxRow(updatedOutbox.rows[0]))
+    }
 
     if (boundary.controlled || !liveAuthority) {
       if (claim.outbox.permit_id !== null) {
@@ -987,7 +1054,8 @@ export async function handleNativeMergeQueueEviction(
     }
 
     const isConflictAction = action.kind === 'merge_conflict'
-    if (claim.outbox.permit_id !== null) {
+    const permitIdForCheck = executing?.permit.id ?? claim.outbox.permit_id
+    if (permitIdForCheck !== null) {
       const permitRow = (
         await c.query<{
           id: string
@@ -999,7 +1067,7 @@ export async function handleNativeMergeQueueEviction(
         }>(
           `SELECT id, expected_sha, diff_digest, authorization_id, authorization_version, required_checks
            FROM managed_execution_permit WHERE id=$1`,
-          [claim.outbox.permit_id],
+          [permitIdForCheck],
         )
       ).rows[0]
       const latestPrTarget = (
@@ -1081,10 +1149,10 @@ export async function handleNativeMergeQueueEviction(
           )
         }
       }
-      // 单次 merge_pr 许可已因入队 GitHub Merge Queue 消耗，将剩余 VALID 标为 CONSUMED 以保持 checkAuthorizationAvailable 契约一致
+      // 单次 merge_pr 许可已因入队/检查判定消耗，将剩余 VALID 标为 CONSUMED 以保持 checkAuthorizationAvailable 契约一致
       await c.query(
         `UPDATE managed_execution_permit SET status='CONSUMED' WHERE id=$1 AND status='VALID'`,
-        [claim.outbox.permit_id],
+        [permitIdForCheck],
       )
     }
 

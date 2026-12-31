@@ -226,6 +226,53 @@ function nonManualNonBudgetWorkflowPauseSql(alias: 'candidate' | 'w'): string {
   )`
 }
 
+function failedNodeSyncableSql(): string {
+  return `(
+    n.status <> 'FAILED'
+    OR t.status IN ('READY', 'RUNNING')
+    OR (
+      NOT starts_with(COALESCE(n.last_error, ''), 'archive ')
+      AND (
+        t.status IN ('MERGED', 'DONE')
+        OR (t.status = 'PR_READY' AND t.completion_target <> 'merged')
+      )
+    )
+    OR (
+      (
+        n.last_error LIKE 'ACTION_UNCERTAIN:%'
+        OR n.last_error LIKE 'ORPHANED_GATEWAY_WAIT:%'
+        OR n.last_error LIKE 'ACTION_FAILED:%'
+      )
+      AND t.status IN ('READY', 'WAITING_GATEWAY', 'MERGING', 'PR_OPENED', 'CHECKING', 'PR_READY', 'MERGED', 'DONE')
+    )
+    OR (
+      n.last_error LIKE 'CHECK_FAILED:%'
+      AND t.status IN ('CHECKING', 'PR_READY')
+      AND EXISTS (
+        SELECT 1 FROM managed_check_target ct WHERE ct.task_id = t.id
+          AND ct.reobserve_deadline_at IS NOT NULL
+          AND ct.status IN ('CHECKING', 'READY')
+      )
+    )
+    OR (
+      n.last_error LIKE 'CHECK_FAILED:%'
+      AND t.status IN ('READY', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY')
+      AND EXISTS (
+        SELECT 1 FROM managed_ticket_event e WHERE e.task_id = t.id
+          AND e.type IN (
+            'ManagedCiReworkRequested',
+            'ManagedCiReworkEscalated',
+            'ManagedHeadDriftAdopted',
+            'ManagedPrHeadAdopted',
+            'ManagedHeadDriftRejected',
+            'ManagedBranchSyncReverifyRequested',
+            'ManagedCheckAutoReobserved'
+          )
+      )
+    )
+  )`
+}
+
 /**
  * 生成 `claimManagedWorkflow` 的认领资格 SQL 条件。
  * 供内层 `fair` 子查询与外层 `w` 同时使用，确保并发下 PostgreSQL `EvalPlanQual`
@@ -233,6 +280,7 @@ function nonManualNonBudgetWorkflowPauseSql(alias: 'candidate' | 'w'): string {
  */
 function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
   const nonManual = nonManualNonBudgetWorkflowPauseSql(alias)
+  const failedSyncable = failedNodeSyncableSql()
   return `($1::uuid IS NULL OR ${alias}.id=$1)
     AND (
       (
@@ -296,6 +344,7 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
           WHERE n.workflow_id=${alias}.id
             AND n.graph_version=${alias}.current_graph_version
             AND n.status NOT IN ('ARCHIVED','CANCELLED')
+            AND ${failedSyncable}
             AND n.status IS DISTINCT FROM (
               CASE
                 WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
